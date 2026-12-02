@@ -1,0 +1,61 @@
+name: tuxpool change probe
+
+# Diagnostic: does a GitHub-hosted runner (Azure datacenter egress) get a reply to
+# CHANGE_IP_COUNTRY_CITY when it warms up first, or when the change is also sent on
+# the second socket? Silence is the result being measured, so the job is green
+# either way; read the JSON lines in the log.
+#
+#   gh workflow run probe.yml -f country=US -f wait=0 -f attempts=2 -f gap=15000 -f second=0
+#
+# Every attempt spends one real change on the runner's egress bucket.
+
+on:
+  workflow_dispatch:
+    inputs:
+      country:
+        description: ISO-3166 alpha-2 country to request
+        required: true
+        default: US
+      wait:
+        description: Seconds to wait after login before the first change
+        required: true
+        default: "0"
+      attempts:
+        description: Number of changes to spend
+        required: true
+        default: "2"
+      gap:
+        description: Milliseconds between attempts
+        required: true
+        default: "15000"
+      second:
+        description: Also send the change frame on the second socket (1) or not (0)
+        required: true
+        default: "0"
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      - name: Probe a change
+        env:
+          TUXLER_USERNAME: ${{ secrets.TUXLER_USERNAME }}
+          TUXLER_PASSWD: ${{ secrets.TUXLER_PASSWD }}
+        run: |
+          node --import tsx scripts/probe-change.mts \
+            --country "${{ inputs.country }}" \
+            --wait "${{ inputs.wait }}" \
+            --attempts "${{ inputs.attempts }}" \
+            --gap "${{ inputs.gap }}" \
+            --second "${{ inputs.second }}"
