@@ -35,10 +35,30 @@ dashboard ◀── WebSocket ── Durable Object ◀────────�
 ## Commands
 
 ```bash
-npm run probe:depth -- --depth 3 --branch 5   # build a tree, report the yield
+npm run probe:depth -- --depth 1 --branch 5   # build a tree, report the yield
 npm run probe:us                              # US yield inside a child bucket
+npm run probe:ban                             # plan + hosting-ban check, 0 changes
 npm test                                      # protocol + tree tests
 ```
+
+## Runner model
+
+A **slot** is one GitHub runner with one egress IP, and therefore one `(account,
+egress IP)` bucket.
+
+1. The runner logs in and reads *its own* bucket state (`clientIp`, `changesUsed`).
+   If the address already spent changes today, it recycles immediately — no ledger
+   needed, the relay is the ledger.
+2. Otherwise it buys `roots` root exits from that bucket, fans each into `branch`
+   children (depth 1), and holds the forest.
+3. When the hold ends or the bucket is spent, it exits. The workflow re-dispatches
+   the same slot, so a new VM with a new address takes over.
+4. `.github/workflows/supervisor.yml` fills any slot that died without recycling.
+
+Concurrency is grouped **per slot**, so ten slots run in parallel. The demo's
+`group: tuxler-pool-${os}` allowed exactly one run per OS; that is the line this
+model fixes.
+
 
 ## Non-negotiables
 

@@ -1,0 +1,43 @@
+name: tuxpool supervisor
+
+# Keeps N slots alive. Each slot re-dispatches itself when it finishes, so this is
+# a safety net: it only fills a slot that died without recycling (runner eviction,
+# a crash before the recycle step, a cancelled run).
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      slots:
+        description: How many slots should exist
+        required: true
+        default: "10"
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  ensure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fill missing slots
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SLOTS: ${{ inputs.slots || '10' }}
+        run: |
+          set -euo pipefail
+          gh run list --workflow slot.yml --limit 200 \
+            --json displayTitle,status \
+            --jq '.[] | "\(.status)\t\(.displayTitle)"' > runs.tsv || true
+
+          for i in $(seq 0 $((SLOTS - 1))); do
+            if grep -Eq "^(in_progress|queued|requested|waiting)\ttuxpool slot ${i} " runs.tsv; then
+              echo "slot ${i}: alive"
+            else
+              echo "slot ${i}: missing -> dispatch"
+              gh workflow run slot.yml -f slot="${i}" -f os=ubuntu-latest
+            fi
+          done

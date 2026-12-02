@@ -1,0 +1,88 @@
+name: tuxpool slot
+
+# One slot = one runner = one egress IP = one bucket.
+#
+# The serialisation is per SLOT, not per OS: ten slots run at once, each in its own
+# concurrency group. That is the fix for `group: tuxler-pool-${os}` in the demo,
+# which allowed exactly one run per OS.
+#
+# The runner does not resurrect itself. When it ends (hold complete, bucket spent,
+# or its egress IP was already used today) the final step re-dispatches the SAME
+# slot, so a new VM with a new address takes over. maxCycles stops a runaway loop.
+
+on:
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: Slot index (owns its concurrency group)
+        required: true
+        default: "0"
+      os:
+        description: GitHub-hosted runner label
+        required: true
+        default: ubuntu-latest
+      roots:
+        description: Root exits to buy from this bucket
+        required: true
+        default: "10"
+      branch:
+        description: Children per root
+        required: true
+        default: "5"
+      holdMinutes:
+        description: Minutes to hold the forest
+        required: true
+        default: "60"
+      cycle:
+        required: true
+        default: "1"
+      maxCycles:
+        required: true
+        default: "50"
+
+run-name: "tuxpool slot ${{ inputs.slot }} c${{ inputs.cycle }}"
+
+concurrency:
+  group: tuxpool-slot-${{ inputs.slot }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  slot:
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      - id: run
+        env:
+          TUXLER_USERNAME: ${{ secrets.TUXLER_USERNAME }}
+          TUXLER_PASSWD: ${{ secrets.TUXLER_PASSWD }}
+        run: |
+          node --import tsx scripts/runner.mts \
+            --roots "${{ inputs.roots }}" \
+            --branch "${{ inputs.branch }}" \
+            --hold "${{ inputs.holdMinutes }}"
+
+      - name: Recycle this slot
+        if: always() && steps.run.outputs.recycle == 'yes' && inputs.cycle < inputs.maxCycles
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run slot.yml \
+            -f slot="${{ inputs.slot }}" \
+            -f os="${{ inputs.os }}" \
+            -f roots="${{ inputs.roots }}" \
+            -f branch="${{ inputs.branch }}" \
+            -f holdMinutes="${{ inputs.holdMinutes }}" \
+            -f cycle="$(( ${{ inputs.cycle }} + 1 ))" \
+            -f maxCycles="${{ inputs.maxCycles }}"
+          echo "re-dispatched slot ${{ inputs.slot }} as cycle $(( ${{ inputs.cycle }} + 1 ))"

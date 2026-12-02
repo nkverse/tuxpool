@@ -1,0 +1,166 @@
+/**
+ * One runner slot.
+ *
+ * A slot is one GitHub runner with one egress IP. It buys `roots` root exits from
+ * that bucket (each costs one change), fans each into `branch` children, holds the
+ * whole forest, then reports that it should be replaced. Replacement is the
+ * workflow's job, not the process's: a process cannot give itself a new IP.
+ *
+ * Why depth 1: it is the only depth measured to fill reliably. Depth 2 is refused
+ * most of the time by the relay (docs/measurements.md §10). Depth 1 turns a
+ * 10-change bucket into roughly `roots × branch` leasable exits.
+ */
+import { isSpent, readBucket, type BucketState } from "./bucket.ts";
+import { TreeBuilder, type TreeReport } from "./tree.ts";
+
+export type RecycleReason =
+  | "egress-ip-reused"
+  | "hold-complete"
+  | "build-failed"
+  | "budget-exhausted";
+
+export interface SlotOptions {
+  email: string;
+  password: string;
+  relayHost?: string;
+  /** Child sessions per root. Five matches the relay's measured concurrent tunnels. */
+  branch?: number;
+  /** Root exits to buy from this bucket. Each costs one change. */
+  roots?: number;
+  country?: string;
+  holdMinutes?: number;
+  pacingMs?: number;
+  log?: (line: string) => void;
+}
+
+export interface SlotResult {
+  recycle: boolean;
+  reason: RecycleReason;
+  bucket: BucketState;
+  reports: TreeReport[];
+  uniqueIps: number;
+  leasable: number;
+  changesSpent: number;
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export async function runSlot(options: SlotOptions): Promise<SlotResult> {
+  const log = options.log ?? ((line: string) => console.log(line));
+  const roots = Math.max(1, options.roots ?? 10);
+  const branch = Math.max(1, options.branch ?? 5);
+
+  const bucket = await readBucket({
+    email: options.email,
+    password: options.password,
+    ...(options.relayHost === undefined ? {} : { relayHost: options.relayHost }),
+  });
+
+  log(
+    `egress ip ${bucket.clientIp ?? "?"} · tier ${bucket.tier} · used ${bucket.changesUsed ?? "?"}/${bucket.changesLimit ?? "?"}`,
+  );
+
+  if (isSpent(bucket)) {
+    // This address already produced its IPs today. Another forest here would inherit
+    // a spent bucket, so the only useful move is a new runner.
+    log("this egress IP has already spent its changes — recycling");
+    return {
+      recycle: true,
+      reason: "egress-ip-reused",
+      bucket,
+      reports: [],
+      uniqueIps: 0,
+      leasable: 0,
+      changesSpent: 0,
+    };
+  }
+
+  const builders: TreeBuilder[] = [];
+  const reports: TreeReport[] = [];
+  let budgetHit = false;
+
+  for (let root = 0; root < roots; root += 1) {
+    const builder = new TreeBuilder({
+      email: options.email,
+      password: options.password,
+      ...(options.relayHost === undefined ? {} : { relayHost: options.relayHost }),
+      depth: 1,
+      branch,
+      country: options.country ?? "US",
+      pacingMs: options.pacingMs ?? 5_000,
+      concurrency: 3,
+      onEvent: (event) => {
+        if (event.kind === "ready" || event.kind === "dead") {
+          log(`${event.kind} [${event.node}] ${event.detail}`);
+        }
+      },
+    });
+    builders.push(builder);
+
+    let report: TreeReport;
+    try {
+      report = await builder.build();
+    } catch (error) {
+      log(`root ${root + 1}/${roots} failed: ${(error as Error).message}`);
+      builder.stop();
+      break;
+    }
+    reports.push(report);
+
+    log(
+      `root ${root + 1}/${roots}: ${report.ready} ready, ${report.leasable} leasable, ` +
+        `${report.changesSpent} changes`,
+    );
+
+    if (report.ready === 0) {
+      builder.stop();
+      budgetHit = true;
+      break;
+    }
+  }
+
+  const uniqueIps = new Set(reports.flatMap((report) => report.exits.map((exit) => exit.ip))).size;
+  const leasable = reports.reduce((total, report) => total + report.leasable, 0);
+  const changesSpent = reports.reduce((total, report) => total + report.changesSpent, 0);
+
+  log(`forest: ${leasable} leasable, ${uniqueIps} unique IPs, ${changesSpent} changes`);
+
+  if (leasable === 0) {
+    for (const builder of builders) builder.stop();
+    return {
+      recycle: true,
+      reason: "build-failed",
+      bucket,
+      reports,
+      uniqueIps,
+      leasable,
+      changesSpent,
+    };
+  }
+
+  const until = Date.now() + (options.holdMinutes ?? 60) * 60_000;
+  let lastLog = 0;
+  while (Date.now() < until) {
+    await sleep(30_000);
+    if (Date.now() - lastLog >= 120_000) {
+      const live = builders.reduce((total, builder) => total + builder.snapshot().ready, 0);
+      log(`hold: ${live} ready`);
+      lastLog = Date.now();
+    }
+  }
+
+  for (const builder of builders) builder.stop();
+
+  // A forest that could not buy every root has spent the bucket; one that could is
+  // only out of time. Either way the runner's useful life here is over, because the
+  // next step up is a new egress IP.
+  return {
+    recycle: true,
+    reason: budgetHit || reports.length < roots ? "budget-exhausted" : "hold-complete",
+    bucket,
+    reports,
+    uniqueIps,
+    leasable,
+    changesSpent,
+  };
+}
