@@ -171,3 +171,39 @@ RESET_INFO   2026-12-02T08:27:52-05:00  =  13:27:52 UTC
 Over budget at 11:41 UTC; reset in ~1h45m. A change now returns
 `IP_NOT_CHANGED_LIMITS`. Note `currentIPLocationPool: 148` — well above the
 `ipLocationPoolLimit: 50` field, so that field is not a held-exit cap.
+
+## 10. Depth attempts after the gate removal (2026-12-02, after reset)
+
+**Depth 1 is reliable.** Every run fills all children:
+`depth 1: 3/3 ready`, `depth 1: 2/2 ready`.
+
+**Depth 2 is not.** Across four runs at concurrency 1:
+
+| Run | depth 2 reached | how it failed |
+|---|---|---|
+| branch 2 | 2/4 | 2 built, 2 `control socket closed` |
+| branch 3 (gate) | 0/9 | gate said `bad-parent` for all |
+| branch 3 (real path) | 0/9 | 6 × `login: control socket closed` |
+
+So a 2-hop control session succeeds **occasionally** (§8 proved it once) and is
+refused most of the time. `probe:nesting` shows it *can* work, so this is flakiness
+in the relay, not a protocol rule we can rely on.
+
+**Do not build the product on depth ≥ 2.** Treat depth as opportunistic: descend
+while the relay allows it, and count whatever you get. Scale through **more roots**
+(more egress IPs), which is deterministic.
+
+Also observed: one valid US exit (`152.97.163.143`) was **rejected on a Cymru DoH
+timeout**, costing a change. Validation must retry the lookup once before failing
+closed, or fall back to the relay's `countryIso` when the registry is unreachable.
+
+## Revised yield estimate
+
+Depth 1, one home bucket, ~50% acceptance:
+
+```
+10 home changes -> 10 root exits -> 10 child buckets x 10 changes = 100 changes
+100 changes x ~50% = ~50 distinct US IPs/day per home bucket
+```
+
+Multiply by distinct egress IPs. Each additional egress IP is another ~50/day.

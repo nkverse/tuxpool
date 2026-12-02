@@ -173,7 +173,7 @@ export class TreeBuilder {
   private readonly ips = new Set<string>();
   private readonly failures: Record<string, number> = {};
   private readonly lastChangeAt = new Map<string, number>();
-  private readonly tunnelGate = new Map<string, Promise<boolean>>();
+  private readonly tunnelFailures = new Map<string, number>();
   private readonly lookup = cymruLookup();
   private readonly startedAt = Date.now();
   private sequence = 0;
@@ -247,48 +247,6 @@ export class TreeBuilder {
       this.emit(node.id, "dead", node.lastError);
       return null;
     }
-  }
-
-  /**
-   * Can this parent exit carry a control socket to the relay? Cached per node, so
-   * five children cost one probe. A parent that cannot tunnel would otherwise burn
-   * one login per child and teach us nothing.
-   */
-  private canTunnel(nodeId: string): Promise<boolean> {
-    const cached = this.tunnelGate.get(nodeId);
-    if (cached !== undefined) return cached;
-    const exit = this.exits.get(nodeId);
-    if (exit === undefined) return Promise.resolve(false);
-
-    const probe = (async () => {
-      try {
-        // Target the host this exit actually lives on, not the entry host: a child
-        // session follows CONNECT_LIST to the parent's server, and dialling the
-        // exit's control port on server1 is refused even though the exit is fine.
-        const stream = await dialThrough([exit], { host: exit.host, port: 29_990 }, 8_000);
-        const ok = await new Promise<boolean>((resolve) => {
-          const timer = setTimeout(() => resolve(false), 8_000);
-          stream.once("data", () => {
-            clearTimeout(timer);
-            resolve(true);
-          });
-          stream.once("error", () => {
-            clearTimeout(timer);
-            resolve(false);
-          });
-          stream.once("close", () => {
-            clearTimeout(timer);
-            resolve(false);
-          });
-        });
-        stream.destroy();
-        return ok;
-      } catch {
-        return false;
-      }
-    })();
-    this.tunnelGate.set(nodeId, probe);
-    return probe;
   }
 
   private async acquire(node: TreeNode): Promise<boolean> {
@@ -411,9 +369,9 @@ export class TreeBuilder {
     };
     this.nodes.set(id, node);
 
-    if (parent !== null && !(await this.canTunnel(parent.id))) {
+    if (parent !== null && (this.tunnelFailures.get(parent.id) ?? 0) >= 2) {
       node.status = "dead";
-      node.lastError = `parent ${parent.id} cannot carry a tunnel`;
+      node.lastError = `parent ${parent.id} refused two child logins`;
       this.fail("bad-parent");
       this.emit(id, "dead", node.lastError);
       return null;
@@ -431,6 +389,12 @@ export class TreeBuilder {
       node.status = "dead";
       node.lastError = `login:${(error as Error).message}`;
       this.fail("login");
+      if (parent !== null) {
+        // A failed child login is the only honest test of "can this exit tunnel".
+        // Logins are free, so two refusals are cheaper than a synthetic probe that
+        // disagrees with the real path.
+        this.tunnelFailures.set(parent.id, (this.tunnelFailures.get(parent.id) ?? 0) + 1);
+      }
       this.emit(id, "dead", node.lastError);
       return null;
     }
