@@ -68,6 +68,8 @@ jobs:
         env:
           TUXLER_USERNAME: ${{ secrets.TUXLER_USERNAME }}
           TUXLER_PASSWD: ${{ secrets.TUXLER_PASSWD }}
+          # Not exported by default: runner.mts builds the shared registry from it.
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           node --import tsx scripts/runner.mts \
             --roots "${{ inputs.roots }}" \
