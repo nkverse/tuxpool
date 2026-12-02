@@ -22,6 +22,10 @@ import { startSession, type TuxlerSession } from "./tuxler/control.ts";
 import { XorSocket, tunneledTransport } from "./tuxler/transport.ts";
 import { cymruLookup, validateExit } from "./tuxler/validate.ts";
 import type { ChangeRequest } from "./tuxler/change.ts";
+import { IpLedger } from "./ip-ledger.ts";
+
+/** Distinguishes builder instances in the ledger's owner ids. */
+let treeSequence = 0;
 
 export type NodeStatus = "pending" | "ready" | "dead";
 
@@ -59,6 +63,12 @@ export interface TreeOptions {
   concurrency?: number;
   /** Minutes to keep the tree alive after building. 0 builds and stops. */
   holdMinutes?: number;
+  /**
+   * The duplicate-IP ledger. Share one across every builder in a runner so two
+   * roots cannot hand out the same live address; when omitted, the builder keeps
+   * its own.
+   */
+  ledger?: IpLedger;
   onEvent?: (event: TreeEvent) => void;
 }
 
@@ -166,11 +176,12 @@ async function mapLimit<T, R>(
 }
 
 export class TreeBuilder {
-  private readonly options: Required<Omit<TreeOptions, "onEvent">> & { onEvent: (e: TreeEvent) => void };
+  private readonly options: Required<Omit<TreeOptions, "onEvent" | "ledger">> & { onEvent: (e: TreeEvent) => void };
   private readonly nodes = new Map<string, TreeNode>();
   private readonly sessions = new Map<string, TuxlerSession>();
   private readonly exits = new Map<string, ExitRef>();
-  private readonly ips = new Set<string>();
+  private readonly ledger: IpLedger;
+  private readonly instanceId: number;
   private readonly failures: Record<string, number> = {};
   private readonly lastChangeAt = new Map<string, number>();
   private readonly tunnelFailures = new Map<string, number>();
@@ -184,6 +195,8 @@ export class TreeBuilder {
       ...options,
       onEvent: options.onEvent ?? noop,
     };
+    this.ledger = options.ledger ?? new IpLedger();
+    this.instanceId = treeSequence++;
   }
 
   get tree(): TreeNode[] {
@@ -210,6 +223,18 @@ export class TreeBuilder {
       cursor = node.parent;
     }
     return chain;
+  }
+
+  /**
+   * Whether this node's exit is still held and answering. A claim in flight (the
+   * node is still `pending`) counts as live, so two concurrent successes on the
+   * same address cannot both claim it; a stopped session does not.
+   */
+  private nodeIsLive(nodeId: string): boolean {
+    const node = this.nodes.get(nodeId);
+    if (node === undefined || node.status === "dead") return false;
+    const session = this.sessions.get(nodeId);
+    return session === undefined || session.snapshot().state === "connected";
   }
 
   private async pace(id: string) {
@@ -312,9 +337,17 @@ export class TreeBuilder {
           }
         }
 
-        if (this.ips.has(outcome.ip)) {
+        // A duplicate is refused only while its holder is still live. A dead
+        // holder is replaced by this newer, working exit instead of blocking it:
+        // the relay can return an address whose earlier copy has since died, and
+        // that newer connection is the one worth keeping.
+        const claim = this.ledger.claim(outcome.ip, {
+          id: `${this.instanceId}:${node.id}`,
+          isLive: () => this.nodeIsLive(node.id),
+        });
+        if (claim.kind === "duplicate") {
           this.fail("duplicate");
-          this.emit(node.id, "duplicate", outcome.ip);
+          this.emit(node.id, "duplicate", `${outcome.ip} held by ${claim.heldBy}`);
           if (rounds >= retries) {
             node.status = "dead";
             node.lastError = "duplicate";
@@ -323,8 +356,6 @@ export class TreeBuilder {
           rounds += 1;
           continue;
         }
-
-        this.ips.add(outcome.ip);
         node.ip = outcome.ip;
         node.port = outcome.port;
         node.country = outcome.location.country;
@@ -460,7 +491,9 @@ export class TreeBuilder {
       ready: ready.length,
       leaves: leaves.length,
       leasable: leaves.filter((node) => this.exits.has(node.id)).length,
-      uniqueIps: this.ips.size,
+      uniqueIps: new Set(
+        ready.filter((node) => node.ip !== null).map((node) => node.ip),
+      ).size,
       changesSpent: nodes.reduce((total, node) => total + node.changesSpent, 0),
       failures: { ...this.failures },
       byDepth,
@@ -489,6 +522,11 @@ export class TreeBuilder {
       } catch {
         /* closing a broken session must not stop the rest */
       }
+    }
+    // Hand the addresses back so a later builder on the same ledger can claim a
+    // still-good one instead of seeing a holder that never answers again.
+    for (const node of this.nodes.values()) {
+      if (node.ip !== null) this.ledger.release(node.ip, `${this.instanceId}:${node.id}`);
     }
     this.sessions.clear();
   }

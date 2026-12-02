@@ -12,6 +12,7 @@
  */
 import { emptyBucketState, isSpent, readBucket, type BucketState } from "./bucket.ts";
 import { TuxlerSessionError } from "./tuxler/control.ts";
+import { IpLedger } from "./ip-ledger.ts";
 import { TreeBuilder, type TreeReport } from "./tree.ts";
 
 export type RecycleReason =
@@ -103,6 +104,10 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   const reports: TreeReport[] = [];
   let budgetHit = false;
 
+  // One ledger for every root this runner builds: roots are separate builders, so
+  // without a shared one they can each hand out the same live address.
+  const ledger = new IpLedger();
+
   for (let root = 0; root < roots; root += 1) {
     const builder = new TreeBuilder({
       email: options.email,
@@ -113,6 +118,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       country: options.country ?? "US",
       pacingMs: options.pacingMs ?? 5_000,
       concurrency: 3,
+      ledger,
       onEvent: (event) => {
         if (event.kind === "ready" || event.kind === "dead") {
           log(`${event.kind} [${event.node}] ${event.detail}`);
@@ -148,6 +154,9 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   const changesSpent = reports.reduce((total, report) => total + report.changesSpent, 0);
 
   log(`forest: ${leasable} leasable, ${uniqueIps} unique IPs, ${changesSpent} changes`);
+  // The safety measurement: how many equal addresses were refused, and how many
+  // replaced a holder that had stopped answering.
+  log(`ip ledger: ${JSON.stringify(ledger.report())}`);
 
   if (leasable === 0) {
     for (const builder of builders) builder.stop();
