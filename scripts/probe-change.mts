@@ -1,0 +1,181 @@
+/**
+ * Why does a GitHub-hosted runner get silence on a change when a residential
+ * client gets a reply?
+ *
+ *   npm run probe:change -- --country US --wait 0 --attempts 2 --gap 15000
+ *   npm run probe:change -- --second 1 --wait 30
+ *
+ * Three variants of the same request:
+ *   control  — the change goes out on the control socket, as the pool does today.
+ *   second   — the same frame is ALSO written to the authenticated second socket
+ *              while the control socket is waited on, so we can see whether the
+ *              relay answers the other channel instead.
+ *   warm-up  — `--wait` seconds between login and the first change, because a
+ *              datacenter exit may need the session to settle first.
+ *
+ * Every attempt opens a *fresh* session. A change the relay never answers marks
+ * the session `relay-silent` and closes it, so reusing one session would turn
+ * attempt 2 into an instant `socket-closed` and measure nothing. A fresh session
+ * per attempt is also what the pool does: silence is followed by a reconnect.
+ *
+ * Silence is the measurement, not a failure: it is reported as
+ * `{ silent: true, frames, silentForMs }` and the run still exits 0. Each attempt
+ * costs one real change on this runner's egress bucket. `--second 1` may cost
+ * more, because the relay receives the frame on two sockets.
+ */
+import { readBucket, BucketUnreadableError } from "../src/bucket.ts";
+import {
+  encodeChangeRequest,
+  type ChangeOutcome,
+  type ChangeRequest,
+} from "../src/tuxler/change.ts";
+import { startSession, type TuxlerSession } from "../src/tuxler/control.ts";
+import { encodeClientFrame } from "../src/tuxler/frames.ts";
+
+function arg(name: string, fallback: string): string {
+  const index = process.argv.indexOf(name);
+  return index === -1 ? fallback : (process.argv[index + 1] ?? fallback);
+}
+
+const email = process.env.TUXLER_USERNAME ?? process.env.TUXLER_EMAIL;
+const password = process.env.TUXLER_PASSWD ?? process.env.TUXLER_PASSWORD;
+if (!email || !password) {
+  console.error("missing TUXLER_USERNAME / TUXLER_PASSWD");
+  process.exit(1);
+}
+/** Built after the guard so the types are `string`, not `string | undefined`. */
+const credentials = { email, password };
+
+const relayHost = "server1.ipsharkk.com";
+const relayPort = 29_990;
+/** How long one change may take before the relay is counted as silent. */
+const changeTimeoutMs = 30_000;
+
+const country = arg("--country", "US").trim().toUpperCase() || "US";
+const warmupMs = Math.max(0, Number(arg("--wait", "0")) * 1_000);
+const attempts = Math.max(1, Math.floor(Number(arg("--attempts", "1"))));
+const gapMs = Math.max(0, Number(arg("--gap", "15000")));
+const useSecond = Number(arg("--second", "0")) === 1;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+}
+
+/** The bucket before/after. An unreadable bucket is evidence, never a crash. */
+async function printBucket(phase: "before" | "after"): Promise<void> {
+  try {
+    const bucket = await readBucket(credentials);
+    console.log(JSON.stringify({ bucket: phase, ...bucket }));
+  } catch (error) {
+    const reason =
+      error instanceof BucketUnreadableError ? error.message : describeError(error);
+    console.log(JSON.stringify({ bucket: phase, unreadable: reason }));
+  }
+}
+
+/** The reply, trimmed to the fields a reader needs; never the raw payload. */
+function describeOutcome(outcome: ChangeOutcome): Record<string, unknown> {
+  switch (outcome.kind) {
+    case "changed":
+      return {
+        kind: outcome.kind,
+        tag: outcome.tag,
+        ip: outcome.ip,
+        port: outcome.port,
+        lastOfBucket: outcome.lastOfBucket,
+        location: outcome.location,
+      };
+    case "no-change":
+      return { kind: outcome.kind, tag: outcome.tag, ip: outcome.ip, port: outcome.port };
+    case "incomplete":
+      return { kind: outcome.kind, tag: outcome.tag, reason: outcome.reason };
+    case "exit-unavailable":
+      return { kind: outcome.kind, tag: outcome.tag, limitReached: outcome.limitReached };
+    default:
+      return { kind: outcome.kind, tag: outcome.tag };
+  }
+}
+
+const request: ChangeRequest = { country, city: "any", nearby: false };
+const frame = encodeClientFrame("CHANGE_IP_COUNTRY_CITY", encodeChangeRequest(request));
+
+async function openSession(attemptNumber: number): Promise<TuxlerSession | null> {
+  try {
+    return await startSession({ host: relayHost, port: relayPort, ...credentials });
+  } catch (error) {
+    console.log(
+      JSON.stringify({ attempt: attemptNumber, session: "failed", error: describeError(error) }),
+    );
+    return null;
+  }
+}
+
+async function runAttempt(attemptNumber: number): Promise<void> {
+  const session = await openSession(attemptNumber);
+  if (session === null) return;
+
+  try {
+    const opened = session.snapshot();
+    console.log(
+      JSON.stringify({
+        attempt: attemptNumber,
+        session: "ok",
+        host: opened.host,
+        handshakeMs: opened.handshakeMs,
+        egressIp: opened.clientIp,
+      }),
+    );
+
+    const loggedInAt = Date.now();
+    if (warmupMs > 0) {
+      console.log(JSON.stringify({ attempt: attemptNumber, warmingUpMs: warmupMs }));
+      await sleep(warmupMs);
+    }
+
+    // `openDataChannel` lends the socket once, so it is taken per attempt and
+    // released with the session at the end of this attempt.
+    const channel = useSecond ? session.openDataChannel() : null;
+    const transport = channel === null ? "control" : "second";
+    const waitMs = Date.now() - loggedInAt;
+
+    const sentAt = Date.now();
+    let outcome: Record<string, unknown>;
+    try {
+      const pending = session.requestChange(request, changeTimeoutMs);
+      if (channel !== null) {
+        try {
+          channel.write(frame);
+        } catch {
+          // The second socket is throwaway evidence; the control reply still counts.
+        }
+      }
+      outcome = describeOutcome(await pending);
+    } catch (error) {
+      const snapshot = session.snapshot();
+      outcome = {
+        silent: true,
+        frames: snapshot.frames,
+        silentForMs: snapshot.silentForMs,
+        // `silentForMs` is null once the session has failed, so keep our own clock.
+        elapsedMs: Date.now() - sentAt,
+        error: describeError(error),
+      };
+    }
+
+    console.log(JSON.stringify({ attempt: attemptNumber, transport, country, waitMs, outcome }));
+  } finally {
+    session.stop();
+  }
+}
+
+await printBucket("before");
+
+for (let attemptNumber = 1; attemptNumber <= attempts; attemptNumber += 1) {
+  if (attemptNumber > 1 && gapMs > 0) await sleep(gapMs);
+  await runAttempt(attemptNumber);
+}
+
+await printBucket("after");
+process.exit(0);
