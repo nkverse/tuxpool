@@ -56,6 +56,11 @@ export interface TreeOptions {
   /** Minimum gap between two changes on the same session. */
   pacingMs?: number;
   changeTimeoutMs?: number;
+  /**
+   * Silence after which a session is unhealthy. Omit to derive it from the relay's
+   * TIMEVAL; never set it below the heartbeat (~50 s) or a healthy idle session is
+   * killed before the relay speaks.
+   */
   silenceMs?: number;
   /** Retries for a duplicate, a rejected country, or a silent change. */
   retries?: number;
@@ -117,7 +122,10 @@ const DEFAULTS = {
   country: "US",
   pacingMs: 5_000,
   changeTimeoutMs: 30_000,
-  silenceMs: 20_000,
+  // No silence override on purpose. `startSession` derives it from the relay's
+  // announced TIMEVAL (a live session beats every 50 s), and a hard 20 s here was
+  // shorter than that heartbeat: a healthy idle session was declared silent and
+  // destroyed, taking an in-flight change with it.
   retries: 2,
   concurrency: 4,
   holdMinutes: 0,
@@ -176,7 +184,10 @@ async function mapLimit<T, R>(
 }
 
 export class TreeBuilder {
-  private readonly options: Required<Omit<TreeOptions, "onEvent" | "ledger">> & { onEvent: (e: TreeEvent) => void };
+  private readonly options: Required<Omit<TreeOptions, "onEvent" | "ledger" | "silenceMs">> & {
+    onEvent: (e: TreeEvent) => void;
+    silenceMs?: number;
+  };
   private readonly nodes = new Map<string, TreeNode>();
   private readonly sessions = new Map<string, TuxlerSession>();
   private readonly exits = new Map<string, ExitRef>();
