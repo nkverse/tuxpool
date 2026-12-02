@@ -10,14 +10,17 @@
  * most of the time by the relay (docs/measurements.md §10). Depth 1 turns a
  * 10-change bucket into roughly `roots × branch` leasable exits.
  */
-import { isSpent, readBucket, type BucketState } from "./bucket.ts";
+import { emptyBucketState, isSpent, readBucket, type BucketState } from "./bucket.ts";
+import { TuxlerSessionError } from "./tuxler/control.ts";
 import { TreeBuilder, type TreeReport } from "./tree.ts";
 
 export type RecycleReason =
   | "egress-ip-reused"
   | "hold-complete"
   | "build-failed"
-  | "budget-exhausted";
+  | "budget-exhausted"
+  | "bucket-unreadable"
+  | "login-rejected";
 
 export interface SlotOptions {
   email: string;
@@ -50,11 +53,32 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   const roots = Math.max(1, options.roots ?? 10);
   const branch = Math.max(1, options.branch ?? 5);
 
-  const bucket = await readBucket({
-    email: options.email,
-    password: options.password,
-    ...(options.relayHost === undefined ? {} : { relayHost: options.relayHost }),
-  });
+  let bucket: BucketState;
+  try {
+    bucket = await readBucket({
+      email: options.email,
+      password: options.password,
+      ...(options.relayHost === undefined ? {} : { relayHost: options.relayHost }),
+    });
+  } catch (error) {
+    // Never spend against a bucket we could not read. A bad credential is
+    // terminal — a new runner would be refused the same way — so it must not
+    // recycle; anything else may be this address or this path, so try a new VM.
+    const message = error instanceof Error ? error.message : String(error);
+    const terminal =
+      error instanceof TuxlerSessionError &&
+      (error.reason === "credential-missing" || error.reason === "login-rejected");
+    log(`bucket read failed: ${message}`);
+    return {
+      recycle: !terminal,
+      reason: terminal ? "login-rejected" : "bucket-unreadable",
+      bucket: emptyBucketState(),
+      reports: [],
+      uniqueIps: 0,
+      leasable: 0,
+      changesSpent: 0,
+    };
+  }
 
   log(
     `egress ip ${bucket.clientIp ?? "?"} · tier ${bucket.tier} · used ${bucket.changesUsed ?? "?"}/${bucket.changesLimit ?? "?"}`,

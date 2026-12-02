@@ -55,7 +55,15 @@ class TunnelSocket extends Duplex {
     });
     inner.on("end", () => this.push(null));
     inner.on("close", () => this.destroy());
-    inner.on("error", (error: Error) => this.destroy(error));
+    // `destroy(error)` re-emits `'error'` on *this* stream, and nothing catches it
+    // when the consumer only watches `'close'` — which the tree and pool do. An
+    // ordinary relay reset then crashed the process (live: `ECONNRESET` on an
+    // XorSocket). Surface the error only to a listener that asked for one;
+    // otherwise close quietly, exactly as a hang-up looks to a `'close'` watcher.
+    inner.on("error", (error: Error) => {
+      if (this.listenerCount("error") > 0) this.destroy(error);
+      else this.destroy();
+    });
   }
 
   _read(): void {}

@@ -25,6 +25,7 @@ import {
   forgetAcceptedTunnelVariant,
   tunnelTransport,
   xor73,
+  XorSocket,
   type RelayEndpoint,
 } from "./transport";
 
@@ -199,6 +200,38 @@ test("exitTunnelFrame is the masked destination header", () => {
     xor73(exitTunnelFrame(EXAMPLE)).toString("latin1"),
     "<h>example.com<p>443</p></h>",
   );
+});
+
+/** Resolve on the wrapper's own close, never rejecting on its error event. */
+function closed(tunnel: XorSocket): Promise<void> {
+  return new Promise<void>((resolve) => tunnel.once("close", () => resolve()));
+}
+
+test("an inner relay reset closes the wrapper instead of crashing the process", async () => {
+  const inner = new FakeTunnel();
+  const tunnel = new XorSocket(inner);
+  const done = closed(tunnel);
+
+  // Nothing listens for 'error' on the wrapper — the tree and pool only watch
+  // 'close'. Before the guard, this was an uncaught exception on ECONNRESET.
+  inner.destroy(new Error("read ECONNRESET"));
+  await done;
+
+  assert.equal(tunnel.destroyed, true);
+});
+
+test("an inner reset still reaches a wrapper that listens for errors", async () => {
+  const inner = new FakeTunnel();
+  const tunnel = new XorSocket(inner);
+  const errors: Error[] = [];
+  tunnel.on("error", (error: Error) => errors.push(error));
+  const done = closed(tunnel);
+
+  inner.destroy(new Error("read ECONNRESET"));
+  await done;
+
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0]?.message, "read ECONNRESET");
 });
 
 test("a direct transport dials the endpoint the resolver names", async () => {

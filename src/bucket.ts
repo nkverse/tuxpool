@@ -7,8 +7,17 @@
  * on the same address inherits a spent bucket, not a fresh one.
  *
  * Logging in spends no change, so this check is free.
+ *
+ * The account figures do not arrive with `LOGIN_FINISHED`: they follow it as
+ * `RECEIVED_ACCOUNT_INFO`, `ACCOUNT_INFO`, `LIMITS_INFO` and `YOUR_IP`, and a live
+ * handshake alone was measured at ~1.7 s (docs/measurements.md §1). A fixed sleep
+ * therefore raced the relay: two live runner slots read `egress ip ? · tier
+ * unknown · used ?/?` because the window closed before the frames landed. This
+ * file waits for the frames themselves and, when they never come, raises
+ * `BucketUnreadableError` instead of handing back an all-null bucket that a caller
+ * would mistake for a fresh one.
  */
-import { startSession } from "./tuxler/control.ts";
+import { startSession, type SessionSnapshot } from "./tuxler/control.ts";
 
 export interface BucketState {
   /** The address the relay sees this client from — not the machine's LAN IP. */
@@ -24,8 +33,88 @@ export interface BucketOptions {
   email: string;
   password: string;
   relayHost?: string;
-  /** Time to let the account frames arrive before reading the snapshot. */
+  /** How long to wait for the account frames before failing closed. */
   waitMs?: number;
+}
+
+/**
+ * The relay never reported a complete bucket. This is a hard stop: a caller must
+ * not treat an unread bucket as a fresh one, because spending against an unknown
+ * allowance is exactly the unbounded spend the pool must never do.
+ */
+export class BucketUnreadableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BucketUnreadableError";
+  }
+}
+
+/** The all-null bucket a caller reports when it could not read one at all. */
+export function emptyBucketState(): BucketState {
+  return {
+    clientIp: null,
+    changesUsed: null,
+    changesLimit: null,
+    premium: null,
+    resetAt: null,
+    tier: "unknown",
+  };
+}
+
+const DEFAULT_BUCKET_WAIT_MS = 15_000;
+/** How often the snapshot is re-read while waiting for the account frames. */
+const POLL_MS = 50;
+
+/** What `readBucketFromSession` needs: a live snapshot, nothing else. */
+export interface BucketSnapshotSource {
+  snapshot(): SessionSnapshot;
+}
+
+function toBucket(snapshot: SessionSnapshot): BucketState {
+  return {
+    clientIp: snapshot.clientIp,
+    changesUsed: snapshot.account.changesUsed,
+    changesLimit: snapshot.account.changesLimit,
+    premium: snapshot.account.premium,
+    resetAt: snapshot.account.resetAt,
+    tier: snapshot.account.tier,
+  };
+}
+
+/**
+ * Wait until the session has reported `clientIp`, `changesUsed` and
+ * `changesLimit`, then return them. Throws `BucketUnreadableError` when the
+ * session dies or the deadline passes first — never a silently incomplete bucket.
+ */
+export async function readBucketFromSession(
+  session: BucketSnapshotSource,
+  waitMs = DEFAULT_BUCKET_WAIT_MS,
+): Promise<BucketState> {
+  const deadline = Date.now() + Math.max(0, waitMs);
+  for (;;) {
+    const snapshot = session.snapshot();
+    if (
+      snapshot.clientIp !== null &&
+      snapshot.account.changesUsed !== null &&
+      snapshot.account.changesLimit !== null
+    ) {
+      return toBucket(snapshot);
+    }
+    if (snapshot.state !== "connected") {
+      throw new BucketUnreadableError(
+        `the relay session ended (${snapshot.state}) before it reported a bucket: ` +
+          `${snapshot.failure?.message ?? "no reason given"}`,
+      );
+    }
+    if (Date.now() >= deadline) {
+      const frames = snapshot.frames.length === 0 ? "none" : snapshot.frames.join(", ");
+      throw new BucketUnreadableError(
+        `the relay reported no bucket within ${waitMs} ms ` +
+          `(frames seen: ${frames}; silent for ${snapshot.silentForMs ?? "?"} ms)`,
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+  }
 }
 
 export async function readBucket(options: BucketOptions): Promise<BucketState> {
@@ -37,22 +126,20 @@ export async function readBucket(options: BucketOptions): Promise<BucketState> {
   });
 
   try {
-    await new Promise((resolve) => setTimeout(resolve, options.waitMs ?? 2_500));
-    const snapshot = session.snapshot();
-    return {
-      clientIp: snapshot.clientIp,
-      changesUsed: snapshot.account.changesUsed,
-      changesLimit: snapshot.account.changesLimit,
-      premium: snapshot.account.premium,
-      resetAt: snapshot.account.resetAt,
-      tier: snapshot.account.tier,
-    };
+    return await readBucketFromSession(session, options.waitMs ?? DEFAULT_BUCKET_WAIT_MS);
   } finally {
     session.stop();
   }
 }
 
-/** True when this egress IP has already spent changes since the last reset. */
+/**
+ * True when this egress IP must not be used again today.
+ *
+ * Fails closed: an unread `changesUsed` is spent, not fresh. Before this, a null
+ * bucket was treated as free and a slot spent 13 changes with a null limit — the
+ * exact spend the recycler exists to prevent.
+ */
 export function isSpent(bucket: BucketState): boolean {
-  return bucket.changesUsed !== null && bucket.changesUsed > 0;
+  if (bucket.changesUsed === null) return true;
+  return bucket.changesUsed > 0;
 }
