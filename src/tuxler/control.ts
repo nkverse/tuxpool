@@ -74,6 +74,12 @@ export interface TuxlerSession {
   /** Wait for the next frame the pump delivers that matches. */
   waitForFrame: (predicate: (frame: Frame) => boolean, timeoutMs?: number) => Promise<Frame>;
   /**
+   * Send one `I_AM_ALIVE` now. The session already beats on the relay's TIMEVAL;
+   * a caller that deliberately idles — a probe measuring whether an idle session
+   * can still change — uses this to stay alive on purpose.
+   */
+  beat: () => void;
+  /**
    * The relay's authenticated second socket, lent to one exit tunnel at a time.
    * `null` when another tunnel already holds it, or once the relay has closed it —
    * a busy channel is never queued behind the caller.
@@ -526,6 +532,7 @@ export async function startSession(options: SessionOptions): Promise<TuxlerSessi
     },
     requestChange,
     waitForFrame,
+    beat: sendBeat,
     openDataChannel,
     onDataChannelClosed,
     stop,

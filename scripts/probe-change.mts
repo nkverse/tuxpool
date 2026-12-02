@@ -10,8 +10,10 @@
  *   second   — the same frame is ALSO written to the authenticated second socket
  *              while the control socket is waited on, so we can see whether the
  *              relay answers the other channel instead.
- *   warm-up  — `--wait` seconds between login and the first change, because a
- *              datacenter exit may need the session to settle first.
+ *   warm-up  — `--wait` seconds between login and the first change, and while it
+ *              waits the session beats every 10 s (`--beat 0` to idle instead),
+ *              because the relay refuses a change on a session that has gone
+ *              quiet — `IP_NOT_CHANGED_LIMITS` on a bucket that read 0/10.
  *
  * Every attempt opens a *fresh* session. A change the relay never answers marks
  * the session `relay-silent` and closes it, so reusing one session would turn
@@ -56,6 +58,9 @@ const warmupMs = Math.max(0, Number(arg("--wait", "0")) * 1_000);
 const attempts = Math.max(1, Math.floor(Number(arg("--attempts", "1"))));
 const gapMs = Math.max(0, Number(arg("--gap", "15000")));
 const useSecond = Number(arg("--second", "0")) === 1;
+const useBeat = Number(arg("--beat", "1")) === 1;
+/** How often a warm-up keeps the session alive. */
+const BEAT_MS = 10_000;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -129,9 +134,26 @@ async function runAttempt(attemptNumber: number): Promise<void> {
     );
 
     const loggedInAt = Date.now();
+    let beats = 0;
     if (warmupMs > 0) {
-      console.log(JSON.stringify({ attempt: attemptNumber, warmingUpMs: warmupMs }));
-      await sleep(warmupMs);
+      console.log(
+        JSON.stringify({
+          attempt: attemptNumber,
+          warmingUpMs: warmupMs,
+          beatEveryMs: useBeat ? BEAT_MS : 0,
+        }),
+      );
+      if (useBeat) {
+        const warmStart = Date.now();
+        while (Date.now() - warmStart < warmupMs) {
+          await sleep(Math.min(BEAT_MS, warmupMs - (Date.now() - warmStart)));
+          if (Date.now() - warmStart >= warmupMs) break;
+          session.beat();
+          beats += 1;
+        }
+      } else {
+        await sleep(warmupMs);
+      }
     }
 
     // `openDataChannel` lends the socket once, so it is taken per attempt and
@@ -164,7 +186,7 @@ async function runAttempt(attemptNumber: number): Promise<void> {
       };
     }
 
-    console.log(JSON.stringify({ attempt: attemptNumber, transport, country, waitMs, outcome }));
+    console.log(JSON.stringify({ attempt: attemptNumber, transport, country, waitMs, beats, outcome }));
   } finally {
     session.stop();
   }

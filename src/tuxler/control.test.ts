@@ -171,6 +171,22 @@ test("the heartbeat follows the relay's own TIMEVAL", async () => {
   });
 });
 
+test("beat sends one heartbeat on demand", async () => {
+  // TIMEVAL 60 means the automatic beat is 50 s away, so any beat inside 2 s is
+  // the one the caller asked for.
+  await withRelay({ timevalSeconds: 60 }, async (relay) => {
+    const session = await connect(relay);
+    try {
+      const before = relay.stats().heartbeats;
+      session.beat();
+      const stats = await relay.waitFor((seen) => seen.heartbeats > before, 2_000);
+      assert.ok(stats.heartbeats > before);
+    } finally {
+      session.stop();
+    }
+  });
+});
+
 test("a relay that goes silent becomes a session failure, not a stall", async () => {
   await withRelay({ silentAfterLogin: true }, async (relay) => {
     const session = await connect(relay, { silenceMs: 200 });
