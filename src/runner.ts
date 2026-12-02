@@ -13,7 +13,7 @@
 import { emptyBucketState, isSpent, readBucket, type BucketState } from "./bucket.ts";
 import { TuxlerSessionError } from "./tuxler/control.ts";
 import { IpLedger } from "./ip-ledger.ts";
-import { TreeBuilder, type TreeReport } from "./tree.ts";
+import { TreeBuilder, type ChangeBudget, type TreeReport } from "./tree.ts";
 
 export type RecycleReason =
   | "egress-ip-reused"
@@ -108,6 +108,15 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   // without a shared one they can each hand out the same live address.
   const ledger = new IpLedger();
 
+  // One bucket funds every root, so the allowance is shared too. A null limit is
+  // the relay's "unmetered"; anything else caps what this runner may spend.
+  const remaining =
+    bucket.changesLimit !== null && bucket.changesLimit >= 0
+      ? Math.max(0, bucket.changesLimit - (bucket.changesUsed ?? 0))
+      : null;
+  const budget: ChangeBudget = { remaining };
+  log(`bucket allowance: ${remaining === null ? "unmetered" : `${remaining} change(s)`}`);
+
   for (let root = 0; root < roots; root += 1) {
     const builder = new TreeBuilder({
       email: options.email,
@@ -119,6 +128,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       pacingMs: options.pacingMs ?? 5_000,
       concurrency: 3,
       ledger,
+      budget,
       onEvent: (event) => {
         if (event.kind === "ready" || event.kind === "dead") {
           log(`${event.kind} [${event.node}] ${event.detail}`);

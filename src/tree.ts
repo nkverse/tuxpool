@@ -74,7 +74,28 @@ export interface TreeOptions {
    * its own.
    */
   ledger?: IpLedger;
+  /**
+   * The changes this runner may still spend, shared across every builder it
+   * starts — one egress bucket funds every root. Once `remaining` hits zero no
+   * change is sent, and a `LIMITS` reply with allowance left is a throttle to
+   * retry, not an empty bucket.
+   */
+  budget?: ChangeBudget;
   onEvent?: (event: TreeEvent) => void;
+}
+
+/**
+ * A `LIMITS` reply is a throttle, not an empty bucket, while allowance remains.
+ * Live probes got it on `0/10` buckets and it charged nothing.
+ */
+export function limitIsThrottle(remaining: number | null): boolean {
+  return remaining === null || remaining > 0;
+}
+
+/** Changes a runner may still spend, shared across every builder it starts. */
+export interface ChangeBudget {
+  /** Changes still allowed; `null` when the relay reports no meter. */
+  remaining: number | null;
 }
 
 export interface TreeEvent {
@@ -184,9 +205,10 @@ async function mapLimit<T, R>(
 }
 
 export class TreeBuilder {
-  private readonly options: Required<Omit<TreeOptions, "onEvent" | "ledger" | "silenceMs">> & {
+  private readonly options: Required<Omit<TreeOptions, "onEvent" | "ledger" | "silenceMs" | "budget">> & {
     onEvent: (e: TreeEvent) => void;
     silenceMs?: number;
+    budget?: ChangeBudget;
   };
   private readonly nodes = new Map<string, TreeNode>();
   private readonly sessions = new Map<string, TuxlerSession>();
@@ -290,9 +312,18 @@ export class TreeBuilder {
     let rounds = 0;
 
     for (;;) {
+      const budget = this.options.budget;
+      if (budget !== undefined && budget.remaining !== null && budget.remaining <= 0) {
+        // The runner's share of the bucket is gone: sending another change would
+        // be spending without a ledger.
+        node.status = "dead";
+        node.lastError = "budget-exhausted";
+        return false;
+      }
       await this.pace(node.id);
       this.lastChangeAt.set(node.id, Date.now());
       node.changesSpent += 1;
+      if (budget !== undefined && budget.remaining !== null) budget.remaining -= 1;
 
       const session = this.sessions.get(node.id);
       if (session === undefined) {
@@ -382,6 +413,24 @@ export class TreeBuilder {
           `${outcome.ip} ${outcome.location.country ?? "?"}/${outcome.location.city ?? "?"}`,
         );
         return true;
+      }
+
+      // A `LIMITS` reply is not always an empty bucket: the relay returns it on
+      // 0/10 buckets as a throttle and charges nothing. Retry it while the runner
+      // still has allowance; stop only once the allowance is truly spent.
+      if (
+        outcome.kind === "limit" &&
+        limitIsThrottle(budget?.remaining ?? null) &&
+        rounds < retries
+      ) {
+        this.fail("limit-throttle");
+        this.emit(node.id, "refused", `${outcome.tag} — throttled, retrying`);
+        rounds += 1;
+        if ((await this.reopen(node)) === null) {
+          node.status = "dead";
+          return false;
+        }
+        continue;
       }
 
       node.lastError = `${outcome.kind}:${outcome.tag}`;
