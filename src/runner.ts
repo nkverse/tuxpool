@@ -13,6 +13,7 @@
 import { emptyBucketState, isSpent, readBucket, type BucketState } from "./bucket.ts";
 import { TuxlerSessionError } from "./tuxler/control.ts";
 import { IpLedger } from "./ip-ledger.ts";
+import type { PoolRegistry } from "./pool/registry.ts";
 import { TreeBuilder, type ChangeBudget, type TreeReport } from "./tree.ts";
 
 export type RecycleReason =
@@ -34,6 +35,12 @@ export interface SlotOptions {
   country?: string;
   holdMinutes?: number;
   pacingMs?: number;
+  /** The shared registry that settles duplicate exits across runners. */
+  registry?: PoolRegistry;
+  /** This runner's identity in the registry; defaults to `local`. */
+  slot?: string;
+  /** A record not refreshed within this window is pruned. Defaults to 180 s. */
+  registryTtlMs?: number;
   log?: (line: string) => void;
 }
 
@@ -100,6 +107,17 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     };
   }
 
+  const slotName = options.slot ?? "local";
+  if (options.registry !== undefined) {
+    try {
+      const dropped = await options.registry.prune(options.registryTtlMs ?? 180_000);
+      if (dropped.length > 0) log(`registry: pruned ${dropped.length} stale exit(s)`);
+    } catch (error) {
+      // Shared state is best-effort: a registry outage must not stop the pool.
+      log(`registry: prune failed (${(error as Error).message})`);
+    }
+  }
+
   const builders: TreeBuilder[] = [];
   const reports: TreeReport[] = [];
   let budgetHit = false;
@@ -159,8 +177,41 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     }
   }
 
-  const uniqueIps = new Set(reports.flatMap((report) => report.exits.map((exit) => exit.ip))).size;
-  const leasable = reports.reduce((total, report) => total + report.leasable, 0);
+  // Settle every exit against the shared registry: a duplicate this runner loses
+  // is dropped here, not merely hidden. Re-settling each heartbeat also evicts a
+  // duplicate that another runner claims later.
+  const settle = async (): Promise<void> => {
+    if (options.registry === undefined) return;
+    for (const builder of builders) {
+      for (const exit of builder.snapshot().exits) {
+        try {
+          const result = await options.registry.register({
+            ip: exit.ip,
+            port: exit.port,
+            country: exit.country,
+            city: exit.city,
+            slot: slotName,
+            bucket: bucket.clientIp,
+            live: true,
+            firstSeen: Date.now(),
+            lastSeen: Date.now(),
+          });
+          if (result.status === "shadowed") {
+            log(`registry: duplicate ${exit.ip}:${exit.port} shadowed — dropping it`);
+            builder.dropNode(exit.id);
+          }
+        } catch (error) {
+          log(`registry: register ${exit.ip} failed (${(error as Error).message})`);
+        }
+      }
+    }
+  };
+
+  await settle();
+
+  const snapshots = builders.map((builder) => builder.snapshot());
+  const uniqueIps = new Set(snapshots.flatMap((snap) => snap.exits.map((exit) => exit.ip))).size;
+  const leasable = snapshots.reduce((total, snap) => total + snap.leasable, 0);
   const changesSpent = reports.reduce((total, report) => total + report.changesSpent, 0);
 
   log(`forest: ${leasable} leasable, ${uniqueIps} unique IPs, ${changesSpent} changes`);
@@ -185,6 +236,14 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   let lastLog = 0;
   while (Date.now() < until) {
     await sleep(30_000);
+    await settle();
+    if (options.registry !== undefined) {
+      try {
+        await options.registry.heartbeat(slotName);
+      } catch (error) {
+        log(`registry: heartbeat failed (${(error as Error).message})`);
+      }
+    }
     if (Date.now() - lastLog >= 120_000) {
       const live = builders.reduce((total, builder) => total + builder.snapshot().ready, 0);
       log(`hold: ${live} ready`);

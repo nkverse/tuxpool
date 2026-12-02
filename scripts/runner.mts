@@ -8,6 +8,8 @@
  */
 import { appendFileSync } from "node:fs";
 
+import { GitHubRegistry } from "../src/pool/github-registry.ts";
+import type { PoolRegistry } from "../src/pool/registry.ts";
 import { runSlot } from "../src/runner.ts";
 
 function arg(name: string, fallback: string): string {
@@ -26,6 +28,17 @@ function output(key: string, value: string) {
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${key}=${value}\n`);
 }
 
+// Shared state: a branch of this repo, readable by every runner, settles the same
+// address reported by two of them. Built only when the workflow supplies a token
+// and a repo slug; a local run stays in-process.
+const token = process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN;
+const [owner, repo] = (process.env.GITHUB_REPOSITORY ?? "").split("/");
+let registry: PoolRegistry | undefined;
+if (token !== undefined && token !== "" && owner !== "" && repo !== "") {
+  registry = new GitHubRegistry({ token, owner, repo });
+}
+const slot = process.env.TUXPOOL_SLOT ?? process.env.GITHUB_RUN_ID ?? "local";
+
 const result = await runSlot({
   email,
   password,
@@ -34,6 +47,8 @@ const result = await runSlot({
   country: arg("--country", "US"),
   holdMinutes: Number(arg("--hold", "60")),
   pacingMs: Number(arg("--pacing", "5000")),
+  ...(registry === undefined ? {} : { registry }),
+  slot,
 });
 
 output("recycle", String(result.recycle));

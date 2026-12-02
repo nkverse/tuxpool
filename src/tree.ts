@@ -575,6 +575,24 @@ export class TreeBuilder {
     return this.report(Math.max(...nodesDepth([...this.nodes.values()]), -1));
   }
 
+  /**
+   * Remove a ready exit the shared registry shadowed.
+   *
+   * Leaf only: a parent is a tunnel, so dropping one would strand its children.
+   * The leaf's session and tunnel are released, and its IP is handed back to the
+   * ledger, so it stops being leasable or held.
+   */
+  dropNode(nodeId: string): void {
+    const node = this.nodes.get(nodeId);
+    if (node === undefined || node.children.length > 0) return;
+    node.status = "dead";
+    node.lastError = "duplicate:shadowed";
+    this.sessions.get(nodeId)?.stop();
+    this.sessions.delete(nodeId);
+    this.exits.delete(nodeId);
+    if (node.ip !== null) this.ledger.release(node.ip, `${this.instanceId}:${node.id}`);
+  }
+
   stop() {
     for (const session of this.sessions.values()) {
       try {

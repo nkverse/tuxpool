@@ -47,7 +47,9 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  # `contents: write` lets a runner write the shared registry branch; `actions:
+  # write` lets the recycle step re-dispatch this slot.
+  contents: write
   actions: write
 
 jobs:
