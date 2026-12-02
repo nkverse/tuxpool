@@ -1,0 +1,173 @@
+# Measurements
+
+All numbers are from the live relay, single free-tier account, `2026-12-02`.
+Raw console output is reproduced verbatim where it matters. Change spend is counted
+per bucket.
+
+## 1. Account and ban check (`--ban-check`, 0 changes)
+
+```
+client public IP: 41.251.200.179
+login ok, handshake 1748 ms (no IP change spent)
+<= LIMITS_INFO {"ipLocationPoolLimit":50,"ipLocationChangesLimit":10,
+                "bandwidthLimit":-1,"isIPSharingActive":true,...}
+<= IP_SHARING_STATE status:OK;enabled:1;residential_blocked_until:0;premium:0;
+<= UNBANNED_IP_HOSTING
+```
+
+Free tier. 50 location cap. 10 changes/day/bucket. Bandwidth unmetered.
+
+## 2. Bucket isolation (`--quota-depth`, 1 root change + 4 child changes)
+
+```
+A exit 154.161.96.4 port 31676 (home bucket)
+B bucket before: used=undefined
+B -> DE: IP_CHANGED_SUCCESSFULLY ip=92.208.68.241 1182 ms
+B -> FR: IP_CHANGED_SUCCESSFULLY ip=92.169.71.113 1994 ms
+B -> NL: IP_CHANGED_SUCCESSFULLY ip=84.83.3.243   561 ms
+B -> ES: IP_CHANGED_SUCCESSFULLY ip=84.77.105.121  554 ms
+child bucket: 4 successful changes after the home bucket was nearly spent
+B bucket reported: used=4
+```
+
+**Verdict: bucket isolation is real.** The child has its own counter and its own
+allowance. Depth multiplies rotation budget.
+
+## 3. US yield in a child bucket (1 root change + 1 child change)
+
+```
+root: IP_CHANGED_SUCCESSFULLY ip=98.245.112.191 (1 home change)
+child limits: pool=50 changes=10 bandwidth=-1
+child used: 0
+1. IP_CHANGED_SUCCESSFULLY ip=140.177.209.140 United States/Saint Charles 1292 ms
+2. FAILED timed out waiting for a matching frame
+held exit 140.177.209.140 FAILED read ECONNRESET
+child after: used=1
+```
+
+**Verdict: the second change got no reply at all** — not `NOT_AVAILABLE`, not
+`BUT_LIMIT`, just silence. The held exit died.
+
+## 4. Calibration: pacing vs supply (`us-calibrate`, 2 root changes + 2 child)
+
+```
+PHASE 1 (root bucket, 3s gaps)
+  root 1. IP_CHANGED_SUCCESSFULLY ip=104.12.34.219 Smyrna  202 ms
+  root 2. FAILED timed out (no reply for 30s)
+  root summary: 1/3 ok
+
+PHASE 2 (child bucket, 5s gaps)
+  parent:  IP_CHANGED_SUCCESSFULLY ip=136.33.18.207
+  child 1. IP_CHANGED_SUCCESSFULLY ip=136.33.18.207  Kansas City 1027 ms
+  child 2. IP_CHANGED_SUCCESSFULLY ip=99.41.93.13    Cedar Hill    202 ms
+  child summary: 2/2 ok, 2 distinct
+```
+
+**Verdicts:**
+- Success is fast when it happens: **202 ms**.
+- Failure is silence, not a supply error → **the relay rate-limits changes per session**.
+- At 5 s spacing the child answered both → **pacing is the fix**.
+- Child change #1 returned the **parent's own IP** → **dedupe is mandatory**.
+- `ipLocationPoolLimit` stayed **50** in the child → it is account-scoped, not a
+  per-bucket multiplier.
+
+## Budget ledger (home bucket, 10/day)
+
+| Probe | Home changes |
+|---|---|
+| `--quota-depth` root | 1 |
+| `us-yield` root | 1 |
+| `us-calibrate` phase 1 | 1 successful |
+| `us-calibrate` phase 2 root | 1 |
+| **Total** | **4** |
+
+## Still unmeasured
+
+- Sustainable US IPs/hour per bucket with 5–10 s pacing and reconnect-on-silence.
+- Real branch factor: how many child sessions one exit carries in practice.
+- Whether ~156 concurrent sessions trip `IP_NOT_CHANGED_MULTI_LOGIN`.
+- Depth-3 end-to-end latency.
+- `BANNED_IP_HOSTING` from a GitHub runner (datacenter) — 0 changes, still outstanding.
+
+## 5. Depth-1 tree after the fixes (`probe:depth --depth 3 --branch 2`)
+
+```
+ok   [root]    108.211.152.96  United States/Saint Louis
+ok   [root/0]  139.94.164.46   United States/Chicago
+ok   [root/1]  38.179.46.131   United States/Louisville
+dup  [root/1]  108.211.152.96
+DEAD [root/0/2] parent root/0 cannot carry a tunnel
+DEAD [root/1/4] parent root/1 cannot carry a tunnel
+depth 0: 1/1  depth 1: 2/2  depth 2: 0/4
+changes spent 5, failures {"duplicate":2,"bad-parent":4}
+```
+
+**Verdicts:** country validation works (only US accepted); duplicates are retried and
+replaced; the parent gate stops dead-end logins. **Depth 2 is refused by the relay.**
+
+## 6. Concurrent logins (`probe:logins --n 10`, 0 changes)
+
+```
+1..10 ok, 1.7–2.5 s, all redirected to server23.ipsharkk.com
+10/10 concurrent sessions accepted
+```
+
+**Verdict: there is no ~5-session account cap.** The depth-2 failure is not a
+session-count limit; it is the nested control connection being closed.
+
+## 7. The extension data plane (`probe-api`)
+
+```
+LOGIN          → PREMIUM_EXPIRED
+STARTUP_DATA   → PREMIUM_EXPIRED
+GET_NEW_SERVER → PREMIUM_EXPIRED
+```
+
+**Verdict: `ext_api.php` is premium-only, and this account's premium has expired.**
+The relay protocol still works on the free tier at 10 changes/bucket/day. This
+invalidates the "ext_api as primary" decision *for this account until renewal*.
+
+## Budget ledger (home bucket, 10/day)
+
+| Run | Home changes |
+|---|---|
+| `--quota-depth` | 1 |
+| `us-yield` | 1 |
+| `us-calibrate` | 2 |
+| `probe:depth` (branch 3) | 6 |
+| `probe:depth` (branch 2) | 4 |
+| **Total** | **14 (over the free 10 — expect `IP_NOT_CHANGED_LIMITS` until reset)** |
+
+Children of one parent share the parent's egress IP, so their changes are metered
+against the **parent's** bucket. That is why a tree run consumes the home budget
+faster than "one change per root" suggests.
+
+## 8. Nesting diagnostic (`probe:nesting`)
+
+```
+1. root exit                        ok 197.251.240.188 -> server21:32040
+2. one-hop child                    ok host=server21.ipsharkk.com
+   child exit                       ok 35.144.27.163 -> server21:30012
+3. two-hop grandchild, stack        ok  VERDICT: works with stack layering
+3. two-hop grandchild, flat         FAILED timed out waiting for a frame, frames=(none)
+```
+
+**Verdicts:**
+- **The relay does accept a two-hop control session.** Depth 2 is not blocked by the
+  relay. The earlier `bad-parent` failures were a bug in our gate: it dialled the
+  exit's control port on `server1`, but the exit lives on `server21`. Fixed.
+- **XOR layering must be one layer per hop** ("stack"). A single shared layer ("flat")
+  produces no frames at all — this confirms `dialThrough` is correct.
+- The earlier `control socket closed` run was concurrent (4 grandchildren at once).
+  Whether concurrency, not depth, is the real limiter is still untested.
+
+## 9. Budget status
+
+```
+ACCOUNT_INFO currentIPLocationChanges: 12   (limit 10)
+RESET_INFO   2026-12-02T08:27:52-05:00  =  13:27:52 UTC
+```
+
+Over budget at 11:41 UTC; reset in ~1h45m. A change now returns
+`IP_NOT_CHANGED_LIMITS`. Note `currentIPLocationPool: 148` — well above the
+`ipLocationPoolLimit: 50` field, so that field is not a held-exit cap.

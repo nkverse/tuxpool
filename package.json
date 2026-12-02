@@ -1,0 +1,24 @@
+{
+  "name": "tuxpool",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "probe:depth": "node --env-file-if-exists=.env.local --import tsx scripts/probe-depth.mts",
+    "probe:us": "node --env-file-if-exists=.env.local --import tsx scripts/probe-us.mts",
+    "probe:ban": "node --env-file-if-exists=.env.local --import tsx scripts/probe-ban.mts",
+    "probe:logins": "node --env-file-if-exists=.env.local --import tsx scripts/probe-logins.mts",
+    "probe:nesting": "node --env-file-if-exists=.env.local --import tsx scripts/probe-nesting.mts",
+    "probe:api": "node --env-file-if-exists=.env.local --import tsx scripts/probe-api.mts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test src/**/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0"
+  }
+}

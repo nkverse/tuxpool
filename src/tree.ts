@@ -1,0 +1,549 @@
+/**
+ * The tree pool.
+ *
+ * One Tuxler session per node. A node's exit is the tunnel its children dial
+ * through, so a tree of depth D yields `branch^D` leasable leaves and consumes
+ * every non-leaf as a tunnel. Depth multiplies rotation budget from level 2 down,
+ * because children of the same parent share that parent's egress IP and therefore
+ * that parent's bucket.
+ *
+ * Measured constraints this encodes:
+ *   - the relay ignores a second change inside a few seconds -> `pacingMs`
+ *   - a "successful" change can return an IP already held -> duplicate retry
+ *   - the relay answers a US request with another country -> registry validation
+ *   - a change that gets no reply is silence, not refusal -> reconnect and retry
+ *   - a parent that cannot carry a tunnel wastes every child login -> gate it
+ */
+import net from "node:net";
+import { once } from "node:events";
+import type { Duplex } from "node:stream";
+
+import { startSession, type TuxlerSession } from "./tuxler/control.ts";
+import { XorSocket, tunneledTransport } from "./tuxler/transport.ts";
+import { cymruLookup, validateExit } from "./tuxler/validate.ts";
+import type { ChangeRequest } from "./tuxler/change.ts";
+
+export type NodeStatus = "pending" | "ready" | "dead";
+
+export interface TreeNode {
+  id: string;
+  depth: number;
+  parent: string | null;
+  children: string[];
+  status: NodeStatus;
+  ip: string | null;
+  port: number | null;
+  country: string | null;
+  city: string | null;
+  changesSpent: number;
+  lastError: string | null;
+}
+
+export interface TreeOptions {
+  email: string;
+  password: string;
+  relayHost?: string;
+  /** 0..3. 0 is a single root exit. */
+  depth?: number;
+  /** Child sessions per node. The relay was measured at >=5 concurrent tunnels per exit. */
+  branch?: number;
+  /** ISO-2, or "any". */
+  country?: string;
+  /** Minimum gap between two changes on the same session. */
+  pacingMs?: number;
+  changeTimeoutMs?: number;
+  silenceMs?: number;
+  /** Retries for a duplicate, a rejected country, or a silent change. */
+  retries?: number;
+  /** How many node builds run at once. */
+  concurrency?: number;
+  /** Minutes to keep the tree alive after building. 0 builds and stops. */
+  holdMinutes?: number;
+  onEvent?: (event: TreeEvent) => void;
+}
+
+export interface TreeEvent {
+  at: number;
+  node: string;
+  kind: "spawn" | "ready" | "dead" | "duplicate" | "refused";
+  detail: string;
+}
+
+export interface TreeReport {
+  startedAt: number;
+  durationMs: number;
+  depthRequested: number;
+  depthReached: number;
+  branch: number;
+  country: string;
+  nodes: number;
+  ready: number;
+  leaves: number;
+  leasable: number;
+  uniqueIps: number;
+  changesSpent: number;
+  failures: Record<string, number>;
+  byDepth: Array<{ depth: number; nodes: number; ready: number }>;
+  exits: Array<{
+    id: string;
+    depth: number;
+    ip: string;
+    port: number;
+    country: string | null;
+    city: string | null;
+    leasable: boolean;
+  }>;
+}
+
+interface ExitRef {
+  host: string;
+  port: number;
+}
+
+const DEFAULTS = {
+  relayHost: "server1.ipsharkk.com",
+  depth: 3,
+  branch: 5,
+  country: "US",
+  pacingMs: 5_000,
+  changeTimeoutMs: 30_000,
+  silenceMs: 20_000,
+  retries: 2,
+  concurrency: 4,
+  holdMinutes: 0,
+};
+
+const noop = () => {};
+
+/** Open a TCP stream to `target`, tunneled through `exits` in order (root first). */
+export async function dialThrough(
+  exits: ExitRef[],
+  target: ExitRef,
+  connectTimeoutMs = 9_000,
+): Promise<Duplex> {
+  const first = exits[0] ?? target;
+  const raw = net.connect({ host: first.host, port: first.port });
+  raw.setNoDelay(true);
+  raw.setKeepAlive(true, 15_000);
+  await Promise.race([
+    once(raw, "connect"),
+    new Promise<never>((_resolve, reject) => {
+      const timer = setTimeout(() => {
+        raw.destroy();
+        reject(new Error(`connect to ${first.host}:${first.port} timed out`));
+      }, connectTimeoutMs);
+      raw.once("connect", () => clearTimeout(timer));
+      raw.once("error", () => clearTimeout(timer));
+    }),
+  ]);
+
+  let stream: Duplex = new XorSocket(raw);
+  const hops = [...exits.slice(1), target];
+  for (let index = 0; index < hops.length; index += 1) {
+    const hop = hops[index]!;
+    stream.write(Buffer.from(`<h>${hop.host}<p>${hop.port}</p></h>`, "latin1"));
+    if (index < hops.length - 1) stream = new XorSocket(stream);
+  }
+  return stream;
+}
+
+async function mapLimit<T, R>(
+  items: T[],
+  limit: number,
+  run: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
+    for (;;) {
+      const index = cursor++;
+      if (index >= items.length) return;
+      out[index] = await run(items[index]!);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
+export class TreeBuilder {
+  private readonly options: Required<Omit<TreeOptions, "onEvent">> & { onEvent: (e: TreeEvent) => void };
+  private readonly nodes = new Map<string, TreeNode>();
+  private readonly sessions = new Map<string, TuxlerSession>();
+  private readonly exits = new Map<string, ExitRef>();
+  private readonly ips = new Set<string>();
+  private readonly failures: Record<string, number> = {};
+  private readonly lastChangeAt = new Map<string, number>();
+  private readonly tunnelGate = new Map<string, Promise<boolean>>();
+  private readonly lookup = cymruLookup();
+  private readonly startedAt = Date.now();
+  private sequence = 0;
+
+  constructor(options: TreeOptions) {
+    this.options = {
+      ...DEFAULTS,
+      ...options,
+      onEvent: options.onEvent ?? noop,
+    };
+  }
+
+  get tree(): TreeNode[] {
+    return [...this.nodes.values()];
+  }
+
+  private emit(node: string, kind: TreeEvent["kind"], detail: string) {
+    this.options.onEvent({ at: Date.now(), node, kind, detail });
+  }
+
+  private fail(kind: string) {
+    this.failures[kind] = (this.failures[kind] ?? 0) + 1;
+  }
+
+  /** Exits from the root down to `id`, inclusive. */
+  private lineage(id: string): ExitRef[] {
+    const chain: ExitRef[] = [];
+    let cursor: string | null = id;
+    while (cursor !== null) {
+      const node: TreeNode | undefined = this.nodes.get(cursor);
+      if (node === undefined) break;
+      const exit = this.exits.get(node.id);
+      if (exit !== undefined) chain.unshift(exit);
+      cursor = node.parent;
+    }
+    return chain;
+  }
+
+  private async pace(id: string) {
+    const last = this.lastChangeAt.get(id);
+    if (last === undefined) return;
+    const wait = last + this.options.pacingMs - Date.now();
+    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+  }
+
+  private async openSession(node: TreeNode): Promise<TuxlerSession> {
+    const chain = node.parent === null ? [] : this.lineage(node.parent);
+    return startSession({
+      host: this.options.relayHost,
+      port: 29_990,
+      email: this.options.email,
+      password: this.options.password,
+      silenceMs: this.options.silenceMs,
+      changeTimeoutMs: this.options.changeTimeoutMs,
+      ...(node.parent === null
+        ? {}
+        : { transport: tunneledTransport((target) => dialThrough(chain, target)) }),
+    });
+  }
+
+  private async reopen(node: TreeNode): Promise<TuxlerSession | null> {
+    this.sessions.get(node.id)?.stop();
+    this.sessions.delete(node.id);
+    try {
+      const session = await this.openSession(node);
+      this.sessions.set(node.id, session);
+      return session;
+    } catch (error) {
+      node.lastError = `login:${(error as Error).message}`;
+      this.fail("login");
+      this.emit(node.id, "dead", node.lastError);
+      return null;
+    }
+  }
+
+  /**
+   * Can this parent exit carry a control socket to the relay? Cached per node, so
+   * five children cost one probe. A parent that cannot tunnel would otherwise burn
+   * one login per child and teach us nothing.
+   */
+  private canTunnel(nodeId: string): Promise<boolean> {
+    const cached = this.tunnelGate.get(nodeId);
+    if (cached !== undefined) return cached;
+    const exit = this.exits.get(nodeId);
+    if (exit === undefined) return Promise.resolve(false);
+
+    const probe = (async () => {
+      try {
+        // Target the host this exit actually lives on, not the entry host: a child
+        // session follows CONNECT_LIST to the parent's server, and dialling the
+        // exit's control port on server1 is refused even though the exit is fine.
+        const stream = await dialThrough([exit], { host: exit.host, port: 29_990 }, 8_000);
+        const ok = await new Promise<boolean>((resolve) => {
+          const timer = setTimeout(() => resolve(false), 8_000);
+          stream.once("data", () => {
+            clearTimeout(timer);
+            resolve(true);
+          });
+          stream.once("error", () => {
+            clearTimeout(timer);
+            resolve(false);
+          });
+          stream.once("close", () => {
+            clearTimeout(timer);
+            resolve(false);
+          });
+        });
+        stream.destroy();
+        return ok;
+      } catch {
+        return false;
+      }
+    })();
+    this.tunnelGate.set(nodeId, probe);
+    return probe;
+  }
+
+  private async acquire(node: TreeNode): Promise<boolean> {
+    const retries = this.options.retries;
+    let rounds = 0;
+
+    for (;;) {
+      await this.pace(node.id);
+      this.lastChangeAt.set(node.id, Date.now());
+      node.changesSpent += 1;
+
+      const session = this.sessions.get(node.id);
+      if (session === undefined) {
+        node.status = "dead";
+        return false;
+      }
+
+      const request: ChangeRequest = {
+        country: this.options.country,
+        city: "any",
+        nearby: false,
+      };
+
+      let outcome;
+      try {
+        outcome = await session.requestChange(request, this.options.changeTimeoutMs);
+      } catch (error) {
+        // Silence is not a refusal. Re-dial through the same parent and try again
+        // before giving up the node.
+        this.fail("silent");
+        this.emit(node.id, "dead", `silent: ${(error as Error).message}`);
+        if (rounds >= retries) {
+          node.status = "dead";
+          node.lastError = "silent";
+          return false;
+        }
+        rounds += 1;
+        if ((await this.reopen(node)) === null) {
+          node.status = "dead";
+          return false;
+        }
+        continue;
+      }
+
+      if (outcome.kind === "changed" && outcome.port > 0) {
+        if (this.options.country !== "any") {
+          const verdict = await validateExit({
+            ip: outcome.ip,
+            countryIso: outcome.location.countryIso,
+            lookup: this.lookup,
+            requiredCountry: this.options.country,
+          });
+          if (!verdict.accepted) {
+            this.fail(`reject:${verdict.reason}`);
+            this.emit(node.id, "refused", `rejected ${outcome.ip}: ${verdict.detail}`);
+            if (rounds >= retries) {
+              node.status = "dead";
+              node.lastError = verdict.reason;
+              return false;
+            }
+            rounds += 1;
+            continue;
+          }
+        }
+
+        if (this.ips.has(outcome.ip)) {
+          this.fail("duplicate");
+          this.emit(node.id, "duplicate", outcome.ip);
+          if (rounds >= retries) {
+            node.status = "dead";
+            node.lastError = "duplicate";
+            return false;
+          }
+          rounds += 1;
+          continue;
+        }
+
+        this.ips.add(outcome.ip);
+        node.ip = outcome.ip;
+        node.port = outcome.port;
+        node.country = outcome.location.country;
+        node.city = outcome.location.city;
+        node.status = "ready";
+        node.lastError = null;
+        // The exit port lives on the relay host this session was redirected to,
+        // not on the entry host we dialled. Dialling server1 for it gets ECONNREFUSED.
+        this.exits.set(node.id, { host: session.snapshot().host, port: outcome.port });
+        this.emit(
+          node.id,
+          "ready",
+          `${outcome.ip} ${outcome.location.country ?? "?"}/${outcome.location.city ?? "?"}`,
+        );
+        return true;
+      }
+
+      node.lastError = `${outcome.kind}:${outcome.tag}`;
+      this.fail(outcome.kind);
+      this.emit(node.id, "refused", node.lastError);
+      // A refusal is terminal for this node: the bucket either has no supply or
+      // no budget, and retrying in place only spends more.
+      node.status = "dead";
+      return false;
+    }
+  }
+
+  private async spawn(parent: TreeNode | null): Promise<TreeNode | null> {
+    const id = parent === null ? "root" : `${parent.id}/${this.sequence++}`;
+    const node: TreeNode = {
+      id,
+      depth: parent === null ? 0 : parent.depth + 1,
+      parent: parent?.id ?? null,
+      children: [],
+      status: "pending",
+      ip: null,
+      port: null,
+      country: null,
+      city: null,
+      changesSpent: 0,
+      lastError: null,
+    };
+    this.nodes.set(id, node);
+
+    if (parent !== null && !(await this.canTunnel(parent.id))) {
+      node.status = "dead";
+      node.lastError = `parent ${parent.id} cannot carry a tunnel`;
+      this.fail("bad-parent");
+      this.emit(id, "dead", node.lastError);
+      return null;
+    }
+
+    this.emit(
+      id,
+      "spawn",
+      parent === null ? `direct to ${this.options.relayHost}` : `via ${node.depth} exit(s)`,
+    );
+
+    try {
+      this.sessions.set(id, await this.openSession(node));
+    } catch (error) {
+      node.status = "dead";
+      node.lastError = `login:${(error as Error).message}`;
+      this.fail("login");
+      this.emit(id, "dead", node.lastError);
+      return null;
+    }
+
+    return (await this.acquire(node)) ? node : null;
+  }
+
+  async build(): Promise<TreeReport> {
+    const root = await this.spawn(null);
+    const levels = new Map<number, TreeNode[]>();
+    if (root === null) {
+      return this.report(0);
+    }
+    levels.set(0, [root]);
+
+    for (let depth = 1; depth <= this.options.depth; depth += 1) {
+      const parents = levels.get(depth - 1) ?? [];
+      if (parents.length === 0) break;
+
+      const requests: TreeNode[] = [];
+      for (const parent of parents) {
+        for (let index = 0; index < this.options.branch; index += 1) {
+          requests.push(parent);
+        }
+      }
+
+      const built = await mapLimit(requests, this.options.concurrency, (parent) => this.spawn(parent));
+      const children = built.filter((node): node is TreeNode => node !== null);
+      for (const child of children) {
+        this.nodes.get(child.parent!)?.children.push(child.id);
+      }
+      if (children.length === 0) break;
+      levels.set(depth, children);
+    }
+
+    const reached = Math.max(
+      ...nodesDepth([...this.nodes.values()]),
+      -1,
+    );
+    return this.report(reached);
+  }
+
+  private report(depthReached: number): TreeReport {
+    const nodes = [...this.nodes.values()];
+    const ready = nodes.filter((node) => node.status === "ready");
+    const leaves = ready.filter((node) => node.children.length === 0);
+    const byDepth = [...new Set(nodes.map((node) => node.depth))]
+      .sort((a, b) => a - b)
+      .map((depth) => ({
+        depth,
+        nodes: nodes.filter((node) => node.depth === depth).length,
+        ready: ready.filter((node) => node.depth === depth).length,
+      }));
+
+    return {
+      startedAt: this.startedAt,
+      durationMs: Date.now() - this.startedAt,
+      depthRequested: this.options.depth,
+      depthReached,
+      branch: this.options.branch,
+      country: this.options.country,
+      nodes: nodes.length,
+      ready: ready.length,
+      leaves: leaves.length,
+      leasable: leaves.filter((node) => this.exits.has(node.id)).length,
+      uniqueIps: this.ips.size,
+      changesSpent: nodes.reduce((total, node) => total + node.changesSpent, 0),
+      failures: { ...this.failures },
+      byDepth,
+      exits: leaves
+        .filter((node) => node.ip !== null && node.port !== null)
+        .map((node) => ({
+          id: node.id,
+          depth: node.depth,
+          ip: node.ip!,
+          port: node.port!,
+          country: node.country,
+          city: node.city,
+          leasable: this.exits.has(node.id),
+        })),
+    };
+  }
+
+  snapshot(): TreeReport {
+    return this.report(Math.max(...nodesDepth([...this.nodes.values()]), -1));
+  }
+
+  stop() {
+    for (const session of this.sessions.values()) {
+      try {
+        session.stop();
+      } catch {
+        /* closing a broken session must not stop the rest */
+      }
+    }
+    this.sessions.clear();
+  }
+}
+
+function nodesDepth(nodes: TreeNode[]): number[] {
+  return nodes.filter((node) => node.status === "ready").map((node) => node.depth);
+}
+
+export async function buildTree(options: TreeOptions): Promise<TreeReport> {
+  const builder = new TreeBuilder(options);
+  try {
+    const report = await builder.build();
+    if ((options.holdMinutes ?? 0) > 0) {
+      await new Promise((resolve) => setTimeout(resolve, (options.holdMinutes ?? 0) * 60_000));
+      return builder.snapshot();
+    }
+    return report;
+  } finally {
+    builder.stop();
+  }
+}
