@@ -41,6 +41,51 @@ export function stopAction(slot: ActionSlot): ActionResult {
   return { enabled: false, label: "Stop", reason: "slot is already stopped" };
 }
 
+type DrainSlot = Pick<SlotView, "connected" | "phase">;
+
+/**
+ * Drain needs a live runner to receive it, and draining an already-draining
+ * slot would be a no-op dressed up as an action.
+ */
+export function drainAction(slot: DrainSlot): ActionResult {
+  if (!slot.connected) {
+    return { enabled: false, label: "Drain", reason: "slot is not connected" };
+  }
+  if (slot.phase === "draining") {
+    return { enabled: false, label: "Drain", reason: "slot is already draining" };
+  }
+  return { enabled: true, label: "Drain", reason: null };
+}
+
+export interface RotateTarget {
+  connected: boolean;
+  /** The exit's own `live` flag: only a leasable exit can be replaced. */
+  live: boolean;
+  /** `null` is unmetered, which is deliberately not the same as zero. */
+  allowance: number | null;
+}
+
+/**
+ * One change funds a rotate. The runner refuses at zero too, but disabling the
+ * control is what stops the operator spending a click on a known refusal.
+ */
+export function rotateAction(target: RotateTarget): ActionResult {
+  if (!target.connected) {
+    return { enabled: false, label: "Rotate", reason: "slot is not connected" };
+  }
+  if (!target.live) {
+    return { enabled: false, label: "Rotate", reason: "exit is not leasable" };
+  }
+  if (target.allowance === 0) {
+    return {
+      enabled: false,
+      label: "Rotate",
+      reason: "no change allowance left on this bucket",
+    };
+  }
+  return { enabled: true, label: "Rotate", reason: null };
+}
+
 const ACTION_WORD: Record<CommandAction, string> = {
   start: "Start",
   stop: "Stop",

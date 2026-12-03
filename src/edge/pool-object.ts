@@ -505,6 +505,17 @@ export class PoolObject implements DurableObject {
       command.result = "slot is not connected";
       return;
     }
+    // Rotating spends one change. The cockpit disables the control at zero, but
+    // its snapshot can be one report stale; refuse here rather than deliver a
+    // change the bucket cannot pay for. A later runner ack still wins.
+    if (command.action === "rotate") {
+      const allowance = this.state.slots[slot]?.allowance;
+      if (allowance === 0) {
+        command.status = "failed";
+        command.result = "no change allowance left on this bucket";
+        return;
+      }
+    }
     const view = this.state.slots[slot];
     if (view !== undefined) {
       view.phase = phaseFor(command.action);

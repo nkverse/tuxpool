@@ -4,7 +4,9 @@ import { test } from "node:test";
 import type { CommandRecord, SlotView } from "./protocol.ts";
 import {
   commandStatusText,
+  drainAction,
   latestSlotCommand,
+  rotateAction,
   startAction,
   stopAction,
 } from "./slot-controls-model.ts";
@@ -59,6 +61,69 @@ test("stop is enabled only while desired is running", () => {
   const stopped = stopAction(slot({ desired: "stopped" }));
   assert.equal(stopped.enabled, false);
   assert.equal(stopped.reason, "slot is already stopped");
+});
+
+test("drain is disabled when no runner is connected", () => {
+  const action = drainAction({ connected: false, phase: "offline" });
+
+  assert.deepEqual(action, {
+    enabled: false,
+    label: "Drain",
+    reason: "slot is not connected",
+  });
+});
+
+test("drain is disabled while the slot is already draining", () => {
+  const action = drainAction({ connected: true, phase: "draining" });
+
+  assert.equal(action.enabled, false);
+  assert.equal(action.reason, "slot is already draining");
+});
+
+test("drain is enabled on a connected slot that is not draining", () => {
+  assert.deepEqual(drainAction({ connected: true, phase: "holding" }), {
+    enabled: true,
+    label: "Drain",
+    reason: null,
+  });
+});
+
+test("rotate is disabled when no runner is connected", () => {
+  const action = rotateAction({ connected: false, live: true, allowance: 5 });
+
+  assert.deepEqual(action, {
+    enabled: false,
+    label: "Rotate",
+    reason: "slot is not connected",
+  });
+});
+
+test("rotate is disabled for a held exit", () => {
+  const action = rotateAction({ connected: true, live: false, allowance: 5 });
+
+  assert.equal(action.enabled, false);
+  assert.equal(action.reason, "exit is not leasable");
+});
+
+test("rotate is disabled when the bucket has no allowance left", () => {
+  const action = rotateAction({ connected: true, live: true, allowance: 0 });
+
+  assert.equal(action.enabled, false);
+  assert.equal(action.reason, "no change allowance left on this bucket");
+});
+
+test("rotate is enabled for a leasable exit while allowance remains", () => {
+  assert.deepEqual(
+    rotateAction({ connected: true, live: true, allowance: 1 }),
+    { enabled: true, label: "Rotate", reason: null },
+  );
+});
+
+test("an unmetered allowance does not disable rotate", () => {
+  assert.deepEqual(
+    rotateAction({ connected: true, live: true, allowance: null }),
+    { enabled: true, label: "Rotate", reason: null },
+  );
 });
 
 test("command status never invents an ack", () => {
