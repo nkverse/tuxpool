@@ -756,31 +756,29 @@ export function ExitTable({
           </LayoutHeader>
         }
         content={
-          <LayoutContent padding={0} label="Exits">
+          // The template's 16px gutter is deliberate: the table bleeds to the
+          // edges and re-applies this inset to its first and last cells.
+          <LayoutContent padding={4} label="Exits">
             {rows.length === 0 ? (
-              <Section variant="transparent" padding={6}>
-                <EmptyState
-                  title="No exits yet"
-                  description="Start a slot so it registers an exit here."
-                  data-testid="exits-empty"
-                />
-              </Section>
+              <EmptyState
+                title="No exits yet"
+                description="Start a slot so it registers an exit here."
+                data-testid="exits-empty"
+              />
             ) : filtered.length === 0 ? (
-              <Section variant="transparent" padding={6}>
-                <EmptyState
-                  title="No exits match these filters"
-                  description="Clear a filter to see the rest of the inventory."
-                  actions={
-                    <Button
-                      label="Clear filters"
-                      variant="secondary"
-                      onClick={clearFilters}
-                      data-testid="clear-exit-filters"
-                    />
-                  }
-                  data-testid="exits-empty"
-                />
-              </Section>
+              <EmptyState
+                title="No exits match these filters"
+                description="Clear a filter to see the rest of the inventory."
+                actions={
+                  <Button
+                    label="Clear filters"
+                    variant="secondary"
+                    onClick={clearFilters}
+                    data-testid="clear-exit-filters"
+                  />
+                }
+                data-testid="exits-empty"
+              />
             ) : (
               <Table<ExitRow>
                 aria-label="Exits"

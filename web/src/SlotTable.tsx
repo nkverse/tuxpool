@@ -731,39 +731,37 @@ export function SlotTable({
           </LayoutHeader>
         }
         content={
-          <LayoutContent padding={0}>
+          // The template's 16px gutter is deliberate: the table bleeds to the
+          // edges and re-applies this inset to its first and last cells.
+          <LayoutContent padding={4}>
             {visible.length === 0 ? (
-              <Section variant="transparent" padding={6}>
-                <EmptyState
-                  title="No slots yet"
-                  description="Add a slot in the Config view so the supervisor knows what to fill."
-                  actions={
-                    <Button
-                      label="Open Config"
-                      variant="secondary"
-                      onClick={onOpenConfig}
-                      data-testid="open-config-empty"
-                    />
-                  }
-                />
-              </Section>
+              <EmptyState
+                title="No slots yet"
+                description="Add a slot in the Config view so the supervisor knows what to fill."
+                actions={
+                  <Button
+                    label="Open Config"
+                    variant="secondary"
+                    onClick={onOpenConfig}
+                    data-testid="open-config-empty"
+                  />
+                }
+              />
             ) : filtered.length === 0 ? (
-              <Section variant="transparent" padding={6}>
-                <EmptyState
-                  title="No slots match these filters"
-                  description="Clear the search or phase filter to see the rest of the inventory."
-                  actions={
-                    <Button
-                      label="Clear filters"
-                      variant="secondary"
-                      onClick={() => {
-                        setQuery("");
-                        setPhaseFilter(null);
-                      }}
-                    />
-                  }
-                />
-              </Section>
+              <EmptyState
+                title="No slots match these filters"
+                description="Clear the search or phase filter to see the rest of the inventory."
+                actions={
+                  <Button
+                    label="Clear filters"
+                    variant="secondary"
+                    onClick={() => {
+                      setQuery("");
+                      setPhaseFilter(null);
+                    }}
+                  />
+                }
+              />
             ) : (
               <Table<SlotRowModel>
                 aria-label="Slots"
