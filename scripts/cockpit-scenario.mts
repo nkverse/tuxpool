@@ -24,12 +24,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { inflateSync } from "node:zlib";
 
 /* --- configuration ------------------------------------------------------- */
 
@@ -39,6 +40,23 @@ const SESSION = `cockpit-scenario-${process.pid}-${Date.now()}`;
 const SCREENSHOT = production
   ? "/tmp/opencode/cockpit-run/t15-scenario-production.png"
   : "/tmp/opencode/cockpit-run/t15-scenario.png";
+const NOTES_SCREENS = "/tmp/opencode/cockpit-ui-redo-notes/screens";
+const DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "05-inspector-desktop.png");
+const NARROW_SCREENSHOT = path.join(NOTES_SCREENS, "05-inspector-narrow.png");
+const FOCUS_SCREENSHOT = path.join(NOTES_SCREENS, "05-inspector-focus.png");
+const ACCEPTANCE_DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "10-desktop.png");
+const ACCEPTANCE_DRAWER_SCREENSHOT = path.join(NOTES_SCREENS, "10-narrow-drawer.png");
+const FIX_CONFIG_FOOTER_SCREENSHOT = path.join(
+  NOTES_SCREENS,
+  "fix-config-footer.png",
+);
+const FIX_INSPECTOR_TIMELINE_SCREENSHOT = path.join(
+  NOTES_SCREENS,
+  "fix-inspector-timeline.png",
+);
+const FIX_DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "fix-desktop.png");
+const CONFIG_HOLD_MINUTES = "61";
+const DRAWER_LABEL = "Navigation";
 const RUN_ID = "scenario-run";
 const EXIT = {
   ip: "198.51.100.10",
@@ -202,6 +220,80 @@ async function browserWaitFn(
   } catch (error) {
     throw new Error(`${label}: ${(error as Error).message}`);
   }
+}
+
+/** Set one controlled input through the native setter, as a real edit does. */
+async function fillInput(selector: string, value: string): Promise<void> {
+  const script = `
+    (() => {
+      const input = document.querySelector(${JSON.stringify(selector)});
+      if (!(input instanceof HTMLInputElement)) {
+        throw new Error(${JSON.stringify(`input not found: ${selector}`)});
+      }
+      const setter = Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      ).set;
+      setter.call(input, ${JSON.stringify(value)});
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      return input.value;
+    })()
+  `;
+  await ab(["eval", "--stdin"], script);
+}
+
+/**
+ * A screenshot an operator can review is not a flat rectangle. Inflate the
+ * PNG's pixel bytes and require more than a sliver of them to be non-zero.
+ */
+function assertScreenshotHasPixels(file: string): void {
+  const png = readFileSync(file);
+  assert.ok(
+    png.length > 10_000,
+    `${file} is too small to be a cockpit screenshot (${png.length} bytes)`,
+  );
+
+  const idat: Buffer[] = [];
+  let width = 0;
+  let height = 0;
+  let depth = 0;
+  let colourType = 0;
+  let offset = 8;
+  while (offset + 8 <= png.length) {
+    const length = png.readUInt32BE(offset);
+    const type = png.toString("ascii", offset + 4, offset + 8);
+    const data = png.subarray(offset + 8, offset + 8 + length);
+    if (type === "IHDR") {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      depth = data[8];
+      colourType = data[9];
+    } else if (type === "IDAT") {
+      idat.push(data);
+    } else if (type === "IEND") {
+      break;
+    }
+    offset += 12 + length;
+  }
+
+  const channels = colourType === 6 ? 4 : colourType === 2 ? 3 : 0;
+  assert.ok(channels > 0, `${file} has unsupported PNG colour type ${colourType}`);
+  assert.equal(depth, 8, `${file} is not an 8-bit PNG`);
+
+  const raw = inflateSync(Buffer.concat(idat));
+  assert.equal(
+    raw.length,
+    height * (width * channels + 1),
+    `${file} pixel data is truncated`,
+  );
+
+  let painted = 0;
+  for (const byte of raw) if (byte !== 0) painted += 1;
+  assert.ok(
+    painted > raw.length * 0.01,
+    `${file} looks blank (${painted} non-zero pixel bytes)`,
+  );
 }
 
 /* --- HTTP helpers -------------------------------------------------------- */
@@ -464,10 +556,12 @@ interface BrowserOutcome {
 
 async function driveBrowser(): Promise<BrowserOutcome> {
   mkdirSync(path.dirname(SCREENSHOT), { recursive: true });
+  mkdirSync(NOTES_SCREENS, { recursive: true });
 
   // A named session keeps this run out of every other browser on the machine;
   // the name is unique per run, so there is no stale session to close first.
   await ab(["open", `${base}/`]);
+  await ab(["set", "viewport", "1280", "900"]);
   browserOpened = true;
   await browserWait(
     '[data-testid="login-submit"]',
@@ -495,7 +589,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     );
   }
 
-  await ab(["find", "testid", "tab-exits", "click"]);
+  await ab(["find", "testid", "destination-exits", "click"]);
   if (production) {
     // Production inventory is whatever the pool holds; require at least one.
     await browserWait(
@@ -521,8 +615,123 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       );
     }
   }
-  await ab(["find", "testid", "tab-slots", "click"]);
+  // Every destination is one click from the rail.
+  await ab(["find", "testid", "destination-commands", "click"]);
+  await browserWait(
+    '[data-testid="command-status"], [data-testid="commands-empty"]',
+    "the Commands destination did not render",
+    20_000,
+  );
+  await ab(["find", "testid", "destination-config", "click"]);
+  await browserWait(
+    '[data-testid="config-save"]',
+    "the Config destination did not render",
+    20_000,
+  );
+  await ab(["find", "testid", "destination-slots", "click"]);
+  await browserWait(
+    `[data-testid="slot-row-${SLOT}"]`,
+    `the Slots destination did not come back to ${SLOT}`,
+    20_000,
+  );
   stamp("slot and exit tables render live data", tablesStart);
+
+  // Open the slot inspector; every command is issued from inside it.
+  await ab(["find", "testid", `slot-row-${SLOT}`, "click"]);
+  await browserWait(
+    `[data-testid="desired-${SLOT}"]`,
+    `the slot inspector for ${SLOT} did not show its desired state`,
+    20_000,
+  );
+  const inspectorStart = Date.now();
+  assert.equal(
+    (await browserText(`[data-testid="desired-${SLOT}"]`)).toLowerCase(),
+    "running",
+    "the inspector did not show the seeded desired state",
+  );
+  stamp("open slot inspector", inspectorStart);
+
+  // Row actions are quiet until the row is hovered or keyboard-focused. Prove
+  // focus alone reveals them, then capture hover and the compact inspector.
+  const revealStart = Date.now();
+  const rowSelector = `[data-testid="slot-row-${SLOT}"]`;
+  const rowActions = `[data-testid="row-actions-${SLOT}"]`;
+  const rowActionsOpacity = `Number(getComputedStyle(document.querySelector('${rowActions}')).opacity)`;
+  await ab(["eval", "document.activeElement?.blur()"]);
+  await ab(["mouse", "move", "4", "4"]);
+  await browserWaitFn(
+    `${rowActionsOpacity} < 0.5`,
+    5_000,
+    "row actions were permanently visible before focus",
+  );
+  await ab(["focus", rowSelector]);
+  await browserWaitFn(
+    `${rowActionsOpacity} > 0.5`,
+    5_000,
+    "keyboard focus did not reveal the row actions",
+  );
+  await ab(["screenshot", FOCUS_SCREENSHOT]);
+  await ab(["eval", "document.activeElement?.blur()"]);
+  await ab(["mouse", "move", "4", "4"]);
+  await browserWaitFn(
+    `${rowActionsOpacity} < 0.5`,
+    5_000,
+    "row actions stayed visible after focus left the row",
+  );
+  await ab(["hover", rowSelector]);
+  await browserWaitFn(
+    `${rowActionsOpacity} > 0.5`,
+    5_000,
+    "hover did not reveal the row actions",
+  );
+  await ab(["screenshot", DESKTOP_SCREENSHOT]);
+  stamp("row actions reveal on hover and focus", revealStart);
+
+  // The default columns and the compact action column must fit beside the
+  // open inspector, and the longest phase must stay legible without scrolling.
+  const layoutFit = JSON.parse(
+    JSON.parse(
+      await ab([
+        "eval",
+        `JSON.stringify((() => {
+          const table = document.querySelector('table[aria-label="Slots"]');
+          const panel = document.querySelector('[data-testid="slot-detail"]');
+          if (!table || !panel) return {ok: false, why: 'table or inspector missing'};
+          const t = table.getBoundingClientRect();
+          const p = panel.getBoundingClientRect();
+          return {ok: t.right <= p.left + 1 && table.scrollWidth <= table.clientWidth + 1, tableRight: t.right, panelLeft: p.left, scrollWidth: table.scrollWidth, clientWidth: table.clientWidth};
+        })())`,
+      ]),
+    ) as string,
+  ) as { ok: boolean; why?: string };
+  assert.ok(
+    layoutFit.ok,
+    `the table does not fit beside the inspector: ${JSON.stringify(layoutFit)}`,
+  );
+  if (!production) {
+    const waitingRow = await browserText('[data-testid="slot-row-slot-1"]');
+    assert.ok(
+      waitingRow.includes("waiting for supervisor"),
+      `the longest phase is not legible: ${waitingRow.replace(/\s+/g, " ")}`,
+    );
+  }
+
+  await ab(["set", "viewport", "700", "800"]);
+  await browserWait(
+    `[data-testid="desired-${SLOT}"]`,
+    "the compact slot inspector did not render",
+    10_000,
+  );
+  await ab(["screenshot", NARROW_SCREENSHOT]);
+  await ab(["set", "viewport", "1280", "900"]);
+  // The compact sheet closes when the docked panel returns; reopen the row.
+  await delay(400);
+  await ab(["find", "testid", `slot-row-${SLOT}`, "click"]);
+  await browserWait(
+    `[data-testid="desired-${SLOT}"]`,
+    `the slot inspector for ${SLOT} did not reopen after the compact sheet`,
+    10_000,
+  );
 
   // Stop: confirm by accessible name (the test id is on the dialog root), see
   // `delivered` before the runner acknowledges, then `acked` with its result.
@@ -609,9 +818,363 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   );
   const desiredRunning = await browserText(`[data-testid="desired-${SLOT}"]`);
   assert.equal(desiredRunning.toLowerCase(), "running");
-  stamp("start dispatched, desired running", startStart);
+  const inspectorText = await browserText('[data-testid="slot-detail"]');
+  for (const expected of [
+    "Recent commands",
+    "stop",
+    "acked",
+    "stopped by scenario",
+    "start",
+    "workflow dispatched",
+  ]) {
+    assert.ok(
+      inspectorText.includes(expected),
+      `the inspector's recent commands are missing ${JSON.stringify(expected)}: ${inspectorText.replace(/\s+/g, " ")}`,
+    );
+  }
+  stamp("start dispatched, desired running, commands listed", startStart);
+
+  // The full command timeline appears in miniature inside the inspector. Scroll
+  // the inspector to its recent commands before capturing it for review.
+  await ab([
+    "eval",
+    "(() => { const panel = document.querySelector('[data-testid=\"slot-detail\"]'); if (panel) panel.scrollTop = panel.scrollHeight; return true; })()",
+  ]);
+  await ab(["screenshot", FIX_INSPECTOR_TIMELINE_SCREENSHOT]);
+  assertScreenshotHasPixels(FIX_INSPECTOR_TIMELINE_SCREENSHOT);
+  await ab([
+    "eval",
+    "(() => { const panel = document.querySelector('[data-testid=\"slot-detail\"]'); if (panel) panel.scrollTop = 0; return true; })()",
+  ]);
+
+  // The start popover's fields belong to one slot. Editing slot-0 and then
+  // opening slot-1 must show slot-1's prefill, not the previous edit.
+  if (!production) {
+    const prefillStart = Date.now();
+    await ab(["find", "testid", `start-${SLOT}`, "click"]);
+    await browserWait(
+      '[data-testid="confirm-start"]',
+      `the start popover for ${SLOT} did not reopen for the prefill check`,
+      20_000,
+    );
+    await fillInput(`[data-testid="start-country-${SLOT}"]`, "ZZ");
+    await ab(["find", "role", "button", "click", "--name", "Cancel"]);
+    await ab(["find", "testid", "slot-row-slot-1", "click"]);
+    await browserWait(
+      '[data-testid="start-slot-1"]',
+      "the slot-1 inspector did not render its start control",
+      20_000,
+    );
+    await ab(["find", "testid", "start-slot-1", "click"]);
+    await browserWait(
+      '[data-testid="start-country-slot-1"]',
+      "the slot-1 start popover did not open",
+      20_000,
+    );
+    const resetCountry = (
+      await ab(["get", "value", '[data-testid="start-country-slot-1"]'])
+    ).trim();
+    assert.notEqual(
+      resetCountry,
+      "ZZ",
+      "opening another slot's start popover reused the previous slot's edit",
+    );
+    await ab(["find", "role", "button", "click", "--name", "Cancel"]);
+    await ab(["find", "testid", `slot-row-${SLOT}`, "click"]);
+    await browserWait(
+      `[data-testid="desired-${SLOT}"]`,
+      `the ${SLOT} inspector did not reopen after the prefill check`,
+      20_000,
+    );
+    stamp("start prefill resets when the slot changes", prefillStart);
+  }
+
+  // Rotate is exit-scoped: the slot inspector links to Exits with this slot
+  // already filtered, and a plain rail click returns to all exits.
+  const rotateStart = Date.now();
+  await ab(["find", "testid", "open-exits-rotate", "click"]);
+  await browserWait(
+    '[data-testid="exit-slot-filter"]',
+    "the rotate link did not open the Exits destination",
+    20_000,
+  );
+  const focusedFilter = await browserText('[data-testid="exit-slot-filter"]');
+  assert.ok(
+    focusedFilter.includes(SLOT),
+    `the exit slot filter was not preset to ${SLOT}: ${focusedFilter}`,
+  );
+  await ab(["find", "testid", "destination-slots", "click"]);
+  await ab(["find", "testid", "destination-exits", "click"]);
+  await browserWait(
+    '[data-testid="exit-slot-filter"]',
+    "the Exits destination did not come back",
+    20_000,
+  );
+  const clearedFilter = await browserText('[data-testid="exit-slot-filter"]');
+  assert.ok(
+    clearedFilter.includes("All slots"),
+    `a rail click did not clear the slot focus: ${clearedFilter}`,
+  );
+  stamp("rotate link focuses this slot on Exits", rotateStart);
+
+  // A row shortcut opens the inspector already armed with that action.
+  const rowActionStart = Date.now();
+  await ab(["find", "testid", "destination-slots", "click"]);
+  await browserWait(
+    '[data-testid="slot-row-slot-1"]',
+    "the Slots destination did not return",
+    20_000,
+  );
+  await ab(["hover", '[data-testid="slot-row-slot-1"]']);
+  await ab(["find", "testid", "row-start-slot-1", "click"]);
+  await browserWait(
+    '[data-testid="confirm-start"]',
+    "the row start shortcut did not arm the inspector's start popover",
+    20_000,
+  );
+  await ab(["find", "role", "button", "click", "--name", "Cancel"]);
+  stamp("row shortcut arms the inspector", rowActionStart);
+
+  // Commands is the operator's audit trail: both commands issued above must be
+  // there with the server's status, the runner's result and who issued them.
+  const commandsStart = Date.now();
+  await ab(["find", "testid", "destination-commands", "click"]);
+  await browserWait(
+    '[data-testid="command-status"]',
+    "the Commands timeline rendered no command rows",
+    20_000,
+  );
+  const commandRows = JSON.parse(
+    JSON.parse(
+      await ab([
+        "eval",
+        `JSON.stringify(Array.from(document.querySelectorAll('[data-testid="command-row"]'), row => row.textContent ?? ""))`,
+      ]),
+    ) as string,
+  ) as string[];
+
+  const timelineHas = (action: string, result: string): boolean =>
+    commandRows.some(
+      row =>
+        row.includes(SLOT) &&
+        row.includes(action) &&
+        row.includes(result) &&
+        row.includes("ui") &&
+        /\d{2}:\d{2}:\d{2}/.test(row),
+    );
+
+  assert.ok(
+    commandRows.some(
+      row =>
+        row.includes(SLOT) &&
+        row.includes("stop") &&
+        row.includes("acked") &&
+        row.includes(ACK_RESULT),
+    ),
+    `the Commands timeline is missing the acked stop and its result: ${JSON.stringify(commandRows)}`,
+  );
+  assert.ok(
+    timelineHas("stop", ACK_RESULT),
+    `the stop row does not show time, action, slot, issuer, status and result: ${JSON.stringify(commandRows)}`,
+  );
+  assert.ok(
+    commandRows.some(
+      row =>
+        row.includes(SLOT) &&
+        row.includes("start") &&
+        row.includes("workflow dispatched"),
+    ),
+    `the Commands timeline is missing the dispatched start: ${JSON.stringify(commandRows)}`,
+  );
+  assert.ok(
+    timelineHas("start", "workflow dispatched"),
+    `the start row does not show time, action, slot, issuer, status and result: ${JSON.stringify(commandRows)}`,
+  );
+  stamp("commands timeline shows the stop and start", commandsStart);
+
+  // Config: change one default, save, and see the save acknowledged. In
+  // production the panel and its Save control are checked without touching
+  // the live configuration.
+  const configStart = Date.now();
+  await ab(["find", "testid", "destination-config", "click"]);
+  await browserWait(
+    '[data-testid="config-save"]',
+    "the Config destination did not render its Save control",
+    20_000,
+  );
+  await ab(["find", "role", "button", "click", "--name", "Defaults"]);
+  await browserWait(
+    '[data-testid="config-default-hold-minutes-edit"]',
+    "the Defaults panel did not render the Hold minutes row",
+    20_000,
+  );
+  // Capture the toolbar before a save raises its toast over the footer.
+  await ab(["screenshot", FIX_CONFIG_FOOTER_SCREENSHOT]);
+  assertScreenshotHasPixels(FIX_CONFIG_FOOTER_SCREENSHOT);
+  if (production) {
+    await ab(["screenshot", ACCEPTANCE_DESKTOP_SCREENSHOT]);
+    assertScreenshotHasPixels(ACCEPTANCE_DESKTOP_SCREENSHOT);
+    stamp("config panel and Save control render (production: no edit)", configStart);
+  } else {
+    await ab(["find", "testid", "config-default-hold-minutes-edit", "click"]);
+    await browserWait(
+      '[data-testid="config-default-hold-minutes"]',
+      "the Hold minutes row did not open for editing",
+      10_000,
+    );
+    const holdBefore = (
+      await ab(["get", "value", '[data-testid="config-default-hold-minutes"]'])
+    ).trim();
+    assert.notEqual(
+      holdBefore,
+      CONFIG_HOLD_MINUTES,
+      "the Hold minutes default already had the scenario value",
+    );
+    await fillInput(
+      '[data-testid="config-default-hold-minutes"]',
+      CONFIG_HOLD_MINUTES,
+    );
+    // NumberInput keeps a text draft and commits it on Enter or blur.
+    await ab(["focus", '[data-testid="config-default-hold-minutes"]']);
+    await ab(["press", "Enter"]);
+    await browserWaitFn(
+      `document.querySelector('[data-testid="config-save"]')?.getAttribute('aria-disabled') !== 'true'`,
+      10_000,
+      "Save config did not enable after editing Hold minutes",
+    );
+    await ab(["find", "testid", "config-save", "click"]);
+    await browserWait(
+      '[data-testid="config-saved"]',
+      "the config save was not acknowledged",
+      20_000,
+    );
+    assert.equal(
+      (await browserText('[data-testid="config-saved"]')).trim(),
+      "Configuration saved",
+      "the config save toast did not say Configuration saved",
+    );
+    await ab(["screenshot", ACCEPTANCE_DESKTOP_SCREENSHOT]);
+    assertScreenshotHasPixels(ACCEPTANCE_DESKTOP_SCREENSHOT);
+    stamp("config save acknowledged", configStart);
+  }
+
+  // The settings footer is pinned inside the viewport at 1280×900, not merely
+  // scrolled into view by the click above.
+  await browserWaitFn(
+    `(() => {
+      const save = document.querySelector('[data-testid="config-save"]');
+      if (save === null) return false;
+      const rect = save.getBoundingClientRect();
+      return rect.top >= 0 && rect.bottom <= window.innerHeight;
+    })()`,
+    5_000,
+    "the Config Save footer is not fully inside the 1280×900 viewport",
+  );
+  stamp("config footer stays above the fold", configStart);
+
+  // Narrow width: every destination is reachable from the drawer, which has to
+  // be reopened for each one. The drawer's own toggle is an existing Astryx
+  // control with an accessible name ("Open navigation").
+  const drawerStart = Date.now();
+  await ab(["set", "viewport", "700", "800"]);
+  await browserWait(
+    '[data-testid="mobile-nav-toggle"]',
+    "the narrow-width navigation toggle did not render",
+    20_000,
+  );
+  const openDrawer = async (): Promise<void> => {
+    await ab(["find", "testid", "mobile-nav-toggle", "click"]);
+    await browserWaitFn(
+      `document.querySelector('dialog[aria-label="${DRAWER_LABEL}"]')?.open === true`,
+      10_000,
+      "the navigation drawer did not open",
+    );
+    await browserWaitFn(
+      `(() => {
+        const drawer = document.querySelector('dialog[aria-label="${DRAWER_LABEL}"]');
+        if (drawer === null || drawer.open !== true) return false;
+        return drawer
+          .getAnimations({ subtree: true })
+          .every(animation => animation.playState === "finished");
+      })()`,
+      10_000,
+      "the navigation drawer did not finish sliding in",
+    );
+  };
+  const closeDrawer = async (): Promise<void> => {
+    await ab(["press", "Escape"]);
+    await browserWaitFn(
+      `document.querySelector('dialog[aria-label="${DRAWER_LABEL}"]')?.open !== true`,
+      10_000,
+      "the navigation drawer did not close",
+    );
+  };
+
+  const narrowDestinations = [
+    {
+      destination: "slots",
+      marker: `[data-testid="slot-row-${SLOT}"]`,
+      label: "Slots",
+    },
+    {
+      destination: "exits",
+      marker: '[data-testid^="exit-row-"]',
+      label: "Exits",
+    },
+    {
+      destination: "commands",
+      marker: '[data-testid="command-status"]',
+      label: "Commands",
+    },
+    {
+      destination: "config",
+      marker: '[data-testid="config-save"]',
+      label: "Config",
+      section: "Defaults",
+    },
+  ] as const;
+
+  for (const entry of narrowDestinations) {
+    await openDrawer();
+    // The drawer's slide-in has finished; give the layer a beat to release its
+    // press handling before the destination press.
+    await delay(300);
+    if (entry.destination === "slots") {
+      // Capture the drawer while it is fully open; a destination press starts
+      // its close.
+      await ab(["screenshot", ACCEPTANCE_DRAWER_SCREENSHOT]);
+      assertScreenshotHasPixels(ACCEPTANCE_DRAWER_SCREENSHOT);
+    }
+    // Two SideNav instances exist at narrow width (the inline rail and the
+    // drawer); scope the press to the open drawer so the inert rail is not hit.
+    await ab([
+      "click",
+      `dialog[aria-label="${DRAWER_LABEL}"] [data-testid="destination-${entry.destination}"]`,
+    ]);
+    await closeDrawer();
+    if ("section" in entry) {
+      await ab(["find", "role", "button", "click", "--name", entry.section]);
+    }
+    await browserWait(
+      entry.marker,
+      `the narrow-width ${entry.label} destination did not render`,
+      20_000,
+    );
+  }
+  stamp("narrow drawer reaches every destination", drawerStart);
 
   await assertConsoleClean();
+
+  await ab(["set", "viewport", "1280", "900"]);
+  await delay(400);
+  await ab(["find", "testid", "destination-slots", "click"]);
+  await browserWait(
+    '[data-testid="slot-row-slot-0"]',
+    "the final desktop Slots view did not render",
+    20_000,
+  );
+  await ab(["screenshot", FIX_DESKTOP_SCREENSHOT]);
+  assertScreenshotHasPixels(FIX_DESKTOP_SCREENSHOT);
 
   return { delivered, acked, dispatched, desired: desiredRunning };
 }

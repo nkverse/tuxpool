@@ -1,4 +1,5 @@
 import { AlertDialog } from "@astryxdesign/core/AlertDialog";
+import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { NumberInput } from "@astryxdesign/core/NumberInput";
 import { Popover } from "@astryxdesign/core/Popover";
@@ -17,6 +18,13 @@ import {
   latestSlotCommand,
 } from "./slot-controls-model.ts";
 import type { ActionResult } from "./slot-controls-model.ts";
+import { FIELD_BOUNDS, boundsText } from "./validation-bounds.ts";
+
+export interface SlotCommandIntent {
+  action: "start" | "stop" | "drain";
+  /** A new key per request, so the same action can be armed twice. */
+  key: number;
+}
 
 interface SlotControlsProps {
   slot: string;
@@ -26,6 +34,9 @@ interface SlotControlsProps {
   defaults: PoolDefaults;
   /** The snapshot's authoritative command log. */
   commands: CommandRecord[];
+  /** A row shortcut opened the inspector with this action armed. */
+  pendingIntent?: SlotCommandIntent | null;
+  onIntentHandled?: () => void;
 }
 
 /**
@@ -40,11 +51,15 @@ export function SlotControls({
   drain,
   defaults,
   commands,
+  pendingIntent = null,
+  onIntentHandled,
 }: SlotControlsProps) {
   const [issued, setIssued] = useState<CommandRecord[]>([]);
   const [transportError, setTransportError] = useState<string | null>(null);
+  const [isDraining, setIsDraining] = useState(false);
   const announce = useAnnounce();
   const announced = useRef(new Map<string, string>());
+  const handledIntent = useRef<number | null>(null);
 
   const latest = latestSlotCommand(commands, issued, slot);
 
@@ -70,43 +85,79 @@ export function SlotControls({
     return result;
   }
 
-  return (
-    <VStack gap={1}>
-      <HStack gap={1.5} wrap="wrap">
-        <StartControl
-          slot={slot}
-          action={start}
-          defaults={defaults}
-          onSend={send}
-        />
-        <StopControl slot={slot} action={stop} onSend={send} />
-        <DrainControl slot={slot} action={drain} onSend={send} />
-      </HStack>
+  // A row shortcut lands here already armed. Drain is immediate; start and
+  // stop open their own controls below.
+  useEffect(() => {
+    if (pendingIntent === null) return;
+    if (handledIntent.current === pendingIntent.key) return;
+    handledIntent.current = pendingIntent.key;
+    if (pendingIntent.action === "drain" && drain.enabled && !isDraining) {
+      void runDrain();
+    }
+    onIntentHandled?.();
+  }, [pendingIntent, drain.enabled, isDraining, onIntentHandled]);
 
-      {!start.enabled || !stop.enabled || !drain.enabled ? (
-        <VStack gap={0.5}>
+  async function runDrain() {
+    if (!drain.enabled || isDraining) return;
+    setIsDraining(true);
+    await send({ action: "drain", slot });
+    setIsDraining(false);
+  }
+
+  return (
+    <VStack gap={3}>
+      <HStack gap={3} vAlign="start" wrap="wrap">
+        <VStack gap={1}>
+          <StartControl
+            key={slot}
+            slot={slot}
+            action={start}
+            defaults={defaults}
+            onSend={send}
+            openRequestKey={
+              pendingIntent?.action === "start" ? pendingIntent.key : undefined
+            }
+          />
           {!start.enabled && start.reason !== null ? (
             <Text type="supporting" color="secondary">
               {`${start.label}: ${start.reason}`}
             </Text>
           ) : null}
+        </VStack>
+
+        <VStack gap={1}>
+          <StopControl
+            slot={slot}
+            action={stop}
+            onSend={send}
+            openRequestKey={
+              pendingIntent?.action === "stop" ? pendingIntent.key : undefined
+            }
+          />
           {!stop.enabled && stop.reason !== null ? (
             <Text type="supporting" color="secondary">
               {`${stop.label}: ${stop.reason}`}
             </Text>
           ) : null}
+        </VStack>
+
+        <VStack gap={1}>
+          <DrainControl
+            slot={slot}
+            action={drain}
+            isDraining={isDraining}
+            onDrain={() => void runDrain()}
+          />
           {!drain.enabled && drain.reason !== null ? (
             <Text type="supporting" color="secondary">
               {`${drain.label}: ${drain.reason}`}
             </Text>
           ) : null}
         </VStack>
-      ) : null}
+      </HStack>
 
       {transportError !== null ? (
-        <Text
-          type="supporting"
-          data-testid={`command-status-${slot}`}>
+        <Text type="supporting" data-testid={`command-status-${slot}`}>
           {transportError}
         </Text>
       ) : latest !== null ? (
@@ -126,9 +177,16 @@ interface StartControlProps {
   action: ActionResult;
   defaults: PoolDefaults;
   onSend: (body: CommandRequest) => Promise<CommandSendResult>;
+  openRequestKey?: number;
 }
 
-function StartControl({ slot, action, defaults, onSend }: StartControlProps) {
+function StartControl({
+  slot,
+  action,
+  defaults,
+  onSend,
+  openRequestKey,
+}: StartControlProps) {
   const [open, setOpen] = useState(false);
   const [country, setCountry] = useState(defaults.country);
   const [roots, setRoots] = useState(defaults.roots);
@@ -137,6 +195,10 @@ function StartControl({ slot, action, defaults, onSend }: StartControlProps) {
   const [maxCycles, setMaxCycles] = useState(defaults.maxCycles);
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (openRequestKey !== undefined && action.enabled) setOpen(true);
+  }, [openRequestKey, action.enabled]);
 
   async function submit() {
     setIsSubmitting(true);
@@ -190,8 +252,9 @@ function StartControl({ slot, action, defaults, onSend }: StartControlProps) {
               label="Roots"
               value={roots}
               onChange={setRoots}
-              min={1}
-              max={20}
+              description={boundsText("roots")}
+              min={FIELD_BOUNDS.roots.min}
+              max={FIELD_BOUNDS.roots.max}
               isIntegerOnly
               isRequired
               data-testid={`start-roots-${slot}`}
@@ -200,8 +263,9 @@ function StartControl({ slot, action, defaults, onSend }: StartControlProps) {
               label="Branch"
               value={branch}
               onChange={setBranch}
-              min={1}
-              max={10}
+              description={boundsText("branch")}
+              min={FIELD_BOUNDS.branch.min}
+              max={FIELD_BOUNDS.branch.max}
               isIntegerOnly
               isRequired
               data-testid={`start-branch-${slot}`}
@@ -212,8 +276,9 @@ function StartControl({ slot, action, defaults, onSend }: StartControlProps) {
               label="Hold minutes"
               value={holdMinutes}
               onChange={setHoldMinutes}
-              min={1}
-              max={180}
+              description={boundsText("holdMinutes")}
+              min={FIELD_BOUNDS.holdMinutes.min}
+              max={FIELD_BOUNDS.holdMinutes.max}
               units="min"
               isIntegerOnly
               isRequired
@@ -223,17 +288,21 @@ function StartControl({ slot, action, defaults, onSend }: StartControlProps) {
               label="Max cycles"
               value={maxCycles}
               onChange={setMaxCycles}
-              min={1}
-              max={500}
+              description={boundsText("maxCycles")}
+              min={FIELD_BOUNDS.maxCycles.min}
+              max={FIELD_BOUNDS.maxCycles.max}
               isIntegerOnly
               isRequired
               data-testid={`start-max-cycles-${slot}`}
             />
           </HStack>
           {error !== null ? (
-            <Text type="supporting" data-testid={`start-error-${slot}`}>
-              {error}
-            </Text>
+            <Banner
+              status="error"
+              title={error}
+              container="card"
+              data-testid={`start-error-${slot}`}
+            />
           ) : null}
           <HStack gap={2} hAlign="end">
             <Button label="Cancel" variant="secondary" onClick={() => setOpen(false)} />
@@ -262,23 +331,20 @@ function StartControl({ slot, action, defaults, onSend }: StartControlProps) {
 interface DrainControlProps {
   slot: string;
   action: ActionResult;
-  onSend: (body: CommandRequest) => Promise<CommandSendResult>;
+  isDraining: boolean;
+  onDrain: () => void;
 }
 
 /**
  * Drain is immediate, unlike stop: it needs no intent record and no
  * confirmation beyond its disabled reason, because it spends nothing.
  */
-function DrainControl({ slot, action, onSend }: DrainControlProps) {
-  const [isDraining, setIsDraining] = useState(false);
-
-  async function drain() {
-    if (!action.enabled || isDraining) return;
-    setIsDraining(true);
-    await onSend({ action: "drain", slot });
-    setIsDraining(false);
-  }
-
+function DrainControl({
+  slot,
+  action,
+  isDraining,
+  onDrain,
+}: DrainControlProps) {
   return (
     <Button
       label={action.label}
@@ -287,7 +353,7 @@ function DrainControl({ slot, action, onSend }: DrainControlProps) {
       isDisabled={!action.enabled}
       isLoading={isDraining}
       tooltip={action.reason ?? undefined}
-      onClick={() => void drain()}
+      onClick={onDrain}
       data-testid={`drain-${slot}`}
     />
   );
@@ -297,12 +363,22 @@ interface StopControlProps {
   slot: string;
   action: ActionResult;
   onSend: (body: CommandRequest) => Promise<CommandSendResult>;
+  openRequestKey?: number;
 }
 
-function StopControl({ slot, action, onSend }: StopControlProps) {
+function StopControl({
+  slot,
+  action,
+  onSend,
+  openRequestKey,
+}: StopControlProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isStopping, setIsStopping] = useState(false);
+
+  useEffect(() => {
+    if (openRequestKey !== undefined && action.enabled) setIsOpen(true);
+  }, [openRequestKey, action.enabled]);
 
   async function confirmStop() {
     setIsStopping(true);
