@@ -8,7 +8,19 @@
  * The worker is a thin proxy on purpose. Routing, CORS, and the ticket trade are
  * all it knows; the registry rules stay in one place, the Durable Object.
  */
-import { bearerMatches, issueTicket, verifyTicket } from "./auth.ts";
+import {
+  SESSION_COOKIE,
+  bearerMatches,
+  clearSessionCookie,
+  issueSession,
+  issueTicket,
+  originAllowed,
+  readCookie,
+  sessionCookie,
+  tokenMatches,
+  verifySession,
+  verifyTicket,
+} from "./auth.ts";
 import type { PoolEnv } from "./pool-object.ts";
 
 export interface Env extends PoolEnv {
@@ -76,6 +88,12 @@ async function route(request: Request, env: Env): Promise<Response> {
     return issue(request, env);
   }
 
+  if (path === "/v1/session") {
+    if (request.method === "POST") return createSession(request, env);
+    if (request.method === "GET") return readSession(request, env);
+    if (request.method === "DELETE") return deleteSession();
+  }
+
   if (request.method === "GET" && path === "/v1/socket") {
     return socket(request, url, env);
   }
@@ -88,8 +106,63 @@ async function route(request: Request, env: Env): Promise<Response> {
   return json({ error: "not found" }, 404);
 }
 
+/** How a request proved it may act: the token, or the browser's session cookie. */
+interface Auth {
+  viaCookie: boolean;
+}
+
+/**
+ * A request is authenticated by `Authorization: Bearer <pool token>` or by a
+ * valid `tuxpool_session` cookie. Nothing downstream sees the credential.
+ */
+async function authenticate(request: Request, env: Env): Promise<Auth | null> {
+  if (bearerMatches(request.headers.get("authorization"), env.POOL_TOKEN)) {
+    return { viaCookie: false };
+  }
+
+  const value = readCookie(request.headers.get("cookie"), SESSION_COOKIE);
+  if (value === null || env.POOL_TOKEN === "") return null;
+  const claims = await verifySession(env.POOL_TOKEN, value);
+  return claims === null ? null : { viaCookie: true };
+}
+
+/** Trade the pool token for the HttpOnly session cookie. */
+async function createSession(request: Request, env: Env): Promise<Response> {
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: "invalid body" }, 400);
+  }
+
+  const token = (body as { token?: unknown } | null)?.token;
+  if (typeof token !== "string" || !tokenMatches(token, env.POOL_TOKEN)) {
+    // No cookie and no echo: a paste mistake must not leak the attempt.
+    return json({ error: "unauthorized" }, 401);
+  }
+
+  const value = await issueSession(env.POOL_TOKEN);
+  return jsonWithCookie({ ok: true }, sessionCookie(value));
+}
+
+/** Report whether the browser currently holds a valid session. */
+async function readSession(request: Request, env: Env): Promise<Response> {
+  const value = readCookie(request.headers.get("cookie"), SESSION_COOKIE);
+  const claims =
+    value === null || env.POOL_TOKEN === ""
+      ? null
+      : await verifySession(env.POOL_TOKEN, value);
+  return json({ valid: claims !== null });
+}
+
+/** Clear the cookie; the session value itself is stateless and expires. */
+function deleteSession(): Response {
+  return jsonWithCookie({ ok: true }, clearSessionCookie());
+}
+
 async function issue(request: Request, env: Env): Promise<Response> {
-  if (!bearerMatches(request.headers.get("authorization"), env.POOL_TOKEN)) {
+  const auth = await authenticate(request, env);
+  if (auth === null) {
     return json({ error: "unauthorized" }, 401);
   }
 
@@ -110,6 +183,12 @@ async function issue(request: Request, env: Env): Promise<Response> {
   const role = input.role;
   if (role !== "runner" && role !== "ui") {
     return json({ error: "role required" }, 400);
+  }
+
+  // Read access must not silently become write access: a browser session may
+  // only mint the UI ticket it already is.
+  if (auth.viaCookie && role === "runner") {
+    return json({ error: "forbidden" }, 403);
   }
 
   if (role === "runner") {
@@ -163,8 +242,19 @@ async function proxy(
   env: Env,
   target: string,
 ): Promise<Response> {
-  if (!bearerMatches(request.headers.get("authorization"), env.POOL_TOKEN)) {
+  const auth = await authenticate(request, env);
+  if (auth === null) {
     return json({ error: "unauthorized" }, 401);
+  }
+
+  // A cookie rides a browser request automatically, so a cross-origin write
+  // must prove it came from this origin. Bearer requests carry no such risk.
+  if (
+    auth.viaCookie &&
+    isUnsafe(request.method) &&
+    !originAllowed(request.headers.get("origin"), url)
+  ) {
+    return json({ error: "forbidden" }, 403);
   }
 
   const headers = new Headers();
@@ -172,8 +262,8 @@ async function proxy(
     const value = request.headers.get(name);
     if (value !== null) headers.set(name, value);
   }
-  // The proxy is the browser's write path, so the role is the server's to say.
-  // Any client-supplied claim header was never copied above; this is the only one.
+  // The claims are ours to set; any client-supplied values were left behind
+  // with `Headers` built from the allowlist above.
   headers.set("x-pool-role", "ui");
 
   const init: RequestInit = { method: request.method, headers };
@@ -196,6 +286,23 @@ function json(body: unknown, status = 200): Response {
       headers: { "content-type": "application/json; charset=utf-8" },
     }),
   );
+}
+
+function jsonWithCookie(body: unknown, cookie: string): Response {
+  return withCors(
+    new Response(JSON.stringify(body), {
+      status: 200,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "set-cookie": cookie,
+      },
+    }),
+  );
+}
+
+/** Methods a browser can use to change state, so a cookie needs an Origin. */
+function isUnsafe(method: string): boolean {
+  return method === "POST" || method === "PUT" || method === "DELETE";
 }
 
 function withCors(response: Response): Response {

@@ -10,5 +10,6 @@
     "allowImportingTsExtensions": true,
     "types": ["@cloudflare/workers-types"]
   },
-  "include": ["src/edge/**/*.ts"]
+  "include": ["src/edge/**/*.ts"],
+  "exclude": ["src/edge/**/*.test.ts"]
 }
