@@ -106,7 +106,7 @@ export function CockpitShell({
           }
         />
       }>
-      <VStack width="100%" hAlign="center">
+      <VStack width="100%" height="100%" hAlign="center">
         {phase === "checking" ? (
           <Text type="supporting">Checking session…</Text>
         ) : phase === "signedIn" ? (
