@@ -412,7 +412,7 @@ function LiveCockpit() {
               padding={0}
               variant="transparent"
               dividers={["top"]}>
-              <ConfigEditor />
+              <ConfigEditor config={snapshot.config} />
             </Section>
           )}
         </>
