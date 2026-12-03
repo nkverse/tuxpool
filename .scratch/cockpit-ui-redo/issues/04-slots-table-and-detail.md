@@ -26,7 +26,7 @@ stay reachable from the row during this slice so the destination never loses fun
 ## Comments
 
 - Branch: `ticket/04-slots-table`, based on `feat/cockpit-ui-redo`.
-- Commit: `82eead1a`.
+- Commit: `4a20f6c3`.
 - Checks: `npm run lint` (pass), `npm test` (297 pass), `npm run e2e:browser` (pass),
   `npm --prefix web run build` (pass), `cd web && npx astryx doctor --built dist`
   (26 pass, 0 warn, 0 fail).
