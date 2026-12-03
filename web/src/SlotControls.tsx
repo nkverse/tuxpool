@@ -27,6 +27,12 @@ interface SlotControlsProps {
   defaults: PoolDefaults;
   /** The snapshot's authoritative command log. */
   commands: CommandRecord[];
+  /**
+   * The table keeps its rows one line tall, so it hides the inline disabled
+   * reasons and leaves them to each control's tooltip. The inspector (ticket
+   * 05) will show the reasons in place.
+   */
+  showReasons?: boolean;
 }
 
 /**
@@ -41,6 +47,7 @@ export function SlotControls({
   drain,
   defaults,
   commands,
+  showReasons = true,
 }: SlotControlsProps) {
   const [issued, setIssued] = useState<CommandRecord[]>([]);
   const [transportError, setTransportError] = useState<string | null>(null);
@@ -84,7 +91,7 @@ export function SlotControls({
         <DrainControl slot={slot} action={drain} onSend={send} />
       </HStack>
 
-      {!start.enabled || !stop.enabled || !drain.enabled ? (
+      {showReasons && (!start.enabled || !stop.enabled || !drain.enabled) ? (
         <VStack gap={0.5}>
           {!start.enabled && start.reason !== null ? (
             <Text type="supporting" color="secondary">
