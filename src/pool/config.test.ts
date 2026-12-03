@@ -11,6 +11,7 @@ import test from "node:test";
 
 import {
   MAX_SLOTS,
+  buildDispatchInputs,
   defaultPoolConfig,
   validatePoolConfig,
   validateStartParams,
@@ -154,7 +155,8 @@ test("start params are optional but present values use the same ranges", () => {
   const narrowest = { roots: 20, branch: 1, holdMinutes: 1, maxCycles: 1 };
   assert.equal(validateStartParams(widest), null);
   assert.equal(validateStartParams(narrowest), null);
-  assert.equal(validateStartParams({ country: "any" }), null);
+  assert.equal(validateStartParams({ country: "any" }), "params.country is not a start parameter; send country in arg");
+  assert.equal(validateStartParams({ country: "US" }), "params.country is not a start parameter; send country in arg");
 
   assert.equal(validateStartParams("start"), "params must be an object");
   assert.equal(validateStartParams([]), "params must be an object");
@@ -192,6 +194,65 @@ test("start params are optional but present values use the same ranges", () => {
   );
   assert.equal(
     validateStartParams({ country: "USA" }),
-    'params.country must be "any" or a two-letter code',
+    "params.country is not a start parameter; send country in arg",
+  );
+});
+
+test("dispatch inputs fall back to the config defaults", () => {
+  const defaults: PoolDefaults = {
+    country: "DE",
+    roots: 7,
+    branch: 3,
+    holdMinutes: 30,
+    maxCycles: 25,
+  };
+
+  assert.deepEqual(buildDispatchInputs("slot-4", null, null, defaults), {
+    slot: "4",
+    country: "DE",
+    roots: "7",
+    branch: "3",
+    holdMinutes: "30",
+    maxCycles: "25",
+  });
+  assert.deepEqual(buildDispatchInputs("slot-4", null, {}, defaults), {
+    slot: "4",
+    country: "DE",
+    roots: "7",
+    branch: "3",
+    holdMinutes: "30",
+    maxCycles: "25",
+  });
+});
+
+test("dispatch inputs prefer command values over the config defaults", () => {
+  const defaults = defaultPoolConfig(0).defaults;
+
+  assert.deepEqual(
+    buildDispatchInputs(
+      "slot-4",
+      "any",
+      { roots: 1, branch: 10, holdMinutes: 180, maxCycles: 500 },
+      defaults,
+    ),
+    {
+      slot: "4",
+      country: "any",
+      roots: "1",
+      branch: "10",
+      holdMinutes: "180",
+      maxCycles: "500",
+    },
+  );
+  assert.deepEqual(
+    buildDispatchInputs("slot-4", "FR", { branch: 2 }, defaults),
+    {
+      slot: "4",
+      country: "FR",
+      roots: "10",
+      branch: "2",
+      holdMinutes: "60",
+      maxCycles: "50",
+    },
   );
 });

@@ -1,5 +1,3 @@
-import type { HTMLAttributes } from "react";
-
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { HStack } from "@astryxdesign/core/Stack";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
@@ -10,6 +8,7 @@ import { Text } from "@astryxdesign/core/Text";
 import { commandRowModels } from "./command-log-model.ts";
 import type { CommandRowModel } from "./command-log-model.ts";
 import type { PoolSnapshot } from "./protocol.ts";
+import { rowTestIdPlugin } from "./table-plugins.ts";
 
 const columns: TableColumn<CommandRowModel>[] = [
   {
@@ -69,24 +68,9 @@ const columns: TableColumn<CommandRowModel>[] = [
   },
 ];
 
-/**
- * Rows are log entries, not controls: this only adds the stable `data-testid`
- * the browser scenario uses to count and read them.
- */
-const rowTestId: TablePlugin<CommandRowModel> = {
-  rowModel: "flat",
-  transformBodyRow: props => ({
-    ...props,
-    htmlProps: {
-      ...props.htmlProps,
-      ...({
-        "data-testid": "command-row",
-      } as HTMLAttributes<HTMLTableRowElement>),
-    },
-  }),
+const plugins: Record<string, TablePlugin<CommandRowModel>> = {
+  rowTestId: rowTestIdPlugin<CommandRowModel>(() => "command-row"),
 };
-
-const plugins: Record<string, TablePlugin<CommandRowModel>> = { rowTestId };
 
 export interface CommandLogProps {
   /** The current live snapshot; every socket message replaces it. */

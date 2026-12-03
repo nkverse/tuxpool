@@ -66,18 +66,25 @@ Shared state and control live in one Durable Object (`tuxpool-edge`). It is the
 single source of truth for exits; the old `pool-state` git branch is history now,
 not an input.
 
-- **Registry:** `POST /v1/register`, `/v1/heartbeat`, `/v1/prune`; `GET /v1/list`.
-  One object means the duplicate rule runs one-at-a-time, so there is no
-  compare-and-swap and no lost update.
-- **Control:** `POST /v1/command` with `{ action, slot, arg }`:
-  - `start` dispatches the slot workflow (no runner socket needed).
+- **Registry:** `POST /v1/register`, `/v1/heartbeat`, `/v1/prune`,
+  `/v1/unregister`; `GET /v1/list` and `GET /v1/snapshot`. One object means the
+  duplicate rule runs one-at-a-time, so there is no compare-and-swap and no lost
+  update.
+- **Control:** `POST /v1/command` with `{ action, slot, arg, params }`, plus
+  `GET /v1/config` and `PUT /v1/config` for the slot inventory and start defaults:
+  - `start` dispatches the slot workflow (no runner socket needed), using the
+    command's values and falling back to the stored config defaults.
   - `stop`, `drain`, `rotate` reach a connected runner. `stop` ends the slot and
     forbids re-dispatch; `drain` stops buying, finishes the hold, then recycles;
     `rotate` replaces one held exit (`arg` is its IP).
-  - A command is acked only after the runner applied it, not when it was received.
+  - A command is acked only after the owning runner applied it, not when it was
+    received.
 - **Live feed:** `POST /v1/ticket`, then `wss://<worker>/v1/socket?ticket=…`. UI
   sockets receive a full snapshot on every change; runner sockets receive commands.
-- **Auth:** `POOL_TOKEN` bearer for HTTP, a 120 s HMAC ticket for sockets. The token
+- **Auth:** `POST /v1/session` exchanges `POOL_TOKEN` for a 7-day `HttpOnly`
+  cookie; `GET` reports it, `DELETE` clears it. Every HTTP route accepts either
+  that cookie or `POOL_TOKEN` bearer; sockets use a 120 s HMAC ticket. A
+  cookie-authenticated mutation with a foreign `Origin` is refused. The token
   never appears in a URL or a log line.
 
 ```bash
@@ -101,7 +108,10 @@ GitHub stub, seeds one running slot and one exit, and then drives the UI:
 - fails non-zero on any page error, console error, missing ack or missing row.
 
 Everything is torn down afterwards (browser session, worker, stub, persist
-directory). The token is never printed and never appears in a command line.
+directory). The production token is never printed. Local mode generates a
+throwaway UUID, logs it nowhere, and passes it to `wrangler dev` as a `--var`
+argument, so it is visible in that child's process arguments; it is not a real
+credential and is discarded with the run.
 
 ```bash
 npm run e2e:browser

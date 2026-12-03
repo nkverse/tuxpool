@@ -14,11 +14,15 @@ import type {
 } from "./protocol.ts";
 import { SlotControls } from "./SlotControls.tsx";
 import { drainAction, startAction, stopAction } from "./slot-controls-model.ts";
-import { slotRowModel } from "./slot-table-model.ts";
+import { deriveSlotRows, slotRowModel } from "./slot-table-model.ts";
 import type { SlotRowModel } from "./slot-table-model.ts";
+import { rowTestIdPlugin } from "./table-plugins.ts";
 
 interface SlotTableProps {
+  /** Runtime slots from the snapshot; config-only slots are added below. */
   slots: SlotView[];
+  /** The configured inventory, so a fresh pool is not an empty screen. */
+  configSlots: string[];
   /** `owner/repo` from the snapshot; empty when the workflow is unconfigured. */
   repo: string;
   /** Snapshot time, so every age is relative to the same instant. */
@@ -32,18 +36,8 @@ interface SlotTableProps {
   onOpenConfig: () => void;
 }
 
-/**
- * The table has no row click, so the run link is the keyboard path into a
- * row. The row itself still carries a stable test id for the browser scenario.
- */
-const rowTestId: TablePlugin<SlotRowModel> = {
-  transformBodyRow: (props, item) => ({
-    ...props,
-    htmlProps: {
-      ...props.htmlProps,
-      "data-testid": `slot-row-${item.slot}`,
-    },
-  }),
+const plugins: Record<string, TablePlugin<SlotRowModel>> = {
+  rowTestId: rowTestIdPlugin<SlotRowModel>((row) => `slot-row-${row.slot}`),
 };
 
 const columns = (
@@ -83,7 +77,7 @@ const columns = (
     header: "Desired",
     width: pixel(88),
     renderCell: row => (
-      <Text data-testid={`desired-${row.slot}`}>{row.desiredLabel}</Text>
+      <Text data-testid={`desired-${row.slot}`}>{row.desired}</Text>
     ),
   },
   {
@@ -159,11 +153,11 @@ const columns = (
       <SlotControls
         slot={row.slot}
         start={startAction({
-          desired: row.desiredLabel,
+          desired: row.desired,
           connected: row.connected,
         })}
         stop={stopAction({
-          desired: row.desiredLabel,
+          desired: row.desired,
           connected: row.connected,
         })}
         drain={drainAction({ connected: row.connected, phase: row.phase })}
@@ -177,6 +171,7 @@ const columns = (
 /** Dense slot inventory: what each slot is doing, asked for and spending. */
 export function SlotTable({
   slots,
+  configSlots,
   repo,
   now,
   defaults,
@@ -184,7 +179,8 @@ export function SlotTable({
   isFeedDown,
   onOpenConfig,
 }: SlotTableProps) {
-  if (slots.length === 0) {
+  const visible = deriveSlotRows(configSlots, slots, now);
+  if (visible.length === 0) {
     return (
       <EmptyState
         title="No slots yet"
@@ -201,7 +197,7 @@ export function SlotTable({
     );
   }
 
-  const rows = slots.map(slot => slotRowModel(slot, now, repo));
+  const rows = visible.map(slot => slotRowModel(slot, now, repo));
 
   return (
     <VStack gap={2}>
@@ -222,7 +218,7 @@ export function SlotTable({
         density="compact"
         dividers="rows"
         textOverflow="truncate"
-        plugins={{ rowTestId }}
+        plugins={plugins}
       />
     </VStack>
   );

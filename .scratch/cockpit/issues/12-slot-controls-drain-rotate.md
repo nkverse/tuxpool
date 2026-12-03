@@ -4,7 +4,7 @@
 
 **Blocked by:** 10 (Exit inventory table and filters), 11 (Slot controls: start and stop).
 
-**Status:** ready-for-agent
+Status: ready-for-agent
 
 - [ ] Drain is enabled only when a runner is connected and the slot is not already draining. Otherwise the reason is shown.
 - [ ] Drain reports `delivered`, then `acked` with the runner's result.

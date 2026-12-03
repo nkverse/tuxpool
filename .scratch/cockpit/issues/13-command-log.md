@@ -4,7 +4,7 @@
 
 **Blocked by:** 08 (Live snapshot feed), 11 (Slot controls: start and stop).
 
-**Status:** ready-for-agent
+Status: ready-for-agent
 
 - [ ] The log shows time, action, slot, issuer, status and result for each command, newest last.
 - [ ] It updates live from the snapshot and respects the pool's bounded history.

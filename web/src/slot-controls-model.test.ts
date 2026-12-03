@@ -159,3 +159,16 @@ test("the newest command for a slot wins", () => {
   assert.equal(latestSlotCommand([older, newer], [], "slot-0")?.id, "new");
   assert.equal(latestSlotCommand([older, newer], [], "slot-1"), null);
 });
+
+test("a cross-slot lookup can narrow to one action", () => {
+  const stop = command({ id: "stop", action: "stop", issuedAt: NOW });
+  const rotate = command({
+    id: "rotate",
+    action: "rotate",
+    slot: "slot-1",
+    issuedAt: NOW + 1_000,
+  });
+
+  assert.equal(latestSlotCommand([stop, rotate], [], null, "rotate")?.id, "rotate");
+  assert.equal(latestSlotCommand([stop, rotate], [], null, "rotate")?.slot, "slot-1");
+});

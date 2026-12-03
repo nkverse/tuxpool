@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+Status: ready-for-agent
 
 - [ ] A wrong token returns 401, sets no cookie, and echoes no token.
 - [ ] A correct token sets `tuxpool_session` with `HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=604800`.

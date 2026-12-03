@@ -58,8 +58,11 @@ test("a tampered payload is rejected", async () => {
 test("a tampered signature is rejected", async () => {
   const ticket = await issueSession(SECRET);
   const dot = ticket.indexOf(".");
-  const tampered = ticket.slice(0, dot + 1) + flipLastCharacter(ticket.slice(dot + 1));
-  assert.equal(await verifySession(SECRET, tampered), null);
+  // Flip the first signature character: the last one carries padding bits, so
+  // some last-character flips decode to the same signature bytes.
+  const signature = ticket.slice(dot + 1);
+  const flipped = (signature[0] === "A" ? "B" : "A") + signature.slice(1);
+  assert.equal(await verifySession(SECRET, ticket.slice(0, dot + 1) + flipped), null);
 });
 
 test("a malformed session value is rejected without throwing", async () => {

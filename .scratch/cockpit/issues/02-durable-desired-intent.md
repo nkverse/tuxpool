@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+Status: ready-for-agent
 
 - [ ] Stopping a slot with no connected runner succeeds, records desired `stopped`, and acks with `stopped; no runner connected`. The snapshot shows the slot as stopped/offline, `connected: false`, with zero counts.
 - [ ] Starting records desired `running`; stopping records `stopped`; drain and rotate leave desired unchanged.

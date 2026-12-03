@@ -24,7 +24,7 @@ export interface PoolConfig {
   updatedAt: number;
 }
 
-export const SLOT_NAME_PATTERN = /^slot-[a-z0-9-]{1,24}$/;
+const SLOT_NAME_PATTERN = /^slot-[a-z0-9-]{1,24}$/;
 export const MAX_SLOTS = 50;
 
 const DEFAULT_SLOTS = 10;
@@ -70,27 +70,29 @@ export function validatePoolConfig(value: unknown): string | null {
   }
   const fields = defaults as Record<string, unknown>;
 
-  const country = fields.country;
-  if (typeof country !== "string" || (country !== "any" && !/^[A-Za-z]{2}$/.test(country))) {
-    return 'defaults.country must be "any" or a two-letter code';
-  }
-  const range =
-    (field: string, value: unknown, min: number, max: number): string | null =>
-      typeof value === "number" && Number.isInteger(value) && value >= min && value <= max
-        ? null
-        : `defaults.${field} must be an integer between ${min} and ${max}`;
+  const countryError = validateCountry(fields.country, "defaults.country");
+  if (countryError !== null) return countryError;
 
   return (
-    range("roots", fields.roots, 1, 20) ??
-    range("branch", fields.branch, 1, 10) ??
-    range("holdMinutes", fields.holdMinutes, 1, 180) ??
-    range("maxCycles", fields.maxCycles, 1, 500)
+    rangeError("defaults.roots", fields.roots, 1, 20) ??
+    rangeError("defaults.branch", fields.branch, 1, 10) ??
+    rangeError("defaults.holdMinutes", fields.holdMinutes, 1, 180) ??
+    rangeError("defaults.maxCycles", fields.maxCycles, 1, 500)
   );
+}
+
+/** One message for a country code, or `null` when it is `any`/a two-letter code. */
+export function validateCountry(value: unknown, label = "country"): string | null {
+  if (typeof value !== "string" || (value !== "any" && !/^[A-Za-z]{2}$/.test(value))) {
+    return `${label} must be "any" or a two-letter code`;
+  }
+  return null;
 }
 
 /**
  * Start parameters for one slot: every field is optional, and a present one uses
- * the same range as the pool default it replaces.
+ * the same range as the pool default it replaces. Country is not a parameter:
+ * it rides in `arg` so it cannot be silently dropped by the dispatcher.
  */
 export function validateStartParams(value: unknown): string | null {
   if (value === undefined || value === null) return null;
@@ -98,28 +100,44 @@ export function validateStartParams(value: unknown): string | null {
   const params = value as Record<string, unknown>;
 
   if (params.country !== undefined) {
-    const country = params.country;
-    if (typeof country !== "string" || (country !== "any" && !/^[A-Za-z]{2}$/.test(country))) {
-      return 'params.country must be "any" or a two-letter code';
-    }
+    return "params.country is not a start parameter; send country in arg";
   }
 
-  const range =
-    (field: string, min: number, max: number): string | null => {
-      const fieldValue = params[field];
-      if (fieldValue === undefined) return null;
-      return typeof fieldValue === "number" &&
-        Number.isInteger(fieldValue) &&
-        fieldValue >= min &&
-        fieldValue <= max
-        ? null
-        : `params.${field} must be an integer between ${min} and ${max}`;
-    };
-
   return (
-    range("roots", 1, 20) ??
-    range("branch", 1, 10) ??
-    range("holdMinutes", 1, 180) ??
-    range("maxCycles", 1, 500)
+    rangeError("params.roots", params.roots, 1, 20, true) ??
+    rangeError("params.branch", params.branch, 1, 10, true) ??
+    rangeError("params.holdMinutes", params.holdMinutes, 1, 180, true) ??
+    rangeError("params.maxCycles", params.maxCycles, 1, 500, true)
   );
+}
+
+/** The workflow inputs a start should send, with config defaults filling any gap. */
+export function buildDispatchInputs(
+  slot: string,
+  arg: string | null,
+  params: { roots?: number; branch?: number; holdMinutes?: number; maxCycles?: number } | null,
+  defaults: PoolDefaults,
+): Record<string, string> {
+  return {
+    slot: slot.replace(/^slot-/, ""),
+    country: arg ?? defaults.country,
+    roots: String(params?.roots ?? defaults.roots),
+    branch: String(params?.branch ?? defaults.branch),
+    holdMinutes: String(params?.holdMinutes ?? defaults.holdMinutes),
+    maxCycles: String(params?.maxCycles ?? defaults.maxCycles),
+  };
+}
+
+/** The single range message both the config and start-parameter validators use. */
+function rangeError(
+  label: string,
+  value: unknown,
+  min: number,
+  max: number,
+  isOptional = false,
+): string | null {
+  if (isOptional && value === undefined) return null;
+  return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max
+    ? null
+    : `${label} must be an integer between ${min} and ${max}`;
 }

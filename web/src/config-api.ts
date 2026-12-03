@@ -7,7 +7,7 @@
  */
 
 import type { ConfigWrite } from "./config-editor-model.ts";
-import { SESSION_EXPIRED_EVENT } from "./session.ts";
+import { readJson, reportIfUnauthorized } from "./http.ts";
 
 export type ConfigSaveResult = { ok: true } | { ok: false; error: string };
 
@@ -28,8 +28,7 @@ export async function saveConfig(write: ConfigWrite): Promise<ConfigSaveResult> 
     return { ok: false, error: UNREACHABLE };
   }
 
-  if (response.status === 401) {
-    window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
+  if (reportIfUnauthorized(response)) {
     return { ok: false, error: "Your session ended. Log in again." };
   }
 
@@ -47,12 +46,4 @@ export async function saveConfig(write: ConfigWrite): Promise<ConfigSaveResult> 
         ? message
         : `Config save failed (${response.status}).`,
   };
-}
-
-async function readJson(response: Response): Promise<unknown> {
-  try {
-    return (await response.json()) as unknown;
-  } catch {
-    return null;
-  }
 }

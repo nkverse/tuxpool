@@ -6,8 +6,8 @@
  * any later `acked`) only ever arrives in a snapshot.
  */
 
+import { readJson, reportIfUnauthorized } from "./http.ts";
 import type { CommandAction, CommandRecord, StartParams } from "./protocol.ts";
-import { SESSION_EXPIRED_EVENT } from "./session.ts";
 
 export interface CommandRequest {
   action: CommandAction;
@@ -41,8 +41,7 @@ export async function sendCommand(
     return { record: null, error: UNREACHABLE };
   }
 
-  if (response.status === 401) {
-    window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
+  if (reportIfUnauthorized(response)) {
     return { record: null, error: "Your session ended. Log in again." };
   }
 
@@ -61,14 +60,6 @@ export async function sendCommand(
         ? message
         : `Command failed (${response.status}).`,
   };
-}
-
-async function readJson(response: Response): Promise<unknown> {
-  try {
-    return (await response.json()) as unknown;
-  } catch {
-    return null;
-  }
 }
 
 function asCommandRecord(value: unknown): CommandRecord | null {

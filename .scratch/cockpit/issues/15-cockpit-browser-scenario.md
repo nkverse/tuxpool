@@ -4,7 +4,7 @@
 
 **Blocked by:** 04 (Serve the cockpit from the worker origin), 09 (Slot inventory table), 10 (Exit inventory table), 11 (Slot controls: start and stop).
 
-**Status:** ready-for-agent
+Status: ready-for-agent
 
 - [ ] One documented command runs the scenario against a local worker.
 - [ ] The scenario logs in, sees the slot and exit tables render live data, stops a slot, sees `delivered` then `acked`, confirms the slot's desired state is stopped, starts a slot, and sees a dispatched result.
@@ -64,9 +64,11 @@ npm run e2e:browser
 ```
 
 Production mode starts no worker, seeds nothing and stubs nothing; it mutates
-the chosen slot (stop, then start) and asserts the real runner's ack. The token
-is never printed and never appears in a command line (the login value is
-written to the page over stdin).
+the chosen slot (stop, then start) and asserts the real runner's ack. The
+production token is never printed (the login value is written to the page over
+stdin). Local mode uses a throwaway UUID and passes it to `wrangler dev` as a
+`--var` argument, so it is visible in that child's argv; it is not a real
+credential.
 
 Gate: `npm test` (261 pass), `npm run typecheck`, `npm run web:typecheck`,
 `npm run web:build`, and `astryx doctor --built dist` (pass 26, warn 0, fail 0)

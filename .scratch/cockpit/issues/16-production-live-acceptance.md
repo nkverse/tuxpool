@@ -4,7 +4,7 @@
 
 **Blocked by:** 06 (Supervisor obeys config and intent), 12 (Slot controls: drain and rotate), 15 (Cockpit browser scenario).
 
-**Status:** ready-for-human
+Status: ready-for-human
 
 - [ ] Deploy only when all GitHub checks are green.
 - [ ] Two real slots run. Stop one through the cockpit and see the ack.

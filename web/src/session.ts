@@ -5,21 +5,16 @@
  * the browser holds an HttpOnly cookie this module never reads or stores; a
  * reload asks the worker whether that cookie is still valid.
  *
- * Tickets that add authenticated requests should report a 401 through
- * `SESSION_EXPIRED_EVENT` (or use `apiFetch`) so the shell can return to login
- * with an explanation rather than leaving stale data on screen.
+ * Later authenticated requests report a 401 through `reportIfUnauthorized`
+ * from `http.ts`, so the shell can return to login with an explanation rather
+ * than leaving stale data on screen.
  */
 
-export const SESSION_EXPIRED_EVENT = "tuxpool:session-expired";
+import { reportIfUnauthorized } from "./http.ts";
+
+export { SESSION_EXPIRED_EVENT } from "./http.ts";
 
 export type LoginResult = { ok: true } | { ok: false; message: string };
-
-/** Announce a 401 from an authenticated request; login failures do not call this. */
-function reportIfUnauthorized(response: Response): void {
-  if (response.status === 401) {
-    window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
-  }
-}
 
 /** Whether the browser currently holds a valid session cookie. */
 export async function checkSession(): Promise<boolean> {

@@ -4,7 +4,7 @@
 
 **Blocked by:** 01 (Adopt the cockpit scaffold), 03 (Browser session authentication), 04 (Serve the cockpit from the worker origin).
 
-**Status:** ready-for-agent
+Status: ready-for-agent
 
 - [ ] An unauthenticated visit shows the login screen inside the shipped top-nav shell. The template's demo content is removed.
 - [ ] A correct token opens the cockpit. A wrong token shows an inline error, and the token is not echoed into the page.
