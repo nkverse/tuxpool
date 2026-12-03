@@ -7,7 +7,13 @@ import { Table, pixel, proportional } from "@astryxdesign/core/Table";
 import type { TableColumn, TablePlugin } from "@astryxdesign/core/Table";
 import { Text } from "@astryxdesign/core/Text";
 
-import type { SlotView } from "./protocol.ts";
+import type {
+  CommandRecord,
+  PoolDefaults,
+  SlotView,
+} from "./protocol.ts";
+import { SlotControls } from "./SlotControls.tsx";
+import { startAction, stopAction } from "./slot-controls-model.ts";
 import { slotRowModel } from "./slot-table-model.ts";
 import type { SlotRowModel } from "./slot-table-model.ts";
 
@@ -17,6 +23,12 @@ interface SlotTableProps {
   repo: string;
   /** Snapshot time, so every age is relative to the same instant. */
   now: number;
+  /** Start-popover prefill, straight from the snapshot config. */
+  defaults: PoolDefaults;
+  /** Authoritative command log from the snapshot. */
+  commands: CommandRecord[];
+  /** A reconnecting feed must not disable control actions. */
+  isFeedDown: boolean;
   onOpenConfig: () => void;
 }
 
@@ -34,7 +46,10 @@ const rowTestId: TablePlugin<SlotRowModel> = {
   }),
 };
 
-const columns: TableColumn<SlotRowModel>[] = [
+const columns = (
+  defaults: PoolDefaults,
+  commands: CommandRecord[],
+): TableColumn<SlotRowModel>[] => [
   {
     key: "slot",
     header: "Slot",
@@ -134,6 +149,26 @@ const columns: TableColumn<SlotRowModel>[] = [
         </Link>
       ),
   },
+  {
+    key: "actions",
+    header: "Actions",
+    width: pixel(260),
+    renderCell: row => (
+      <SlotControls
+        slot={row.slot}
+        start={startAction({
+          desired: row.desiredLabel,
+          connected: row.connected,
+        })}
+        stop={stopAction({
+          desired: row.desiredLabel,
+          connected: row.connected,
+        })}
+        defaults={defaults}
+        commands={commands}
+      />
+    ),
+  },
 ];
 
 /** Dense slot inventory: what each slot is doing, asked for and spending. */
@@ -141,6 +176,9 @@ export function SlotTable({
   slots,
   repo,
   now,
+  defaults,
+  commands,
+  isFeedDown,
   onOpenConfig,
 }: SlotTableProps) {
   if (slots.length === 0) {
@@ -163,15 +201,26 @@ export function SlotTable({
   const rows = slots.map(slot => slotRowModel(slot, now, repo));
 
   return (
-    <Table
-      aria-label="Slots"
-      data={rows}
-      columns={columns}
-      idKey="slot"
-      density="compact"
-      dividers="rows"
-      textOverflow="truncate"
-      plugins={{ rowTestId }}
-    />
+    <VStack gap={2}>
+      {isFeedDown && (
+        <Text
+          type="supporting"
+          color="secondary"
+          data-testid="commands-lag-note">
+          The live feed is down. Commands still send over HTTP, but results may
+          lag until the feed reconnects.
+        </Text>
+      )}
+      <Table
+        aria-label="Slots"
+        data={rows}
+        columns={columns(defaults, commands)}
+        idKey="slot"
+        density="compact"
+        dividers="rows"
+        textOverflow="truncate"
+        plugins={{ rowTestId }}
+      />
+    </VStack>
   );
 }

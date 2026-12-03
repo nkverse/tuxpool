@@ -372,6 +372,9 @@ function LiveCockpit() {
                 slots={snapshot.slots}
                 repo={snapshot.repo}
                 now={snapshot.now}
+                defaults={snapshot.config.defaults}
+                commands={snapshot.commands}
+                isFeedDown={isStale}
                 onOpenConfig={() => setView("config")}
               />
             </Section>
