@@ -12,8 +12,14 @@ name: tuxpool supervisor
 on:
   schedule:
     - cron: "*/10 * * * *"
-  # Manual run takes no parameters: the pool config is the source of truth.
+  # Manual run usually takes no parameters: the pool config is the source of
+  # truth. `dry_run` prints the same decisions without starting a workflow.
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Print the supervisor decisions without dispatching a slot
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -37,4 +43,5 @@ jobs:
           # The pool URL and token are never printed by the supervisor.
           TUXPOOL_POOL_URL: ${{ vars.TUXPOOL_POOL_URL }}
           TUXPOOL_POOL_TOKEN: ${{ secrets.TUXPOOL_POOL_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
         run: node --import tsx scripts/supervisor.mts

@@ -41,6 +41,23 @@ npm run probe:ban                             # plan + hosting-ban check, 0 chan
 npm test                                      # protocol + tree tests
 ```
 
+## Checks and deploy
+
+```bash
+npm run lint                                 # typecheck, test-config typecheck, knip
+npm test                                     # protocol + tree tests
+npm run check:issues                         # validate .scratch ticket status lines
+npm run e2e:browser                          # real browser cockpit scenario
+npm run deploy                               # preflight, build, Astryx doctor, wrangler
+npm run prod:check                           # read-only post-deploy check
+npm run worktree:new -- --ticket <name>      # isolated worktree under .worktrees/
+```
+
+`prod:check` reads `TUXPOOL_POOL_URL` and `TUXPOOL_POOL_TOKEN` from the
+environment, or from a repo-root `.env`, and never prints the token or cookie.
+It exits non-zero with a named failed check. Run it immediately after
+`npm run deploy`; it does not deploy anything.
+
 ## Runner model
 
 A **slot** is one GitHub runner with one egress IP, and therefore one `(account,
