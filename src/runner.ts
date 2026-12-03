@@ -169,7 +169,9 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         country: options.country ?? "US",
         phase: stopRequested ? "stopped" : draining ? "draining" : holding ? "holding" : "building",
         ...totals(),
-        allowance: remaining,
+        // The live remainder, not the bucket's opening allowance: the cockpit shows
+        // this next to `changesSpent`, so the two must add up.
+        allowance: budget.remaining,
         runId: options.runId ?? null,
       });
     } catch (error) {
@@ -183,6 +185,10 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       const exits = builder.snapshot().exits;
       const target = ip === null ? exits[0] : exits.find((exit) => exit.ip === ip);
       if (target === undefined) continue;
+      // Rotating buys a change. Saying so is better than a bare "could not".
+      if (budget.remaining !== null && budget.remaining <= 0) {
+        return "no change allowance left on this bucket";
+      }
       const replacement = await builder.replace(target.id);
       return replacement === null ? `could not replace ${target.ip}` : `replaced ${target.ip}`;
     }

@@ -96,6 +96,7 @@ function command(over: Partial<CommandRecord> = {}): CommandRecord {
     action: "rotate",
     slot: "slot-0",
     arg: null,
+    params: null,
     issuedAt: 1_000,
     issuedBy: "ui",
     status: "delivered",

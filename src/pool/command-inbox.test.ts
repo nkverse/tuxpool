@@ -10,6 +10,7 @@ function command(over: Partial<CommandRecord> = {}): CommandRecord {
     action: "drain",
     slot: "slot-0",
     arg: null,
+    params: null,
     issuedAt: 1,
     issuedBy: "ui",
     status: "delivered",

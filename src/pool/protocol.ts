@@ -70,6 +70,16 @@ export interface CommandRequest {
   slot?: string;
   /** `rotate`: the exit IP to replace. `start`: a country code such as `US`. */
   arg?: string;
+  /** `start` only: how the slot should be dispatched. */
+  params?: StartParams;
+}
+
+/** Workflow inputs a cockpit may choose when it starts a slot. */
+export interface StartParams {
+  roots?: number;
+  branch?: number;
+  holdMinutes?: number;
+  maxCycles?: number;
 }
 
 export interface CommandRecord {
@@ -77,6 +87,8 @@ export interface CommandRecord {
   action: CommandAction;
   slot: string | null;
   arg: string | null;
+  /** `start` only: the dispatch inputs that were requested. */
+  params: StartParams | null;
   issuedAt: number;
   /** `ui`, `runner`, or `alarm`. */
   issuedBy: string;

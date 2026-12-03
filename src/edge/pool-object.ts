@@ -258,6 +258,9 @@ export class PoolObject implements DurableObject {
       action,
       ...(typeof input.slot === "string" ? { slot: input.slot } : {}),
       ...(typeof input.arg === "string" ? { arg: input.arg } : {}),
+      ...(typeof input.params === "object" && input.params !== null
+        ? { params: input.params }
+        : {}),
     }, input.issuedBy ?? "ui");
     const status = command.status === "failed" ? 502 : 202;
     return json(command, status);
@@ -270,6 +273,7 @@ export class PoolObject implements DurableObject {
       action: request.action,
       slot: request.slot ?? null,
       arg: request.arg ?? null,
+      params: request.params ?? null,
       issuedAt: now,
       issuedBy,
       status: "queued",
@@ -338,6 +342,13 @@ export class PoolObject implements DurableObject {
       slot: command.slot.replace(/^slot-/, ""),
       ...(command.arg === null ? {} : { country: command.arg }),
     };
+    // A cockpit may choose the shape of the slot; anything absent keeps the
+    // workflow's own default rather than being sent as a guess.
+    for (const [key, value] of Object.entries(command.params ?? {})) {
+      if (typeof value === "number" && Number.isFinite(value)) {
+        inputs[key] = String(Math.trunc(value));
+      }
+    }
     try {
       const response = await fetch(
         `https://api.github.com/repos/${repo}/actions/workflows/${workflow}/dispatches`,
