@@ -61,13 +61,17 @@ export function LoginScreen({ notice, onSignedIn }: LoginScreenProps) {
       setError(UNREACHABLE);
       announce(UNREACHABLE, "assertive");
     } finally {
-      setToken("");
       setIsSubmitting(false);
     }
   }
 
   return (
-    <Center axis="both" padding={6} width="100%" minHeight="100%">
+    <Center
+      role="main"
+      axis="both"
+      padding={6}
+      width="100%"
+      minHeight="100%">
       <VStack gap={4} hAlign="center" width="100%" maxWidth={400}>
         {/* Logo */}
         <VStack gap={2} hAlign="center">
@@ -81,7 +85,9 @@ export function LoginScreen({ notice, onSignedIn }: LoginScreenProps) {
         <Card padding={8} width="100%">
           <VStack gap={4} hAlign="stretch">
             <VStack gap={1} hAlign="center">
-              <Heading level={2}>Log in</Heading>
+              <Heading level={2} accessibilityLevel={1}>
+                Log in
+              </Heading>
               <Text type="body" color="secondary" size="sm">
                 Enter the pool token to open the cockpit.
               </Text>

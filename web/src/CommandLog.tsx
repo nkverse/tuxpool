@@ -1,6 +1,5 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-import { Card } from "@astryxdesign/core/Card";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import {
   Layout,
@@ -9,9 +8,9 @@ import {
   StackItem,
 } from "@astryxdesign/core/Layout";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
-import { StatusDot } from "@astryxdesign/core/StatusDot";
-import { Heading, Text } from "@astryxdesign/core/Text";
+import { Heading } from "@astryxdesign/core/Text";
 
+import { CommandTimeline } from "./CommandTimeline.tsx";
 import { commandRowModels } from "./command-log-model.ts";
 import type { PoolSnapshot } from "./protocol.ts";
 
@@ -53,64 +52,7 @@ export function CommandLog({ snapshot }: CommandLogProps) {
                   data-testid="commands-empty"
                 />
               ) : (
-                <VStack gap={4}>
-                  {rows.map(row => (
-                    <VStack key={row.id} gap={2} data-testid="command-row">
-                      <HStack gap={3} vAlign="start">
-                        <StatusDot
-                          variant={row.statusTone}
-                          label={row.statusDescription}
-                        />
-                        <StackItem size="fill">
-                          <VStack gap={2}>
-                            <Card variant="muted" padding={3}>
-                              <VStack gap={1}>
-                                <HStack gap={2} vAlign="center">
-                                  <Text type="body" weight="bold">
-                                    {row.actionLabel}
-                                  </Text>
-                                  <Text
-                                    type="body"
-                                    color="secondary"
-                                    hasTabularNumbers
-                                  >
-                                    {row.slotLabel}
-                                  </Text>
-                                </HStack>
-                                <Text
-                                  type="body"
-                                  color={row.hasResult ? undefined : "secondary"}
-                                  data-testid="command-result"
-                                >
-                                  {row.resultLabel}
-                                </Text>
-                              </VStack>
-                            </Card>
-                            <HStack gap={3} vAlign="center">
-                              <Text
-                                type="supporting"
-                                color="secondary"
-                                hasTabularNumbers
-                              >
-                                {row.timeLabel}
-                              </Text>
-                              <Text type="supporting" color="secondary">
-                                {row.issuerLabel}
-                              </Text>
-                              <Text
-                                type="supporting"
-                                weight="medium"
-                                data-testid="command-status"
-                              >
-                                {row.statusLabel}
-                              </Text>
-                            </HStack>
-                          </VStack>
-                        </StackItem>
-                      </HStack>
-                    </VStack>
-                  ))}
-                </VStack>
+                <CommandTimeline rows={rows} hasSlot hasTestIds />
               )}
             </VStack>
           </Section>

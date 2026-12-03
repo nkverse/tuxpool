@@ -23,6 +23,8 @@ import {
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Text } from "@astryxdesign/core/Text";
+import { Tooltip } from "@astryxdesign/core/Tooltip";
+import { VisuallyHidden } from "@astryxdesign/core/VisuallyHidden";
 import {
   ArrowRightStartOnRectangleIcon,
   ClockIcon,
@@ -143,6 +145,10 @@ function SignedInCockpit({
       ? 0
       : deriveSlotRows(snapshot.config.slots, snapshot.slots, snapshot.now).length;
   const isStale = status === "reconnecting" || status === "offline";
+  const lastSnapshotText =
+    lastSnapshotAt === null
+      ? "No snapshot yet"
+      : `Last snapshot ${formatTime(lastSnapshotAt)}`;
   const [view, setView] = useState<View>("slots");
   const [isRailCollapsed, setIsRailCollapsed] = useState(false);
   // Rotate is exit-scoped, so the slot inspector hands this slot to Exits.
@@ -169,13 +175,23 @@ function SignedInCockpit({
             <SideNavSection title="Account" isHeaderHidden>
               {isRailCollapsed ? (
                 <VStack gap={1} hAlign="center">
-                  <StatusDot
-                    variant={FEED_DOT[status]}
-                    label={`Live feed ${FEED_LABEL[status]}`}
-                    isPulsing={
-                      status === "connecting" || status === "reconnecting"
-                    }
-                  />
+                  <Tooltip
+                    placement="end"
+                    content={
+                      <Text type="supporting">
+                        {`Live feed ${FEED_LABEL[status]} · ${lastSnapshotText}`}
+                      </Text>
+                    }>
+                    <StatusDot
+                      variant={FEED_DOT[status]}
+                      label={`Live feed ${FEED_LABEL[status]}`}
+                      isPulsing={
+                        status === "connecting" || status === "reconnecting"
+                      }
+                    />
+                  </Tooltip>
+                  <VisuallyHidden>{`Live feed ${FEED_LABEL[status]}`}</VisuallyHidden>
+                  <VisuallyHidden>{lastSnapshotText}</VisuallyHidden>
                   <Button
                     label="Log out"
                     icon={
@@ -207,9 +223,7 @@ function SignedInCockpit({
                     type="supporting"
                     color="secondary"
                     data-testid="last-snapshot">
-                    {lastSnapshotAt === null
-                      ? "No snapshot yet"
-                      : `Last snapshot ${formatTime(lastSnapshotAt)}`}
+                    {lastSnapshotText}
                   </Text>
                   <Button
                     label="Log out"
@@ -280,8 +294,13 @@ function SignedInCockpit({
         }
         content={
           <LayoutContent
+            // The settings template brings its own padded Layout with a
+            // footer. Outer padding would push that fill-height footer past the
+            // viewport, so Config is flush to the shell's content region.
             padding={
-              view === "slots" || view === "exits" ? 0 : 4
+              view === "slots" || view === "exits" || view === "config"
+                ? 0
+                : 4
             }>
             {snapshot === null ? (
               <Section variant="transparent" padding={4}>

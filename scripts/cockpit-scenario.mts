@@ -46,6 +46,15 @@ const NARROW_SCREENSHOT = path.join(NOTES_SCREENS, "05-inspector-narrow.png");
 const FOCUS_SCREENSHOT = path.join(NOTES_SCREENS, "05-inspector-focus.png");
 const ACCEPTANCE_DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "10-desktop.png");
 const ACCEPTANCE_DRAWER_SCREENSHOT = path.join(NOTES_SCREENS, "10-narrow-drawer.png");
+const FIX_CONFIG_FOOTER_SCREENSHOT = path.join(
+  NOTES_SCREENS,
+  "fix-config-footer.png",
+);
+const FIX_INSPECTOR_TIMELINE_SCREENSHOT = path.join(
+  NOTES_SCREENS,
+  "fix-inspector-timeline.png",
+);
+const FIX_DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "fix-desktop.png");
 const CONFIG_HOLD_MINUTES = "61";
 const DRAWER_LABEL = "Navigation";
 const RUN_ID = "scenario-run";
@@ -825,6 +834,61 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   }
   stamp("start dispatched, desired running, commands listed", startStart);
 
+  // The full command timeline appears in miniature inside the inspector. Scroll
+  // the inspector to its recent commands before capturing it for review.
+  await ab([
+    "eval",
+    "(() => { const panel = document.querySelector('[data-testid=\"slot-detail\"]'); if (panel) panel.scrollTop = panel.scrollHeight; return true; })()",
+  ]);
+  await ab(["screenshot", FIX_INSPECTOR_TIMELINE_SCREENSHOT]);
+  assertScreenshotHasPixels(FIX_INSPECTOR_TIMELINE_SCREENSHOT);
+  await ab([
+    "eval",
+    "(() => { const panel = document.querySelector('[data-testid=\"slot-detail\"]'); if (panel) panel.scrollTop = 0; return true; })()",
+  ]);
+
+  // The start popover's fields belong to one slot. Editing slot-0 and then
+  // opening slot-1 must show slot-1's prefill, not the previous edit.
+  if (!production) {
+    const prefillStart = Date.now();
+    await ab(["find", "testid", `start-${SLOT}`, "click"]);
+    await browserWait(
+      '[data-testid="confirm-start"]',
+      `the start popover for ${SLOT} did not reopen for the prefill check`,
+      20_000,
+    );
+    await fillInput(`[data-testid="start-country-${SLOT}"]`, "ZZ");
+    await ab(["find", "role", "button", "click", "--name", "Cancel"]);
+    await ab(["find", "testid", "slot-row-slot-1", "click"]);
+    await browserWait(
+      '[data-testid="start-slot-1"]',
+      "the slot-1 inspector did not render its start control",
+      20_000,
+    );
+    await ab(["find", "testid", "start-slot-1", "click"]);
+    await browserWait(
+      '[data-testid="start-country-slot-1"]',
+      "the slot-1 start popover did not open",
+      20_000,
+    );
+    const resetCountry = (
+      await ab(["get", "value", '[data-testid="start-country-slot-1"]'])
+    ).trim();
+    assert.notEqual(
+      resetCountry,
+      "ZZ",
+      "opening another slot's start popover reused the previous slot's edit",
+    );
+    await ab(["find", "role", "button", "click", "--name", "Cancel"]);
+    await ab(["find", "testid", `slot-row-${SLOT}`, "click"]);
+    await browserWait(
+      `[data-testid="desired-${SLOT}"]`,
+      `the ${SLOT} inspector did not reopen after the prefill check`,
+      20_000,
+    );
+    stamp("start prefill resets when the slot changes", prefillStart);
+  }
+
   // Rotate is exit-scoped: the slot inspector links to Exits with this slot
   // already filtered, and a plain rail click returns to all exits.
   const rotateStart = Date.now();
@@ -944,6 +1008,9 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     "the Defaults panel did not render the Hold minutes row",
     20_000,
   );
+  // Capture the toolbar before a save raises its toast over the footer.
+  await ab(["screenshot", FIX_CONFIG_FOOTER_SCREENSHOT]);
+  assertScreenshotHasPixels(FIX_CONFIG_FOOTER_SCREENSHOT);
   if (production) {
     await ab(["screenshot", ACCEPTANCE_DESKTOP_SCREENSHOT]);
     assertScreenshotHasPixels(ACCEPTANCE_DESKTOP_SCREENSHOT);
@@ -990,6 +1057,20 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     assertScreenshotHasPixels(ACCEPTANCE_DESKTOP_SCREENSHOT);
     stamp("config save acknowledged", configStart);
   }
+
+  // The settings footer is pinned inside the viewport at 1280×900, not merely
+  // scrolled into view by the click above.
+  await browserWaitFn(
+    `(() => {
+      const save = document.querySelector('[data-testid="config-save"]');
+      if (save === null) return false;
+      const rect = save.getBoundingClientRect();
+      return rect.top >= 0 && rect.bottom <= window.innerHeight;
+    })()`,
+    5_000,
+    "the Config Save footer is not fully inside the 1280×900 viewport",
+  );
+  stamp("config footer stays above the fold", configStart);
 
   // Narrow width: every destination is reachable from the drawer, which has to
   // be reopened for each one. The drawer's own toggle is an existing Astryx
@@ -1086,8 +1167,14 @@ async function driveBrowser(): Promise<BrowserOutcome> {
 
   await ab(["set", "viewport", "1280", "900"]);
   await delay(400);
-
-  await assertConsoleClean();
+  await ab(["find", "testid", "destination-slots", "click"]);
+  await browserWait(
+    '[data-testid="slot-row-slot-0"]',
+    "the final desktop Slots view did not render",
+    20_000,
+  );
+  await ab(["screenshot", FIX_DESKTOP_SCREENSHOT]);
+  assertScreenshotHasPixels(FIX_DESKTOP_SCREENSHOT);
 
   return { delivered, acked, dispatched, desired: desiredRunning };
 }

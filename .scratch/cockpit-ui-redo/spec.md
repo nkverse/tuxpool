@@ -1,6 +1,6 @@
 # Cockpit UI redo — shipped Astryx templates, used as shipped
 
-Status: ready-for-agent
+Status: implemented
 
 Related: `.scratch/cockpit/spec.md` (v1 cockpit; amended by this spec), ADR-0001 §10 (cockpit observability)
 

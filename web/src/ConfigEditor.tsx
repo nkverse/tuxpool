@@ -49,14 +49,30 @@ interface ConfigEditorProps {
   config: PoolConfig;
 }
 
-type Feedback = { tone: "error"; message: string } | null;
-
 const SECTIONS = [
   { label: "Inventory", icon: ServerStackIcon },
   { label: "Defaults", icon: AdjustmentsHorizontalIcon },
 ] as const;
 
 type SectionLabel = (typeof SECTIONS)[number]["label"];
+
+/** The four numeric defaults rendered from the shared bounds. */
+const DEFAULT_BOUND_FIELDS: ReadonlyArray<{
+  field: BoundsField;
+  label: string;
+  testId: string;
+  units?: string;
+}> = [
+  { field: "roots", label: "Roots", testId: "config-default-roots" },
+  { field: "branch", label: "Branch", testId: "config-default-branch" },
+  {
+    field: "holdMinutes",
+    label: "Hold minutes",
+    testId: "config-default-hold-minutes",
+    units: "min",
+  },
+  { field: "maxCycles", label: "Max cycles", testId: "config-default-max-cycles" },
+];
 
 /**
  * The inventory and start defaults, edited as one complete replacement.
@@ -78,7 +94,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
   const [draft, setDraft] = useState<DefaultsDraft>(() => defaultsDraft(config));
   const [slotName, setSlotName] = useState("");
   const [removeTarget, setRemoveTarget] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<Feedback>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
 
   // A new stored config replaces the draft, including one saved by another
@@ -101,10 +117,12 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
   }
 
   function fieldStatus(field: BoundsField) {
-    const message = boundsError("defaults", {
-      [field]: draft[field],
-    } as Partial<Record<BoundsField, number | null>>);
+    const message = boundsError("defaults", { [field]: draft[field] });
     return message === null ? undefined : { type: "error" as const, message };
+  }
+
+  function updateDefault(field: BoundsField, value: number | null) {
+    setDraft(current => ({ ...current, [field]: value }));
   }
 
   const isDirty = JSON.stringify(draft) !== JSON.stringify(defaultsDraft(config));
@@ -118,7 +136,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
     setIsSaving(false);
 
     if (!result.ok) {
-      setFeedback({ tone: "error", message: result.error });
+      setFeedback(result.error);
       announce(result.error, "assertive");
       return false;
     }
@@ -129,7 +147,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
   async function handleSave() {
     const invalid = defaultsError(draft);
     if (invalid !== null) {
-      setFeedback({ tone: "error", message: invalid });
+      setFeedback(invalid);
       announce(invalid, "assertive");
       return;
     }
@@ -156,7 +174,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
   async function handleAdd() {
     const change = addSlot(config, draft, slotName);
     if (!change.ok) {
-      setFeedback({ tone: "error", message: change.message });
+      setFeedback(change.message);
       announce(change.message, "assertive");
       return;
     }
@@ -212,7 +230,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
   const errorBanner = feedback === null ? null : (
     <Banner
       status="error"
-      title={feedback.message}
+      title={feedback}
       container="card"
       data-testid="config-error"
     />
@@ -302,7 +320,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
         <VStack gap={0}>
           <SettingsRow
             label="Country"
-            testId="config-default-country"
+            editTestId="config-default-country"
             value={draft.country === "" ? "—" : draft.country}
             isExpanded={expandedRow === "country"}
             onEdit={() => setExpandedRow("country")}>
@@ -316,78 +334,27 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
             />
           </SettingsRow>
 
-          <SettingsRow
-            label="Roots"
-            testId="config-default-roots"
-            value={draft.roots === null ? "—" : String(draft.roots)}
-            isExpanded={expandedRow === "roots"}
-            onEdit={() => setExpandedRow("roots")}>
-            <NumberInput
-              label="Roots"
-              value={draft.roots}
-              onChange={roots => updateDraft({ roots })}
-              description={boundsText("roots")}
-              status={fieldStatus("roots")}
-              isIntegerOnly
-              isRequired
-              data-testid="config-default-roots"
-            />
-          </SettingsRow>
-
-          <SettingsRow
-            label="Branch"
-            testId="config-default-branch"
-            value={draft.branch === null ? "—" : String(draft.branch)}
-            isExpanded={expandedRow === "branch"}
-            onEdit={() => setExpandedRow("branch")}>
-            <NumberInput
-              label="Branch"
-              value={draft.branch}
-              onChange={branch => updateDraft({ branch })}
-              description={boundsText("branch")}
-              status={fieldStatus("branch")}
-              isIntegerOnly
-              isRequired
-              data-testid="config-default-branch"
-            />
-          </SettingsRow>
-
-          <SettingsRow
-            label="Hold minutes"
-            testId="config-default-hold-minutes"
-            value={draft.holdMinutes === null ? "—" : String(draft.holdMinutes)}
-            isExpanded={expandedRow === "holdMinutes"}
-            onEdit={() => setExpandedRow("holdMinutes")}>
-            <NumberInput
-              label="Hold minutes"
-              value={draft.holdMinutes}
-              onChange={holdMinutes => updateDraft({ holdMinutes })}
-              description={boundsText("holdMinutes")}
-              status={fieldStatus("holdMinutes")}
-              units="min"
-              isIntegerOnly
-              isRequired
-              data-testid="config-default-hold-minutes"
-            />
-          </SettingsRow>
-
-          <SettingsRow
-            label="Max cycles"
-            testId="config-default-max-cycles"
-            value={draft.maxCycles === null ? "—" : String(draft.maxCycles)}
-            isExpanded={expandedRow === "maxCycles"}
-            onEdit={() => setExpandedRow("maxCycles")}>
-            <NumberInput
-              label="Max cycles"
-              value={draft.maxCycles}
-              onChange={maxCycles => updateDraft({ maxCycles })}
-              description={boundsText("maxCycles")}
-              status={fieldStatus("maxCycles")}
-              isIntegerOnly
-              isRequired
-              data-testid="config-default-max-cycles"
-            />
-          </SettingsRow>
+          {DEFAULT_BOUND_FIELDS.map(({ field, label, testId, units }) => (
+            <SettingsRow
+              key={field}
+              label={label}
+              editTestId={testId}
+              value={draft[field] === null ? "—" : String(draft[field])}
+              isExpanded={expandedRow === field}
+              onEdit={() => setExpandedRow(field)}>
+              <NumberInput
+                label={label}
+                value={draft[field]}
+                onChange={value => updateDefault(field, value)}
+                description={boundsText(field)}
+                status={fieldStatus(field)}
+                units={units}
+                isIntegerOnly
+                isRequired
+                data-testid={testId}
+              />
+            </SettingsRow>
+          ))}
         </VStack>
 
         {config.updatedAt === 0 ? (
@@ -508,14 +475,14 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
 /** One row in the defaults panel: value first, field editor while expanded. */
 function SettingsRow({
   label,
-  testId,
+  editTestId,
   value,
   isExpanded,
   onEdit,
   children,
 }: {
   label: string;
-  testId: string;
+  editTestId: string;
   value: string;
   isExpanded: boolean;
   onEdit: () => void;
@@ -544,7 +511,7 @@ function SettingsRow({
           </StackItem>
           <Link
             href="#"
-            data-testid={`${testId}-edit`}
+            data-testid={`${editTestId}-edit`}
             onClick={(event: MouseEvent) => {
               event.preventDefault();
               onEdit();

@@ -1,4 +1,5 @@
 import { AlertDialog } from "@astryxdesign/core/AlertDialog";
+import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { NumberInput } from "@astryxdesign/core/NumberInput";
 import { Popover } from "@astryxdesign/core/Popover";
@@ -17,7 +18,7 @@ import {
   latestSlotCommand,
 } from "./slot-controls-model.ts";
 import type { ActionResult } from "./slot-controls-model.ts";
-import { FIELD_BOUNDS } from "./validation-bounds.ts";
+import { FIELD_BOUNDS, boundsText } from "./validation-bounds.ts";
 
 export interface SlotCommandIntent {
   action: "start" | "stop" | "drain";
@@ -108,6 +109,7 @@ export function SlotControls({
       <HStack gap={3} vAlign="start" wrap="wrap">
         <VStack gap={1}>
           <StartControl
+            key={slot}
             slot={slot}
             action={start}
             defaults={defaults}
@@ -250,6 +252,7 @@ function StartControl({
               label="Roots"
               value={roots}
               onChange={setRoots}
+              description={boundsText("roots")}
               min={FIELD_BOUNDS.roots.min}
               max={FIELD_BOUNDS.roots.max}
               isIntegerOnly
@@ -260,6 +263,7 @@ function StartControl({
               label="Branch"
               value={branch}
               onChange={setBranch}
+              description={boundsText("branch")}
               min={FIELD_BOUNDS.branch.min}
               max={FIELD_BOUNDS.branch.max}
               isIntegerOnly
@@ -272,6 +276,7 @@ function StartControl({
               label="Hold minutes"
               value={holdMinutes}
               onChange={setHoldMinutes}
+              description={boundsText("holdMinutes")}
               min={FIELD_BOUNDS.holdMinutes.min}
               max={FIELD_BOUNDS.holdMinutes.max}
               units="min"
@@ -283,6 +288,7 @@ function StartControl({
               label="Max cycles"
               value={maxCycles}
               onChange={setMaxCycles}
+              description={boundsText("maxCycles")}
               min={FIELD_BOUNDS.maxCycles.min}
               max={FIELD_BOUNDS.maxCycles.max}
               isIntegerOnly
@@ -291,9 +297,12 @@ function StartControl({
             />
           </HStack>
           {error !== null ? (
-            <Text type="supporting" data-testid={`start-error-${slot}`}>
-              {error}
-            </Text>
+            <Banner
+              status="error"
+              title={error}
+              container="card"
+              data-testid={`start-error-${slot}`}
+            />
           ) : null}
           <HStack gap={2} hAlign="end">
             <Button label="Cancel" variant="secondary" onClick={() => setOpen(false)} />

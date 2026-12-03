@@ -62,12 +62,15 @@ import type {
   PoolDefaults,
   SlotView,
 } from "./protocol.ts";
+import { CommandTimeline } from "./CommandTimeline.tsx";
 import { commandRowModels } from "./command-log-model.ts";
 import { SlotControls } from "./SlotControls.tsx";
 import type { SlotCommandIntent } from "./SlotControls.tsx";
 import { drainAction, startAction, stopAction } from "./slot-controls-model.ts";
 import { deriveSlotRows, slotRowModel } from "./slot-table-model.ts";
 import type { SlotRowModel } from "./slot-table-model.ts";
+import { COMPACT_SURFACE_QUERY, DENSITY_OPTIONS, densityFrom } from "./table-view.ts";
+import type { Density } from "./table-view.ts";
 import { rowTestIdPlugin } from "./table-plugins.ts";
 import type { PoolTotals } from "./totals";
 
@@ -105,7 +108,6 @@ type SlotColumnKey =
   | "run"
   | "actions";
 
-type SlotDensity = "compact" | "balanced" | "spacious";
 type PendingIntent = SlotCommandIntent & { slot: string };
 
 const DEFAULT_COLUMNS: SlotColumnKey[] = [
@@ -130,13 +132,7 @@ const COLUMN_OPTIONS: ReadonlyArray<ColumnSettingsOption<SlotColumnKey>> = [
   { key: "actions", label: "Actions", isAlwaysVisible: true },
 ];
 
-const DENSITY_OPTIONS: ReadonlyArray<{ value: SlotDensity; label: string }> = [
-  { value: "compact", label: "Compact" },
-  { value: "balanced", label: "Balanced" },
-  { value: "spacious", label: "Spacious" },
-];
-
-const MATRIX_COLUMNS = [
+const STAT_STRIP_METRICS = [
   { label: "Exits", key: "exits", testId: "totals-exits" },
   { label: "Unique IPs", key: "uniqueIps", testId: "totals-unique-ips" },
   { label: "Leasable", key: "leasable", testId: "totals-leasable" },
@@ -162,13 +158,10 @@ const MATRIX_COLUMNS = [
   },
 ] as const;
 
-const COMPACT_SURFACE_QUERY =
-  "(max-width: 768px), (max-width: 1024px) and (pointer: coarse) and (hover: none)";
-
 function PoolStatStrip({ totals }: { totals: PoolTotals }) {
   return (
     <HStack gap={4} vAlign="start">
-      {MATRIX_COLUMNS.map(column => {
+      {STAT_STRIP_METRICS.map(column => {
         const value = totals[column.key];
         const display = value === null ? "unmetered" : String(value);
         return (
@@ -215,7 +208,7 @@ export function SlotTable({
 
   const [query, setQuery] = useState("");
   const [phaseFilter, setPhaseFilter] = useState<string | null>(null);
-  const [density, setDensity] = useState<SlotDensity>("compact");
+  const [density, setDensity] = useState<Density>("compact");
   const [activeSlot, setActiveSlot] = useState<string | null>(null);
   const [hoveredSlot, setHoveredSlot] = useState<string | null>(null);
   const [pendingIntent, setPendingIntent] = useState<PendingIntent | null>(
@@ -254,10 +247,12 @@ export function SlotTable({
     });
   }, [rows, query, phaseFilter]);
 
-  const comparators = useMemo(
+  const comparators = useMemo<
+    Partial<Record<SlotColumnKey, TableSortComparator<SlotRowModel>>>
+  >(
     () => ({
-      spent: ((a, b) => Number(a.spentLabel) - Number(b.spentLabel)) as TableSortComparator<SlotRowModel>,
-      allowance: ((a, b) => allowanceRank(a) - allowanceRank(b)) as TableSortComparator<SlotRowModel>,
+      spent: (a, b) => a.spentValue - b.spentValue,
+      allowance: (a, b) => a.allowanceRankValue - b.allowanceRankValue,
     }),
     [],
   );
@@ -706,32 +701,7 @@ export function SlotTable({
                 No commands for this slot yet.
               </Text>
             ) : (
-              recentCommands.map(command => (
-                <HStack key={command.id} gap={3} vAlign="start">
-                  <Text
-                    type="supporting"
-                    color="secondary"
-                    hasTabularNumbers>
-                    {command.timeLabel}
-                  </Text>
-                  <StackItem size="fill">
-                    <VStack gap={1}>
-                      <HStack gap={2} vAlign="center">
-                        <Text weight="medium">{command.actionLabel}</Text>
-                        <Text type="supporting" color="secondary">
-                          {command.statusLabel}
-                        </Text>
-                      </HStack>
-                      <Text
-                        type="supporting"
-                        color={command.hasResult ? undefined : "secondary"}
-                        maxLines={2}>
-                        {command.resultLabel}
-                      </Text>
-                    </VStack>
-                  </StackItem>
-                </HStack>
-              ))
+              <CommandTimeline rows={recentCommands} isCompact />
             )}
           </VStack>
         </Section>
@@ -764,7 +734,7 @@ export function SlotTable({
       <RadioList
         label="Density"
         value={density}
-        onChange={value => setDensity(value as SlotDensity)}>
+        onChange={value => setDensity(densityFrom(value))}>
         {DENSITY_OPTIONS.map(option => (
           <RadioListItem
             key={option.value}
@@ -930,10 +900,4 @@ export function SlotTable({
       ) : null}
     </>
   );
-}
-
-function allowanceRank(row: SlotRowModel): number {
-  if (row.allowanceLabel === "—") return Number.MAX_SAFE_INTEGER;
-  if (row.allowanceLabel === "unmetered") return Number.MAX_SAFE_INTEGER - 1;
-  return Number(row.allowanceLabel);
 }
