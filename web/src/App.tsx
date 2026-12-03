@@ -20,6 +20,7 @@ import { useAnnounce } from "@astryxdesign/core/hooks";
 import { ServerStackIcon } from "@heroicons/react/24/outline";
 
 import type { FeedStatus } from "./feed";
+import { ExitTable } from "./ExitTable";
 import { SESSION_EXPIRED_EVENT, checkSession, logIn, logOut } from "./session";
 import { computeTotals } from "./totals";
 import type { PoolTotals } from "./totals";
@@ -312,12 +313,12 @@ function LiveCockpit() {
         <PoolTotalsRow totals={totals} />
       )}
 
-      <VStack gap={1}>
-        <Heading level={3}>Slots and exits</Heading>
-        <Text type="supporting" color="secondary">
-          Slots and exits arrive next.
-        </Text>
-      </VStack>
+      {snapshot !== null && (
+        <VStack gap={2}>
+          <Heading level={3}>Exits</Heading>
+          <ExitTable snapshot={snapshot} />
+        </VStack>
+      )}
     </VStack>
   );
 }
