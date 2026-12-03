@@ -687,6 +687,63 @@ async function main(): Promise<void> {
   }
   // --- end pool config ------------------------------------------------------
 
+  // --- start parameter validation ------------------------------------------
+  // A start whose country or params fail the same validator the config uses
+  // must fail with that exact message, dispatch nothing and leave intent alone.
+  // It permanently stops one slot, so it only runs against a loopback pool.
+  if (!isLoopbackPool) {
+    console.log("  --  start validation checks skipped: they need a loopback pool");
+  } else {
+    const invalidSlot = "edge-start-invalid";
+
+    const seeded = await control({ action: "stop", slot: invalidSlot });
+    assert.equal(seeded.status, "acked");
+
+    const badCountry = await control({
+      action: "start",
+      slot: invalidSlot,
+      arg: "USA",
+      params: { roots: 10, branch: 5, holdMinutes: 60, maxCycles: 50 },
+    });
+    assert.equal(badCountry.status, "failed");
+    assert.equal(badCountry.result, 'params.country must be "any" or a two-letter code');
+    ok("an invalid start country fails with the validator message");
+
+    const badRoots = await control({
+      action: "start",
+      slot: invalidSlot,
+      arg: "any",
+      params: { roots: 0 },
+    });
+    assert.equal(badRoots.status, "failed");
+    assert.equal(badRoots.result, "params.roots must be an integer between 1 and 20");
+    ok("invalid start params fail with the validator message");
+
+    const afterInvalid = await api<PoolSnapshot>("/v1/snapshot");
+    const invalidView = afterInvalid.slots.find((slot) => slot.slot === invalidSlot);
+    assert.equal(invalidView?.desired, "stopped");
+    ok("a refused start leaves desired unchanged and dispatches nothing");
+
+    const validStart = await control({
+      action: "start",
+      slot: invalidSlot,
+      arg: "any",
+      params: { roots: 1, branch: 1, holdMinutes: 1, maxCycles: 1 },
+    });
+    assert.equal(
+      validStart.result?.startsWith("params."),
+      false,
+      `a valid composed start must pass validation, got: ${validStart.result}`,
+    );
+    const afterValid = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(
+      afterValid.slots.find((slot) => slot.slot === invalidSlot)?.desired,
+      "running",
+    );
+    ok("a valid start with country any passes validation and records running intent");
+  }
+  // --- end start parameter validation --------------------------------------
+
   console.log(`\n${passed} checks passed`);
 }
 

@@ -19,6 +19,7 @@
 import {
   defaultPoolConfig,
   validatePoolConfig,
+  validateStartParams,
   type PoolConfig,
 } from "../pool/config.ts";
 import { reconcile, type ExitRecord, type RegisterResult } from "../pool/registry.ts";
@@ -427,12 +428,24 @@ export class PoolObject implements DurableObject {
     };
 
     switch (request.action) {
-      case "start":
-        // Even a refused start records what the operator wants; the refusal is
-        // about the duplicate run, not about intent.
+      case "start": {
+        // The popover's country rides as `arg`; numeric parameters ride as
+        // `params`. Validate the composed start before touching intent or the
+        // network, so a bad value changes nothing and dispatches nothing.
+        const start = { ...(request.params ?? {}) } as Record<string, unknown>;
+        if (request.arg !== undefined) start.country = request.arg;
+        const invalid = validateStartParams(start);
+        if (invalid !== null) {
+          command.status = "failed";
+          command.result = invalid;
+          break;
+        }
+        // Intent is recorded even when the dispatch is refused (a runner may
+        // have connected between the click and this request).
         if (command.slot !== null) this.setDesired(command.slot, "running", now);
         await this.dispatch(command);
         break;
+      }
       case "stop":
         if (command.slot !== null) this.setDesired(command.slot, "stopped", now);
         this.stop(command);
