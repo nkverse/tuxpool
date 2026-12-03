@@ -207,3 +207,38 @@ Depth 1, one home bucket, ~50% acceptance:
 ```
 
 Multiply by distinct egress IPs. Each additional egress IP is another ~50/day.
+
+## 11. Pool Durable Object, live (2026-12-03)
+
+`tuxpool-edge` is deployed on the Cloudflare account already in use, on the
+`vonii` workers.dev subdomain. The object is SQLite-backed (`new_sqlite_classes`),
+one instance named `pool`. GitHub runners reach it with `TUXPOOL_POOL_URL` and
+`TUXPOOL_POOL_TOKEN`; the old `pool-state` branch is no longer written.
+
+**Protocol proof.** `scripts/edge-check.mts` runs 13 checks over HTTP + WebSocket:
+auth refusal, ticket trade, snapshot on connect, duplicate shadow + eviction,
+liveness over age, unregister ownership, command delivery, ack, absent-slot
+failure, and snapshot shape. It passes against workerd locally and against
+production, same script.
+
+**Live pool traffic.** A slot registered two exits through the object and reported
+`holding` with `leasable: 2`; `changesSpent` rose to 10 while `allowance` fell to 0,
+which is the corrected live remainder. Cross-runner duplicate evictions were counted
+by the object (`duplicatesRemoved`) during the checks.
+
+**Command latency (live, GitHub runner on the other end):**
+
+| Command | Ack | Effect |
+|---|---|---|
+| `drain` | <5 s | phase `draining`, keeps holding |
+| `stop` | <10 s | phase `stopped`, socket closed, run `success`, reason `stop-requested`, no re-dispatch |
+| `start` | ~12 s to a visible run | workflow dispatched from the object |
+| `rotate` | ~36 s | bought a replacement; at ack the old exit is gone and the new one present |
+
+`rotate` latency is the change itself (session + `IP_CHANGED_SUCCESSFULLY`), not
+dispatch overhead. It is the honest number to put behind a spinner.
+
+**One failure, not the object's:** a `start`ed slot ended `bucket-unreadable` — the
+relay sent no account frames within the 15 s read budget. The run still succeeded and
+recycled; only `maxCycles: 1` stopped the next cycle. Worth a wider read timeout or
+one retry, separately from the pool work.

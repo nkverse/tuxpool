@@ -321,6 +321,24 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     }
   };
 
+  /**
+   * Hand every held exit back when the slot ends. A crashed runner is covered by
+   * the registry's TTL; a graceful stop must not leave dead addresses in the pool
+   * for three minutes, because the cockpit would show them as alive.
+   */
+  const releaseRegistry = async (): Promise<void> => {
+    if (options.registry === undefined) return;
+    for (const builder of builders) {
+      for (const exit of builder.snapshot().exits) {
+        try {
+          await options.registry.unregister(exit.ip, exit.port, slotName);
+        } catch (error) {
+          log(`registry: unregister ${exit.ip} failed (${(error as Error).message})`);
+        }
+      }
+    }
+  };
+
   await settle();
 
   const snapshots = builders.map((builder) => builder.snapshot());
@@ -336,6 +354,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   if (leasable === 0) {
     options.inbox?.failAll("slot ended before the command was applied");
     for (const builder of builders) builder.stop();
+    await releaseRegistry();
     return {
       recycle: true,
       reason: "build-failed",
@@ -382,6 +401,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
 
   options.inbox?.failAll("slot ended before the command was applied");
   for (const builder of builders) builder.stop();
+  await releaseRegistry();
 
   // Stop is the only outcome a new runner would defeat: the cockpit asked for this
   // slot to end. Drain and budget exhaustion still want a fresh egress IP.
