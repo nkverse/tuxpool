@@ -8,7 +8,7 @@ rewrite tickets that follow each own one file instead of all editing the same on
 **Blocked by:** None (can start immediately). Runs in parallel with 01; the two touch
 different areas.
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] The signed-in shell, the login screen, the pool totals and each of the four
       destinations are separate modules with the same public behaviour as today.
