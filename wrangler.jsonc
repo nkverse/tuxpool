@@ -3,6 +3,17 @@
   "name": "tuxpool-edge",
   "main": "src/edge/index.ts",
   "compatibility_date": "2026-11-20",
+  // The cockpit is built by Vite into web/dist and served by this worker. Every
+  // request runs through the worker first so one code path adds the security
+  // headers to the API, the shell and the hashed assets alike; non-API paths are
+  // handed to the assets binding, whose SPA fallback returns index.html.
+  "assets": {
+    "directory": "./web/dist",
+    "binding": "ASSETS",
+    "html_handling": "none",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": true
+  },
   "observability": { "enabled": true },
   "durable_objects": { "bindings": [{ "name": "POOL", "class_name": "PoolObject" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["PoolObject"] }],
