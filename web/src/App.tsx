@@ -6,6 +6,8 @@ import { useCallback, useEffect, useState } from "react";
 import { AppShell } from "@astryxdesign/core/AppShell";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
+import { Card } from "@astryxdesign/core/Card";
+import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Icon } from "@astryxdesign/core/Icon";
 import { NavIcon } from "@astryxdesign/core/NavIcon";
@@ -17,12 +19,41 @@ import { TopNav, TopNavHeading } from "@astryxdesign/core/TopNav";
 import { useAnnounce } from "@astryxdesign/core/hooks";
 import { ServerStackIcon } from "@heroicons/react/24/outline";
 
+import type { FeedStatus } from "./feed";
 import { SESSION_EXPIRED_EVENT, checkSession, logIn, logOut } from "./session";
+import { computeTotals } from "./totals";
+import type { PoolTotals } from "./totals";
+import { useLiveFeed } from "./use-live-feed";
 
 type Phase = "checking" | "signedOut" | "signedIn";
 
 const SESSION_ENDED = "Your session ended. Log in again.";
 const UNREACHABLE = "Could not reach the pool. Try again.";
+
+const FEED_LABEL: Record<FeedStatus, string> = {
+  connecting: "Connecting…",
+  live: "Live",
+  reconnecting: "Reconnecting…",
+  offline: "Offline",
+};
+
+const FEED_DOT: Record<
+  FeedStatus,
+  "success" | "warning" | "error" | "neutral"
+> = {
+  connecting: "neutral",
+  live: "success",
+  reconnecting: "warning",
+  offline: "error",
+};
+
+function formatTime(at: number): string {
+  return new Date(at).toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
 
 export default function Cockpit() {
   const [phase, setPhase] = useState<Phase>("checking");
@@ -177,10 +208,7 @@ export default function Cockpit() {
         {phase === "checking" ? (
           <Text type="supporting">Checking session…</Text>
         ) : phase === "signedIn" ? (
-          <VStack gap={2} width="100%" maxWidth={1100}>
-            <Heading level={2}>Cockpit</Heading>
-            <Text>Live inventory arrives next.</Text>
-          </VStack>
+          <LiveCockpit />
         ) : (
           <VStack gap={4} width="100%" maxWidth={420}>
             <VStack gap={2}>
@@ -224,5 +252,122 @@ export default function Cockpit() {
         )}
       </VStack>
     </AppShell>
+  );
+}
+
+/**
+ * The authenticated cockpit body: totals, one honest connection line and a
+ * stale banner while the feed is down. The tables, controls and config editor
+ * arrive in later tickets.
+ */
+function LiveCockpit() {
+  const { status, snapshot, lastSnapshotAt } = useLiveFeed();
+  const totals = snapshot === null ? null : computeTotals(snapshot);
+  const isStale = status === "reconnecting" || status === "offline";
+
+  return (
+    <VStack gap={4} width="100%" maxWidth={1100}>
+      <VStack gap={2}>
+        <Heading level={2}>Cockpit</Heading>
+        <HStack gap={3} vAlign="center" wrap="wrap">
+          <HStack gap={1.5} vAlign="center">
+            <StatusDot
+              variant={FEED_DOT[status]}
+              label={`Live feed ${FEED_LABEL[status]}`}
+              isPulsing={status === "connecting" || status === "reconnecting"}
+            />
+            <Text type="label" data-testid="feed-status">
+              {FEED_LABEL[status]}
+            </Text>
+          </HStack>
+          <Text
+            type="supporting"
+            color="secondary"
+            data-testid="last-snapshot">
+            {lastSnapshotAt === null
+              ? "No snapshot yet"
+              : `Last snapshot ${formatTime(lastSnapshotAt)}`}
+          </Text>
+        </HStack>
+      </VStack>
+
+      {isStale && (
+        <Banner
+          status={status === "offline" ? "error" : "warning"}
+          title="Live feed is down"
+          description={
+            lastSnapshotAt === null
+              ? "No snapshot has arrived yet. Reconnecting automatically."
+              : `Showing the last snapshot from ${formatTime(
+                  lastSnapshotAt,
+                )}. Reconnecting automatically.`
+          }
+          container="section"
+        />
+      )}
+
+      {totals === null ? (
+        <Text type="supporting">Waiting for the first snapshot…</Text>
+      ) : (
+        <PoolTotalsRow totals={totals} />
+      )}
+
+      <VStack gap={1}>
+        <Heading level={3}>Slots and exits</Heading>
+        <Text type="supporting" color="secondary">
+          Slots and exits arrive next.
+        </Text>
+      </VStack>
+    </VStack>
+  );
+}
+
+function PoolTotalsRow({ totals }: { totals: PoolTotals }) {
+  const items = [
+    { label: "Exits", value: totals.exits, testId: "totals-exits" },
+    { label: "Unique IPs", value: totals.uniqueIps, testId: "totals-unique-ips" },
+    { label: "Leasable", value: totals.leasable, testId: "totals-leasable" },
+    {
+      label: "Connected slots",
+      value: totals.connectedSlots,
+      testId: "totals-connected-slots",
+    },
+    {
+      label: "Changes spent",
+      value: totals.changesSpent,
+      testId: "totals-changes-spent",
+    },
+    {
+      label: "Allowance left",
+      // `null` means no connected slot is metered; say so, do not show a 0.
+      value: totals.allowanceLeft ?? "unmetered",
+      testId: "totals-allowance-left",
+    },
+    {
+      label: "Duplicates removed",
+      value: totals.duplicatesRemoved,
+      testId: "totals-duplicates-removed",
+    },
+  ];
+
+  return (
+    <Grid columns={{ minWidth: 150, max: 7, repeat: "fit" }} gap={3}>
+      {items.map(item => (
+        <Card key={item.label}>
+          <VStack gap={1}>
+            <Text type="label" color="secondary">
+              {item.label}
+            </Text>
+            <Text
+              size="2xl"
+              weight="semibold"
+              hasTabularNumbers={typeof item.value === "number"}
+              data-testid={item.testId}>
+              {String(item.value)}
+            </Text>
+          </VStack>
+        </Card>
+      ))}
+    </Grid>
   );
 }
