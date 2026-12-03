@@ -321,6 +321,25 @@ No new seam is added; nothing else in this redo has behaviour to test.
 **Delivery gate.** The Astryx doctor must pass on the built output. Screenshots at desktop
 and narrow widths are reviewed by the operator before redeploy.
 
+## Delivery Notes (operator-approved, 2026-12-03)
+
+The first delivery passed the assertions but not the operator's review of the rendered
+design. The operator then approved these changes to the plan:
+
+- Pool totals are one wrapping summary line in the table page header, not a seven-card
+  stat strip. The templates have no stat strip, and the strip broke at phone width.
+- Slot actions are inspector-only. The table has no permanent Actions column and no
+  hover action buttons; a row click opens the inspector.
+- The status marker in the Commands timeline sits in the template's avatar-sized column,
+  with a continuous vertical rail connecting entries.
+- Config saves per row (`Edit` -> inline field -> `Save`/`Cancel`) like the settings
+  template; there is no page-level footer.
+- The table content keeps the template's deliberate 16px gutter so the first and last
+  cells are not flush to the edge.
+- Spacing was taken one step roomier through the `tuxpool` theme (extends `neutral`,
+  `spacious` on `table-row` and `section`) and both tables default to the template's
+  `balanced` density. No per-page padding changes.
+
 ## Out of Scope
 
 - Any API, protocol, WebSocket message, command semantic, storage or supervisor change.
@@ -328,7 +347,8 @@ and narrow widths are reviewed by the operator before redeploy.
 - A client-side router, deep links or browser history for destinations.
 - Multi-user accounts, roles or per-user audit trails.
 - Mobile-first layout beyond the template's own drawer behaviour.
-- A palette, font, radius or spacing theme change.
+- A palette, font or radius change. Spacing was adjusted through the theme during
+  delivery with operator approval; see Delivery Notes.
 - Templates or blocks beyond those named in Implementation Decisions, unless a missing part
   cannot be sourced from them.
 - CI deployment.
@@ -342,7 +362,7 @@ and narrow widths are reviewed by the operator before redeploy.
   real trade-off, so it is a candidate ADR alongside ADR-0001.
 - The filterable-table template is the Astryx build kit's own recommendation for this
   product; v1's shell was chosen before that recommendation was weighed.
-- Dense data stays rows, not cards. The stat strip is the one deliberate exception, and it
-  is deliberately not card-shaped.
+- Dense data stays rows, not cards. The pool totals are a single summary line in the
+  table header, not tiles; see Delivery Notes.
 - The repo has no glossary yet. If one is added, the terms to settle first are destination,
   inspector, stat strip and command log.
