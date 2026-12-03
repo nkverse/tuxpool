@@ -43,6 +43,7 @@ const PROXY_ROUTES: Record<string, string> = {
   "/v1/register": "/register",
   "/v1/heartbeat": "/heartbeat",
   "/v1/prune": "/prune",
+  "/v1/unregister": "/unregister",
   "/v1/command": "/command",
   "/v1/list": "/list",
   "/v1/snapshot": "/snapshot",

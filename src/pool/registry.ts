@@ -46,6 +46,11 @@ export interface PoolRegistry {
   heartbeat(slot: string, now?: number): Promise<void>;
   /** Drop records not seen within `ttlMs` — a runner that died without saying so. */
   prune(ttlMs: number, now?: number): Promise<ExitRecord[]>;
+  /**
+   * Remove one held exit. Only the slot holding it may remove it, so a runner
+   * that lost a duplicate cannot delete the winner. Returns whether it removed.
+   */
+  unregister(ip: string, port: number, slot: string, now?: number): Promise<boolean>;
   list(): Promise<ExitRecord[]>;
 }
 
@@ -133,6 +138,14 @@ export class MemoryRegistry implements PoolRegistry {
       }
     }
     return dropped;
+  }
+
+  async unregister(ip: string, port: number, slot: string): Promise<boolean> {
+    const key = `${ip}:${port}`;
+    const record = this.records.get(key);
+    if (record === undefined || record.slot !== slot) return false;
+    this.records.delete(key);
+    return true;
   }
 
   async list(): Promise<ExitRecord[]> {

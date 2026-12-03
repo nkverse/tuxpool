@@ -151,6 +151,8 @@ export class PoolObject implements DurableObject {
         return this.handleHeartbeat(body);
       case "/prune":
         return this.handlePrune(body);
+      case "/unregister":
+        return this.handleUnregister(body);
       case "/command":
         return this.handleCommand(body);
       default:
@@ -241,6 +243,28 @@ export class PoolObject implements DurableObject {
 
   async list(): Promise<ExitRecord[]> {
     return Object.values(this.state.exits).map((record) => ({ ...record }));
+  }
+
+  private async handleUnregister(body: unknown): Promise<Response> {
+    const input = (body ?? {}) as { ip?: unknown; port?: unknown; slot?: unknown };
+    if (typeof input.ip !== "string" || input.ip === "") return fail("ip required");
+    if (typeof input.port !== "number" || !Number.isInteger(input.port)) {
+      return fail("port required");
+    }
+    if (typeof input.slot !== "string" || input.slot === "") return fail("slot required");
+    const removed = await this.unregister(input.ip, input.port, input.slot);
+    return json({ removed });
+  }
+
+  /** Only the slot holding the exit may remove it, so a loser cannot delete a win. */
+  async unregister(ip: string, port: number, slot: string): Promise<boolean> {
+    const key = `${ip}:${port}`;
+    const record = this.state.exits[key];
+    if (record === undefined || record.slot !== slot) return false;
+    delete this.state.exits[key];
+    await this.persist();
+    this.broadcast();
+    return true;
   }
 
   // --- commands -----------------------------------------------------------

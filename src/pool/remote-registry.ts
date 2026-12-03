@@ -99,6 +99,16 @@ export class RemoteRegistry implements PoolRegistry {
     return this.request("POST", "/v1/prune", body, (text) => this.parseRecords(text, "prune"));
   }
 
+  async unregister(ip: string, port: number, slot: string, now?: number): Promise<boolean> {
+    const body: { ip: string; port: number; slot: string; now?: number } = { ip, port, slot };
+    if (now !== undefined) body.now = now;
+
+    return this.request("POST", "/v1/unregister", body, (text) => {
+      const parsed = text === "" ? null : (JSON.parse(text) as { removed?: unknown });
+      return parsed?.removed === true;
+    });
+  }
+
   async list(): Promise<ExitRecord[]> {
     return this.request("GET", "/v1/list", undefined, (text) => this.parseRecords(text, "list"));
   }

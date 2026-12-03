@@ -190,7 +190,17 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         return "no change allowance left on this bucket";
       }
       const replacement = await builder.replace(target.id);
-      return replacement === null ? `could not replace ${target.ip}` : `replaced ${target.ip}`;
+      if (replacement === null) return `could not replace ${target.ip}`;
+      // The pool must forget the old exit now, not in three minutes: a stale
+      // record would show a dead address and could shadow another runner.
+      if (options.registry !== undefined && replacement.ip !== target.ip) {
+        try {
+          await options.registry.unregister(target.ip, target.port, slotName);
+        } catch (error) {
+          log(`registry: unregister ${target.ip} failed (${(error as Error).message})`);
+        }
+      }
+      return `replaced ${target.ip}`;
     }
     return ip === null ? "no leasable exit to rotate" : `no held exit ${ip}`;
   };
@@ -288,6 +298,11 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
           if (result.status === "shadowed") {
             log(`registry: duplicate ${exit.ip}:${exit.port} shadowed — dropping it`);
             builder.dropNode(exit.id);
+            try {
+              await options.registry.unregister(exit.ip, exit.port, slotName);
+            } catch (error) {
+              log(`registry: unregister ${exit.ip} failed (${(error as Error).message})`);
+            }
           }
         } catch (error) {
           log(`registry: register ${exit.ip} failed (${(error as Error).message})`);

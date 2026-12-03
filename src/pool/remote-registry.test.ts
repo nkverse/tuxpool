@@ -179,6 +179,24 @@ test("prune and list decode arrays, and undefined now is omitted from the body",
   assert.equal(registered.status, "shadowed");
 });
 
+test("unregister posts ip, port and slot and decodes the removed flag", async () => {
+  const server = createServer((call) =>
+    call.path === "/v1/unregister" ? json({ removed: true }) : json({ error: "unexpected" }, 500),
+  );
+  const registry = registryOn(server);
+
+  assert.equal(await registry.unregister("7.7.7.7", 30_000, "slot-2", 9_000), true);
+  assert.equal(server.calls.length, 1);
+  assert.equal(server.calls[0].method, "POST");
+  assert.equal(server.calls[0].path, "/v1/unregister");
+  assert.deepEqual(server.calls[0].body, {
+    ip: "7.7.7.7",
+    port: 30_000,
+    slot: "slot-2",
+    now: 9_000,
+  });
+});
+
 test("prune and list reject a response that is not an array", async () => {
   const server = createServer(() => json({ exits: [] }));
 

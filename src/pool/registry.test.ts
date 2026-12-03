@@ -98,3 +98,15 @@ test("prune drops a runner that stopped reporting", async () => {
   assert.deepEqual(dropped.map((r) => r.slot), ["slot-0"]);
   assert.deepEqual((await registry.list()).map((r) => r.slot), ["slot-1"]);
 });
+
+test("unregister removes an exit only for the slot that holds it", async () => {
+  const registry = new MemoryRegistry();
+  await registry.register(exit({ ip: "7.7.7.7", slot: "slot-0" }), 1_000);
+
+  // A runner that lost the duplicate must not be able to delete the winner.
+  assert.equal(await registry.unregister("7.7.7.7", 30_000, "slot-1"), false);
+  assert.equal((await registry.list()).length, 1);
+
+  assert.equal(await registry.unregister("7.7.7.7", 30_000, "slot-0"), true);
+  assert.deepEqual(await registry.list(), []);
+});

@@ -169,6 +169,25 @@ async function main(): Promise<void> {
   assert.equal(copies[0]?.slot, "edge-slot-0");
   ok("exactly one copy of the address remains");
 
+  // Only the holder may remove an exit; the loser must not be able to delete it.
+  const refused = await api<{ removed: boolean }>("/v1/unregister", {
+    ip: ip(1),
+    port: 30_001,
+    slot: "edge-slot-1",
+  });
+  assert.equal(refused.removed, false);
+  const removed = await api<{ removed: boolean }>("/v1/unregister", {
+    ip: ip(1),
+    port: 30_001,
+    slot: "edge-slot-0",
+  });
+  assert.equal(removed.removed, true);
+  assert.equal(
+    (await api<ExitRecord[]>("/v1/list")).some((record) => record.ip === ip(1)),
+    false,
+  );
+  ok("unregister removes the exit only for the slot that holds it");
+
   // Liveness outranks age: a dead older copy loses to a live newer one.
   await api<RegisterResult>("/v1/register", {
     record: exit({ ip: ip(2), port: 30_003, slot: "edge-slot-0", live: false, firstSeen: 500 }),
