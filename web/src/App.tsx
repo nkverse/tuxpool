@@ -400,7 +400,7 @@ function LiveCockpit() {
               padding={0}
               variant="transparent"
               dividers={["top"]}>
-              <CommandLog />
+              <CommandLog snapshot={snapshot} />
             </Section>
           )}
 
