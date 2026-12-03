@@ -14,6 +14,9 @@
     "probe:nesting": "node --env-file-if-exists=.env.local --import tsx scripts/probe-nesting.mts",
     "probe:api": "node --env-file-if-exists=.env.local --import tsx scripts/probe-api.mts",
     "probe:change": "node --env-file-if-exists=.env.local --import tsx scripts/probe-change.mts",
+    "web:dev": "npm --prefix web run dev",
+    "web:build": "npm --prefix web run build",
+    "web:typecheck": "npm --prefix web run typecheck",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
     "test": "node --import tsx --test 'src/**/*.test.ts'"
   },
