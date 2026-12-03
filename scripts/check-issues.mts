@@ -11,9 +11,13 @@
  *   - contain no bold `**Status:**` line.
  *
  * A failure names the file and the reason and exits non-zero.
+ *
+ * By default only tracked issue files are checked, so uncommitted scratch work
+ * does not fail CI. Pass `--all` to include untracked tickets as well.
  */
+import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -95,7 +99,32 @@ function checkFeature(directory: string): void {
   }
 }
 
+/** Tracked issue paths, or null when this is not a git checkout. */
+function trackedIssues(): string[] | null {
+  try {
+    const output = execFileSync("git", ["ls-files", "-z", "--", ".scratch"], {
+      cwd: ROOT,
+      encoding: "utf8",
+    });
+    return output
+      .split("\0")
+      .filter((path) => /^\.scratch\/[^/]+\/issues\/[^/]+\.md$/.test(path));
+  } catch {
+    return null;
+  }
+}
+
 function main(): void {
+  const all = process.argv.includes("--all");
+  const tracked = all ? null : trackedIssues();
+  if (tracked !== null) {
+    for (const path of tracked.sort()) {
+      checkFile(join(ROOT, path), basename(path));
+    }
+    finish();
+    return;
+  }
+
   let features: string[];
   try {
     features = readdirSync(SCRATCH).sort();
@@ -114,6 +143,10 @@ function main(): void {
     checkFeature(feature);
   }
 
+  finish();
+}
+
+function finish(): void {
   if (problems.length > 0) {
     for (const problem of problems) {
       console.error(`${problem.file}: ${problem.reason}`);
