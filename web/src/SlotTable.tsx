@@ -82,7 +82,9 @@ const columns = (
     key: "desired",
     header: "Desired",
     width: pixel(88),
-    renderCell: row => <Text>{row.desiredLabel}</Text>,
+    renderCell: row => (
+      <Text data-testid={`desired-${row.slot}`}>{row.desiredLabel}</Text>
+    ),
   },
   {
     key: "bucket",

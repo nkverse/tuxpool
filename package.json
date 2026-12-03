@@ -17,6 +17,7 @@
     "web:dev": "npm --prefix web run dev",
     "web:build": "npm --prefix web run build",
     "web:typecheck": "npm --prefix web run typecheck",
+    "e2e:browser": "node --import tsx scripts/cockpit-scenario.mts",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
     "test": "node --import tsx --test 'src/**/*.test.ts' 'web/src/**/*.test.ts'"
   },
