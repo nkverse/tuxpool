@@ -38,3 +38,9 @@ Record the deployed version, the CI run, the production scenario transcript and 
 - Non-destructive production smoke (10 checks, no commands issued): health JSON; `/` and `/slots` app shell; unknown `/v1/*` JSON 404; XFO/Referrer-Policy/nosniff/CSP with no wildcard; wrong token 401 with no cookie; correct token sets the `HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=604800` cookie; cookie session valid; cookie snapshot is protocol 1 with 10 configured slots, 7 runtime slots and repo `pilotxstudioinc/tuxpool`; logout clears the cookie and a cookie-less request is unauthenticated.
 - Read-only browser check: logged in, the slot table rendered live (slot-0 desired `running`, `waiting for supervisor`, bucket/country/spend/run link/actions), totals and tabs present, 0 console errors and 0 page errors. Screenshot: `/tmp/opencode/cockpit-run/prod-cockpit.png`.
 - Not the acceptance: the two-slot stop, manual + scheduled supervisor proof, real rotate and production browser scenario below remain operator-run. The fixed supervisor is on `main`, so the next scheduled cycle exercises it; observe its result before starting the acceptance.
+
+### Hardening redeploy — 2026-12-03
+
+- Merged `chore/retro-hardening` as `f9e30055`; main CI (`check`, `worker-e2e`, `browser`) is green.
+- Redeployed `tuxpool-edge` as `f6be514d-2b5e-4229-9987-7dce6677120c` via `npm run deploy`. Rollback target for the cockpit release remains `9a2ef0e4-4802-42e8-99fa-ad8b30f0ec41`.
+- `npm run prod:check` passed 11 checks after the redeploy (health, shell/deep link, JSON 404, headers/CSP, cookie flags/session, snapshot config/repo, logout-clear).
