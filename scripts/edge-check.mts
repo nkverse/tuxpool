@@ -5,13 +5,14 @@
  *
  * It talks to the deployed shape, not to internals: bearer auth, HTTP registry
  * calls, ticketed WebSockets, command delivery and ack. Run it against `wrangler
- * dev` first and against the production worker second; the same assertions must
- * pass both times. Every run uses a random address range so a persistent pool does
- * not confuse the duplicate check.
+ * dev` first and against the production worker second. Sections that leave
+ * permanent intent or dispatch a workflow only run against a loopback pool. Every
+ * run uses a random address range so a persistent pool does not confuse the
+ * duplicate check.
  */
 import assert from "node:assert/strict";
 
-import type { PoolSnapshot, ServerMessage } from "../src/pool/protocol.ts";
+import type { CommandRecord, PoolSnapshot, ServerMessage } from "../src/pool/protocol.ts";
 import type { ExitRecord, RegisterResult } from "../src/pool/registry.ts";
 
 function arg(name: string, fallback = ""): string {
@@ -24,6 +25,10 @@ const url = arg("--url", process.env.TUXPOOL_POOL_URL ?? "http://127.0.0.1:8787"
   "",
 );
 const token = arg("--token", process.env.TUXPOOL_POOL_TOKEN ?? "dev-token");
+/** Mutation checks that leave permanent state only run against a local workerd. */
+const poolHost = new URL(url).hostname;
+const isLoopbackPool =
+  poolHost === "127.0.0.1" || poolHost === "localhost" || poolHost === "[::1]";
 
 let passed = 0;
 function ok(label: string): void {
@@ -47,6 +52,21 @@ async function api<T>(path: string, body?: unknown, expect = 200): Promise<T> {
     `${path} expected ${expect}, got ${response.status}: ${text.slice(0, 200)}`,
   );
   return (text === "" ? null : JSON.parse(text)) as T;
+}
+
+/** A command call: failures are 502, and a refused command is still a result. */
+async function control(body: unknown): Promise<CommandRecord> {
+  const response = await fetch(`${url}/v1/command`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const text = await response.text();
+  assert.ok(
+    response.status === 202 || response.status === 502,
+    `/v1/command expected 202 or 502, got ${response.status}: ${text.slice(0, 200)}`,
+  );
+  return JSON.parse(text) as CommandRecord;
 }
 
 interface Pending {
@@ -87,6 +107,17 @@ function waitFor(
       },
     });
   });
+}
+
+/** Forget buffered messages so a wait can only match what happens next. */
+function waitNext(
+  state: Pending,
+  match: (message: ServerMessage) => boolean,
+  label: string,
+  timeoutMs = 10_000,
+): Promise<ServerMessage> {
+  state.messages.length = 0;
+  return waitFor(state, match, label, timeoutMs);
 }
 
 async function socket(claims: unknown): Promise<{ ws: WebSocket; state: Pending }> {
@@ -240,7 +271,7 @@ async function main(): Promise<void> {
 
   const nowhere = await api<{ status: string }>(
     "/v1/command",
-    { action: "stop", slot: "edge-slot-404" },
+    { action: "drain", slot: "edge-slot-404" },
     502,
   );
   assert.equal(nowhere.status, "failed");
@@ -344,7 +375,7 @@ async function main(): Promise<void> {
       origin: "https://evil.example",
       ...cookie,
     },
-    body: JSON.stringify({ action: "stop", slot: "edge-slot-404" }),
+    body: JSON.stringify({ action: "drain", slot: "edge-slot-404" }),
   });
   assert.equal(foreign.status, 403, "a foreign Origin is refused");
   const commandsAfter = (await api<PoolSnapshot>("/v1/snapshot")).commands.length;
@@ -354,7 +385,7 @@ async function main(): Promise<void> {
   const sameOrigin = await fetch(`${url}/v1/command`, {
     method: "POST",
     headers: { "content-type": "application/json", ...cookie },
-    body: JSON.stringify({ action: "stop", slot: "edge-slot-404" }),
+    body: JSON.stringify({ action: "drain", slot: "edge-slot-404" }),
   });
   assert.notEqual(sameOrigin.status, 403, "no Origin header is allowed");
   ok("a cookie mutation with no Origin header is allowed");
@@ -366,11 +397,160 @@ async function main(): Promise<void> {
       authorization: `Bearer ${token}`,
       origin: "https://evil.example",
     },
-    body: JSON.stringify({ action: "stop", slot: "edge-slot-404" }),
+    body: JSON.stringify({ action: "drain", slot: "edge-slot-404" }),
   });
   assert.notEqual(bearer.status, 403, "bearer requests are not origin-checked");
   ok("bearer requests are unaffected by the origin rule");
   // --- end browser session authentication -----------------------------------
+
+  // --- durable desired intent and honest command acks ----------------------
+  // Intent is stored beside the runtime view so a stop outlives the runner, and
+  // the snapshot shows both: what the operator asked for and what is happening.
+  //
+  // Intent is never pruned, so these checks leave permanent slots behind. They
+  // also issue a real start, which would dispatch a workflow against production.
+  // Both are fine against a local workerd and unacceptable against the live pool.
+  if (!isLoopbackPool) {
+    console.log("  --  intent checks skipped: they need a loopback pool");
+  } else {
+    const idleSlot = "edge-intent-idle";
+    const startSlot = "edge-intent-start";
+    const runnerSlot = "edge-intent-runner";
+
+    const stoppedIdle = await control({ action: "stop", slot: idleSlot });
+    assert.equal(stoppedIdle.status, "acked");
+    assert.equal(stoppedIdle.result, "stopped; no runner connected");
+    assert.equal(stoppedIdle.issuedBy, "ui");
+
+    const afterStop = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(afterStop.version, 1);
+    assert.ok(
+      afterStop.slots.every((slot) => slot.desired === "running" || slot.desired === "stopped"),
+      "every slot carries a desired state",
+    );
+    const idle = afterStop.slots.find((slot) => slot.slot === idleSlot);
+    assert.equal(idle?.desired, "stopped");
+    assert.equal(idle?.phase, "offline");
+    assert.equal(idle?.connected, false);
+    assert.equal(idle?.bucket, null);
+    assert.equal(idle?.country, null);
+    assert.equal(idle?.leasable, 0);
+    assert.equal(idle?.uniqueIps, 0);
+    assert.equal(idle?.changesSpent, 0);
+    assert.equal(idle?.allowance, null);
+    assert.equal(idle?.runId, null);
+    assert.equal(idle?.connectedAt, null);
+    assert.equal(typeof idle?.lastSeen, "number");
+    ok("stop without a runner acks, records stopped intent, and shows an offline slot");
+
+    await api("/v1/prune", { ttlMs: 10_000 });
+    const afterPrune = await api<PoolSnapshot>("/v1/snapshot");
+    const pruned = afterPrune.slots.find((slot) => slot.slot === idleSlot);
+    assert.equal(pruned?.desired, "stopped");
+    assert.equal(pruned?.phase, "offline");
+    ok("prune at the TTL floor keeps the intent and its intent-only slot");
+
+    const drainNone = await control({ action: "drain", slot: idleSlot });
+    assert.equal(drainNone.status, "failed");
+    assert.equal(drainNone.result, "slot is not connected");
+    const rotateNone = await control({ action: "rotate", slot: idleSlot, arg: "203.0.113.7" });
+    assert.equal(rotateNone.status, "failed");
+    assert.equal(rotateNone.result, "slot is not connected");
+    const afterNoRunner = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(afterNoRunner.slots.find((slot) => slot.slot === idleSlot)?.desired, "stopped");
+    ok("drain and rotate without a runner fail honestly and leave intent alone");
+
+    const started = await control({ action: "start", slot: startSlot });
+    assert.equal(started.issuedBy, "ui");
+    assert.ok(
+      started.result === "workflow dispatched" ||
+        started.result === "workflow dispatch is not configured",
+      `a start without a runner attempts a dispatch, got: ${started.result}`,
+    );
+    const afterStart = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(afterStart.slots.find((slot) => slot.slot === startSlot)?.desired, "running");
+    ok("start records desired running");
+
+    const spoofed = await control({ action: "stop", slot: startSlot, issuedBy: "attacker" });
+    assert.equal(spoofed.issuedBy, "ui");
+    ok("the issuer comes from the authenticated role, not the request body");
+
+    // A runner may attach, report and leave without touching what the operator wants.
+    const stoppedRunner = await control({ action: "stop", slot: runnerSlot });
+    assert.equal(stoppedRunner.status, "acked");
+
+    const intentUi = await socket({ role: "ui" });
+    await waitFor(intentUi.state, (m) => m.type === "hello", "intent ui hello");
+
+    const runnerSocket = await socket({ role: "runner", slot: runnerSlot, runId: "run-intent" });
+    const intentRunnerHello = (await waitFor(
+      runnerSocket.state,
+      (m) => m.type === "hello",
+      "intent runner hello",
+    )) as Extract<ServerMessage, { type: "hello" }>;
+    const connectedView = intentRunnerHello.snapshot.slots.find(
+      (slot) => slot.slot === runnerSlot,
+    );
+    assert.equal(connectedView?.connected, true);
+    assert.equal(connectedView?.desired, "stopped");
+    ok("a runner connecting cannot overwrite stopped intent");
+
+    runnerSocket.ws.send(
+      JSON.stringify({
+        type: "report",
+        report: {
+          slot: runnerSlot,
+          bucket: "203.0.113.9",
+          country: "US",
+          phase: "holding",
+          leasable: 0,
+          uniqueIps: 0,
+          changesSpent: 0,
+          allowance: null,
+          runId: "run-intent",
+        },
+      }),
+    );
+    const reported = (await waitNext(
+      intentUi.state,
+      (m) =>
+        m.type === "snapshot" &&
+        m.snapshot.slots.some((slot) => slot.slot === runnerSlot && slot.phase === "holding"),
+      "runner report",
+    )) as Extract<ServerMessage, { type: "snapshot" }>;
+    assert.equal(
+      reported.snapshot.slots.find((slot) => slot.slot === runnerSlot)?.desired,
+      "stopped",
+    );
+    ok("a runner report cannot overwrite stopped intent");
+
+    const refusedStart = await control({ action: "start", slot: runnerSlot });
+    assert.equal(refusedStart.status, "failed");
+    assert.equal(refusedStart.result, "slot is already connected");
+    ok("start while connected is refused with an exact reason and no dispatch");
+
+    // Put intent back to stopped while the runner is still attached, so the close
+    // is not the thing that produced the intent.
+    const stoppedConnected = await control({ action: "stop", slot: runnerSlot });
+    assert.equal(stoppedConnected.status, "delivered");
+
+    runnerSocket.ws.close();
+    const disconnected = (await waitNext(
+      intentUi.state,
+      (m) =>
+        m.type === "snapshot" &&
+        m.snapshot.slots.some(
+          (slot) => slot.slot === runnerSlot && !slot.connected && slot.phase === "stopped",
+        ),
+      "runner disconnect",
+    )) as Extract<ServerMessage, { type: "snapshot" }>;
+    assert.equal(
+      disconnected.snapshot.slots.find((slot) => slot.slot === runnerSlot)?.desired,
+      "stopped",
+    );
+    ok("a runner disconnecting cannot overwrite stopped intent");
+    intentUi.ws.close();
+  }
 
   console.log(`\n${passed} checks passed`);
 }
