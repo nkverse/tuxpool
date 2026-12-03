@@ -39,7 +39,7 @@ stacked reason text disappear.
   state to `useContainerReveal` via `forceState: 'active'`; the CSS focus-within reveal is
   unchanged. The scenario proves hover and keyboard-focus reveal separately.
 - Branch: `ticket/05-slot-commands-inspector`
-- Commit: `1cc2dd4e`
+- Commit: `22f256e6`
 - Checks: `npm run lint`; `npm test` (297 pass); `npm run e2e:browser` (pass); `npm --prefix
   web run build`; `cd web && npx astryx doctor --built dist` (26 pass, 0 warn).
 - Screenshots: `/tmp/opencode/cockpit-ui-redo-notes/screens/05-inspector-desktop.png`,
