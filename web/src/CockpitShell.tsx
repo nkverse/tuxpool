@@ -297,6 +297,14 @@ function SignedInCockpit({
         <ExitsDestination
           snapshot={snapshot}
           initialSlotFilter={exitFocus ?? undefined}
+          staleBanner={
+            isStale ? (
+              <StaleFeedBanner
+                status={status}
+                lastSnapshotAt={lastSnapshotAt}
+              />
+            ) : undefined
+          }
         />
       ) : view === "commands" ? (
         <CommandsDestination snapshot={snapshot} />

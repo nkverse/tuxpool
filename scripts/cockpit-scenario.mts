@@ -48,6 +48,8 @@ const SLOTS_DESKTOP_SCREENSHOT = path.join(
   "slots-desktop.png",
 );
 const SLOTS_NARROW_SCREENSHOT = path.join(NOTES_SCREENS, "slots-narrow.png");
+const EXITS_DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "exits-desktop.png");
+const EXITS_NARROW_SCREENSHOT = path.join(NOTES_SCREENS, "exits-390.png");
 const ACCEPTANCE_DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "10-desktop.png");
 const ACCEPTANCE_DRAWER_SCREENSHOT = path.join(NOTES_SCREENS, "10-narrow-drawer.png");
 const FIX_CONFIG_FOOTER_SCREENSHOT = path.join(
@@ -248,8 +250,10 @@ async function fillInput(selector: string, value: string): Promise<void> {
 }
 
 /**
- * A screenshot an operator can review is not a flat rectangle. Inflate the
- * PNG's pixel bytes and require more than a sliver of them to be non-zero.
+ * A screenshot an operator can review is not a flat rectangle. Decode the
+ * PNG's scanlines (they are filtered, so the IDAT bytes are not the pixels),
+ * then require more than a sliver of pixels to differ from the frame's own
+ * top-left colour.
  */
 function assertScreenshotHasPixels(file: string): void {
   const png = readFileSync(file);
@@ -286,17 +290,61 @@ function assertScreenshotHasPixels(file: string): void {
   assert.equal(depth, 8, `${file} is not an 8-bit PNG`);
 
   const raw = inflateSync(Buffer.concat(idat));
+  const stride = width * channels + 1;
   assert.equal(
     raw.length,
-    height * (width * channels + 1),
+    height * stride,
     `${file} pixel data is truncated`,
   );
 
+  // Undo the per-scanline filter (PNG spec 9.2) so the bytes are pixels again.
+  const pixels = Buffer.alloc(height * width * channels);
+  let previous = Buffer.alloc(width * channels);
+  for (let row = 0; row < height; row += 1) {
+    const filter = raw[row * stride];
+    const line = raw.subarray(row * stride + 1, row * stride + stride);
+    const current = Buffer.alloc(width * channels);
+    for (let index = 0; index < current.length; index += 1) {
+      const left = index >= channels ? current[index - channels] : 0;
+      const above = previous[index] ?? 0;
+      const aboveLeft = index >= channels ? previous[index - channels] : 0;
+      let value = line[index] ?? 0;
+      if (filter === 1) value += left;
+      else if (filter === 2) value += above;
+      else if (filter === 3) value += (left + above) >> 1;
+      else if (filter === 4) {
+        const estimate = left + above - aboveLeft;
+        const toLeft = Math.abs(estimate - left);
+        const toAbove = Math.abs(estimate - above);
+        const toAboveLeft = Math.abs(estimate - aboveLeft);
+        value +=
+          toLeft <= toAbove && toLeft <= toAboveLeft
+            ? left
+            : toAbove <= toAboveLeft
+              ? above
+              : aboveLeft;
+      }
+      current[index] = value & 0xff;
+    }
+    current.copy(pixels, row * current.length);
+    previous = current;
+  }
+
+  const [backR, backG, backB] = [pixels[0], pixels[1], pixels[2]];
   let painted = 0;
-  for (const byte of raw) if (byte !== 0) painted += 1;
+  for (let pixel = 0; pixel < width * height; pixel += 1) {
+    const at = pixel * channels;
+    if (
+      pixels[at] !== backR ||
+      pixels[at + 1] !== backG ||
+      pixels[at + 2] !== backB
+    ) {
+      painted += 1;
+    }
+  }
   assert.ok(
-    painted > raw.length * 0.01,
-    `${file} looks blank (${painted} non-zero pixel bytes)`,
+    painted > width * height * 0.01,
+    `${file} looks blank (${painted} painted pixels)`,
   );
 }
 
@@ -621,6 +669,8 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       );
     }
   }
+  await ab(["screenshot", EXITS_DESKTOP_SCREENSHOT]);
+  assertScreenshotHasPixels(EXITS_DESKTOP_SCREENSHOT);
   // Every destination is one click from the rail.
   await ab(["find", "testid", "destination-commands", "click"]);
   await browserWait(
@@ -1161,6 +1211,28 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       `the narrow-width ${entry.label} destination did not render`,
       20_000,
     );
+    if (entry.destination === "exits") {
+      // The compact table keeps Exit, Status and Slot; it must not fall back to
+      // a sideways-scrolling row on a phone.
+      await ab(["screenshot", EXITS_NARROW_SCREENSHOT]);
+      assertScreenshotHasPixels(EXITS_NARROW_SCREENSHOT);
+      const exitFit = JSON.parse(
+        JSON.parse(
+          await ab([
+            "eval",
+            `JSON.stringify((() => {
+              const table = document.querySelector('table[aria-label="Exits"]');
+              if (!table) return {ok: false, why: 'exit table missing'};
+              return {ok: table.scrollWidth <= table.clientWidth + 1, scrollWidth: table.scrollWidth, clientWidth: table.clientWidth};
+            })())`,
+          ]),
+        ) as string,
+      ) as { ok: boolean; why?: string };
+      assert.ok(
+        exitFit.ok,
+        `the 390-wide exit table scrolls sideways: ${JSON.stringify(exitFit)}`,
+      );
+    }
   }
   stamp("narrow drawer reaches every destination", drawerStart);
 
