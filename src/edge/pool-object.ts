@@ -504,6 +504,10 @@ export class PoolObject implements DurableObject {
       if (view !== undefined) {
         view.connected = false;
         view.phase = view.phase === "stopped" ? "stopped" : "offline";
+        // The tree is gone with the socket, so a stale report must not keep
+        // advertising exits the pool no longer has.
+        view.leasable = 0;
+        view.uniqueIps = 0;
         view.lastSeen = Date.now();
       }
       await this.persist();
@@ -566,7 +570,9 @@ export class PoolObject implements DurableObject {
       counts: {
         exits: exits.length,
         uniqueIps: new Set(exits.map((exit) => exit.ip)).size,
-        leasable: slots.reduce((total, slot) => total + slot.leasable, 0),
+        // Only a connected slot holds anything; a stopped one may still be in the
+        // list for history, but its exits were released on the way out.
+        leasable: connected.reduce((total, slot) => total + slot.leasable, 0),
         slots: slots.length,
         connectedSlots: connected.length,
         duplicatesRemoved: this.state.duplicatesRemoved,

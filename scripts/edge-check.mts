@@ -253,6 +253,15 @@ async function main(): Promise<void> {
   assert.ok(snapshot.slots.some((slot) => slot.slot === "edge-slot-1"));
   ok("snapshot exposes slots for the cockpit");
 
+  // Leave the pool as we found it: these addresses are not real exits.
+  for (const [recordIp, port, slot] of [
+    [ip(1), 30_001, "edge-slot-0"],
+    [ip(2), 30_004, "edge-slot-1"],
+  ] as const) {
+    await api("/v1/unregister", { ip: recordIp, port, slot });
+  }
+  ok("the checks clean up after themselves");
+
   console.log(`\n${passed} checks passed`);
 }
 
