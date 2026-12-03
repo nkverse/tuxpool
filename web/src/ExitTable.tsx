@@ -93,7 +93,16 @@ const EXIT_COLUMNS: ReadonlyArray<{
   { key: "live", label: "Status" },
 ];
 
-const DEFAULT_COLUMNS: ExitColumnKey[] = EXIT_COLUMNS.map(c => c.key);
+// The required live-data columns come first, so the status word stays visible
+// beside the table even while the inspector is open.
+const DEFAULT_COLUMNS: ExitColumnKey[] = [
+  "address",
+  "city",
+  "country",
+  "live",
+  "slot",
+  "age",
+];
 
 const DENSITY_OPTIONS: ReadonlyArray<{ value: Density; label: string }> = [
   { value: "compact", label: "Compact" },
@@ -505,9 +514,15 @@ export function ExitTable({ snapshot }: ExitTableProps) {
         label="Columns"
         value={[...activeColumns]}
         onChange={values =>
-          setActiveColumns(
-            DEFAULT_COLUMNS.filter(key => values.includes(key)),
-          )
+          setActiveColumns(current => {
+            // Keep the visible order the reader already has and append columns
+            // they switch back on, rather than resetting to picker order.
+            const kept = current.filter(key => values.includes(key));
+            const added = EXIT_COLUMNS.map(option => option.key).filter(
+              key => values.includes(key) && !kept.includes(key),
+            );
+            return [...kept, ...added];
+          })
         }
         density="compact">
         {EXIT_COLUMNS.map(option => (
