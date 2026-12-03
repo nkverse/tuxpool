@@ -7,6 +7,11 @@ on:
   push:
   pull_request:
 
+# A superseded run on the same ref has no value once a newer commit lands.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -31,7 +36,9 @@ jobs:
       - name: Install web workspace
         run: npm --prefix web ci
 
+      # The suite hung once, swallowing the whole job, so it gets its own cap.
       - name: Unit tests
+        timeout-minutes: 5
         run: npm test
 
       - name: Typecheck
@@ -40,8 +47,120 @@ jobs:
       - name: Web typecheck
         run: npm run web:typecheck
 
+      # Typed unused checks over the test config plus knip for dead files,
+      # exports and dependencies.
+      - name: Lint
+        run: npm run lint
+
+      - name: Issue tracker format
+        run: npm run check:issues
+
       - name: Web build
         run: npm run web:build
 
-      - name: Astryx doctor
+      # Source mode without --built: inspects the source tree for purity.
+      - name: Astryx doctor (source)
+        run: npm --prefix web run astryx -- doctor
+
+      - name: Astryx doctor (built)
         run: npm --prefix web run astryx -- doctor --built dist
+
+  # Drives the real worker shape: HTTP, WebSocket, session, config, intent and
+  # same-origin delivery. Independent of `check` so a UI failure cannot mask it.
+  worker-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+
+      - name: Install root workspace
+        run: npm ci
+
+      - name: Install web workspace
+        run: npm --prefix web ci
+
+      - name: Web build
+        run: npm run web:build
+
+      # One step so the trap always covers the worker we started. Assets come
+      # from web/dist, so the build above must already be in place.
+      - name: Edge check against local workerd
+        run: |
+          set -euo pipefail
+
+          persist="$(mktemp -d)"
+          wrangler_pid=""
+          cleanup() {
+            if [ -n "$wrangler_pid" ]; then
+              kill "$wrangler_pid" 2>/dev/null || true
+              wait "$wrangler_pid" 2>/dev/null || true
+            fi
+            rm -rf "$persist"
+          }
+          trap cleanup EXIT
+
+          npx wrangler dev \
+            --ip 127.0.0.1 \
+            --port 8787 \
+            --local \
+            --persist-to "$persist" \
+            --inspector-port 8788 \
+            --var POOL_TOKEN:dev-token \
+            --var GITHUB_REPO:pilotxstudioinc/tuxpool \
+            --show-interactive-dev-session=false \
+            --log-level error &
+          wrangler_pid=$!
+
+          for _ in $(seq 1 180); do
+            if curl -fsS http://127.0.0.1:8787/health >/dev/null 2>&1; then
+              break
+            fi
+            if ! kill -0 "$wrangler_pid" 2>/dev/null; then
+              echo "wrangler dev exited before becoming healthy" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+
+          curl -fsS http://127.0.0.1:8787/health
+          node --import tsx scripts/edge-check.mts \
+            --url http://127.0.0.1:8787 \
+            --token dev-token
+
+  # The real cockpit scenario: a browser drives the built UI against a local
+  # worker. Needs its own Chromium, so it installs agent-browser.
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+
+      - name: Install agent-browser 0.36.0
+        run: |
+          npm install --global agent-browser@0.36.0
+          agent-browser install --with-deps
+
+      - name: Install root workspace
+        run: npm ci
+
+      - name: Install web workspace
+        run: npm --prefix web ci
+
+      - name: Cockpit browser scenario
+        run: npm run e2e:browser
