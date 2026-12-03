@@ -18,7 +18,7 @@
     "web:build": "npm --prefix web run build",
     "web:typecheck": "npm --prefix web run typecheck",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
-    "test": "node --import tsx --test 'src/**/*.test.ts'"
+    "test": "node --import tsx --test 'src/**/*.test.ts' 'web/src/**/*.test.ts'"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261129.1",
