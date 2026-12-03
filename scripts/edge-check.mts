@@ -262,6 +262,116 @@ async function main(): Promise<void> {
   }
   ok("the checks clean up after themselves");
 
+  // --- browser session authentication ---------------------------------------
+  // Node's fetch has no cookie jar, so the Set-Cookie header is parsed and sent
+  // back by hand, exactly as a browser would.
+  const sessionPath = `${url}/v1/session`;
+  const jsonPost = (body: unknown, headers: Record<string, string> = {}) =>
+    fetch(sessionPath, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+
+  const wrongToken = "definitely-not-the-pool-token-03";
+  const wrong = await jsonPost({ token: wrongToken });
+  const wrongBody = await wrong.text();
+  assert.equal(wrong.status, 401);
+  assert.equal(wrong.headers.get("set-cookie"), null, "a wrong token sets no cookie");
+  assert.equal(wrongBody.includes(wrongToken), false, "the wrong token is never echoed");
+  ok("a wrong session token is refused with no cookie and no echo");
+
+  const login = await jsonPost({ token });
+  assert.equal(login.status, 200);
+  const setCookie = login.headers.get("set-cookie") ?? "";
+  assert.match(
+    setCookie,
+    /^tuxpool_session=[^;]+; HttpOnly; Secure; SameSite=Strict; Path=\/; Max-Age=604800$/,
+  );
+  assert.deepEqual(await login.json(), { ok: true });
+  const sessionValue = /^tuxpool_session=([^;]+)/.exec(setCookie)?.[1];
+  assert.ok(sessionValue !== undefined && sessionValue.length > 20, "session value looks real");
+  ok("the correct token sets the exact session cookie flags");
+
+  const cookieHeader = `tuxpool_session=${sessionValue}`;
+
+  const read = await fetch(sessionPath, { headers: { cookie: cookieHeader } });
+  assert.equal(read.status, 200);
+  assert.deepEqual(await read.json(), { valid: true });
+  ok("GET reports a cookie session as valid");
+
+  const logout = await fetch(sessionPath, {
+    method: "DELETE",
+    headers: { cookie: cookieHeader },
+  });
+  assert.equal(logout.status, 200);
+  assert.match(logout.headers.get("set-cookie") ?? "", /Max-Age=0(?:;|$)/);
+  assert.deepEqual(await logout.json(), { ok: true });
+  const afterLogout = await fetch(sessionPath);
+  assert.deepEqual(await afterLogout.json(), { valid: false });
+  ok("DELETE clears the cookie and a later request is unauthenticated");
+
+  const again = await jsonPost({ token });
+  const againCookie = /^tuxpool_session=([^;]+)/.exec(again.headers.get("set-cookie") ?? "")?.[1];
+  assert.ok(againCookie !== undefined, "logged in again for the cookie checks");
+  const cookie = { cookie: `tuxpool_session=${againCookie}` };
+
+  const cookieRead = await fetch(`${url}/v1/list`, { headers: cookie });
+  assert.equal(cookieRead.status, 200);
+  assert.ok(Array.isArray(await cookieRead.json()), "the cookie authenticates a read");
+  const uiTicket = await fetch(`${url}/v1/ticket`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...cookie },
+    body: JSON.stringify({ role: "ui" }),
+  });
+  assert.equal(uiTicket.status, 200);
+  assert.ok(((await uiTicket.json()) as { ticket?: string }).ticket !== undefined);
+  ok("the cookie authenticates a read and mints a ui ticket");
+
+  const runnerTicket = await fetch(`${url}/v1/ticket`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...cookie },
+    body: JSON.stringify({ role: "runner", slot: "edge-slot-0" }),
+  });
+  assert.equal(runnerTicket.status, 403, "a cookie cannot mint a runner ticket");
+  ok("a cookie cannot mint a runner ticket");
+
+  const commandsBefore = (await api<PoolSnapshot>("/v1/snapshot")).commands.length;
+  const foreign = await fetch(`${url}/v1/command`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      origin: "https://evil.example",
+      ...cookie,
+    },
+    body: JSON.stringify({ action: "stop", slot: "edge-slot-404" }),
+  });
+  assert.equal(foreign.status, 403, "a foreign Origin is refused");
+  const commandsAfter = (await api<PoolSnapshot>("/v1/snapshot")).commands.length;
+  assert.equal(commandsAfter, commandsBefore, "a refused mutation records no command");
+  ok("a cookie mutation with a foreign Origin is refused and records nothing");
+
+  const sameOrigin = await fetch(`${url}/v1/command`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...cookie },
+    body: JSON.stringify({ action: "stop", slot: "edge-slot-404" }),
+  });
+  assert.notEqual(sameOrigin.status, 403, "no Origin header is allowed");
+  ok("a cookie mutation with no Origin header is allowed");
+
+  const bearer = await fetch(`${url}/v1/command`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${token}`,
+      origin: "https://evil.example",
+    },
+    body: JSON.stringify({ action: "stop", slot: "edge-slot-404" }),
+  });
+  assert.notEqual(bearer.status, 403, "bearer requests are not origin-checked");
+  ok("bearer requests are unaffected by the origin rule");
+  // --- end browser session authentication -----------------------------------
+
   console.log(`\n${passed} checks passed`);
 }
 

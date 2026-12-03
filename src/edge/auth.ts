@@ -21,6 +21,11 @@ export interface TicketClaims {
 const DEFAULT_TTL_MS = 120_000;
 const BEARER_PREFIX = "bearer ";
 
+/** The browser's standing credential. */
+export const SESSION_COOKIE = "tuxpool_session";
+/** Seven days, as the spec requires. */
+export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
+
 /**
  * Compare `Bearer <token>` without leaking where the first difference is.
  * Shape errors (no header, wrong scheme, empty token) return early; the content
@@ -87,6 +92,77 @@ export async function verifyTicket(secret: string, ticket: string): Promise<Tick
   if (claims === null) return null;
   if (claims.expiresAt <= Date.now()) return null;
   return claims;
+}
+
+/**
+ * Compare a raw secret (a posted pool token) against the expected one without
+ * leaking where the first difference is.
+ */
+export function tokenMatches(provided: string, expected: string): boolean {
+  if (expected === "") return false;
+  return bytesEqual(new TextEncoder().encode(provided), new TextEncoder().encode(expected));
+}
+
+/**
+ * Issue the browser's session value: the existing ticket format with the `ui`
+ * role, signed with the pool token so a token rotation revokes every session.
+ */
+export async function issueSession(
+  secret: string,
+  ttlMs: number = SESSION_TTL_MS,
+): Promise<string> {
+  const { ticket } = await issueTicket(
+    secret,
+    { role: "ui", slot: null, runId: null, bucket: null, country: null },
+    ttlMs,
+  );
+  return ticket;
+}
+
+/** Return the claims of a valid `ui` session, or `null` for anything else. */
+export async function verifySession(
+  secret: string,
+  value: string,
+): Promise<TicketClaims | null> {
+  if (secret === "") return null;
+  const claims = await verifyTicket(secret, value);
+  return claims !== null && claims.role === "ui" ? claims : null;
+}
+
+/** Serialise the session cookie with the exact flags the spec requires. */
+export function sessionCookie(value: string, maxAgeSeconds: number = SESSION_TTL_MS / 1_000): string {
+  return `${SESSION_COOKIE}=${value}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${maxAgeSeconds}`;
+}
+
+/** Serialise a cookie that asks the browser to drop the session. */
+export function clearSessionCookie(): string {
+  return sessionCookie("", 0);
+}
+
+/** Read one named cookie from a `Cookie` header, or `null` when absent. */
+export function readCookie(header: string | null, name: string): string | null {
+  if (header === null) return null;
+  for (const part of header.split(";")) {
+    const equals = part.indexOf("=");
+    if (equals === -1) continue;
+    if (part.slice(0, equals).trim() !== name) continue;
+    return part.slice(equals + 1).trim();
+  }
+  return null;
+}
+
+/**
+ * A cookie-authenticated unsafe request may carry an `Origin` header, but it
+ * must name this worker's own origin: same scheme, host and port. A missing
+ * header is allowed (the request is not a browser cross-origin request).
+ */
+export function originAllowed(origin: string | null, requestUrl: URL): boolean {
+  if (origin === null) return true;
+  try {
+    return new URL(origin).origin === requestUrl.origin;
+  } catch {
+    return false;
+  }
 }
 
 async function sign(secret: string, payload: string): Promise<Uint8Array> {
