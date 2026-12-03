@@ -4,6 +4,7 @@ import type { FormEvent } from "react";
 import { useCallback, useEffect, useState } from "react";
 
 import { AppShell } from "@astryxdesign/core/AppShell";
+import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
@@ -11,22 +12,30 @@ import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Icon } from "@astryxdesign/core/Icon";
 import { NavIcon } from "@astryxdesign/core/NavIcon";
+import { Section } from "@astryxdesign/core/Section";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
+import { Tab, TabList } from "@astryxdesign/core/TabList";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { TopNav, TopNavHeading } from "@astryxdesign/core/TopNav";
 import { useAnnounce } from "@astryxdesign/core/hooks";
 import { ServerStackIcon } from "@heroicons/react/24/outline";
 
-import type { FeedStatus } from "./feed";
+import { CommandLog } from "./CommandLog";
+import { ConfigEditor } from "./ConfigEditor";
 import { ExitTable } from "./ExitTable";
+import { SlotTable } from "./SlotTable";
+import type { FeedStatus } from "./feed";
 import { SESSION_EXPIRED_EVENT, checkSession, logIn, logOut } from "./session";
 import { computeTotals } from "./totals";
 import type { PoolTotals } from "./totals";
 import { useLiveFeed } from "./use-live-feed";
 
 type Phase = "checking" | "signedOut" | "signedIn";
+
+/** In-memory views; there is deliberately no router and no history. */
+type View = "slots" | "exits" | "commands" | "config";
 
 const SESSION_ENDED = "Your session ended. Log in again.";
 const UNREACHABLE = "Could not reach the pool. Try again.";
@@ -265,6 +274,7 @@ function LiveCockpit() {
   const { status, snapshot, lastSnapshotAt } = useLiveFeed();
   const totals = snapshot === null ? null : computeTotals(snapshot);
   const isStale = status === "reconnecting" || status === "offline";
+  const [view, setView] = useState<View>("slots");
 
   return (
     <VStack gap={4} width="100%" maxWidth={1100}>
@@ -307,17 +317,102 @@ function LiveCockpit() {
         />
       )}
 
-      {totals === null ? (
+      {totals === null || snapshot === null ? (
         <Text type="supporting">Waiting for the first snapshot…</Text>
       ) : (
-        <PoolTotalsRow totals={totals} />
-      )}
+        <>
+          <PoolTotalsRow totals={totals} />
 
-      {snapshot !== null && (
-        <VStack gap={2}>
-          <Heading level={3}>Exits</Heading>
-          <ExitTable snapshot={snapshot} />
-        </VStack>
+          <TabList
+            value={view}
+            onChange={value => setView(value as View)}
+            role="tablist"
+            size="sm"
+            hasDivider>
+            <Tab
+              value="slots"
+              label="Slots"
+              id="tab-slots"
+              data-testid="tab-slots"
+              panelId={view === "slots" ? "panel-slots" : undefined}
+              endContent={<Badge label={snapshot.slots.length} />}
+            />
+            <Tab
+              value="exits"
+              label="Exits"
+              id="tab-exits"
+              data-testid="tab-exits"
+              panelId={view === "exits" ? "panel-exits" : undefined}
+            />
+            <Tab
+              value="commands"
+              label="Commands"
+              id="tab-commands"
+              data-testid="tab-commands"
+              panelId={view === "commands" ? "panel-commands" : undefined}
+            />
+            <Tab
+              value="config"
+              label="Config"
+              id="tab-config"
+              data-testid="tab-config"
+              panelId={view === "config" ? "panel-config" : undefined}
+            />
+          </TabList>
+
+          {view === "slots" && (
+            <Section
+              role="tabpanel"
+              id="panel-slots"
+              aria-labelledby="tab-slots"
+              padding={0}
+              variant="transparent"
+              dividers={["top"]}>
+              <SlotTable
+                slots={snapshot.slots}
+                repo={snapshot.repo}
+                now={snapshot.now}
+                onOpenConfig={() => setView("config")}
+              />
+            </Section>
+          )}
+
+          {view === "exits" && (
+            <Section
+              role="tabpanel"
+              id="panel-exits"
+              aria-labelledby="tab-exits"
+              padding={0}
+              variant="transparent"
+              dividers={["top"]}>
+              <ExitTable snapshot={snapshot} />
+            </Section>
+          )}
+
+          {view === "commands" && (
+            <Section
+              role="tabpanel"
+              id="panel-commands"
+              aria-labelledby="tab-commands"
+              padding={0}
+              variant="transparent"
+              dividers={["top"]}>
+              <CommandLog />
+            </Section>
+          )}
+
+          {view === "config" && (
+            <Section
+              role="tabpanel"
+              id="panel-config"
+              aria-labelledby="tab-config"
+              padding={0}
+              variant="transparent"
+              dividers={["top"]}>
+              <ConfigEditor />
+            </Section>
+          )}
+        </>
       )}
     </VStack>
   );
