@@ -1037,6 +1037,14 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     `the start row does not show time, action, slot, issuer, status and result: ${JSON.stringify(commandRows)}`,
   );
   stamp("commands timeline shows the stop and start", commandsStart);
+  const railCount = Number(
+    (await ab(["get", "count", '[data-testid="command-rail"]'])).trim(),
+  );
+  assert.equal(
+    railCount,
+    commandRows.length - 1,
+    `the Commands timeline should show one rail per gap between ${commandRows.length} rows, found ${railCount}`,
+  );
   await ab(["screenshot", COMMANDS_DESKTOP_SCREENSHOT]);
   assertScreenshotHasPixels(COMMANDS_DESKTOP_SCREENSHOT);
 
