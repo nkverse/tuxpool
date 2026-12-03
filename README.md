@@ -86,6 +86,43 @@ node --import tsx scripts/edge-check.mts --url http://127.0.0.1:8787 --token dev
 npx wrangler deploy
 ```
 
+### Cockpit browser scenario
+
+`npm run e2e:browser` proves the cockpit in a real browser (agent-browser). In
+local mode it builds the web app, starts a throwaway `wrangler dev` on free
+ports with a fresh persist directory, points workflow dispatch at a local
+GitHub stub, seeds one running slot and one exit, and then drives the UI:
+
+- logs in with the pool token;
+- asserts the slot and exit tables render live data;
+- stops a slot, sees `delivered` then `acked`, and confirms its desired state is
+  `stopped`;
+- starts the slot and sees `workflow dispatched`;
+- fails non-zero on any page error, console error, missing ack or missing row.
+
+Everything is torn down afterwards (browser session, worker, stub, persist
+directory). The token is never printed and never appears in a command line.
+
+```bash
+npm run e2e:browser
+```
+
+The operator runs the same scenario against production after a deploy. This leg
+starts nothing, seeds nothing and stubs nothing, and it **mutates the chosen
+slot** (stop, then start), so pick a slot you mean to exercise. `TUXPOOL_URL`
+selects production mode; keep one host spelling for the whole run.
+
+```bash
+TUXPOOL_URL=https://pool.example.com \
+TUXPOOL_POOL_TOKEN=... \
+TUXPOOL_SCENARIO_SLOT=slot-0 \
+npm run e2e:browser
+```
+
+A screenshot of the passing local run is written to
+`/tmp/opencode/cockpit-run/t15-scenario.png` (production:
+`t15-scenario-production.png`).
+
 Worker secrets: `POOL_TOKEN`, `GITHUB_DISPATCH_TOKEN`. Runner config: repo variable
 `TUXPOOL_POOL_URL` and secret `TUXPOOL_POOL_TOKEN`. Without them a runner still
 builds and holds, just with no shared dedupe and no cockpit commands.
