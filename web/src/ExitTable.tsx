@@ -522,8 +522,8 @@ export function ExitTable({
       />
       <Text type="supporting" color="secondary" data-testid="exit-count">
         {hasFilters
-          ? `${filtered.length} of ${rows.length} exits`
-          : `${rows.length} exits`}
+          ? `${filtered.length} of ${rows.length} ${rows.length === 1 ? "exit" : "exits"}`
+          : `${rows.length} ${rows.length === 1 ? "exit" : "exits"}`}
       </Text>
     </HStack>
   );
