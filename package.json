@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=22 <23"
   },
   "scripts": {
     "probe:depth": "node --env-file-if-exists=.env.local --import tsx scripts/probe-depth.mts",
@@ -18,12 +18,20 @@
     "web:build": "npm --prefix web run build",
     "web:typecheck": "npm --prefix web run typecheck",
     "e2e:browser": "node --import tsx scripts/cockpit-scenario.mts",
+    "prepare": "git config core.hooksPath .githooks || true",
+    "preflight": "node --import tsx scripts/preflight.mts",
+    "worktree:new": "node --import tsx scripts/worktree.mts",
+    "lint": "npm run typecheck && tsc -p tsconfig.test.json --noEmit && knip",
+    "check:issues": "node --import tsx scripts/check-issues.mts",
+    "prod:check": "node --import tsx scripts/prod-check.mts",
+    "deploy": "npm run preflight && npm run web:build && npm --prefix web run astryx -- doctor --built dist && wrangler deploy",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
-    "test": "node --import tsx --test 'src/**/*.test.ts' 'web/src/**/*.test.ts'"
+    "test": "node --import tsx --test --test-timeout=20000 'src/**/*.test.ts' 'web/src/**/*.test.ts'"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261129.1",
     "@types/node": "^20.19.0",
+    "knip": "^6.50.0",
     "tsx": "^4.20.0",
     "typescript": "^5.9.0",
     "wrangler": "^4.0.0"
