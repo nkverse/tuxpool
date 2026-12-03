@@ -9,7 +9,6 @@ import {
   HStack,
   Layout,
   LayoutContent,
-  LayoutFooter,
   LayoutPanel,
   StackItem,
   VStack,
@@ -77,11 +76,12 @@ const DEFAULT_BOUND_FIELDS: ReadonlyArray<{
 /**
  * The inventory and start defaults, edited as one complete replacement.
  *
- * The frame, section navigator, edit-in-place rows and footer toolbar come
- * from the shipped settings-panels template. Nothing here is optimistic: a
- * save only reports success, while the slots and values on screen keep coming
- * from `snapshot.config` and change on the next broadcast. That is also what
- * makes a second open cockpit follow edits made in this one.
+ * The frame, section navigator and edit-in-place rows come from the shipped
+ * settings-panels template: each row saves itself, so there is no page-level
+ * footer. Nothing here is optimistic: a save only reports success, while the
+ * slots and values on screen keep coming from `snapshot.config` and change on
+ * the next broadcast. That is also what makes a second open cockpit follow
+ * edits made in this one.
  */
 export function ConfigEditor({ config }: ConfigEditorProps) {
   const showToast = useToast();
@@ -125,8 +125,6 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
     setDraft(current => ({ ...current, [field]: value }));
   }
 
-  const isDirty = JSON.stringify(draft) !== JSON.stringify(defaultsDraft(config));
-
   async function persist(write: ConfigWrite): Promise<boolean> {
     if (isSaving) return false;
     setIsSaving(true);
@@ -158,7 +156,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
     setExpandedRow(null);
     showToast({
       body: "Configuration saved",
-      uniqueID: "config-save",
+      uniqueID: "config-row-save",
       renderContent: ({ body }) => (
         <Text data-testid="config-saved">{body}</Text>
       ),
@@ -323,7 +321,10 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
             editTestId="config-default-country"
             value={draft.country === "" ? "—" : draft.country}
             isExpanded={expandedRow === "country"}
-            onEdit={() => setExpandedRow("country")}>
+            onEdit={() => setExpandedRow("country")}
+            onSave={() => void handleSave()}
+            onCancel={handleCancel}
+            isSaving={isSaving}>
             <TextInput
               label="Country"
               value={draft.country}
@@ -341,7 +342,10 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
               editTestId={testId}
               value={draft[field] === null ? "—" : String(draft[field])}
               isExpanded={expandedRow === field}
-              onEdit={() => setExpandedRow(field)}>
+              onEdit={() => setExpandedRow(field)}
+              onSave={() => void handleSave()}
+              onCancel={handleCancel}
+              isSaving={isSaving}>
               <NumberInput
                 label={label}
                 value={draft[field]}
@@ -370,34 +374,13 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
     </VStack>
   );
 
-  const footer = (
-    <LayoutFooter hasDivider>
-      <HStack gap={2} hAlign="end">
-        <Button
-          label="Cancel"
-          variant="ghost"
-          isDisabled={!isDirty && expandedRow === null}
-          onClick={handleCancel}
-        />
-        <Button
-          label="Save config"
-          variant="primary"
-          isDisabled={!isDirty}
-          isLoading={isSaving}
-          onClick={() => void handleSave()}
-          data-testid="config-save"
-        />
-      </HStack>
-    </LayoutFooter>
-  );
-
   if (isNarrow && mobileView === "nav") {
     return (
       <>
         <Layout
           height="fill"
           content={
-            <LayoutContent padding={2}>
+            <LayoutContent role="main" padding={2}>
               {navList}
             </LayoutContent>
           }
@@ -411,6 +394,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
     <>
       <Layout
         height="fill"
+        contentWidth={1200}
         start={
           isNarrow ? undefined : (
             <LayoutPanel hasDivider padding={0} label="Configuration sections">
@@ -418,9 +402,8 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
             </LayoutPanel>
           )
         }
-        footer={footer}
         content={
-          <LayoutContent padding={4}>
+          <LayoutContent role="main" padding={4}>
             <VStack gap={0}>
               {isNarrow && (
                 <Toolbar
@@ -479,6 +462,9 @@ function SettingsRow({
   value,
   isExpanded,
   onEdit,
+  onSave,
+  onCancel,
+  isSaving,
   children,
 }: {
   label: string;
@@ -486,6 +472,9 @@ function SettingsRow({
   value: string;
   isExpanded: boolean;
   onEdit: () => void;
+  onSave: () => void;
+  onCancel: () => void;
+  isSaving: boolean;
   children: ReactNode;
 }) {
   return (
@@ -496,6 +485,22 @@ function SettingsRow({
             {label}
           </Text>
           {children}
+          <HStack gap={2}>
+            <Button
+              label="Save"
+              variant="primary"
+              isLoading={isSaving}
+              onClick={onSave}
+              data-testid={`${editTestId}-save`}
+            />
+            <Button
+              label="Cancel"
+              variant="ghost"
+              isDisabled={isSaving}
+              onClick={onCancel}
+              data-testid={`${editTestId}-cancel`}
+            />
+          </HStack>
         </VStack>
       ) : (
         <HStack hAlign="between" vAlign="start" paddingBlock={4}>

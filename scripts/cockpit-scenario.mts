@@ -60,10 +60,8 @@ const COMMANDS_NARROW_SCREENSHOT = path.join(
 );
 const ACCEPTANCE_DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "10-desktop.png");
 const ACCEPTANCE_DRAWER_SCREENSHOT = path.join(NOTES_SCREENS, "10-narrow-drawer.png");
-const FIX_CONFIG_FOOTER_SCREENSHOT = path.join(
-  NOTES_SCREENS,
-  "fix-config-footer.png",
-);
+const CONFIG_DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "config-desktop.png");
+const CONFIG_NARROW_SCREENSHOT = path.join(NOTES_SCREENS, "config-390.png");
 const FIX_INSPECTOR_TIMELINE_SCREENSHOT = path.join(
   NOTES_SCREENS,
   "fix-inspector-timeline.png",
@@ -688,7 +686,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   );
   await ab(["find", "testid", "destination-config", "click"]);
   await browserWait(
-    '[data-testid="config-save"]',
+    '[data-testid="config-add-slot"]',
     "the Config destination did not render",
     20_000,
   );
@@ -1048,14 +1046,13 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   await ab(["screenshot", COMMANDS_DESKTOP_SCREENSHOT]);
   assertScreenshotHasPixels(COMMANDS_DESKTOP_SCREENSHOT);
 
-  // Config: change one default, save, and see the save acknowledged. In
-  // production the panel and its Save control are checked without touching
-  // the live configuration.
+  // Config: change one default and save it from the row itself. In production
+  // the panel is checked without touching the live configuration.
   const configStart = Date.now();
   await ab(["find", "testid", "destination-config", "click"]);
   await browserWait(
-    '[data-testid="config-save"]',
-    "the Config destination did not render its Save control",
+    '[data-testid="config-add-slot"]',
+    "the Config destination did not render its inventory panel",
     20_000,
   );
   await ab(["find", "role", "button", "click", "--name", "Defaults"]);
@@ -1064,13 +1061,10 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     "the Defaults panel did not render the Hold minutes row",
     20_000,
   );
-  // Capture the toolbar before a save raises its toast over the footer.
-  await ab(["screenshot", FIX_CONFIG_FOOTER_SCREENSHOT]);
-  assertScreenshotHasPixels(FIX_CONFIG_FOOTER_SCREENSHOT);
   if (production) {
     await ab(["screenshot", ACCEPTANCE_DESKTOP_SCREENSHOT]);
     assertScreenshotHasPixels(ACCEPTANCE_DESKTOP_SCREENSHOT);
-    stamp("config panel and Save control render (production: no edit)", configStart);
+    stamp("config panel and row affordances render (production: no edit)", configStart);
   } else {
     await ab(["find", "testid", "config-default-hold-minutes-edit", "click"]);
     await browserWait(
@@ -1093,12 +1087,20 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     // NumberInput keeps a text draft and commits it on Enter or blur.
     await ab(["focus", '[data-testid="config-default-hold-minutes"]']);
     await ab(["press", "Enter"]);
+    // The per-row Save is pinned inside the viewport at 1280×900, not merely
+    // scrolled into view by the click below.
     await browserWaitFn(
-      `document.querySelector('[data-testid="config-save"]')?.getAttribute('aria-disabled') !== 'true'`,
+      `(() => {
+        const save = document.querySelector('[data-testid="config-default-hold-minutes-save"]');
+        if (save === null) return false;
+        const rect = save.getBoundingClientRect();
+        return rect.top >= 0 && rect.bottom <= window.innerHeight;
+      })()`,
       10_000,
-      "Save config did not enable after editing Hold minutes",
+      "the per-row Config Save is not fully inside the 1280×900 viewport",
     );
-    await ab(["find", "testid", "config-save", "click"]);
+    stamp("config row Save stays above the fold", configStart);
+    await ab(["find", "testid", "config-default-hold-minutes-save", "click"]);
     await browserWait(
       '[data-testid="config-saved"]',
       "the config save was not acknowledged",
@@ -1111,22 +1113,18 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     );
     await ab(["screenshot", ACCEPTANCE_DESKTOP_SCREENSHOT]);
     assertScreenshotHasPixels(ACCEPTANCE_DESKTOP_SCREENSHOT);
-    stamp("config save acknowledged", configStart);
+    // The save closes the row; reopen it so the desktop capture shows the
+    // expanded row with its own Save/Cancel and no page-level footer.
+    await ab(["find", "testid", "config-default-hold-minutes-edit", "click"]);
+    await browserWait(
+      '[data-testid="config-default-hold-minutes-save"]',
+      "the Hold minutes row did not reopen after the save",
+      10_000,
+    );
+    await ab(["screenshot", CONFIG_DESKTOP_SCREENSHOT]);
+    assertScreenshotHasPixels(CONFIG_DESKTOP_SCREENSHOT);
+    stamp("config row save acknowledged", configStart);
   }
-
-  // The settings footer is pinned inside the viewport at 1280×900, not merely
-  // scrolled into view by the click above.
-  await browserWaitFn(
-    `(() => {
-      const save = document.querySelector('[data-testid="config-save"]');
-      if (save === null) return false;
-      const rect = save.getBoundingClientRect();
-      return rect.top >= 0 && rect.bottom <= window.innerHeight;
-    })()`,
-    5_000,
-    "the Config Save footer is not fully inside the 1280×900 viewport",
-  );
-  stamp("config footer stays above the fold", configStart);
 
   // Narrow width: every destination is reachable from the drawer, which has to
   // be reopened for each one. The drawer's own toggle is an existing Astryx
@@ -1197,7 +1195,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     },
     {
       destination: "config",
-      marker: '[data-testid="config-save"]',
+      marker: '[data-testid="config-default-hold-minutes-edit"]',
       label: "Config",
       section: "Defaults",
     },
@@ -1278,6 +1276,35 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       assert.ok(
         commandsFit.ok,
         `the 390-wide commands timeline overflows horizontally: ${JSON.stringify(commandsFit)}`,
+      );
+    }
+    if (entry.destination === "config") {
+      // Expand a row so the phone capture shows the row's own Save/Cancel and
+      // prove the Config page does not scroll sideways.
+      await ab(["find", "testid", "config-default-hold-minutes-edit", "click"]);
+      await browserWait(
+        '[data-testid="config-default-hold-minutes-save"]',
+        "the Hold minutes row did not open at phone width",
+        10_000,
+      );
+      await ab(["screenshot", CONFIG_NARROW_SCREENSHOT]);
+      assertScreenshotHasPixels(CONFIG_NARROW_SCREENSHOT);
+      const configFit = JSON.parse(
+        JSON.parse(
+          await ab([
+            "eval",
+            `JSON.stringify((() => {
+              const field = document.querySelector('[data-testid="config-default-hold-minutes"]');
+              const region = field?.closest('[role="main"]') ?? document.querySelector('[role="main"]');
+              if (!region) return {ok: false, why: 'config content region missing'};
+              return {ok: region.scrollWidth <= region.clientWidth + 1, scrollWidth: region.scrollWidth, clientWidth: region.clientWidth};
+            })())`,
+          ]),
+        ) as string,
+      ) as { ok: boolean; why?: string; scrollWidth?: number; clientWidth?: number };
+      assert.ok(
+        configFit.ok,
+        `the 390-wide config page scrolls sideways: ${JSON.stringify(configFit)}`,
       );
     }
   }
