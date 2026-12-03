@@ -1,6 +1,8 @@
 # Cockpit v1 — live pool inventory and controls
 
-Status: ready-for-agent
+Status: implemented
+
+Implementation record: tickets 01–15 resolved on `feat/cockpit-v1`; ticket 16 is the operator-run production acceptance. Code review fixes: `1cd14c1b`.
 
 Related: ADR-0001 (Durable Object as control plane, §8; cockpit observability, §10)
 

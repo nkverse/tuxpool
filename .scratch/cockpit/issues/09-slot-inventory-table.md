@@ -4,7 +4,7 @@
 
 **Blocked by:** 02 (Durable desired intent), 05 (Pool config), 08 (Live snapshot feed).
 
-Status: ready-for-agent
+Status: resolved
 
 - [ ] Each row shows slot, phase, desired, bucket, country, changes spent, allowance (or `unmetered`), age, and a link to the matching GitHub run.
 - [ ] A slot that exists only as intent shows stopped/offline, `connected: false`, and zero counts rather than stale numbers.
@@ -25,3 +25,11 @@ with zero counts and allowance `—`, so it reads "waiting for supervisor" with 
 "Start now" action. The empty state is therefore only for a config with no slots
 and no runtime slots, not for a fresh/default pool. Read the empty-state checkbox
 above with that expectation.
+
+### Cockpit v1 closure — 2026-12-03
+
+Resolved. Branch `ticket/09-slot-inventory-table` @ `d5905f04`; CI run https://github.com/pilotxstudioinc/tuxpool/actions/runs/47120880402 (green); integration merge `f2ae05f8` on `feat/cockpit-v1`.
+
+Dense labelled slot table with slot, phase, desired, bucket, country, spent, allowance (`unmetered` when connected-unmetered), age and a GitHub run link; intent-only slots show stopped/offline with zeros; desired-running/disconnected reads `waiting for supervisor`; empty state points at Config; horizontal scroll and keyboard reachability. The review fix derives table rows from `config.slots` ∪ runtime slots, so a fresh configured pool shows the waiting inventory; the empty state now applies only when both are empty.
+
+The code review (standards + spec) was run on the full integration branch; its findings were fixed in `1cd14c1b` (start falls back to config defaults, origin enforcement on all cookie mutations, prune persists/broadcasts slot removal, acks are runner-bound, phase changes on ack not delivery, connected is derived from live sockets, config slots appear in the UI, plus the low-risk dedupe and docs fixes). Full gate after the fixes: 293 tests, both typechecks, web build, Astryx doctor 0 warnings, and the browser scenario passing.

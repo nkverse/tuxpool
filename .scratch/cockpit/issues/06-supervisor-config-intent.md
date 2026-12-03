@@ -4,7 +4,7 @@
 
 **Blocked by:** 05 (Pool config with validation and inventory semantics).
 
-Status: ready-for-agent
+Status: resolved
 
 - [ ] Before any dispatch the supervisor reads the pool snapshot. If that read fails, the job fails and dispatches nothing.
 - [ ] It fills exactly the slot names in config, with the configured country, roots, branch, hold minutes and max cycles. No hardcoded slot count remains.
@@ -53,3 +53,11 @@ Production note: the manual-run and scheduled-cycle attestation against the real
 is executed in the operator acceptance runbook (ticket 16), after the acceptance stop.
 The `gh` calls now pass `-R "$GITHUB_REPOSITORY"`, fixing the scheduled runs that failed
 with `failed to determine base repo: fatal: not a git repository`.
+
+### Cockpit v1 closure — 2026-12-03
+
+Resolved. Branch `ticket/06-supervisor-config-intent` @ `27ca1009`; CI run https://github.com/pilotxstudioinc/tuxpool/actions/runs/47122262506 (green); integration merge `3da371eb` on `feat/cockpit-v1`.
+
+Supervisor reads the live snapshot first (fails closed with no dispatch), fills exactly `config.slots` with `config.defaults`, skips desired-stopped slots, never dispatches slots absent from config, and every `gh` call now uses `-R "$GITHUB_REPOSITORY"` (fixing the `not a git repository` failure). Local two-slot DRY_RUN skip and fail-closed evidence is recorded in this ticket's Comments above; the production manual-run + scheduled-cycle attestation is operator-run in ticket 16.
+
+The code review (standards + spec) was run on the full integration branch; its findings were fixed in `1cd14c1b` (start falls back to config defaults, origin enforcement on all cookie mutations, prune persists/broadcasts slot removal, acks are runner-bound, phase changes on ack not delivery, connected is derived from live sockets, config slots appear in the UI, plus the low-risk dedupe and docs fixes). Full gate after the fixes: 293 tests, both typechecks, web build, Astryx doctor 0 warnings, and the browser scenario passing.

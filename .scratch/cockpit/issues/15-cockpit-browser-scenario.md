@@ -4,7 +4,7 @@
 
 **Blocked by:** 04 (Serve the cockpit from the worker origin), 09 (Slot inventory table), 10 (Exit inventory table), 11 (Slot controls: start and stop).
 
-Status: ready-for-agent
+Status: resolved
 
 - [ ] One documented command runs the scenario against a local worker.
 - [ ] The scenario logs in, sees the slot and exit tables render live data, stops a slot, sees `delivered` then `acked`, confirms the slot's desired state is stopped, starts a slot, and sees a dispatched result.
@@ -121,3 +121,11 @@ without error.
 Gate on this head: `npm test` (261 pass), `npm run typecheck`,
 `npm run web:typecheck`, `npm run web:build`, `astryx doctor --built dist`
 (pass 26, warn 0, fail 0) all pass.
+
+### Cockpit v1 closure — 2026-12-03
+
+Resolved. Branch `ticket/15-cockpit-browser-scenario` @ `fcb5a882`; CI run https://github.com/pilotxstudioinc/tuxpool/actions/runs/47127060428 (green); integration merge `1acefad6` on `feat/cockpit-v1`.
+
+`npm run e2e:browser` starts a throwaway worker + dispatch stub, seeds the pool and a runner, and drives the real cockpit: login, live slot/exit tables, stop delivered→acked with desired stopped, start→workflow dispatched with desired running; it fails on page/console errors, missing ack or missing rows, and cleans up every process/port/session. Two clean local runs recorded in this ticket's Comments. The production leg is operator-run in ticket 16 with the documented command.
+
+The code review (standards + spec) was run on the full integration branch; its findings were fixed in `1cd14c1b` (start falls back to config defaults, origin enforcement on all cookie mutations, prune persists/broadcasts slot removal, acks are runner-bound, phase changes on ack not delivery, connected is derived from live sockets, config slots appear in the UI, plus the low-risk dedupe and docs fixes). Full gate after the fixes: 293 tests, both typechecks, web build, Astryx doctor 0 warnings, and the browser scenario passing.
