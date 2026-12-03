@@ -18,7 +18,7 @@ import type { RunnerReport } from "./pool/protocol.ts";
 import type { PoolRegistry } from "./pool/registry.ts";
 import { TreeBuilder, type ChangeBudget, type TreeReport } from "./tree.ts";
 
-export type RecycleReason =
+type RecycleReason =
   | "egress-ip-reused"
   | "hold-complete"
   | "build-failed"

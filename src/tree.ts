@@ -27,7 +27,7 @@ import { IpLedger } from "./ip-ledger.ts";
 /** Distinguishes builder instances in the ledger's owner ids. */
 let treeSequence = 0;
 
-export type NodeStatus = "pending" | "ready" | "dead";
+type NodeStatus = "pending" | "ready" | "dead";
 
 export interface TreeNode {
   id: string;

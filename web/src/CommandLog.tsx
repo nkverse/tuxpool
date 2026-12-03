@@ -108,5 +108,3 @@ export function CommandLog({ snapshot }: CommandLogProps) {
     />
   );
 }
-
-export default CommandLog;

@@ -14,7 +14,7 @@ import type { PoolConfig } from "./protocol.ts";
 export const MAX_SLOTS = 50;
 
 /** Mirrors `SLOT_NAME_PATTERN` in `src/pool/config.ts`. */
-export const SLOT_NAME_PATTERN = /^slot-[a-z0-9-]{1,24}$/;
+const SLOT_NAME_PATTERN = /^slot-[a-z0-9-]{1,24}$/;
 
 export interface DefaultsDraft {
   country: string;

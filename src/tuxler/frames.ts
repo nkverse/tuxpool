@@ -53,11 +53,6 @@ export function encodeServerFrame(tag: string, details = ""): Buffer {
   );
 }
 
-/** The echo stage counts raw bytes, so the relay's 50 KB block is single-byte. */
-export function encodeRawBlock(text: string): Buffer {
-  return Buffer.from(text, "latin1");
-}
-
 export interface ControlReaderOptions {
   /** Applied when a caller does not pass its own timeout. */
   frameTimeoutMs?: number;

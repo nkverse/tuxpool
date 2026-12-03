@@ -9,7 +9,7 @@
 
 import type { CommandRecord, CommandStatus } from "./protocol.ts";
 
-export type CommandStatusTone = "success" | "warning" | "error" | "accent";
+type CommandStatusTone = "success" | "warning" | "error" | "accent";
 
 export type CommandRowModel = {
   id: string;

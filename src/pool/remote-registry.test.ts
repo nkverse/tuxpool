@@ -105,7 +105,7 @@ test("register POSTs the record and decodes kept plus evicted", async () => {
 });
 
 test("a 503 is retried and the next response succeeds", async () => {
-  const server = createServer((call) =>
+  const server = createServer(() =>
     server.calls.length === 1
       ? json({ error: "temporarily unavailable" }, 503)
       : json({ status: "kept", evicted: [] }),

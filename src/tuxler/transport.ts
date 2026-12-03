@@ -26,7 +26,7 @@ export interface RelayEndpoint {
 /** Produces the address a host resolves to. Real use is identity; tests map to loopback. */
 export type EndpointResolver = (host: string, port: number) => RelayEndpoint;
 
-export const identityResolver: EndpointResolver = (host, port) => ({ host, port });
+const identityResolver: EndpointResolver = (host, port) => ({ host, port });
 
 /** The tunnel's outbound mask. Inbound bytes are never unmasked. */
 export function xor73(bytes: Buffer): Buffer {

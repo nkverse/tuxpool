@@ -97,7 +97,7 @@ function readCountryIso(details: string): string | null {
   return null;
 }
 
-export function readLocation(details: string): ExitLocation {
+function readLocation(details: string): ExitLocation {
   return {
     country: readElement(details, "country"),
     countryIso: readCountryIso(details),
@@ -107,7 +107,7 @@ export function readLocation(details: string): ExitLocation {
 }
 
 /** Every element name in the reply, first-seen order. Names only: never values. */
-export function readElementNames(details: string): string[] {
+function readElementNames(details: string): string[] {
   const names: string[] = [];
   for (const match of details.matchAll(/<([A-Za-z][^>\s/]*)[^>]*>/g)) {
     if (!names.includes(match[1])) names.push(match[1]);
