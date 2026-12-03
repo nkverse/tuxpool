@@ -12,7 +12,12 @@
  */
 import assert from "node:assert/strict";
 
-import type { CommandRecord, PoolSnapshot, ServerMessage } from "../src/pool/protocol.ts";
+import type {
+  CommandRecord,
+  PoolConfig,
+  PoolSnapshot,
+  ServerMessage,
+} from "../src/pool/protocol.ts";
 import type { ExitRecord, RegisterResult } from "../src/pool/registry.ts";
 
 function arg(name: string, fallback = ""): string {
@@ -551,6 +556,136 @@ async function main(): Promise<void> {
     ok("a runner disconnecting cannot overwrite stopped intent");
     intentUi.ws.close();
   }
+
+  // --- pool config ----------------------------------------------------------
+  // Inventory and start defaults are one document. These checks leave a stored
+  // config and permanent stopped intent behind, and connect a runner to a slot
+  // the config owns, so they only run against a loopback pool.
+  if (!isLoopbackPool) {
+    console.log("  --  config checks skipped: they need a loopback pool");
+  } else {
+    const configUrl = `${url}/v1/config`;
+    const readConfig = () => api<PoolConfig>("/v1/config");
+    const putConfig = (body: unknown) =>
+      fetch(configUrl, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+
+    const baseSlots = Array.from({ length: 10 }, (_, index) => `slot-${index}`);
+    const defaultDoc: PoolConfig = {
+      slots: baseSlots,
+      defaults: { country: "US", roots: 10, branch: 5, holdMinutes: 60, maxCycles: 50 },
+      updatedAt: 0,
+    };
+
+    const initial = await readConfig();
+    if (initial.updatedAt === 0) {
+      assert.deepEqual(initial, defaultDoc);
+      ok("a pool with no stored config reports the defaults");
+    } else {
+      console.log("  --  defaults check skipped: this pool already has a config");
+    }
+
+    // A complete document is written whole; the server owns `updatedAt`.
+    const custom: PoolConfig = {
+      slots: [...baseSlots, "slot-extra"],
+      defaults: { country: "DE", roots: 7, branch: 3, holdMinutes: 30, maxCycles: 25 },
+      updatedAt: 0,
+    };
+    const written = await putConfig(custom);
+    const writtenText = await written.text();
+    assert.equal(written.status, 200, `PUT /v1/config failed: ${writtenText.slice(0, 200)}`);
+    const stored = JSON.parse(writtenText) as PoolConfig;
+    assert.deepEqual(stored.slots, custom.slots);
+    assert.deepEqual(stored.defaults, custom.defaults);
+    assert.ok(typeof stored.updatedAt === "number" && stored.updatedAt > 0);
+    assert.deepEqual(await readConfig(), stored);
+    ok("PUT stores the complete document and GET reads it back");
+
+    // Each invalid field is refused with one stable message and changes nothing.
+    const invalidName = await putConfig({ ...stored, slots: ["slot-0", "Slot-1"] });
+    assert.equal(invalidName.status, 400);
+    assert.deepEqual(await invalidName.json(), {
+      error: 'invalid slot name "Slot-1": must match slot-[a-z0-9-]{1,24}',
+    });
+    const duplicate = await putConfig({ ...stored, slots: ["slot-0", "slot-0"] });
+    assert.equal(duplicate.status, 400);
+    assert.deepEqual(await duplicate.json(), { error: 'duplicate slot name "slot-0"' });
+    const badRoots = await putConfig({
+      ...stored,
+      defaults: { ...stored.defaults, roots: 21 },
+    });
+    assert.equal(badRoots.status, 400);
+    assert.deepEqual(await badRoots.json(), {
+      error: "defaults.roots must be an integer between 1 and 20",
+    });
+    assert.deepEqual(await readConfig(), stored);
+    ok("an invalid config is rejected with the exact message and changes nothing");
+
+    // Adding a slot is free: intent only, no workflow dispatch.
+    const afterAdd = await api<PoolSnapshot>("/v1/snapshot");
+    assert.deepEqual(afterAdd.config, stored);
+    const addedSlot = afterAdd.slots.find((slot) => slot.slot === "slot-extra");
+    assert.equal(addedSlot?.desired, "running");
+    assert.equal(addedSlot?.connected, false);
+    assert.equal(addedSlot?.phase, "offline");
+    assert.equal(
+      afterAdd.commands.some((command) => command.slot === "slot-extra"),
+      false,
+      "configuring a slot issues no command",
+    );
+    ok("adding a slot sets running intent and dispatches nothing");
+
+    assert.equal(typeof afterAdd.repo, "string");
+    if (afterAdd.repo !== "") assert.match(afterAdd.repo, /^[^/]+\/[^/]+$/);
+    ok("the snapshot exposes the config and the dispatch repo");
+
+    // Removing a connected slot drops it, stops it, and leaves stopped intent.
+    const configUi = await socket({ role: "ui" });
+    await waitFor(configUi.state, (m) => m.type === "hello", "config ui hello");
+    const extraRunner = await socket({ role: "runner", slot: "slot-extra", runId: "run-config" });
+    await waitFor(extraRunner.state, (m) => m.type === "hello", "config runner hello");
+
+    // Wait before the PUT: the stop is sent while the write is being handled, so
+    // the message can arrive before the response resolves.
+    const stopDelivery = waitNext(
+      extraRunner.state,
+      (m) => m.type === "command" && m.command.action === "stop" && m.command.slot === "slot-extra",
+      "removal stop",
+    );
+    const removal = await putConfig({ ...stored, slots: baseSlots, updatedAt: 0 });
+    const removalText = await removal.text();
+    assert.equal(removal.status, 200, `removal PUT failed: ${removalText.slice(0, 200)}`);
+    const removedConfig = JSON.parse(removalText) as PoolConfig;
+    assert.equal(removedConfig.slots.includes("slot-extra"), false);
+
+    const stopCommand = (await stopDelivery) as Extract<ServerMessage, { type: "command" }>;
+    assert.equal(stopCommand.command.slot, "slot-extra");
+    ok("removing a connected slot drops it from config and delivers a stop");
+
+    const afterRemove = await api<PoolSnapshot>("/v1/snapshot");
+    assert.deepEqual(afterRemove.config, removedConfig);
+    assert.equal(afterRemove.slots.find((slot) => slot.slot === "slot-extra")?.desired, "stopped");
+    ok("removal records stopped intent");
+
+    extraRunner.ws.send(
+      JSON.stringify({ type: "ack", id: stopCommand.command.id, ok: true, result: "stopped" }),
+    );
+    extraRunner.ws.close();
+
+    // Prune must not touch inventory or intent, or a stopped slot comes back.
+    const beforePrune = await readConfig();
+    await api("/v1/prune", { ttlMs: 10_000 });
+    assert.deepEqual(await readConfig(), beforePrune);
+    const afterPrune = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(afterPrune.config.slots.includes("slot-extra"), false);
+    assert.equal(afterPrune.slots.find((slot) => slot.slot === "slot-extra")?.desired, "stopped");
+    ok("prune leaves the config and the stopped intent untouched");
+    configUi.ws.close();
+  }
+  // --- end pool config ------------------------------------------------------
 
   console.log(`\n${passed} checks passed`);
 }
