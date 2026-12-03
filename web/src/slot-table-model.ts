@@ -12,6 +12,8 @@ export type SlotPhaseTone = "success" | "warning" | "error" | "neutral";
 
 export type SlotRowModel = {
   slot: string;
+  /** The snapshot's raw phase, for control decisions. */
+  phase: SlotView["phase"];
   /** Visible phase. `waiting for supervisor` replaces a missing runner. */
   phaseLabel: string;
   phaseTone: SlotPhaseTone;
@@ -59,6 +61,7 @@ export function slotRowModel(
 
   return {
     slot: slot.slot,
+    phase: slot.phase,
     phaseLabel,
     phaseTone: isWaiting ? "warning" : TONE[slot.phase],
     phaseDescription,

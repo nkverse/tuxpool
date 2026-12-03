@@ -1,15 +1,25 @@
 import type { HTMLAttributes } from "react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@astryxdesign/core/Button";
+import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
+import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
 import { Selector } from "@astryxdesign/core/Selector";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { Table, pixel, proportional } from "@astryxdesign/core/Table";
 import type { TableColumn, TablePlugin } from "@astryxdesign/core/Table";
 import { Text } from "@astryxdesign/core/Text";
+import { useAnnounce } from "@astryxdesign/core/hooks";
 
-import type { ExitRecord, PoolSnapshot } from "./protocol.ts";
+import { sendCommand } from "./commands.ts";
+import type {
+  CommandRecord,
+  ExitRecord,
+  PoolSnapshot,
+  SlotView,
+} from "./protocol.ts";
+import { commandStatusText, rotateAction } from "./slot-controls-model.ts";
 
 const ALL = "all";
 const UNKNOWN_COUNTRY = "unknown";
@@ -17,6 +27,8 @@ const UNKNOWN_COUNTRY = "unknown";
 /** One row after the snapshot's raw exit has been made display-ready. */
 type ExitRow = {
   id: string;
+  /** The rotate argument: the runner matches on IP, not IP:port. */
+  ip: string;
   address: string;
   city: string;
   country: string;
@@ -44,6 +56,7 @@ function rowFrom(exit: ExitRecord, now: number): ExitRow {
   const city = exit.city === "" ? null : exit.city;
   return {
     id: `${exit.ip}:${exit.port}`,
+    ip: exit.ip,
     address: `${exit.ip}:${exit.port}`,
     city: city ?? DASH,
     country: country ?? DASH,
@@ -54,50 +67,90 @@ function rowFrom(exit: ExitRecord, now: number): ExitRow {
   };
 }
 
-const columns: TableColumn<ExitRow>[] = [
-  {
-    key: "address",
-    header: "Exit",
-    width: proportional(2, { minWidth: 190 }),
-    renderCell: row => <Text hasTabularNumbers>{row.address}</Text>,
-  },
-  {
-    key: "city",
-    header: "City",
-    width: proportional(1, { minWidth: 120 }),
-    renderCell: row => (
-      <Text color={row.city === DASH ? "secondary" : undefined}>{row.city}</Text>
-    ),
-  },
-  {
-    key: "country",
-    header: "Country",
-    width: pixel(96),
-    renderCell: row => (
-      <Text color={row.country === DASH ? "secondary" : undefined}>
-        {row.country}
-      </Text>
-    ),
-  },
-  { key: "slot", header: "Slot", width: pixel(110) },
-  {
-    key: "age",
-    header: "First seen",
-    width: proportional(1, { minWidth: 100 }),
-    align: "end",
-    renderCell: row => <Text hasTabularNumbers>{row.age}</Text>,
-  },
-  {
-    key: "live",
-    header: "Status",
-    width: pixel(120),
-    renderCell: row => (
-      <Text weight="medium" color={row.live ? undefined : "secondary"}>
-        {row.live ? "leasable" : "held"}
-      </Text>
-    ),
-  },
-];
+/**
+ * The actions column is built per render because its enablement depends on the
+ * live slot view, and its click closes over the current snapshot.
+ */
+function columnsFor(
+  slotByName: Map<string, SlotView>,
+  onRotate: (row: ExitRow) => void,
+): TableColumn<ExitRow>[] {
+  return [
+    {
+      key: "address",
+      header: "Exit",
+      width: proportional(2, { minWidth: 190 }),
+      renderCell: row => <Text hasTabularNumbers>{row.address}</Text>,
+    },
+    {
+      key: "city",
+      header: "City",
+      width: proportional(1, { minWidth: 120 }),
+      renderCell: row => (
+        <Text color={row.city === DASH ? "secondary" : undefined}>{row.city}</Text>
+      ),
+    },
+    {
+      key: "country",
+      header: "Country",
+      width: pixel(96),
+      renderCell: row => (
+        <Text color={row.country === DASH ? "secondary" : undefined}>
+          {row.country}
+        </Text>
+      ),
+    },
+    { key: "slot", header: "Slot", width: pixel(110) },
+    {
+      key: "age",
+      header: "First seen",
+      width: proportional(1, { minWidth: 100 }),
+      align: "end",
+      renderCell: row => <Text hasTabularNumbers>{row.age}</Text>,
+    },
+    {
+      key: "live",
+      header: "Status",
+      width: pixel(120),
+      renderCell: row => (
+        <Text weight="medium" color={row.live ? undefined : "secondary"}>
+          {row.live ? "leasable" : "held"}
+        </Text>
+      ),
+    },
+    {
+      key: "actions",
+      header: "Actions",
+      width: pixel(240),
+      renderCell: row => {
+        const slot = slotByName.get(row.slot);
+        const action = rotateAction({
+          connected: slot?.connected ?? false,
+          live: row.live,
+          allowance: slot?.allowance ?? null,
+        });
+        return (
+          <VStack gap={0.5}>
+            <Button
+              label={action.label}
+              size="sm"
+              variant="secondary"
+              isDisabled={!action.enabled}
+              tooltip={action.reason ?? undefined}
+              onClick={() => onRotate(row)}
+              data-testid={`rotate-${row.ip}`}
+            />
+            {!action.enabled && action.reason !== null ? (
+              <Text type="supporting" color="secondary">
+                {`${action.label}: ${action.reason}`}
+              </Text>
+            ) : null}
+          </VStack>
+        );
+      },
+    },
+  ];
+}
 
 /**
  * Rows are entities, not controls: this only adds the stable `data-testid` the
@@ -131,6 +184,18 @@ export interface ExitTableProps {
 export function ExitTable({ snapshot }: ExitTableProps) {
   const [slotFilter, setSlotFilter] = useState<string>(ALL);
   const [countryFilter, setCountryFilter] = useState<string>(ALL);
+  const [issued, setIssued] = useState<CommandRecord[]>([]);
+  const [confirm, setConfirm] = useState<ExitRow | null>(null);
+  const [dialogError, setDialogError] = useState<string | null>(null);
+  const [isRotating, setIsRotating] = useState(false);
+  const announce = useAnnounce();
+  const announced = useRef(new Map<string, string>());
+
+  const slotByName = useMemo(() => {
+    const map = new Map<string, SlotView>();
+    for (const slot of snapshot.slots) map.set(slot.slot, slot);
+    return map;
+  }, [snapshot.slots]);
 
   const rows = useMemo(
     () =>
@@ -177,6 +242,62 @@ export function ExitTable({ snapshot }: ExitTableProps) {
       countryOptions.countries.includes(countryFilter);
     if (!known) setCountryFilter(ALL);
   }, [countryFilter, countryOptions]);
+
+  // The snapshot's record for the same id replaces this tab's immediate reply.
+  // A rotate that removes its row must still be able to report the ack, so the
+  // latest issued command is shown above the table, not only in the row.
+  const latestRotate = useMemo(() => {
+    let latest: CommandRecord | null = null;
+    for (const local of issued) {
+      const resolved =
+        snapshot.commands.find(command => command.id === local.id) ?? local;
+      if (latest === null || resolved.issuedAt >= latest.issuedAt) {
+        latest = resolved;
+      }
+    }
+    return latest;
+  }, [issued, snapshot.commands]);
+
+  useEffect(() => {
+    if (latestRotate === null) return;
+    const key = `${latestRotate.status}|${latestRotate.result ?? ""}`;
+    if (announced.current.get(latestRotate.id) === key) return;
+    announced.current.set(latestRotate.id, key);
+    announce(
+      `Rotate ${latestRotate.arg ?? "exit"} ${commandStatusText(latestRotate)}`,
+    );
+  }, [latestRotate, announce]);
+
+  function openRotate(row: ExitRow) {
+    setDialogError(null);
+    setConfirm(row);
+  }
+
+  async function confirmRotate() {
+    if (confirm === null || isRotating) return;
+    setIsRotating(true);
+    setDialogError(null);
+    const result = await sendCommand({
+      action: "rotate",
+      slot: confirm.slot,
+      arg: confirm.ip,
+    });
+    setIsRotating(false);
+
+    const record = result.record;
+    if (record === null) {
+      setDialogError(result.error);
+      return;
+    }
+    setIssued(current => [...current, record]);
+    // A failed result is the operator's answer, not something to hide behind a
+    // closed dialog. Only a delivered/queued command dismisses the warning.
+    if (record.status === "failed") {
+      setDialogError(commandStatusText(record));
+      return;
+    }
+    setConfirm(null);
+  }
 
   const filtered = rows.filter(row => {
     if (slotFilter !== ALL && row.slot !== slotFilter) return false;
@@ -237,6 +358,77 @@ export function ExitTable({ snapshot }: ExitTableProps) {
         </Text>
       </HStack>
 
+      {latestRotate !== null ? (
+        <Text type="supporting" color="secondary" data-testid="rotate-status">
+          {`Rotate ${latestRotate.arg ?? "exit"}: ${commandStatusText(latestRotate)}`}
+        </Text>
+      ) : null}
+
+      {confirm !== null ? (
+        <Dialog
+          isOpen
+          onOpenChange={isOpen => {
+            if (!isOpen) {
+              setConfirm(null);
+              setDialogError(null);
+            }
+          }}
+          width={440}
+          purpose="form"
+          padding={0}>
+          <Layout
+            header={
+              <DialogHeader
+                title={`Rotate ${confirm.address}?`}
+                subtitle={`This spends one change from ${confirm.slot}'s bucket.`}
+                onOpenChange={isOpen => {
+                  if (!isOpen) {
+                    setConfirm(null);
+                    setDialogError(null);
+                  }
+                }}
+              />
+            }
+            content={
+              <LayoutContent>
+                <VStack gap={2}>
+                  <Text>
+                    The old exit is released and a fresh address is leased. The
+                    replacement appears as soon as the runner confirms.
+                  </Text>
+                  {dialogError !== null ? (
+                    <Text type="supporting" data-testid="rotate-error">
+                      {dialogError}
+                    </Text>
+                  ) : null}
+                </VStack>
+              </LayoutContent>
+            }
+            footer={
+              <LayoutFooter>
+                <HStack gap={2} hAlign="end">
+                  <Button
+                    label="Cancel"
+                    variant="secondary"
+                    onClick={() => {
+                      setConfirm(null);
+                      setDialogError(null);
+                    }}
+                  />
+                  <Button
+                    label="Rotate exit"
+                    variant="primary"
+                    isLoading={isRotating}
+                    onClick={() => void confirmRotate()}
+                    data-testid="confirm-rotate"
+                  />
+                </HStack>
+              </LayoutFooter>
+            }
+          />
+        </Dialog>
+      ) : null}
+
       {rows.length === 0 ? (
         <EmptyState
           title="No exits yet"
@@ -261,7 +453,7 @@ export function ExitTable({ snapshot }: ExitTableProps) {
         <Table
           aria-label="Exits"
           data={filtered}
-          columns={columns}
+          columns={columnsFor(slotByName, openRotate)}
           idKey="id"
           density="compact"
           dividers="rows"
