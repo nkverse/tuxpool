@@ -575,8 +575,10 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     runner?.close();
     runner = null;
   }
+  // Astryx disables a Button with `aria-disabled`, not the native `disabled`
+  // property, so wait on the attribute the Popover trigger actually checks.
   await browserWaitFn(
-    `document.querySelector('[data-testid="start-${SLOT}"]')?.disabled === false`,
+    `document.querySelector('[data-testid="start-${SLOT}"]') !== null && document.querySelector('[data-testid="start-${SLOT}"]')?.getAttribute('aria-disabled') !== 'true'`,
     production ? 60_000 : 20_000,
     `start for ${SLOT} never became enabled`,
   );
