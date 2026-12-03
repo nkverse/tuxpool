@@ -50,6 +50,14 @@ const SLOTS_DESKTOP_SCREENSHOT = path.join(
 const SLOTS_NARROW_SCREENSHOT = path.join(NOTES_SCREENS, "slots-narrow.png");
 const EXITS_DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "exits-desktop.png");
 const EXITS_NARROW_SCREENSHOT = path.join(NOTES_SCREENS, "exits-390.png");
+const COMMANDS_DESKTOP_SCREENSHOT = path.join(
+  NOTES_SCREENS,
+  "commands-desktop.png",
+);
+const COMMANDS_NARROW_SCREENSHOT = path.join(
+  NOTES_SCREENS,
+  "commands-390.png",
+);
 const ACCEPTANCE_DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "10-desktop.png");
 const ACCEPTANCE_DRAWER_SCREENSHOT = path.join(NOTES_SCREENS, "10-narrow-drawer.png");
 const FIX_CONFIG_FOOTER_SCREENSHOT = path.join(
@@ -1029,6 +1037,8 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     `the start row does not show time, action, slot, issuer, status and result: ${JSON.stringify(commandRows)}`,
   );
   stamp("commands timeline shows the stop and start", commandsStart);
+  await ab(["screenshot", COMMANDS_DESKTOP_SCREENSHOT]);
+  assertScreenshotHasPixels(COMMANDS_DESKTOP_SCREENSHOT);
 
   // Config: change one default, save, and see the save acknowledged. In
   // production the panel and its Save control are checked without touching
@@ -1231,6 +1241,35 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       assert.ok(
         exitFit.ok,
         `the 390-wide exit table scrolls sideways: ${JSON.stringify(exitFit)}`,
+      );
+    }
+    if (entry.destination === "commands") {
+      // The anchored marker column must not push the timeline past the phone's
+      // content width; the region and every ancestor up to the page must fit.
+      await ab(["screenshot", COMMANDS_NARROW_SCREENSHOT]);
+      assertScreenshotHasPixels(COMMANDS_NARROW_SCREENSHOT);
+      const commandsFit = JSON.parse(
+        JSON.parse(
+          await ab([
+            "eval",
+            `JSON.stringify((() => {
+              const row = document.querySelector('[data-testid="command-row"]');
+              if (!row) return {ok: false, why: 'command rows missing'};
+              const region = row.parentElement ?? row;
+              const offenders = [];
+              for (let node = row; node !== null; node = node.parentElement) {
+                if (node.scrollWidth > node.clientWidth + 1) {
+                  offenders.push(node.tagName.toLowerCase() + ' ' + node.scrollWidth + '>' + node.clientWidth);
+                }
+              }
+              return {ok: offenders.length === 0, scrollWidth: region.scrollWidth, clientWidth: region.clientWidth, offenders};
+            })())`,
+          ]),
+        ) as string,
+      ) as { ok: boolean; why?: string; offenders?: string[] };
+      assert.ok(
+        commandsFit.ok,
+        `the 390-wide commands timeline overflows horizontally: ${JSON.stringify(commandsFit)}`,
       );
     }
   }

@@ -1,4 +1,5 @@
 import { Card } from "@astryxdesign/core/Card";
+import { Center } from "@astryxdesign/core/Center";
 import { HStack, StackItem, VStack } from "@astryxdesign/core/Stack";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Text } from "@astryxdesign/core/Text";
@@ -20,9 +21,34 @@ export interface CommandTimelineProps {
 }
 
 /**
+ * The timeline template anchors every entry on a fixed leading column. The
+ * avatar there carries identity; a command entry carries delivery status, so
+ * the marker is the same 40px muted square with the status dot centred in it
+ * and the entry's content beginning at the same left edge.
+ */
+function CommandMarker({
+  tone,
+  description,
+  isCompact,
+}: {
+  tone: CommandRowModel["statusTone"];
+  description: string;
+  isCompact: boolean;
+}) {
+  const size = isCompact ? 28 : 40;
+  return (
+    <Card variant="muted" padding={0} width={size} height={size}>
+      <Center width="100%" height="100%">
+        <StatusDot variant={tone} label={description} />
+      </Center>
+    </Card>
+  );
+}
+
+/**
  * One command entry, in the template's timeline style. The full variant is the
  * Commands destination; the compact variant is the same entry in miniature
- * inside a slot's inspector. Both keep the status dot, the server's status
+ * inside a slot's inspector. Both keep the status marker, the server's status
  * word, the time, the action and the runner's result.
  */
 export function CommandTimeline({
@@ -40,9 +66,10 @@ export function CommandTimeline({
             gap={3}
             vAlign="start"
             data-testid={hasTestIds ? "command-row" : undefined}>
-            <StatusDot
-              variant={row.statusTone}
-              label={row.statusDescription}
+            <CommandMarker
+              tone={row.statusTone}
+              description={row.statusDescription}
+              isCompact
             />
             <Text type="supporting" color="secondary" hasTabularNumbers>
               {row.timeLabel}
@@ -79,9 +106,10 @@ export function CommandTimeline({
             gap={2}
             data-testid={hasTestIds ? "command-row" : undefined}>
             <HStack gap={3} vAlign="start">
-              <StatusDot
-                variant={row.statusTone}
-                label={row.statusDescription}
+              <CommandMarker
+                tone={row.statusTone}
+                description={row.statusDescription}
+                isCompact={false}
               />
               <StackItem size="fill">
                 <VStack gap={2}>

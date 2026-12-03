@@ -1,5 +1,7 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+import type { ReactNode } from "react";
+
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import {
   Layout,
@@ -17,6 +19,8 @@ import type { PoolSnapshot } from "./protocol.ts";
 export interface CommandLogProps {
   /** The current live snapshot; every socket message replaces it. */
   snapshot: PoolSnapshot;
+  /** The shell's stale-feed banner, placed above the page heading. */
+  staleBanner?: ReactNode;
 }
 
 /**
@@ -25,7 +29,7 @@ export interface CommandLogProps {
  * invents a row; a status is always the server's own word plus a dot, so the
  * four states differ without colour alone.
  */
-export function CommandLog({ snapshot }: CommandLogProps) {
+export function CommandLog({ snapshot, staleBanner }: CommandLogProps) {
   const rows = commandRowModels(snapshot.commands);
 
   return (
@@ -36,6 +40,8 @@ export function CommandLog({ snapshot }: CommandLogProps) {
         <LayoutContent padding={6}>
           <Section>
             <VStack gap={4}>
+              {staleBanner}
+
               <HStack vAlign="center">
                 <StackItem size="fill">
                   <Heading level={2} accessibilityLevel={1}>

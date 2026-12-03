@@ -307,7 +307,17 @@ function SignedInCockpit({
           }
         />
       ) : view === "commands" ? (
-        <CommandsDestination snapshot={snapshot} />
+        <CommandsDestination
+          snapshot={snapshot}
+          staleBanner={
+            isStale ? (
+              <StaleFeedBanner
+                status={status}
+                lastSnapshotAt={lastSnapshotAt}
+              />
+            ) : undefined
+          }
+        />
       ) : (
         <ConfigDestination snapshot={snapshot} />
       )}
