@@ -1,0 +1,11 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tuxpool-edge",
+  "main": "src/edge/index.ts",
+  "compatibility_date": "2026-11-20",
+  "observability": { "enabled": true },
+  "durable_objects": { "bindings": [{ "name": "POOL", "class_name": "PoolObject" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["PoolObject"] }],
+  "vars": { "GITHUB_REPO": "pilotxstudioinc/tuxpool" },
+  "workers_dev": true
+}

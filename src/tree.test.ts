@@ -8,7 +8,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { limitIsThrottle } from "./tree.ts";
+import { limitIsThrottle, TreeBuilder, type TreeReport } from "./tree.ts";
+import { FakeRelay, type FakeChange } from "./tuxler/fake-relay.ts";
 
 test("a limit reply is a throttle while allowance remains", () => {
   assert.equal(limitIsThrottle(5), true);
@@ -21,4 +22,101 @@ test("a limit reply with no allowance left is the bucket being spent", () => {
 
 test("an unmetered bucket never turns a limit reply into budget-exhaustion", () => {
   assert.equal(limitIsThrottle(null), true);
+});
+
+const EMAIL = "operator@example.test";
+const PASSWORD = "correct-horse-battery";
+
+/** A child session reaches the fake relay through its parent's exit. */
+const TUNNELS = {
+  "server1.ipsharkk.com": "forward" as const,
+  "127.0.0.1": "forward" as const,
+};
+
+function distinctChanges(count: number): FakeChange[] {
+  return Array.from({ length: count }, (_, index) => ({
+    kind: "changed" as const,
+    ip: `198.51.100.${10 + index}`,
+  }));
+}
+
+async function withTree(
+  options: { depth: number; branch: number },
+  run: (builder: TreeBuilder, report: TreeReport) => Promise<void>,
+): Promise<void> {
+  const relay = await FakeRelay.start({
+    changes: distinctChanges(12),
+    tunnelHosts: TUNNELS,
+  });
+  const builder = new TreeBuilder({
+    email: EMAIL,
+    password: PASSWORD,
+    relayHost: "server1.ipsharkk.com",
+    depth: options.depth,
+    branch: options.branch,
+    country: "any",
+    pacingMs: 0,
+    changeTimeoutMs: 2_000,
+    resolveEndpoint: relay.resolve,
+  });
+  try {
+    await run(builder, await builder.build());
+  } finally {
+    builder.stop();
+    await relay.close();
+  }
+}
+
+test("replacing a ready leaf buys a fresh child under the same parent", async () => {
+  await withTree({ depth: 1, branch: 1 }, async (builder, report) => {
+    const leaf = report.exits[0]!;
+    const before = builder.snapshot();
+
+    const replacement = await builder.replace(leaf.id);
+
+    assert.notEqual(replacement, null);
+    assert.notEqual(replacement!.id, leaf.id);
+    assert.equal(replacement!.status, "ready");
+    assert.equal(replacement!.parent, "root");
+    assert.deepEqual(builder.tree.find((node) => node.id === "root")!.children, [
+      replacement!.id,
+    ]);
+    assert.equal(builder.snapshot().leasable, before.leasable);
+  });
+});
+
+test("a parent cannot be replaced", async () => {
+  await withTree({ depth: 1, branch: 1 }, async (builder) => {
+    const before = builder.tree.map((node) => ({
+      id: node.id,
+      parent: node.parent,
+      children: [...node.children],
+      status: node.status,
+    }));
+
+    const replacement = await builder.replace("root");
+
+    assert.equal(replacement, null);
+    assert.deepEqual(
+      builder.tree.map((node) => ({
+        id: node.id,
+        parent: node.parent,
+        children: [...node.children],
+        status: node.status,
+      })),
+      before,
+    );
+  });
+});
+
+test("a dead or unknown node cannot be replaced", async () => {
+  await withTree({ depth: 1, branch: 1 }, async (builder, report) => {
+    const leaf = report.exits[0]!;
+    builder.dropNode(leaf.id);
+    const nodes = builder.tree.length;
+
+    assert.equal(await builder.replace(leaf.id), null);
+    assert.equal(await builder.replace("no-such-node"), null);
+    assert.equal(builder.tree.length, nodes);
+  });
 });

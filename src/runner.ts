@@ -13,6 +13,8 @@
 import { emptyBucketState, isSpent, readBucket, type BucketState } from "./bucket.ts";
 import { TuxlerSessionError } from "./tuxler/control.ts";
 import { IpLedger } from "./ip-ledger.ts";
+import type { CommandInbox } from "./pool/command-inbox.ts";
+import type { RunnerReport } from "./pool/protocol.ts";
 import type { PoolRegistry } from "./pool/registry.ts";
 import { TreeBuilder, type ChangeBudget, type TreeReport } from "./tree.ts";
 
@@ -22,7 +24,11 @@ export type RecycleReason =
   | "build-failed"
   | "budget-exhausted"
   | "bucket-unreadable"
-  | "login-rejected";
+  | "login-rejected"
+  /** The cockpit stopped this slot; the workflow must not re-dispatch it. */
+  | "stop-requested"
+  /** The cockpit drained it: stop buying, finish the hold, then recycle. */
+  | "drained";
 
 export interface SlotOptions {
   email: string;
@@ -41,6 +47,12 @@ export interface SlotOptions {
   slot?: string;
   /** A record not refreshed within this window is pruned. Defaults to 180 s. */
   registryTtlMs?: number;
+  /** Commands from the cockpit arrive here and are applied at loop boundaries. */
+  inbox?: CommandInbox;
+  /** Publish the slot's state for the cockpit; best-effort. */
+  report?: (report: RunnerReport) => void;
+  /** GitHub Actions run id, so the cockpit can cancel a stuck slot. */
+  runId?: string | null;
   log?: (line: string) => void;
 }
 
@@ -135,7 +147,78 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   const budget: ChangeBudget = { remaining };
   log(`bucket allowance: ${remaining === null ? "unmetered" : `${remaining} change(s)`}`);
 
+  let stopRequested = false;
+  let draining = false;
+  let holding = false;
+
+  const totals = () => {
+    const snapshots = builders.map((builder) => builder.snapshot());
+    return {
+      leasable: snapshots.reduce((total, snap) => total + snap.leasable, 0),
+      uniqueIps: new Set(snapshots.flatMap((snap) => snap.exits.map((exit) => exit.ip))).size,
+      changesSpent: snapshots.reduce((total, snap) => total + snap.changesSpent, 0),
+    };
+  };
+
+  const publish = (): void => {
+    if (options.report === undefined) return;
+    try {
+      options.report({
+        slot: slotName,
+        bucket: bucket.clientIp,
+        country: options.country ?? "US",
+        phase: stopRequested ? "stopped" : draining ? "draining" : holding ? "holding" : "building",
+        ...totals(),
+        allowance: remaining,
+        runId: options.runId ?? null,
+      });
+    } catch (error) {
+      log(`report failed (${(error as Error).message})`);
+    }
+  };
+
+  /** Replace one held exit with a fresh one; used by the cockpit's `rotate`. */
+  const rotate = async (ip: string | null): Promise<string> => {
+    for (const builder of builders) {
+      const exits = builder.snapshot().exits;
+      const target = ip === null ? exits[0] : exits.find((exit) => exit.ip === ip);
+      if (target === undefined) continue;
+      const replacement = await builder.replace(target.id);
+      return replacement === null ? `could not replace ${target.ip}` : `replaced ${target.ip}`;
+    }
+    return ip === null ? "no leasable exit to rotate" : `no held exit ${ip}`;
+  };
+
+  /**
+   * Apply every command that arrived since the last boundary. Acks settle only
+   * here, after the change is real, so "acked" in the cockpit means it happened.
+   */
+  const applyCommands = async (): Promise<void> => {
+    if (options.inbox === undefined) return;
+    for (const pending of options.inbox.take()) {
+      const { action } = pending.command;
+      try {
+        if (action === "stop") {
+          stopRequested = true;
+          pending.settle("stopped");
+        } else if (action === "drain") {
+          draining = true;
+          pending.settle("draining");
+        } else if (action === "rotate") {
+          pending.settle(await rotate(pending.command.arg));
+        } else {
+          pending.settle("unsupported on a connected runner");
+        }
+      } catch (error) {
+        pending.settle(`failed: ${(error as Error).message}`);
+      }
+    }
+  };
+
   for (let root = 0; root < roots; root += 1) {
+    await applyCommands();
+    if (stopRequested || draining) break;
+
     const builder = new TreeBuilder({
       email: options.email,
       password: options.password,
@@ -220,6 +303,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   log(`ip ledger: ${JSON.stringify(ledger.report())}`);
 
   if (leasable === 0) {
+    options.inbox?.failAll("slot ended before the command was applied");
     for (const builder of builders) builder.stop();
     return {
       recycle: true,
@@ -233,17 +317,31 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   }
 
   const until = Date.now() + (options.holdMinutes ?? 60) * 60_000;
+  holding = true;
+  publish();
+  await applyCommands();
   let lastLog = 0;
-  while (Date.now() < until) {
-    await sleep(30_000);
-    await settle();
-    if (options.registry !== undefined) {
-      try {
-        await options.registry.heartbeat(slotName);
-      } catch (error) {
-        log(`registry: heartbeat failed (${(error as Error).message})`);
+  let lastBeat = Date.now();
+  // Commands are checked every few seconds even though the registry heartbeat is
+  // slower: stop should feel immediate, not wait out a 30 s tick.
+  while (Date.now() < until && !stopRequested) {
+    await sleep(5_000);
+    await applyCommands();
+    if (stopRequested) break;
+
+    if (Date.now() - lastBeat >= 30_000) {
+      await settle();
+      if (options.registry !== undefined) {
+        try {
+          await options.registry.heartbeat(slotName);
+        } catch (error) {
+          log(`registry: heartbeat failed (${(error as Error).message})`);
+        }
       }
+      publish();
+      lastBeat = Date.now();
     }
+
     if (Date.now() - lastLog >= 120_000) {
       const live = builders.reduce((total, builder) => total + builder.snapshot().ready, 0);
       log(`hold: ${live} ready`);
@@ -251,14 +349,20 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     }
   }
 
+  options.inbox?.failAll("slot ended before the command was applied");
   for (const builder of builders) builder.stop();
 
-  // A forest that could not buy every root has spent the bucket; one that could is
-  // only out of time. Either way the runner's useful life here is over, because the
-  // next step up is a new egress IP.
+  // Stop is the only outcome a new runner would defeat: the cockpit asked for this
+  // slot to end. Drain and budget exhaustion still want a fresh egress IP.
   return {
-    recycle: true,
-    reason: budgetHit || reports.length < roots ? "budget-exhausted" : "hold-complete",
+    recycle: !stopRequested,
+    reason: stopRequested
+      ? "stop-requested"
+      : draining
+        ? "drained"
+        : budgetHit || reports.length < roots
+          ? "budget-exhausted"
+          : "hold-complete",
     bucket,
     reports,
     uniqueIps,

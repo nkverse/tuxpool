@@ -60,6 +60,36 @@ Concurrency is grouped **per slot**, so ten slots run in parallel. The demo's
 model fixes.
 
 
+## Pool Durable Object
+
+Shared state and control live in one Durable Object (`tuxpool-edge`). It is the
+single source of truth for exits; the old `pool-state` git branch is history now,
+not an input.
+
+- **Registry:** `POST /v1/register`, `/v1/heartbeat`, `/v1/prune`; `GET /v1/list`.
+  One object means the duplicate rule runs one-at-a-time, so there is no
+  compare-and-swap and no lost update.
+- **Control:** `POST /v1/command` with `{ action, slot, arg }`:
+  - `start` dispatches the slot workflow (no runner socket needed).
+  - `stop`, `drain`, `rotate` reach a connected runner. `stop` ends the slot and
+    forbids re-dispatch; `drain` stops buying, finishes the hold, then recycles;
+    `rotate` replaces one held exit (`arg` is its IP).
+  - A command is acked only after the runner applied it, not when it was received.
+- **Live feed:** `POST /v1/ticket`, then `wss://<worker>/v1/socket?ticket=…`. UI
+  sockets receive a full snapshot on every change; runner sockets receive commands.
+- **Auth:** `POOL_TOKEN` bearer for HTTP, a 120 s HMAC ticket for sockets. The token
+  never appears in a URL or a log line.
+
+```bash
+npx wrangler dev --var POOL_TOKEN:dev-token
+node --import tsx scripts/edge-check.mts --url http://127.0.0.1:8787 --token dev-token
+npx wrangler deploy
+```
+
+Worker secrets: `POOL_TOKEN`, `GITHUB_DISPATCH_TOKEN`. Runner config: repo variable
+`TUXPOOL_POOL_URL` and secret `TUXPOOL_POOL_TOKEN`. Without them a runner still
+builds and holds, just with no shared dedupe and no cockpit commands.
+
 ## Non-negotiables
 
 - Never lease a parent exit; never report a dead exit as ready.

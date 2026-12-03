@@ -5,11 +5,17 @@
  *
  * Exits 0 and writes `recycle=yes` plus a reason to $GITHUB_OUTPUT. The workflow
  * decides whether to re-dispatch; the process never tries to resurrect itself.
+ *
+ * The pool Durable Object is optional, not required: without `TUXPOOL_POOL_URL`
+ * and `TUXPOOL_POOL_TOKEN` the runner still builds and holds, just with no shared
+ * dedupe and no cockpit commands.
  */
 import { appendFileSync } from "node:fs";
 
-import { GitHubRegistry } from "../src/pool/github-registry.ts";
+import { CommandInbox } from "../src/pool/command-inbox.ts";
 import type { PoolRegistry } from "../src/pool/registry.ts";
+import { RemoteRegistry } from "../src/pool/remote-registry.ts";
+import { SlotChannel } from "../src/pool/slot-channel.ts";
 import { runSlot } from "../src/runner.ts";
 
 function arg(name: string, fallback: string): string {
@@ -28,28 +34,60 @@ function output(key: string, value: string) {
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${key}=${value}\n`);
 }
 
-// Shared state: a branch of this repo, readable by every runner, settles the same
-// address reported by two of them. Built only when the workflow supplies a token
-// and a repo slug; a local run stays in-process.
-const token = process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN;
-const [owner, repo] = (process.env.GITHUB_REPOSITORY ?? "").split("/");
+const log = (line: string) => console.log(line);
+
+const poolUrl = process.env.TUXPOOL_POOL_URL ?? "";
+const poolToken = process.env.TUXPOOL_POOL_TOKEN ?? "";
+const poolReady = poolUrl !== "" && poolToken !== "";
+const runId = process.env.GITHUB_RUN_ID ?? null;
+const slot = process.env.TUXPOOL_SLOT ?? "local";
+const country = arg("--country", "US");
+
+// Shared state is the Durable Object now. The GitHub-state branch is retired.
 let registry: PoolRegistry | undefined;
-if (token !== undefined && token !== "" && owner !== "" && repo !== "") {
-  registry = new GitHubRegistry({ token, owner, repo });
+if (poolReady) registry = new RemoteRegistry({ url: poolUrl, token: poolToken });
+
+// The command channel: the cockpit's stop/rotate/drain reach the runner here and
+// are applied by the slot loop, which is the only thing that may touch the tree.
+const inbox = new CommandInbox();
+let channel: SlotChannel | undefined;
+if (poolReady) {
+  channel = new SlotChannel({
+    url: poolUrl,
+    token: poolToken,
+    slot,
+    runId,
+    bucket: null,
+    country,
+    onCommand: inbox.push,
+    log,
+  });
+  try {
+    await channel.start();
+    log(`pool channel: connected as ${slot}`);
+  } catch (error) {
+    // A control-plane outage must not stop the pool from building.
+    log(`pool channel unavailable (${(error as Error).message})`);
+  }
 }
-const slot = process.env.TUXPOOL_SLOT ?? process.env.GITHUB_RUN_ID ?? "local";
 
 const result = await runSlot({
   email,
   password,
   roots: Number(arg("--roots", "10")),
   branch: Number(arg("--branch", "5")),
-  country: arg("--country", "US"),
+  country,
   holdMinutes: Number(arg("--hold", "60")),
   pacingMs: Number(arg("--pacing", "5000")),
   ...(registry === undefined ? {} : { registry }),
+  ...(channel === undefined ? {} : { report: (report) => channel.report(report) }),
+  inbox,
+  runId,
   slot,
+  log,
 });
+
+channel?.stop();
 
 output("recycle", String(result.recycle));
 output("reason", result.reason);

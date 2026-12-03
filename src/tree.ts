@@ -19,7 +19,7 @@ import { once } from "node:events";
 import type { Duplex } from "node:stream";
 
 import { startSession, type TuxlerSession } from "./tuxler/control.ts";
-import { XorSocket, tunneledTransport } from "./tuxler/transport.ts";
+import { XorSocket, tunneledTransport, type EndpointResolver } from "./tuxler/transport.ts";
 import { cymruLookup, validateExit } from "./tuxler/validate.ts";
 import type { ChangeRequest } from "./tuxler/change.ts";
 import { IpLedger } from "./ip-ledger.ts";
@@ -47,6 +47,8 @@ export interface TreeOptions {
   email: string;
   password: string;
   relayHost?: string;
+  /** Where `serverN.ipsharkk.com` resolves. Identity in production; loopback in tests. */
+  resolveEndpoint?: EndpointResolver;
   /** 0..3. 0 is a single root exit. */
   depth?: number;
   /** Child sessions per node. The relay was measured at >=5 concurrent tunnels per exit. */
@@ -205,10 +207,13 @@ async function mapLimit<T, R>(
 }
 
 export class TreeBuilder {
-  private readonly options: Required<Omit<TreeOptions, "onEvent" | "ledger" | "silenceMs" | "budget">> & {
+  private readonly options: Required<
+    Omit<TreeOptions, "onEvent" | "ledger" | "silenceMs" | "budget" | "resolveEndpoint">
+  > & {
     onEvent: (e: TreeEvent) => void;
     silenceMs?: number;
     budget?: ChangeBudget;
+    resolveEndpoint?: EndpointResolver;
   };
   private readonly nodes = new Map<string, TreeNode>();
   private readonly sessions = new Map<string, TuxlerSession>();
@@ -279,6 +284,10 @@ export class TreeBuilder {
 
   private async openSession(node: TreeNode): Promise<TuxlerSession> {
     const chain = node.parent === null ? [] : this.lineage(node.parent);
+    // Exit hosts are resolved the same way the session's own entry host is: identity
+    // in production, loopback under the fake relay.
+    const resolve = this.options.resolveEndpoint;
+    const path = resolve === undefined ? chain : chain.map((exit) => resolve(exit.host, exit.port));
     return startSession({
       host: this.options.relayHost,
       port: 29_990,
@@ -286,9 +295,10 @@ export class TreeBuilder {
       password: this.options.password,
       silenceMs: this.options.silenceMs,
       changeTimeoutMs: this.options.changeTimeoutMs,
+      resolveEndpoint: this.options.resolveEndpoint,
       ...(node.parent === null
         ? {}
-        : { transport: tunneledTransport((target) => dialThrough(chain, target)) }),
+        : { transport: tunneledTransport((target) => dialThrough(path, target)) }),
     });
   }
 
@@ -591,6 +601,32 @@ export class TreeBuilder {
     this.sessions.delete(nodeId);
     this.exits.delete(nodeId);
     if (node.ip !== null) this.ledger.release(node.ip, `${this.instanceId}:${node.id}`);
+  }
+
+  /**
+   * Replace one ready leaf with a fresh exit under the same parent.
+   *
+   * Used by the cockpit's `rotate` command: the old leaf's session and tunnel are
+   * released (dropNode), then a new child is bought for the same parent. A parent
+   * cannot be replaced — dropping a tunnel strands its children — so it returns null.
+   */
+  async replace(nodeId: string): Promise<TreeNode | null> {
+    const node = this.nodes.get(nodeId);
+    if (node === undefined || node.status !== "ready" || node.children.length > 0) return null;
+
+    const parent = node.parent === null ? null : (this.nodes.get(node.parent) ?? null);
+    this.dropNode(nodeId);
+    if (parent !== null) {
+      const index = parent.children.indexOf(nodeId);
+      if (index !== -1) parent.children.splice(index, 1);
+    }
+
+    const replacement = await this.spawn(parent);
+    if (replacement === null) return null;
+    // Roots are re-linked by `build`'s level map; only children live in a parent's
+    // `children` array, and spend keeps its budget through `spawn`.
+    if (parent !== null) parent.children.push(replacement.id);
+    return replacement;
   }
 
   stop() {

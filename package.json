@@ -14,12 +14,14 @@
     "probe:nesting": "node --env-file-if-exists=.env.local --import tsx scripts/probe-nesting.mts",
     "probe:api": "node --env-file-if-exists=.env.local --import tsx scripts/probe-api.mts",
     "probe:change": "node --env-file-if-exists=.env.local --import tsx scripts/probe-change.mts",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
     "test": "node --import tsx --test 'src/**/*.test.ts'"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261129.1",
     "@types/node": "^20.19.0",
     "tsx": "^4.20.0",
-    "typescript": "^5.9.0"
+    "typescript": "^5.9.0",
+    "wrangler": "^4.0.0"
   }
 }

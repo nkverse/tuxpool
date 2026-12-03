@@ -1,0 +1,618 @@
+/**
+ * The pool, as one Durable Object.
+ *
+ * This is the single source of truth the cockpit and every runner talk to. A
+ * Durable Object is exactly the right shape for it: one instance named `pool`,
+ * one thread of execution, storage that survives eviction, and WebSockets that
+ * hibernate. Concurrency stops being a problem — two runners registering the same
+ * address simply run one after the other, so no compare-and-swap, no lost update,
+ * and no second copy of the duplicate rule.
+ *
+ * `register` delegates the duplicate decision to `reconcile`, which already knows
+ * that a live exit outranks a dead one and that age breaks the tie. Sockets are
+ * accepted through the hibernation API, so a quiet pool costs nothing to keep a
+ * cockpit attached to.
+ *
+ * Authentication is *not* here. The worker verifies the bearer token or the
+ * signed ticket and forwards role/slot claims as headers; this object trusts them.
+ */
+import { reconcile, type ExitRecord, type RegisterResult } from "../pool/registry.ts";
+import type {
+  ClientMessage,
+  CommandRecord,
+  CommandRequest,
+  PoolSnapshot,
+  RunnerReport,
+  ServerMessage,
+  SlotPhase,
+  SlotView,
+} from "../pool/protocol.ts";
+import { PROTOCOL_VERSION } from "../pool/protocol.ts";
+
+export interface PoolEnv {
+  POOL: DurableObjectNamespace;
+  /** Shared secret for runners and the cockpit. Set with `wrangler secret put`. */
+  POOL_TOKEN: string;
+  /** `owner/repo` that hosts the slot workflow. */
+  GITHUB_REPO: string;
+  /** Token that may dispatch/cancel workflows; absent means commands stay local. */
+  GITHUB_DISPATCH_TOKEN?: string;
+  /** Workflow file name. Default `slot.yml`. */
+  SLOT_WORKFLOW?: string;
+  /** Git ref to dispatch. Default `main`. */
+  GITHUB_REF?: string;
+}
+
+interface StoredState {
+  version: 1;
+  exits: Record<string, ExitRecord>;
+  slots: Record<string, SlotView>;
+  commands: CommandRecord[];
+  duplicatesRemoved: number;
+}
+
+interface SocketAttachment {
+  role: "runner" | "ui";
+  slot: string | null;
+  runId: string | null;
+}
+
+const MAX_COMMANDS = 50;
+const ALARM_MS = 60_000;
+/** A slot that has not reported for this long is forgotten, not just hidden. */
+const SLOT_TTL_MS = 30 * 60_000;
+const DEFAULT_EXIT_TTL_MS = 180_000;
+const MAX_EXIT_TTL_MS = 60 * 60_000;
+
+const emptyState = (): StoredState => ({
+  version: 1,
+  exits: {},
+  slots: {},
+  commands: [],
+  duplicatesRemoved: 0,
+});
+
+const recordKey = (record: Pick<ExitRecord, "ip" | "port">): string =>
+  `${record.ip}:${record.port}`;
+
+const json = (body: unknown, status = 200): Response =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+
+const fail = (message: string, status = 400): Response => json({ error: message }, status);
+
+export class PoolObject implements DurableObject {
+  private state: StoredState = emptyState();
+  private loaded = false;
+
+  constructor(
+    private readonly ctx: DurableObjectState,
+    private readonly env: PoolEnv,
+  ) {
+    this.ctx.blockConcurrencyWhile(async () => {
+      this.state = await this.load();
+      this.loaded = true;
+      await this.armAlarm();
+    });
+  }
+
+  private async load(): Promise<StoredState> {
+    const stored = (await this.ctx.storage.get<StoredState>("pool")) ?? null;
+    if (stored === null) return emptyState();
+    // Storage outlives code, so never trust a document written by an older shape.
+    return {
+      version: 1,
+      exits: stored.exits ?? {},
+      slots: stored.slots ?? {},
+      commands: stored.commands ?? [],
+      duplicatesRemoved: stored.duplicatesRemoved ?? 0,
+    };
+  }
+
+  private async persist(): Promise<void> {
+    await this.ctx.storage.put("pool", this.state);
+  }
+
+  private async armAlarm(): Promise<void> {
+    const current = await this.ctx.storage.getAlarm();
+    if (current === null) await this.ctx.storage.setAlarm(Date.now() + ALARM_MS);
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    if (!this.loaded) await this.ctx.storage.get("pool");
+    const url = new URL(request.url);
+    const path = url.pathname;
+
+    if (path === "/socket") return this.openSocket(request);
+
+    if (path === "/snapshot" && request.method === "GET") {
+      return json(this.snapshot());
+    }
+
+    if (path === "/list" && request.method === "GET") {
+      return json(await this.list());
+    }
+
+    if (request.method !== "POST") return fail("method not allowed", 405);
+
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return fail("invalid json");
+    }
+
+    switch (path) {
+      case "/register":
+        return this.handleRegister(body);
+      case "/heartbeat":
+        return this.handleHeartbeat(body);
+      case "/prune":
+        return this.handlePrune(body);
+      case "/command":
+        return this.handleCommand(body);
+      default:
+        return fail("not found", 404);
+    }
+  }
+
+  // --- registry -----------------------------------------------------------
+
+  private async handleRegister(body: unknown): Promise<Response> {
+    const record = parseRecord((body as { record?: unknown } | null)?.record);
+    if (record instanceof Response) return record;
+    const result = await this.register(record);
+    return json(result);
+  }
+
+  async register(record: ExitRecord): Promise<RegisterResult> {
+    const key = recordKey(record);
+    const existing = this.state.exits[key];
+    // A refresh must not make an old exit look new: `firstSeen` is what lets it
+    // outrank a fresher copy of the same address.
+    const stored: ExitRecord = {
+      ...record,
+      firstSeen: existing?.firstSeen ?? record.firstSeen,
+      lastSeen: Date.now(),
+    };
+    this.state.exits[key] = stored;
+
+    const { keep, evicted } = reconcile(Object.values(this.state.exits));
+    for (const loser of evicted) {
+      delete this.state.exits[recordKey(loser)];
+      this.state.duplicatesRemoved += 1;
+    }
+
+    const survived = keep.some((kept) => recordKey(kept) === key);
+    await this.persist();
+    this.broadcast();
+    return { status: survived ? "kept" : "shadowed", evicted };
+  }
+
+  private async handleHeartbeat(body: unknown): Promise<Response> {
+    const slot = (body as { slot?: unknown } | null)?.slot;
+    if (typeof slot !== "string" || slot === "") return fail("slot required");
+    await this.heartbeat(slot);
+    return json({ ok: true });
+  }
+
+  async heartbeat(slot: string): Promise<void> {
+    const now = Date.now();
+    for (const record of Object.values(this.state.exits)) {
+      if (record.slot === slot) record.lastSeen = now;
+    }
+    const view = this.state.slots[slot];
+    if (view !== undefined) {
+      view.lastSeen = now;
+      view.connected = this.runnerSockets(slot).length > 0;
+    }
+    await this.persist();
+    this.broadcast();
+  }
+
+  private async handlePrune(body: unknown): Promise<Response> {
+    const raw = (body as { ttlMs?: unknown } | null)?.ttlMs;
+    const ttlMs = typeof raw === "number" && Number.isFinite(raw) ? raw : DEFAULT_EXIT_TTL_MS;
+    const dropped = await this.prune(ttlMs);
+    return json(dropped);
+  }
+
+  async prune(ttlMs: number): Promise<ExitRecord[]> {
+    const now = Date.now();
+    const ttl = Math.min(Math.max(ttlMs, 10_000), MAX_EXIT_TTL_MS);
+    const dropped: ExitRecord[] = [];
+    for (const [key, record] of Object.entries(this.state.exits)) {
+      if (now - record.lastSeen > ttl) {
+        delete this.state.exits[key];
+        dropped.push(record);
+      }
+    }
+    for (const [slot, view] of Object.entries(this.state.slots)) {
+      if (now - view.lastSeen > Math.max(ttl * 2, SLOT_TTL_MS)) delete this.state.slots[slot];
+    }
+    if (dropped.length > 0) {
+      await this.persist();
+      this.broadcast();
+    }
+    return dropped;
+  }
+
+  async list(): Promise<ExitRecord[]> {
+    return Object.values(this.state.exits).map((record) => ({ ...record }));
+  }
+
+  // --- commands -----------------------------------------------------------
+
+  private async handleCommand(body: unknown): Promise<Response> {
+    const input = (body ?? {}) as CommandRequest & { issuedBy?: string };
+    const action = input.action;
+    if (action !== "start" && action !== "stop" && action !== "rotate" && action !== "drain") {
+      return fail("unknown action");
+    }
+    if (action !== "start" && (typeof input.slot !== "string" || input.slot === "")) {
+      return fail("slot required");
+    }
+    const command = await this.command({
+      action,
+      ...(typeof input.slot === "string" ? { slot: input.slot } : {}),
+      ...(typeof input.arg === "string" ? { arg: input.arg } : {}),
+    }, input.issuedBy ?? "ui");
+    const status = command.status === "failed" ? 502 : 202;
+    return json(command, status);
+  }
+
+  async command(request: CommandRequest, issuedBy = "ui"): Promise<CommandRecord> {
+    const now = Date.now();
+    const command: CommandRecord = {
+      id: crypto.randomUUID(),
+      action: request.action,
+      slot: request.slot ?? null,
+      arg: request.arg ?? null,
+      issuedAt: now,
+      issuedBy,
+      status: "queued",
+      result: null,
+    };
+
+    if (request.action === "start") {
+      await this.dispatch(command);
+    } else {
+      this.deliver(command);
+    }
+
+    this.state.commands = [...this.state.commands, command].slice(-MAX_COMMANDS);
+    await this.persist();
+    this.broadcast();
+    return command;
+  }
+
+  /** Send a command to the runner holding the slot. */
+  private deliver(command: CommandRecord): void {
+    const slot = command.slot;
+    if (slot === null) {
+      command.status = "failed";
+      command.result = "slot required";
+      return;
+    }
+    const sockets = this.runnerSockets(slot);
+    if (sockets.length === 0) {
+      command.status = "failed";
+      command.result = "slot is not connected";
+      return;
+    }
+    const view = this.state.slots[slot];
+    if (view !== undefined) {
+      view.phase = phaseFor(command.action);
+      view.lastSeen = Date.now();
+    }
+    const payload = JSON.stringify({ type: "command", command } satisfies ServerMessage);
+    for (const socket of sockets) {
+      try {
+        socket.send(payload);
+      } catch {
+        /* a broken socket is handled by its close event */
+      }
+    }
+    command.status = "delivered";
+  }
+
+  /** `start` goes to GitHub, because a slot with no runner has no socket. */
+  private async dispatch(command: CommandRecord): Promise<void> {
+    const token = this.env.GITHUB_DISPATCH_TOKEN;
+    const repo = this.env.GITHUB_REPO;
+    if (token === undefined || token === "" || repo === undefined || repo === "") {
+      command.status = "failed";
+      command.result = "workflow dispatch is not configured";
+      return;
+    }
+    if (command.slot === null) {
+      command.status = "failed";
+      command.result = "slot required";
+      return;
+    }
+
+    const workflow = this.env.SLOT_WORKFLOW ?? "slot.yml";
+    const inputs: Record<string, string> = {
+      slot: command.slot.replace(/^slot-/, ""),
+      ...(command.arg === null ? {} : { country: command.arg }),
+    };
+    try {
+      const response = await fetch(
+        `https://api.github.com/repos/${repo}/actions/workflows/${workflow}/dispatches`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            accept: "application/vnd.github+json",
+            "x-github-api-version": "2022-11-28",
+            "content-type": "application/json",
+            "user-agent": "tuxpool-edge",
+          },
+          body: JSON.stringify({ ref: this.env.GITHUB_REF ?? "main", inputs }),
+        },
+      );
+      if (!response.ok) {
+        command.status = "failed";
+        command.result = `dispatch failed (${response.status})`;
+        return;
+      }
+      const view = this.state.slots[command.slot];
+      if (view !== undefined) view.phase = "building";
+      command.status = "delivered";
+      command.result = "workflow dispatched";
+    } catch (error) {
+      command.status = "failed";
+      command.result = `dispatch failed (${(error as Error).message})`;
+    }
+  }
+
+  // --- sockets ------------------------------------------------------------
+
+  private openSocket(request: Request): Response {
+    if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+      return fail("expected a websocket upgrade", 426);
+    }
+    const role = request.headers.get("x-pool-role") === "runner" ? "runner" : "ui";
+    const slot = request.headers.get("x-pool-slot");
+    const runId = request.headers.get("x-pool-run-id");
+    const attachment: SocketAttachment = {
+      role,
+      slot: role === "runner" ? slot : null,
+      runId,
+    };
+
+    const pair = new WebSocketPair();
+    const client = pair[0] as unknown as WebSocket;
+    const server = pair[1] as unknown as WebSocket;
+    this.ctx.acceptWebSocket(server);
+    server.serializeAttachment(attachment);
+
+    if (role === "runner" && slot !== null) {
+      const now = Date.now();
+      const existing = this.state.slots[slot];
+      this.state.slots[slot] = {
+        slot,
+        bucket: request.headers.get("x-pool-bucket") ?? existing?.bucket ?? null,
+        country: request.headers.get("x-pool-country") ?? existing?.country ?? null,
+        phase: existing?.phase ?? "building",
+        connected: true,
+        leasable: existing?.leasable ?? 0,
+        uniqueIps: existing?.uniqueIps ?? 0,
+        changesSpent: existing?.changesSpent ?? 0,
+        allowance: existing?.allowance ?? null,
+        runId: runId ?? existing?.runId ?? null,
+        connectedAt: now,
+        lastSeen: now,
+      };
+      void this.persist();
+    }
+
+    const hello: ServerMessage = {
+      type: "hello",
+      role,
+      slot,
+      snapshot: this.snapshot(),
+    };
+    try {
+      server.send(JSON.stringify(hello));
+    } catch {
+      /* the client will reconnect */
+    }
+
+    return new Response(null, {
+      status: 101,
+      webSocket: client,
+    } as ResponseInit & { webSocket: WebSocket });
+  }
+
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    if (typeof message !== "string") return;
+    let parsed: ClientMessage;
+    try {
+      parsed = JSON.parse(message) as ClientMessage;
+    } catch {
+      return;
+    }
+    const attachment = (ws.deserializeAttachment() as SocketAttachment | null) ?? null;
+
+    switch (parsed.type) {
+      case "ping":
+        this.send(ws, { type: "pong", at: Date.now() });
+        return;
+      case "report": {
+        if (attachment?.role !== "runner" || !isReport(parsed.report)) return;
+        this.applyReport(parsed.report);
+        await this.persist();
+        this.broadcast();
+        return;
+      }
+      case "ack": {
+        const command = this.state.commands.find((entry) => entry.id === parsed.id);
+        if (command === undefined) return;
+        command.status = parsed.ok ? "acked" : "failed";
+        command.result = parsed.result ?? command.result;
+        await this.persist();
+        this.broadcast();
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  async webSocketClose(ws: WebSocket): Promise<void> {
+    const attachment = (ws.deserializeAttachment() as SocketAttachment | null) ?? null;
+    if (attachment?.role === "runner" && attachment.slot !== null) {
+      const view = this.state.slots[attachment.slot];
+      if (view !== undefined) {
+        view.connected = false;
+        view.phase = view.phase === "stopped" ? "stopped" : "offline";
+        view.lastSeen = Date.now();
+      }
+      await this.persist();
+      this.broadcast();
+    }
+  }
+
+  async webSocketError(ws: WebSocket): Promise<void> {
+    await this.webSocketClose(ws);
+  }
+
+  private send(ws: WebSocket, message: ServerMessage): void {
+    try {
+      ws.send(JSON.stringify(message));
+    } catch {
+      /* the close event will clean up */
+    }
+  }
+
+  private runnerSockets(slot: string): WebSocket[] {
+    return this.ctx.getWebSockets().filter((socket) => {
+      const attachment = socket.deserializeAttachment() as SocketAttachment | null;
+      return attachment?.role === "runner" && attachment.slot === slot;
+    });
+  }
+
+  private applyReport(report: RunnerReport): void {
+    const now = Date.now();
+    const existing = this.state.slots[report.slot];
+    this.state.slots[report.slot] = {
+      slot: report.slot,
+      bucket: report.bucket,
+      country: report.country,
+      phase: report.phase,
+      connected: true,
+      leasable: report.leasable,
+      uniqueIps: report.uniqueIps,
+      changesSpent: report.changesSpent,
+      allowance: report.allowance,
+      runId: report.runId ?? existing?.runId ?? null,
+      connectedAt: existing?.connectedAt ?? now,
+      lastSeen: now,
+    };
+  }
+
+  // --- snapshot -----------------------------------------------------------
+
+  snapshot(): PoolSnapshot {
+    const exits = Object.values(this.state.exits).sort(
+      (a, b) => a.firstSeen - b.firstSeen || a.ip.localeCompare(b.ip),
+    );
+    const slots = Object.values(this.state.slots).sort((a, b) => a.slot.localeCompare(b.slot));
+    const connected = slots.filter((slot) => slot.connected);
+
+    return {
+      version: PROTOCOL_VERSION,
+      now: Date.now(),
+      exits,
+      slots,
+      counts: {
+        exits: exits.length,
+        uniqueIps: new Set(exits.map((exit) => exit.ip)).size,
+        leasable: slots.reduce((total, slot) => total + slot.leasable, 0),
+        slots: slots.length,
+        connectedSlots: connected.length,
+        duplicatesRemoved: this.state.duplicatesRemoved,
+      },
+      commands: this.state.commands,
+    };
+  }
+
+  private broadcast(): void {
+    const sockets = this.ctx.getWebSockets();
+    if (sockets.length === 0) return;
+    const payload = JSON.stringify({
+      type: "snapshot",
+      snapshot: this.snapshot(),
+    } satisfies ServerMessage);
+    for (const socket of sockets) {
+      const attachment = socket.deserializeAttachment() as SocketAttachment | null;
+      if (attachment?.role !== "ui") continue;
+      try {
+        socket.send(payload);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  // --- alarm --------------------------------------------------------------
+
+  async alarm(): Promise<void> {
+    await this.prune(DEFAULT_EXIT_TTL_MS);
+    await this.ctx.storage.setAlarm(Date.now() + ALARM_MS);
+  }
+}
+
+function phaseFor(action: CommandRequest["action"]): SlotPhase {
+  switch (action) {
+    case "stop":
+      return "stopped";
+    case "drain":
+      return "draining";
+    case "rotate":
+      return "holding";
+    default:
+      return "building";
+  }
+}
+
+function isReport(value: unknown): value is RunnerReport {
+  if (value === null || typeof value !== "object") return false;
+  const report = value as Record<string, unknown>;
+  return (
+    typeof report.slot === "string" &&
+    typeof report.phase === "string" &&
+    typeof report.leasable === "number" &&
+    typeof report.uniqueIps === "number" &&
+    typeof report.changesSpent === "number"
+  );
+}
+
+/** Validate a record at the boundary; storage must never hold a malformed exit. */
+function parseRecord(value: unknown): ExitRecord | Response {
+  if (value === null || typeof value !== "object") return fail("record required");
+  const record = value as Record<string, unknown>;
+  const ip = record.ip;
+  const port = record.port;
+  const slot = record.slot;
+  if (typeof ip !== "string" || ip === "") return fail("record.ip required");
+  if (typeof port !== "number" || !Number.isInteger(port) || port <= 0) {
+    return fail("record.port must be a positive integer");
+  }
+  if (typeof slot !== "string" || slot === "") return fail("record.slot required");
+  const firstSeen = typeof record.firstSeen === "number" ? record.firstSeen : Date.now();
+  return {
+    ip,
+    port,
+    country: typeof record.country === "string" ? record.country : null,
+    city: typeof record.city === "string" ? record.city : null,
+    slot,
+    bucket: typeof record.bucket === "string" ? record.bucket : null,
+    live: record.live === true,
+    firstSeen,
+    lastSeen: typeof record.lastSeen === "number" ? record.lastSeen : firstSeen,
+  };
+}

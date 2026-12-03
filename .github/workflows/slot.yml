@@ -29,6 +29,10 @@ on:
         description: Children per root
         required: true
         default: "5"
+      country:
+        description: Exit country
+        required: true
+        default: "US"
       holdMinutes:
         description: Minutes to hold the forest
         required: true
@@ -47,9 +51,9 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  # `contents: write` lets a runner write the shared registry branch; `actions:
-  # write` lets the recycle step re-dispatch this slot.
-  contents: write
+  # `actions: write` lets the recycle step re-dispatch this slot. Shared state now
+  # lives in the Durable Object, so `contents` is read-only again.
+  contents: read
   actions: write
 
 jobs:
@@ -68,12 +72,15 @@ jobs:
         env:
           TUXLER_USERNAME: ${{ secrets.TUXLER_USERNAME }}
           TUXLER_PASSWD: ${{ secrets.TUXLER_PASSWD }}
-          # Not exported by default: runner.mts builds the shared registry from it.
-          GITHUB_TOKEN: ${{ github.token }}
+          # The pool Durable Object: shared dedupe and the cockpit command channel.
+          TUXPOOL_POOL_URL: ${{ vars.TUXPOOL_POOL_URL }}
+          TUXPOOL_POOL_TOKEN: ${{ secrets.TUXPOOL_POOL_TOKEN }}
+          TUXPOOL_SLOT: slot-${{ inputs.slot }}
         run: |
           node --import tsx scripts/runner.mts \
             --roots "${{ inputs.roots }}" \
             --branch "${{ inputs.branch }}" \
+            --country "${{ inputs.country }}" \
             --hold "${{ inputs.holdMinutes }}"
 
       - name: Recycle this slot
@@ -86,6 +93,7 @@ jobs:
             -f os="${{ inputs.os }}" \
             -f roots="${{ inputs.roots }}" \
             -f branch="${{ inputs.branch }}" \
+            -f country="${{ inputs.country }}" \
             -f holdMinutes="${{ inputs.holdMinutes }}" \
             -f cycle="$(( ${{ inputs.cycle }} + 1 ))" \
             -f maxCycles="${{ inputs.maxCycles }}"
