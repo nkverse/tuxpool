@@ -388,7 +388,7 @@ function LiveCockpit() {
               padding={0}
               variant="transparent"
               dividers={["top"]}>
-              <ExitTable />
+              <ExitTable snapshot={snapshot} />
             </Section>
           )}
 

@@ -1,18 +1,19 @@
 name: tuxpool supervisor
 
-# Keeps N slots alive. Each slot re-dispatches itself when it finishes, so this is
-# a safety net: it only fills a slot that died without recycling (runner eviction,
-# a crash before the recycle step, a cancelled run).
+# Fills exactly the slots in the pool config. Each slot re-dispatches itself when
+# it finishes, so this is a safety net: it only fills a slot that died without
+# recycling (runner eviction, a crash before the recycle step, a cancelled run).
+#
+# It reads the live snapshot first. If the pool cannot be read, this job fails and
+# dispatches nothing: resurrecting a slot the operator stopped on purpose is worse
+# than a visible failed run. A slot whose desired state is `stopped` is skipped,
+# and a slot that is already building is not dispatched twice.
 
 on:
   schedule:
     - cron: "*/10 * * * *"
+  # Manual run takes no parameters: the pool config is the source of truth.
   workflow_dispatch:
-    inputs:
-      slots:
-        description: How many slots should exist
-        required: true
-        default: "10"
 
 permissions:
   contents: read
@@ -23,21 +24,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Fill missing slots
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Fill configured slots
         env:
           GH_TOKEN: ${{ github.token }}
-          SLOTS: ${{ inputs.slots || '10' }}
-        run: |
-          set -euo pipefail
-          gh run list --workflow slot.yml --limit 200 \
-            --json displayTitle,status \
-            --jq '.[] | "\(.status)\t\(.displayTitle)"' > runs.tsv || true
-
-          for i in $(seq 0 $((SLOTS - 1))); do
-            if grep -Eq "^(in_progress|queued|requested|waiting)\ttuxpool slot ${i} " runs.tsv; then
-              echo "slot ${i}: alive"
-            else
-              echo "slot ${i}: missing -> dispatch"
-              gh workflow run slot.yml -f slot="${i}" -f os=ubuntu-latest
-            fi
-          done
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          # The pool URL and token are never printed by the supervisor.
+          TUXPOOL_POOL_URL: ${{ vars.TUXPOOL_POOL_URL }}
+          TUXPOOL_POOL_TOKEN: ${{ secrets.TUXPOOL_POOL_TOKEN }}
+        run: node --import tsx scripts/supervisor.mts
