@@ -17,6 +17,7 @@ import {
   latestSlotCommand,
 } from "./slot-controls-model.ts";
 import type { ActionResult } from "./slot-controls-model.ts";
+import { FIELD_BOUNDS } from "./validation-bounds.ts";
 
 interface SlotControlsProps {
   slot: string;
@@ -190,8 +191,8 @@ function StartControl({ slot, action, defaults, onSend }: StartControlProps) {
               label="Roots"
               value={roots}
               onChange={setRoots}
-              min={1}
-              max={20}
+              min={FIELD_BOUNDS.roots.min}
+              max={FIELD_BOUNDS.roots.max}
               isIntegerOnly
               isRequired
               data-testid={`start-roots-${slot}`}
@@ -200,8 +201,8 @@ function StartControl({ slot, action, defaults, onSend }: StartControlProps) {
               label="Branch"
               value={branch}
               onChange={setBranch}
-              min={1}
-              max={10}
+              min={FIELD_BOUNDS.branch.min}
+              max={FIELD_BOUNDS.branch.max}
               isIntegerOnly
               isRequired
               data-testid={`start-branch-${slot}`}
@@ -212,8 +213,8 @@ function StartControl({ slot, action, defaults, onSend }: StartControlProps) {
               label="Hold minutes"
               value={holdMinutes}
               onChange={setHoldMinutes}
-              min={1}
-              max={180}
+              min={FIELD_BOUNDS.holdMinutes.min}
+              max={FIELD_BOUNDS.holdMinutes.max}
               units="min"
               isIntegerOnly
               isRequired
@@ -223,8 +224,8 @@ function StartControl({ slot, action, defaults, onSend }: StartControlProps) {
               label="Max cycles"
               value={maxCycles}
               onChange={setMaxCycles}
-              min={1}
-              max={500}
+              min={FIELD_BOUNDS.maxCycles.min}
+              max={FIELD_BOUNDS.maxCycles.max}
               isIntegerOnly
               isRequired
               data-testid={`start-max-cycles-${slot}`}
