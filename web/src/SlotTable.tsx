@@ -13,7 +13,7 @@ import type {
   SlotView,
 } from "./protocol.ts";
 import { SlotControls } from "./SlotControls.tsx";
-import { startAction, stopAction } from "./slot-controls-model.ts";
+import { drainAction, startAction, stopAction } from "./slot-controls-model.ts";
 import { slotRowModel } from "./slot-table-model.ts";
 import type { SlotRowModel } from "./slot-table-model.ts";
 
@@ -152,7 +152,7 @@ const columns = (
   {
     key: "actions",
     header: "Actions",
-    width: pixel(260),
+    width: pixel(300),
     renderCell: row => (
       <SlotControls
         slot={row.slot}
@@ -164,6 +164,7 @@ const columns = (
           desired: row.desiredLabel,
           connected: row.connected,
         })}
+        drain={drainAction({ connected: row.connected, phase: row.phase })}
         defaults={defaults}
         commands={commands}
       />

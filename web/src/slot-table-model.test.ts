@@ -115,6 +115,13 @@ test("run link is absent without a run id or repo", () => {
   assert.equal(slotRowModel(slot({ runId: "1" }), NOW, "").runHref, null);
 });
 
+test("the row carries the raw phase for control decisions", () => {
+  assert.equal(
+    slotRowModel(slot({ connected: true, phase: "draining" }), NOW).phase,
+    "draining",
+  );
+});
+
 test("formatAge is compact and never negative", () => {
   assert.equal(formatAge(0), "0s");
   assert.equal(formatAge(45_000), "45s");

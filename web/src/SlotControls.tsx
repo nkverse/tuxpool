@@ -22,20 +22,22 @@ interface SlotControlsProps {
   slot: string;
   start: ActionResult;
   stop: ActionResult;
+  drain: ActionResult;
   defaults: PoolDefaults;
   /** The snapshot's authoritative command log. */
   commands: CommandRecord[];
 }
 
 /**
- * Per-slot start and stop. Both POST over HTTP with the session cookie, so a
- * reconnecting feed never disables them; the response is shown as returned and
- * the snapshot later replaces it by command id.
+ * Per-slot start, stop and drain. All POST over HTTP with the session cookie,
+ * so a reconnecting feed never disables them; the response is shown as
+ * returned and the snapshot later replaces it by command id.
  */
 export function SlotControls({
   slot,
   start,
   stop,
+  drain,
   defaults,
   commands,
 }: SlotControlsProps) {
@@ -78,9 +80,10 @@ export function SlotControls({
           onSend={send}
         />
         <StopControl slot={slot} action={stop} onSend={send} />
+        <DrainControl slot={slot} action={drain} onSend={send} />
       </HStack>
 
-      {!start.enabled || !stop.enabled ? (
+      {!start.enabled || !stop.enabled || !drain.enabled ? (
         <VStack gap={0.5}>
           {!start.enabled && start.reason !== null ? (
             <Text type="supporting" color="secondary">
@@ -90,6 +93,11 @@ export function SlotControls({
           {!stop.enabled && stop.reason !== null ? (
             <Text type="supporting" color="secondary">
               {`${stop.label}: ${stop.reason}`}
+            </Text>
+          ) : null}
+          {!drain.enabled && drain.reason !== null ? (
+            <Text type="supporting" color="secondary">
+              {`${drain.label}: ${drain.reason}`}
             </Text>
           ) : null}
         </VStack>
@@ -248,6 +256,40 @@ function StartControl({ slot, action, defaults, onSend }: StartControlProps) {
         data-testid={`start-${slot}`}
       />
     </Popover>
+  );
+}
+
+interface DrainControlProps {
+  slot: string;
+  action: ActionResult;
+  onSend: (body: CommandRequest) => Promise<CommandSendResult>;
+}
+
+/**
+ * Drain is immediate, unlike stop: it needs no intent record and no
+ * confirmation beyond its disabled reason, because it spends nothing.
+ */
+function DrainControl({ slot, action, onSend }: DrainControlProps) {
+  const [isDraining, setIsDraining] = useState(false);
+
+  async function drain() {
+    if (!action.enabled || isDraining) return;
+    setIsDraining(true);
+    await onSend({ action: "drain", slot });
+    setIsDraining(false);
+  }
+
+  return (
+    <Button
+      label={action.label}
+      size="sm"
+      variant="secondary"
+      isDisabled={!action.enabled}
+      isLoading={isDraining}
+      tooltip={action.reason ?? undefined}
+      onClick={() => void drain()}
+      data-testid={`drain-${slot}`}
+    />
   );
 }
 
