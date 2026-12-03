@@ -90,22 +90,14 @@ export function CockpitShell({
   }
 
   return (
-    <AppShell variant="surface" contentPadding={0}>
-      <Layout
-        height="fill"
-        contentWidth={640}
-        content={
-          <LayoutContent padding={6}>
-            <VStack width="100%" hAlign="center">
-              {phase === "checking" ? (
-                <Text type="supporting">Checking session…</Text>
-              ) : (
-                <LoginScreen notice={notice} onSignedIn={onSignedIn} />
-              )}
-            </VStack>
-          </LayoutContent>
-        }
-      />
+    <AppShell variant="surface" contentPadding={6}>
+      <VStack width="100%" height="100%" hAlign="center">
+        {phase === "checking" ? (
+          <Text type="supporting">Checking session…</Text>
+        ) : (
+          <LoginScreen notice={notice} onSignedIn={onSignedIn} />
+        )}
+      </VStack>
     </AppShell>
   );
 }
