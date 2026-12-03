@@ -172,6 +172,9 @@ async function proxy(
     const value = request.headers.get(name);
     if (value !== null) headers.set(name, value);
   }
+  // The proxy is the browser's write path, so the role is the server's to say.
+  // Any client-supplied claim header was never copied above; this is the only one.
+  headers.set("x-pool-role", "ui");
 
   const init: RequestInit = { method: request.method, headers };
   if (request.method !== "GET" && request.method !== "HEAD") {

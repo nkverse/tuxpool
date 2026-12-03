@@ -19,6 +19,8 @@ export type SlotPhase = "building" | "holding" | "draining" | "stopped" | "offli
 
 export interface SlotView {
   slot: string;
+  /** Durable operator intent, independent of any runner. */
+  desired: "running" | "stopped";
   /** The runner's own egress IP — its bucket. */
   bucket: string | null;
   country: string | null;
