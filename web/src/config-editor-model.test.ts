@@ -6,8 +6,15 @@ import {
   MAX_SLOTS,
   addSlot,
   configWrite,
+  defaultsError,
   removeSlot,
 } from "./config-editor-model.ts";
+import {
+  FIELD_BOUNDS,
+  FIELD_ORDER,
+  boundsMessage,
+  boundsText,
+} from "./validation-bounds.ts";
 
 const DEFAULTS = {
   country: "US",
@@ -82,4 +89,50 @@ test("removing a slot drops only that slot and keeps the others", () => {
 
   assert.deepEqual(write.slots, ["slot-0", "slot-2"]);
   assert.deepEqual(write.defaults, DEFAULTS);
+});
+
+test("the field descriptions and rejection messages share one set of bounds", () => {
+  assert.deepEqual(FIELD_ORDER, ["roots", "branch", "holdMinutes", "maxCycles"]);
+
+  for (const field of FIELD_ORDER) {
+    const { min, max } = FIELD_BOUNDS[field];
+    assert.equal(boundsText(field), `${min}–${max}`);
+    assert.equal(
+      boundsMessage("defaults", field),
+      `defaults.${field} must be an integer between ${min} and ${max}`,
+    );
+  }
+});
+
+test("defaults inside the shared bounds are accepted at both ends", () => {
+  for (const field of FIELD_ORDER) {
+    const { min, max } = FIELD_BOUNDS[field];
+    assert.equal(defaultsError({ ...DEFAULTS, [field]: min }), null);
+    assert.equal(defaultsError({ ...DEFAULTS, [field]: max }), null);
+  }
+});
+
+test("one step outside a bound is refused with the server's exact words", () => {
+  for (const field of FIELD_ORDER) {
+    const { min, max } = FIELD_BOUNDS[field];
+    assert.equal(
+      defaultsError({ ...DEFAULTS, [field]: min - 1 }),
+      boundsMessage("defaults", field),
+    );
+    assert.equal(
+      defaultsError({ ...DEFAULTS, [field]: max + 1 }),
+      boundsMessage("defaults", field),
+    );
+  }
+});
+
+test("a missing or fractional default is refused before it reaches the server", () => {
+  assert.equal(
+    defaultsError({ ...DEFAULTS, roots: null }),
+    boundsMessage("defaults", "roots"),
+  );
+  assert.equal(
+    defaultsError({ ...DEFAULTS, maxCycles: 1.5 }),
+    boundsMessage("defaults", "maxCycles"),
+  );
 });

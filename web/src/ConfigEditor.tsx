@@ -19,9 +19,11 @@ import {
   addSlot,
   configWrite,
   defaultsDraft,
+  defaultsError,
   removeSlot,
 } from "./config-editor-model.ts";
 import type { PoolConfig } from "./protocol.ts";
+import { boundsText } from "./validation-bounds.ts";
 
 interface ConfigEditorProps {
   /** The authoritative document from the snapshot; `updatedAt` 0 is the default. */
@@ -83,6 +85,12 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
 
   async function handleSave(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const invalid = defaultsError(draft);
+    if (invalid !== null) {
+      setFeedback({ tone: "error", message: invalid });
+      announce(invalid, "assertive");
+      return;
+    }
     await persist(configWrite(config, draft), "Config saved.");
   }
 
@@ -219,7 +227,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
                 label="Roots"
                 value={draft.roots}
                 onChange={roots => updateDraft({ roots })}
-                description="1–20"
+                description={boundsText("roots")}
                 isIntegerOnly
                 isRequired
                 data-testid="config-default-roots"
@@ -228,7 +236,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
                 label="Branch"
                 value={draft.branch}
                 onChange={branch => updateDraft({ branch })}
-                description="1–10"
+                description={boundsText("branch")}
                 isIntegerOnly
                 isRequired
                 data-testid="config-default-branch"
@@ -237,7 +245,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
                 label="Hold minutes"
                 value={draft.holdMinutes}
                 onChange={holdMinutes => updateDraft({ holdMinutes })}
-                description="1–180"
+                description={boundsText("holdMinutes")}
                 units="min"
                 isIntegerOnly
                 isRequired
@@ -247,7 +255,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
                 label="Max cycles"
                 value={draft.maxCycles}
                 onChange={maxCycles => updateDraft({ maxCycles })}
-                description="1–500"
+                description={boundsText("maxCycles")}
                 isIntegerOnly
                 isRequired
                 data-testid="config-default-max-cycles"

@@ -10,6 +10,7 @@
  */
 
 import type { PoolConfig } from "./protocol.ts";
+import { boundsError } from "./validation-bounds.ts";
 
 export const MAX_SLOTS = 50;
 
@@ -49,6 +50,15 @@ export function configWrite(
       maxCycles: defaults.maxCycles,
     },
   };
+}
+
+/**
+ * The first out-of-range default, in the server's own words, or `null` when
+ * every numeric field is storable. This mirrors `validatePoolConfig` so a typo
+ * is answered immediately instead of on the round trip.
+ */
+export function defaultsError(defaults: DefaultsDraft): string | null {
+  return boundsError("defaults", defaults);
 }
 
 /**
