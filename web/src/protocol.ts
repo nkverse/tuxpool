@@ -51,6 +51,23 @@ export interface PoolCounts {
   duplicatesRemoved: number;
 }
 
+export interface PoolDefaults {
+  /** ISO-2 country code, or `any`. */
+  country: string;
+  roots: number;
+  branch: number;
+  holdMinutes: number;
+  maxCycles: number;
+}
+
+export interface PoolConfig {
+  /** Ordered inventory; the supervisor fills exactly these slots. */
+  slots: string[];
+  defaults: PoolDefaults;
+  /** `0` means the defaults were never stored. */
+  updatedAt: number;
+}
+
 export type CommandAction = "start" | "stop" | "rotate" | "drain";
 export type CommandStatus = "queued" | "delivered" | "acked" | "failed";
 
@@ -80,6 +97,10 @@ export interface PoolSnapshot {
   slots: SlotView[];
   counts: PoolCounts;
   commands: CommandRecord[];
+  /** Effective pool config: defaults until the operator stores one. */
+  config: PoolConfig;
+  /** `owner/repo` the slot workflow runs in; empty when unconfigured. */
+  repo: string;
 }
 
 export type ServerMessage =
