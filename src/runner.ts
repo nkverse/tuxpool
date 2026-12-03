@@ -200,6 +200,10 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
           log(`registry: unregister ${target.ip} failed (${(error as Error).message})`);
         }
       }
+      // And the replacement must be visible now, not at the next heartbeat, or
+      // the cockpit shows an empty slot for half a minute after every rotate.
+      const fresh = builder.snapshot().exits.find((exit) => exit.id === replacement.id);
+      if (fresh !== undefined) await settleOne(builder, fresh);
       return `replaced ${target.ip}`;
     }
     return ip === null ? "no leasable exit to rotate" : `no held exit ${ip}`;
@@ -279,35 +283,41 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   // Settle every exit against the shared registry: a duplicate this runner loses
   // is dropped here, not merely hidden. Re-settling each heartbeat also evicts a
   // duplicate that another runner claims later.
+  const settleOne = async (
+    builder: TreeBuilder,
+    exit: TreeReport["exits"][number],
+  ): Promise<void> => {
+    if (options.registry === undefined) return;
+    try {
+      const result = await options.registry.register({
+        ip: exit.ip,
+        port: exit.port,
+        country: exit.country,
+        city: exit.city,
+        slot: slotName,
+        bucket: bucket.clientIp,
+        live: true,
+        firstSeen: Date.now(),
+        lastSeen: Date.now(),
+      });
+      if (result.status === "shadowed") {
+        log(`registry: duplicate ${exit.ip}:${exit.port} shadowed — dropping it`);
+        builder.dropNode(exit.id);
+        try {
+          await options.registry.unregister(exit.ip, exit.port, slotName);
+        } catch (error) {
+          log(`registry: unregister ${exit.ip} failed (${(error as Error).message})`);
+        }
+      }
+    } catch (error) {
+      log(`registry: register ${exit.ip} failed (${(error as Error).message})`);
+    }
+  };
+
   const settle = async (): Promise<void> => {
     if (options.registry === undefined) return;
     for (const builder of builders) {
-      for (const exit of builder.snapshot().exits) {
-        try {
-          const result = await options.registry.register({
-            ip: exit.ip,
-            port: exit.port,
-            country: exit.country,
-            city: exit.city,
-            slot: slotName,
-            bucket: bucket.clientIp,
-            live: true,
-            firstSeen: Date.now(),
-            lastSeen: Date.now(),
-          });
-          if (result.status === "shadowed") {
-            log(`registry: duplicate ${exit.ip}:${exit.port} shadowed — dropping it`);
-            builder.dropNode(exit.id);
-            try {
-              await options.registry.unregister(exit.ip, exit.port, slotName);
-            } catch (error) {
-              log(`registry: unregister ${exit.ip} failed (${(error as Error).message})`);
-            }
-          }
-        } catch (error) {
-          log(`registry: register ${exit.ip} failed (${(error as Error).message})`);
-        }
-      }
+      for (const exit of builder.snapshot().exits) await settleOne(builder, exit);
     }
   };
 
