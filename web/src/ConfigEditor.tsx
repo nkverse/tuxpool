@@ -327,7 +327,6 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
             isSaving={isSaving}>
             <TextInput
               label="Country"
-              isLabelHidden
               value={draft.country}
               onChange={country => updateDraft({ country })}
               description='ISO-2 code, or "any".'
@@ -349,7 +348,6 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
               isSaving={isSaving}>
               <NumberInput
                 label={label}
-                isLabelHidden
                 value={draft[field]}
                 onChange={value => updateDefault(field, value)}
                 description={boundsText(field)}
@@ -487,9 +485,6 @@ function SettingsRow({
     <>
       {isExpanded ? (
         <VStack gap={4} paddingBlock={4}>
-          <Text type="body" weight="semibold" display="block">
-            {label}
-          </Text>
           {children}
           <HStack gap={2}>
             <Button
