@@ -24,12 +24,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { inflateSync } from "node:zlib";
 
 /* --- configuration ------------------------------------------------------- */
 
@@ -43,6 +44,10 @@ const NOTES_SCREENS = "/tmp/opencode/cockpit-ui-redo-notes/screens";
 const DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "05-inspector-desktop.png");
 const NARROW_SCREENSHOT = path.join(NOTES_SCREENS, "05-inspector-narrow.png");
 const FOCUS_SCREENSHOT = path.join(NOTES_SCREENS, "05-inspector-focus.png");
+const ACCEPTANCE_DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "10-desktop.png");
+const ACCEPTANCE_DRAWER_SCREENSHOT = path.join(NOTES_SCREENS, "10-narrow-drawer.png");
+const CONFIG_HOLD_MINUTES = "61";
+const DRAWER_LABEL = "Navigation";
 const RUN_ID = "scenario-run";
 const EXIT = {
   ip: "198.51.100.10",
@@ -206,6 +211,80 @@ async function browserWaitFn(
   } catch (error) {
     throw new Error(`${label}: ${(error as Error).message}`);
   }
+}
+
+/** Set one controlled input through the native setter, as a real edit does. */
+async function fillInput(selector: string, value: string): Promise<void> {
+  const script = `
+    (() => {
+      const input = document.querySelector(${JSON.stringify(selector)});
+      if (!(input instanceof HTMLInputElement)) {
+        throw new Error(${JSON.stringify(`input not found: ${selector}`)});
+      }
+      const setter = Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      ).set;
+      setter.call(input, ${JSON.stringify(value)});
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      return input.value;
+    })()
+  `;
+  await ab(["eval", "--stdin"], script);
+}
+
+/**
+ * A screenshot an operator can review is not a flat rectangle. Inflate the
+ * PNG's pixel bytes and require more than a sliver of them to be non-zero.
+ */
+function assertScreenshotHasPixels(file: string): void {
+  const png = readFileSync(file);
+  assert.ok(
+    png.length > 10_000,
+    `${file} is too small to be a cockpit screenshot (${png.length} bytes)`,
+  );
+
+  const idat: Buffer[] = [];
+  let width = 0;
+  let height = 0;
+  let depth = 0;
+  let colourType = 0;
+  let offset = 8;
+  while (offset + 8 <= png.length) {
+    const length = png.readUInt32BE(offset);
+    const type = png.toString("ascii", offset + 4, offset + 8);
+    const data = png.subarray(offset + 8, offset + 8 + length);
+    if (type === "IHDR") {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      depth = data[8];
+      colourType = data[9];
+    } else if (type === "IDAT") {
+      idat.push(data);
+    } else if (type === "IEND") {
+      break;
+    }
+    offset += 12 + length;
+  }
+
+  const channels = colourType === 6 ? 4 : colourType === 2 ? 3 : 0;
+  assert.ok(channels > 0, `${file} has unsupported PNG colour type ${colourType}`);
+  assert.equal(depth, 8, `${file} is not an 8-bit PNG`);
+
+  const raw = inflateSync(Buffer.concat(idat));
+  assert.equal(
+    raw.length,
+    height * (width * channels + 1),
+    `${file} pixel data is truncated`,
+  );
+
+  let painted = 0;
+  for (const byte of raw) if (byte !== 0) painted += 1;
+  assert.ok(
+    painted > raw.length * 0.01,
+    `${file} looks blank (${painted} non-zero pixel bytes)`,
+  );
 }
 
 /* --- HTTP helpers -------------------------------------------------------- */
@@ -791,6 +870,222 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   );
   await ab(["find", "role", "button", "click", "--name", "Cancel"]);
   stamp("row shortcut arms the inspector", rowActionStart);
+
+  // Commands is the operator's audit trail: both commands issued above must be
+  // there with the server's status, the runner's result and who issued them.
+  const commandsStart = Date.now();
+  await ab(["find", "testid", "destination-commands", "click"]);
+  await browserWait(
+    '[data-testid="command-status"]',
+    "the Commands timeline rendered no command rows",
+    20_000,
+  );
+  const commandRows = JSON.parse(
+    JSON.parse(
+      await ab([
+        "eval",
+        `JSON.stringify(Array.from(document.querySelectorAll('[data-testid="command-row"]'), row => row.textContent ?? ""))`,
+      ]),
+    ) as string,
+  ) as string[];
+
+  const timelineHas = (action: string, result: string): boolean =>
+    commandRows.some(
+      row =>
+        row.includes(SLOT) &&
+        row.includes(action) &&
+        row.includes(result) &&
+        row.includes("ui") &&
+        /\d{2}:\d{2}:\d{2}/.test(row),
+    );
+
+  assert.ok(
+    commandRows.some(
+      row =>
+        row.includes(SLOT) &&
+        row.includes("stop") &&
+        row.includes("acked") &&
+        row.includes(ACK_RESULT),
+    ),
+    `the Commands timeline is missing the acked stop and its result: ${JSON.stringify(commandRows)}`,
+  );
+  assert.ok(
+    timelineHas("stop", ACK_RESULT),
+    `the stop row does not show time, action, slot, issuer, status and result: ${JSON.stringify(commandRows)}`,
+  );
+  assert.ok(
+    commandRows.some(
+      row =>
+        row.includes(SLOT) &&
+        row.includes("start") &&
+        row.includes("workflow dispatched"),
+    ),
+    `the Commands timeline is missing the dispatched start: ${JSON.stringify(commandRows)}`,
+  );
+  assert.ok(
+    timelineHas("start", "workflow dispatched"),
+    `the start row does not show time, action, slot, issuer, status and result: ${JSON.stringify(commandRows)}`,
+  );
+  stamp("commands timeline shows the stop and start", commandsStart);
+
+  // Config: change one default, save, and see the save acknowledged. In
+  // production the panel and its Save control are checked without touching
+  // the live configuration.
+  const configStart = Date.now();
+  await ab(["find", "testid", "destination-config", "click"]);
+  await browserWait(
+    '[data-testid="config-save"]',
+    "the Config destination did not render its Save control",
+    20_000,
+  );
+  await ab(["find", "role", "button", "click", "--name", "Defaults"]);
+  await browserWait(
+    '[data-testid="config-default-hold-minutes-edit"]',
+    "the Defaults panel did not render the Hold minutes row",
+    20_000,
+  );
+  if (production) {
+    await ab(["screenshot", ACCEPTANCE_DESKTOP_SCREENSHOT]);
+    assertScreenshotHasPixels(ACCEPTANCE_DESKTOP_SCREENSHOT);
+    stamp("config panel and Save control render (production: no edit)", configStart);
+  } else {
+    await ab(["find", "testid", "config-default-hold-minutes-edit", "click"]);
+    await browserWait(
+      '[data-testid="config-default-hold-minutes"]',
+      "the Hold minutes row did not open for editing",
+      10_000,
+    );
+    const holdBefore = (
+      await ab(["get", "value", '[data-testid="config-default-hold-minutes"]'])
+    ).trim();
+    assert.notEqual(
+      holdBefore,
+      CONFIG_HOLD_MINUTES,
+      "the Hold minutes default already had the scenario value",
+    );
+    await fillInput(
+      '[data-testid="config-default-hold-minutes"]',
+      CONFIG_HOLD_MINUTES,
+    );
+    // NumberInput keeps a text draft and commits it on Enter or blur.
+    await ab(["focus", '[data-testid="config-default-hold-minutes"]']);
+    await ab(["press", "Enter"]);
+    await browserWaitFn(
+      `document.querySelector('[data-testid="config-save"]')?.getAttribute('aria-disabled') !== 'true'`,
+      10_000,
+      "Save config did not enable after editing Hold minutes",
+    );
+    await ab(["find", "testid", "config-save", "click"]);
+    await browserWait(
+      '[data-testid="config-saved"]',
+      "the config save was not acknowledged",
+      20_000,
+    );
+    assert.equal(
+      (await browserText('[data-testid="config-saved"]')).trim(),
+      "Configuration saved",
+      "the config save toast did not say Configuration saved",
+    );
+    await ab(["screenshot", ACCEPTANCE_DESKTOP_SCREENSHOT]);
+    assertScreenshotHasPixels(ACCEPTANCE_DESKTOP_SCREENSHOT);
+    stamp("config save acknowledged", configStart);
+  }
+
+  // Narrow width: every destination is reachable from the drawer, which has to
+  // be reopened for each one. The drawer's own toggle is an existing Astryx
+  // control with an accessible name ("Open navigation").
+  const drawerStart = Date.now();
+  await ab(["set", "viewport", "700", "800"]);
+  await browserWait(
+    '[data-testid="mobile-nav-toggle"]',
+    "the narrow-width navigation toggle did not render",
+    20_000,
+  );
+  const openDrawer = async (): Promise<void> => {
+    await ab(["find", "testid", "mobile-nav-toggle", "click"]);
+    await browserWaitFn(
+      `document.querySelector('dialog[aria-label="${DRAWER_LABEL}"]')?.open === true`,
+      10_000,
+      "the navigation drawer did not open",
+    );
+    await browserWaitFn(
+      `(() => {
+        const drawer = document.querySelector('dialog[aria-label="${DRAWER_LABEL}"]');
+        if (drawer === null || drawer.open !== true) return false;
+        return drawer
+          .getAnimations({ subtree: true })
+          .every(animation => animation.playState === "finished");
+      })()`,
+      10_000,
+      "the navigation drawer did not finish sliding in",
+    );
+  };
+  const closeDrawer = async (): Promise<void> => {
+    await ab(["press", "Escape"]);
+    await browserWaitFn(
+      `document.querySelector('dialog[aria-label="${DRAWER_LABEL}"]')?.open !== true`,
+      10_000,
+      "the navigation drawer did not close",
+    );
+  };
+
+  const narrowDestinations = [
+    {
+      destination: "slots",
+      marker: `[data-testid="slot-row-${SLOT}"]`,
+      label: "Slots",
+    },
+    {
+      destination: "exits",
+      marker: '[data-testid^="exit-row-"]',
+      label: "Exits",
+    },
+    {
+      destination: "commands",
+      marker: '[data-testid="command-status"]',
+      label: "Commands",
+    },
+    {
+      destination: "config",
+      marker: '[data-testid="config-save"]',
+      label: "Config",
+      section: "Defaults",
+    },
+  ] as const;
+
+  for (const entry of narrowDestinations) {
+    await openDrawer();
+    // The drawer's slide-in has finished; give the layer a beat to release its
+    // press handling before the destination press.
+    await delay(300);
+    if (entry.destination === "slots") {
+      // Capture the drawer while it is fully open; a destination press starts
+      // its close.
+      await ab(["screenshot", ACCEPTANCE_DRAWER_SCREENSHOT]);
+      assertScreenshotHasPixels(ACCEPTANCE_DRAWER_SCREENSHOT);
+    }
+    // Two SideNav instances exist at narrow width (the inline rail and the
+    // drawer); scope the press to the open drawer so the inert rail is not hit.
+    await ab([
+      "click",
+      `dialog[aria-label="${DRAWER_LABEL}"] [data-testid="destination-${entry.destination}"]`,
+    ]);
+    await closeDrawer();
+    if ("section" in entry) {
+      await ab(["find", "role", "button", "click", "--name", entry.section]);
+    }
+    await browserWait(
+      entry.marker,
+      `the narrow-width ${entry.label} destination did not render`,
+      20_000,
+    );
+  }
+  stamp("narrow drawer reaches every destination", drawerStart);
+
+  await assertConsoleClean();
+
+  await ab(["set", "viewport", "1280", "900"]);
+  await delay(400);
 
   await assertConsoleClean();
 
