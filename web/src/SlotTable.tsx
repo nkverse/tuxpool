@@ -211,7 +211,7 @@ export function SlotTable({
 
   const [query, setQuery] = useState("");
   const [phaseFilter, setPhaseFilter] = useState<string | null>(null);
-  const [density, setDensity] = useState<Density>("compact");
+  const [density, setDensity] = useState<Density>("balanced");
   const [activeSlot, setActiveSlot] = useState<string | null>(null);
   const [activeColumns, setActiveColumns] =
     useState<SlotColumnKey[]>(DEFAULT_COLUMNS);

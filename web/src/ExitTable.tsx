@@ -250,7 +250,7 @@ export function ExitTable({
   const [countryFilter, setCountryFilter] = useState<string>(ALL);
   const [activeColumns, setActiveColumns] =
     useState<ExitColumnKey[]>(DEFAULT_COLUMNS);
-  const [density, setDensity] = useState<Density>("compact");
+  const [density, setDensity] = useState<Density>("balanced");
   const [activeId, setActiveId] = useState<string | null>(null);
   const [issued, setIssued] = useState<CommandRecord[]>([]);
   const [confirm, setConfirm] = useState<ExitRow | null>(null);
