@@ -29,3 +29,12 @@ This ticket stays `ready-for-human`: the two-slot acceptance, supervisor cycle a
 Rollback: `git revert <merge-sha>` and redeploy, or `npx wrangler rollback`. The Durable Object document changes are additive (`desired`, `config`), so an older worker tolerates them.
 
 Record the deployed version, the CI run, the production scenario transcript and the supervisor/rotate results below this runbook.
+
+### Deployment record — 2026-12-03
+
+- `feat/cockpit-v1` merged to `main` as `cad44d4f`; main CI run https://github.com/pilotxstudioinc/tuxpool/actions/runs/47132520187 is green.
+- Deployed `tuxpool-edge` version `9a2ef0e4-4802-42e8-99fa-ad8b30f0ec41` (rollback target: `93bbf479-03a5-4896-94d7-3ca1c67d29da`).
+- Astryx doctor on the delivered build: pass 26, warn 0, fail 0.
+- Non-destructive production smoke (10 checks, no commands issued): health JSON; `/` and `/slots` app shell; unknown `/v1/*` JSON 404; XFO/Referrer-Policy/nosniff/CSP with no wildcard; wrong token 401 with no cookie; correct token sets the `HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=604800` cookie; cookie session valid; cookie snapshot is protocol 1 with 10 configured slots, 7 runtime slots and repo `pilotxstudioinc/tuxpool`; logout clears the cookie and a cookie-less request is unauthenticated.
+- Read-only browser check: logged in, the slot table rendered live (slot-0 desired `running`, `waiting for supervisor`, bucket/country/spend/run link/actions), totals and tabs present, 0 console errors and 0 page errors. Screenshot: `/tmp/opencode/cockpit-run/prod-cockpit.png`.
+- Not the acceptance: the two-slot stop, manual + scheduled supervisor proof, real rotate and production browser scenario below remain operator-run. The fixed supervisor is on `main`, so the next scheduled cycle exercises it; observe its result before starting the acceptance.
