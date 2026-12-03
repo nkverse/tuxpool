@@ -1,75 +1,229 @@
 /**
- * Create an agent worktree safely.
+ * Create an isolated agent worktree.
  *
- *   npm run worktree:new -- --ticket <name> [--base main] [--dir <path>] [--branch <name>]
+ *   npm run worktree:new -- --ticket <name> [--base <ref>]
  *
- * Keeps worktrees on the same filesystem as the primary checkout (never the
- * small /tmp tmpfs), reuses node_modules with hardlinks instead of installing,
- * and reserves a free worker port. It never starts a server.
+ * Worktrees always live under `<repo>/.worktrees/` (never `/tmp`). Dependencies
+ * are symlinked from the primary checkout, so no install runs. The script picks
+ * a free loopback port, derives a persist directory, prints the next commands
+ * and starts nothing.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, statfsSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, unlinkSync } from "node:fs";
 import { createServer } from "node:net";
 import path from "node:path";
 
-const PORT_MIN = 8800;
-const PORT_MAX = 8899;
-const MIN_FREE_BYTES = 3 * 1024 ** 3;
-
-const SENTINELS = [
-  "node_modules/tsx/package.json",
-  "node_modules/wrangler/package.json",
-  "web/node_modules/vite/package.json",
-];
+const PORT_START = 8787;
+const PORT_MAX = 65_535;
 
 const USAGE = `usage: npm run worktree:new -- --ticket <name> [options]
 
-  --ticket <name>   worktree name (required; letters, digits, . _ -)
-  --base <ref>      commit/branch to start from (default: main)
-  --dir <path>      worktree directory (default: <primary>/.worktrees/<ticket>)
-  --branch <name>   new branch name (default: ticket/<ticket>)`;
+  --ticket <name>  lowercase letters, digits and dashes; branch ticket/<name>
+  --base <ref>     commit or branch to start from (default: HEAD)
+  --help, -h       show this message
+
+Worktrees are created under <repo>/.worktrees/<name>. The primary checkout's
+node_modules and web/node_modules are symlinked into it; nothing is installed.`;
+
+interface GitResult {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+interface WorktreeRecord {
+  path: string;
+  branch: string | null;
+}
+
+interface LinkReport {
+  label: string;
+  target: string;
+  detail: string;
+  created: boolean;
+}
 
 function fail(message: string): never {
-  console.error(`worktree: FAIL\n  ${message.replace(/\n/g, "\n  ")}`);
+  const indented = message
+    .split("\n")
+    .map((line) => (line === "" ? "" : `  ${line}`))
+    .join("\n");
+  console.error(`worktree: FAIL\n${indented}`);
   process.exit(1);
 }
 
-function formatBytes(bytes: number): string {
-  return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
-}
-
-function missingSentinels(root: string): string[] {
-  return SENTINELS.filter((relative) => {
-    const absolute = path.join(root, relative);
-    if (!existsSync(absolute)) return true;
-    try {
-      return statSync(absolute).size === 0;
-    } catch {
-      return true;
-    }
+function git(args: string[], cwd?: string): GitResult {
+  const result = spawnSync("git", args, {
+    cwd,
+    encoding: "utf8",
   });
+  return {
+    status: result.status,
+    stdout: result.stdout ?? "",
+    stderr: result.stderr ?? "",
+  };
 }
 
-function primaryRoot(): string {
-  const result = spawnSync("git", ["rev-parse", "--git-common-dir"], { encoding: "utf8" });
-  if (result.status !== 0 || !result.stdout.trim()) {
-    fail("not inside a git checkout; run this from the tuxpool repository.");
+/** Run git, and on failure print git's own stderr before exiting 1. */
+function gitOrFail(args: string[], action: string, cwd?: string): GitResult {
+  const result = git(args, cwd);
+  if (result.status !== 0) {
+    const detail = result.stderr.trim() || result.stdout.trim() || `git exited ${result.status}`;
+    fail(`${action} failed.\n${detail}`);
   }
-  return path.dirname(path.resolve(process.cwd(), result.stdout.trim()));
+  return result;
 }
 
-function nearestExisting(pathname: string): string {
-  let current = pathname;
-  while (!existsSync(current)) {
-    const parent = path.dirname(current);
-    if (parent === current) break;
-    current = parent;
+function repoRoot(): string {
+  const result = spawnSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" });
+  if (result.status !== 0) {
+    const detail = (result.stderr ?? "").trim();
+    fail(
+      `not inside a git work tree; run this from the tuxpool repository.${detail ? `\n${detail}` : ""}`,
+    );
   }
-  return current;
+  const root = result.stdout.trim();
+  if (root === "") fail("git did not report a work tree root.");
+  return path.resolve(root);
 }
 
-function removeWorktree(directory: string): void {
-  spawnSync("git", ["worktree", "remove", "--force", directory], { stdio: "ignore" });
+function worktreeRecords(root: string): WorktreeRecord[] {
+  const result = gitOrFail(["worktree", "list", "--porcelain"], "listing worktrees", root);
+  const records: WorktreeRecord[] = [];
+  let current: WorktreeRecord | null = null;
+  for (const line of result.stdout.split("\n")) {
+    if (line.startsWith("worktree ")) {
+      if (current !== null) records.push(current);
+      current = { path: path.resolve(line.slice("worktree ".length)), branch: null };
+    } else if (line.startsWith("branch ") && current !== null) {
+      current.branch = line.slice("branch ".length).trim();
+    }
+  }
+  if (current !== null) records.push(current);
+  return records;
+}
+
+function branchExists(root: string, branch: string): boolean {
+  const result = git(["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], root);
+  if (result.status === 0) return true;
+  if (result.status === 1) return false;
+  const detail = result.stderr.trim() || `git exited ${result.status}`;
+  fail(`checking branch ${branch} failed.\n${detail}`);
+}
+
+/** Strip JSONC comments and trailing commas so the wrangler config can be read. */
+function stripJsonc(text: string): string {
+  let withoutComments = "";
+  let inString = false;
+  let escaped = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index] ?? "";
+    const next = text[index + 1] ?? "";
+
+    if (inLineComment) {
+      if (char === "\n") {
+        inLineComment = false;
+        withoutComments += char;
+      }
+      continue;
+    }
+    if (inBlockComment) {
+      if (char === "*" && next === "/") {
+        inBlockComment = false;
+        index += 1;
+      }
+      continue;
+    }
+    if (inString) {
+      withoutComments += char;
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      withoutComments += char;
+      continue;
+    }
+    if (char === "/" && next === "/") {
+      inLineComment = true;
+      index += 1;
+      continue;
+    }
+    if (char === "/" && next === "*") {
+      inBlockComment = true;
+      index += 1;
+      continue;
+    }
+    withoutComments += char;
+  }
+
+  let cleaned = "";
+  inString = false;
+  escaped = false;
+  for (let index = 0; index < withoutComments.length; index += 1) {
+    const char = withoutComments[index] ?? "";
+    if (inString) {
+      cleaned += char;
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      cleaned += char;
+      continue;
+    }
+    if (char === ",") {
+      let lookahead = index + 1;
+      while (lookahead < withoutComments.length && /\s/.test(withoutComments[lookahead] ?? "")) {
+        lookahead += 1;
+      }
+      const after = withoutComments[lookahead];
+      if (after === "}" || after === "]") continue;
+    }
+    cleaned += char;
+  }
+  return cleaned;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** A persist dir configured in wrangler.jsonc, resolved against the repo root. */
+function configuredPersistDir(root: string): string | null {
+  const file = path.join(root, "wrangler.jsonc");
+  if (!existsSync(file)) return null;
+
+  let document: unknown;
+  try {
+    document = JSON.parse(stripJsonc(readFileSync(file, "utf8"))) as unknown;
+  } catch (error) {
+    console.warn(
+      `worktree: warning: could not parse ${file}: ${(error as Error).message}; using a worktree-local persist dir.`,
+    );
+    return null;
+  }
+  if (!isRecord(document)) return null;
+
+  const candidates: unknown[] = [];
+  if (isRecord(document.dev)) {
+    candidates.push(document.dev.persist_to, document.dev.persistTo, document.dev.persist);
+  }
+  candidates.push(document.persist_to, document.persistTo);
+
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim() !== "") {
+      return path.resolve(root, candidate);
+    }
+  }
+  return null;
 }
 
 async function portIsFree(port: number): Promise<boolean> {
@@ -82,26 +236,118 @@ async function portIsFree(port: number): Promise<boolean> {
   });
 }
 
-async function findFreePort(): Promise<number | null> {
-  for (let port = PORT_MIN; port <= PORT_MAX; port += 1) {
+async function findFreePort(): Promise<number> {
+  for (let port = PORT_START; port <= PORT_MAX; port += 1) {
     if (await portIsFree(port)) return port;
   }
-  return null;
+  fail(`no free TCP port on 127.0.0.1 between ${PORT_START} and ${PORT_MAX}.`);
 }
 
+/**
+ * Symlink one dependency tree. Existing targets are left alone, including a real
+ * directory, so an operator's manual install is never replaced.
+ */
+function linkDependencies(source: string, target: string, label: string): LinkReport {
+  try {
+    lstatSync(target);
+    return { label, target, detail: `skipped (already exists: ${target})`, created: false };
+  } catch {
+    // Missing target, so a link can be created.
+  }
+  if (!existsSync(source)) {
+    return {
+      label,
+      target,
+      detail: `skipped (missing ${source}; run \`npm ci\` in ${path.dirname(source)} first)`,
+      created: false,
+    };
+  }
+  try {
+    symlinkSync(source, target, "dir");
+  } catch (error) {
+    return {
+      label,
+      target,
+      detail: `failed (${(error as Error).message})`,
+      created: false,
+    };
+  }
+  return { label, target, detail: `linked ${target} -> ${source}`, created: true };
+}
+
+function shortCommit(root: string, ref: string): string | null {
+  const result = git(["rev-parse", "--short", ref], root);
+  return result.status === 0 ? result.stdout.trim() : null;
+}
+
+function printReport(options: {
+  directory: string;
+  branch: string;
+  base: string;
+  baseShort: string | null;
+  port: number;
+  persistDir: string;
+  persistNote: string;
+  links: LinkReport[];
+  existing: boolean;
+}): void {
+  const base = options.baseShort === null ? options.base : `${options.base} (${options.baseShort})`;
+  const linkLines = options.links.map((link) => `  ${link.label.padEnd(16)} ${link.detail}`);
+
+  console.log(
+    [
+      options.existing ? "worktree: already exists" : "worktree: ready",
+      `  worktree         ${options.directory}`,
+      `  branch           ${options.branch}`,
+      `  base             ${base}`,
+      `  worker port      ${options.port}`,
+      `  persist dir      ${options.persistDir}`,
+      `                   ${options.persistNote}`,
+      ...linkLines,
+      "",
+      "Next steps:",
+      `  cd ${options.directory}`,
+      `  npx wrangler dev --port ${options.port} --persist-to ${options.persistDir}`,
+      "  npm run web:dev",
+    ].join("\n"),
+  );
+}
+
+/** Remove a worktree this run created, so a partial setup does not linger. */
+function rollback(directory: string, branch: string, links: LinkReport[], message: string): never {
+  for (const link of links) {
+    if (!link.created) continue;
+    try {
+      unlinkSync(link.target);
+    } catch {
+      // Best effort: `git worktree remove --force` below also drops the link.
+    }
+  }
+  spawnSync("git", ["worktree", "remove", "--force", directory], { stdio: "ignore" });
+  spawnSync("git", ["branch", "-D", branch], { stdio: "ignore" });
+  fail(message);
+}
+
+// --- arguments -------------------------------------------------------------
+
 const argv = process.argv.slice(2);
-const options: { ticket?: string; base?: string; dir?: string; branch?: string } = {};
+const options: { ticket?: string; base?: string } = {};
 
 for (let index = 0; index < argv.length; index += 1) {
-  const raw = argv[index];
+  const raw = argv[index] ?? "";
   const equals = raw.indexOf("=");
   const flag = equals === -1 ? raw : raw.slice(0, equals);
   const inline = equals === -1 ? undefined : raw.slice(equals + 1);
 
   const takeValue = (): string => {
-    if (inline !== undefined) return inline;
+    if (inline !== undefined) {
+      if (inline === "") fail(`missing value for ${flag}.\n\n${USAGE}`);
+      return inline;
+    }
     const next = argv[index + 1];
-    if (next === undefined || next.startsWith("--")) fail(`missing value for ${flag}.\n\n${USAGE}`);
+    if (next === undefined || next.startsWith("--")) {
+      fail(`missing value for ${flag}.\n\n${USAGE}`);
+    }
     index += 1;
     return next;
   };
@@ -113,12 +359,6 @@ for (let index = 0; index < argv.length; index += 1) {
     case "--base":
       options.base = takeValue();
       break;
-    case "--dir":
-      options.dir = takeValue();
-      break;
-    case "--branch":
-      options.branch = takeValue();
-      break;
     case "--help":
     case "-h":
       console.log(USAGE);
@@ -129,115 +369,159 @@ for (let index = 0; index < argv.length; index += 1) {
 }
 
 const ticket = options.ticket;
-if (!ticket) fail(`--ticket is required.\n\n${USAGE}`);
-if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(ticket) || ticket.includes("..")) {
-  fail(`invalid ticket "${ticket}": use letters, digits, dot, underscore or dash.`);
+if (ticket === undefined) {
+  fail(`--ticket is required.\n\n${USAGE}`);
 }
-
-const base = options.base ?? "main";
-const primary = primaryRoot();
-const directory = path.resolve(process.cwd(), options.dir ?? path.join(primary, ".worktrees", ticket));
-const branch = options.branch ?? `ticket/${ticket}`;
-
-if (existsSync(directory)) {
-  fail(`worktree path already exists: ${directory}\n  Choose another --ticket/--dir, or remove it with \`git worktree remove --force ${directory}\`.`);
-}
-
-const listed = spawnSync("git", ["worktree", "list", "--porcelain"], { encoding: "utf8" });
-if (listed.status === 0) {
-  const registered = listed.stdout
-    .split("\n")
-    .filter((line) => line.startsWith("worktree "))
-    .map((line) => path.resolve(line.slice("worktree ".length)));
-  if (registered.includes(directory)) {
-    fail(`${directory} is already registered as a worktree. Run \`git worktree list\` and prune stale entries.`);
-  }
-}
-
-if (spawnSync("git", ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]).status === 0) {
-  fail(`branch already exists: ${branch}\n  Choose another --branch, or delete it with \`git branch -D ${branch}\`.`);
-}
-
-if (spawnSync("git", ["rev-parse", "--verify", "--quiet", `${base}^{commit}`]).status !== 0) {
-  fail(`base ref not found: ${base}\n  Check \`git branch -a\` and pass an existing --base.`);
-}
-
-const missing = missingSentinels(primary);
-if (missing.length > 0) {
+if (!/^[a-z0-9][a-z0-9-]*$/.test(ticket)) {
   fail(
-    `primary checkout is missing a complete install: ${missing.join(", ")}\n` +
-      `  Run \`npm ci\` and \`npm --prefix web ci\` in ${primary} first, then re-run this script.`,
+    `invalid ticket "${ticket}": use lowercase letters, digits and dashes, starting with a letter or digit.`,
   );
 }
 
-const spaceAnchor = nearestExisting(directory);
-try {
-  const fs = statfsSync(spaceAnchor);
-  const free = Number(fs.bavail) * Number(fs.bsize);
-  const total = Number(fs.blocks) * Number(fs.bsize);
-  if (free <= MIN_FREE_BYTES) {
+const base = options.base ?? "HEAD";
+const root = repoRoot();
+const worktreesDir = path.resolve(root, ".worktrees");
+const directory = path.resolve(worktreesDir, ticket);
+const branch = `ticket/${ticket}`;
+
+// --- path confinement ------------------------------------------------------
+
+const relative = path.relative(worktreesDir, directory);
+if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) {
+  fail(`refusing to place a worktree outside ${worktreesDir}: ${directory}`);
+}
+for (const forbidden of ["/tmp", "/private/tmp"]) {
+  const prefix = path.resolve(forbidden);
+  if (directory === prefix || directory.startsWith(prefix + path.sep)) {
+    fail(`refusing to place a worktree on ${forbidden}: ${directory}`);
+  }
+}
+
+// --- existing worktree, branch and path conflicts --------------------------
+
+const records = worktreeRecords(root);
+const registered = records.find((record) => record.path === directory);
+const pathExists = existsSync(directory);
+
+function persistInfo(): { persistDir: string; persistNote: string } {
+  const configured = configuredPersistDir(root);
+  if (configured !== null) {
+    return { persistDir: configured, persistNote: "configured in wrangler.jsonc" };
+  }
+  return {
+    persistDir: path.join(directory, ".wrangler", "state"),
+    persistNote: "private to this worktree; parallel runs do not share state",
+  };
+}
+
+function dependencies(): LinkReport[] {
+  return [
+    linkDependencies(
+      path.join(root, "node_modules"),
+      path.join(directory, "node_modules"),
+      "node_modules",
+    ),
+    linkDependencies(
+      path.join(root, "web", "node_modules"),
+      path.join(directory, "web", "node_modules"),
+      "web/node_modules",
+    ),
+  ];
+}
+
+if (pathExists && registered !== undefined) {
+  if (registered.branch !== `refs/heads/${branch}`) {
+    const actual = registered.branch?.replace(/^refs\/heads\//, "") ?? "a detached HEAD";
     fail(
-      `only ${formatBytes(free)} free of ${formatBytes(total)} near ${spaceAnchor}.\n` +
-        `  A worktree needs more than ${formatBytes(MIN_FREE_BYTES)} (hardlinked deps plus state).\n` +
-        `  Pick a --dir on the large disk (default: ${path.join(primary, ".worktrees")}).`,
+      `${directory} is already a worktree on ${actual}, not ${branch}.\n` +
+        `Choose another --ticket, or remove it with \`git worktree remove --force ${directory}\`.`,
     );
   }
-} catch (error) {
-  fail(`could not read free space near ${spaceAnchor}: ${(error as Error).message}`);
+  const port = await findFreePort();
+  const persist = persistInfo();
+  printReport({
+    directory,
+    branch,
+    base: "existing worktree",
+    baseShort: shortCommit(directory, "HEAD"),
+    port,
+    persistDir: persist.persistDir,
+    persistNote: persist.persistNote,
+    links: dependencies(),
+    existing: true,
+  });
+  process.exit(0);
 }
+
+if (pathExists) {
+  if (registered !== undefined) {
+    fail(
+      `${directory} is registered as a worktree but the directory is missing.\n` +
+        `Run \`git worktree prune\` and retry, or choose another --ticket.`,
+    );
+  }
+  fail(
+    `${directory} already exists but is not a registered worktree.\n` +
+      `Remove it or choose another --ticket.`,
+  );
+}
+
+if (registered !== undefined) {
+  fail(
+    `${directory} is already registered as a worktree, but the directory does not exist.\n` +
+      `Run \`git worktree prune\` and retry, or choose another --ticket.`,
+  );
+}
+
+if (branchExists(root, branch)) {
+  fail(
+    `branch ${branch} already exists.\n` +
+      `Delete it with \`git branch -D ${branch}\`, or choose another --ticket.`,
+  );
+}
+
+// --- base ref --------------------------------------------------------------
+
+const baseCommit = gitOrFail(
+  ["rev-parse", "--verify", `${base}^{commit}`],
+  `resolving base ${base}`,
+  root,
+);
+const baseShort = shortCommit(root, baseCommit.stdout.trim());
+
+// --- create ----------------------------------------------------------------
 
 const port = await findFreePort();
-if (port === null) {
-  fail(`no free worker port in ${PORT_MIN}-${PORT_MAX}. Stop an old dev server or widen the range.`);
-}
+mkdirSync(worktreesDir, { recursive: true });
 
-mkdirSync(path.dirname(directory), { recursive: true });
-const add = spawnSync("git", ["worktree", "add", "-b", branch, directory, base], { stdio: "inherit" });
+const add = git(["worktree", "add", "-b", branch, directory, base], root);
 if (add.status !== 0) {
-  fail(`\`git worktree add\` failed (exit ${add.status ?? "signal"}).`);
+  const detail = add.stderr.trim() || add.stdout.trim() || `git exited ${add.status}`;
+  fail(`creating the worktree failed.\n${detail}`);
 }
 
-const copies = [
-  [path.join(primary, "node_modules"), path.join(directory, "node_modules")],
-  [path.join(primary, "web", "node_modules"), path.join(directory, "web", "node_modules")],
-] as const;
-
-for (const [source, destination] of copies) {
-  if (existsSync(destination)) {
-    removeWorktree(directory);
-    fail(`refusing to copy over existing ${destination}.`);
-  }
-  const copy = spawnSync("cp", ["-al", source, destination], { encoding: "utf8" });
-  if (copy.status !== 0) {
-    removeWorktree(directory);
-    fail(
-      `hardlink copy failed: ${source} -> ${destination}\n` +
-        `  ${(copy.stderr ?? "").trim() || `cp exited ${copy.status}`}\n` +
-        `  The worktree can only hardlink deps on the same filesystem as ${primary}.`,
-    );
-  }
+const links = dependencies();
+if (links.some((link) => link.detail.startsWith("failed"))) {
+  rollback(
+    directory,
+    branch,
+    links,
+    `could not link dependencies.\n${links
+      .filter((link) => link.detail.startsWith("failed"))
+      .map((link) => `${link.label}: ${link.detail}`)
+      .join("\n")}`,
+  );
 }
 
-const broken = missingSentinels(directory);
-if (broken.length > 0) {
-  removeWorktree(directory);
-  fail(`worktree install is incomplete after copy: ${broken.join(", ")}\n  Run \`npm ci\` and \`npm --prefix web ci\` in ${primary} first.`);
-}
-
-const persistDir = path.join(directory, ".wrangler", "state");
-console.log(`
-worktree: OK
-  directory    ${directory}
-  branch       ${branch} (from ${base})
-  worker port  PORT=${port}
-  persist dir  ${persistDir}
-
-Next steps:
-  cd ${directory}
-  npm test
-  PORT=${port} npx wrangler dev --persist-to ${persistDir}
-
-WARNING: do not run \`npm install\` inside the worktree - node_modules is hardlinked
-         to ${primary} and npm will break the links.
-         After a package-lock.json change, remove this worktree and re-run this script.
-`);
+const persist = persistInfo();
+printReport({
+  directory,
+  branch,
+  base,
+  baseShort,
+  port,
+  persistDir: persist.persistDir,
+  persistNote: persist.persistNote,
+  links,
+  existing: false,
+});

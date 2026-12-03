@@ -2,17 +2,26 @@
  * Local environment preflight.
  *
  *   npm run preflight
+ *   node --import tsx scripts/preflight.mts --expected-major 25
  *
  * Fails before a test run or deploy when the machine cannot support the repo:
  * wrong Node major, too little free disk, or a missing/empty install. Every
- * failure prints the command that fixes it.
+ * failure prints the command that fixes it. The expected Node major comes from
+ * `.nvmrc` unless `--expected-major` overrides it.
  */
-import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, statfsSync, statSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-const EXPECTED_NODE_MAJOR = 22;
+const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const MIN_FREE_BYTES = 2 * 1024 ** 3;
+
+const USAGE = `usage: npm run preflight [-- --expected-major <major>]
+
+  --expected-major <major>  check against this Node major instead of .nvmrc
+  --help, -h                show this message
+
+The repo root is resolved from this script's location, so any cwd works.`;
 
 // Install sentinels: a real `npm ci` leaves these non-empty. Zero-byte files
 // mean a copy (or a full disk) interrupted the install.
@@ -22,52 +31,108 @@ const SENTINELS = [
   "web/node_modules/vite/package.json",
 ];
 
-function repoRoot(): string {
-  const result = spawnSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" });
-  if (result.status === 0 && result.stdout.trim()) return result.stdout.trim();
-  return process.cwd();
+function fail(message: string): never {
+  const indented = message
+    .split("\n")
+    .map((line) => (line === "" ? "" : `  ${line}`))
+    .join("\n");
+  console.error(`preflight: FAIL\n${indented}`);
+  process.exit(1);
+}
+
+function readText(file: string): string {
+  try {
+    return readFileSync(file, "utf8");
+  } catch (error) {
+    fail(`could not read ${file}: ${(error as Error).message}`);
+  }
+}
+
+/** `.nvmrc` may hold a major, a full version, or either with a leading `v`. */
+function parseMajor(value: string): number | null {
+  const match = /^v?(\d+)(?:\.\d+)*$/.exec(value.trim());
+  return match === null ? null : Number(match[1]);
 }
 
 function formatBytes(bytes: number): string {
   return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 }
 
-const root = repoRoot();
-const problems: string[] = [];
-
-const nodeMajor = Number(process.versions.node.split(".")[0]);
-if (nodeMajor !== EXPECTED_NODE_MAJOR) {
-  let pinned = String(EXPECTED_NODE_MAJOR);
-  try {
-    const nvmrc = readFileSync(path.join(root, ".nvmrc"), "utf8").trim();
-    if (nvmrc) pinned = nvmrc;
-  } catch {
-    // .nvmrc is optional; the major check above is the real gate.
+let override: number | undefined;
+const args = process.argv.slice(2);
+for (let index = 0; index < args.length; index += 1) {
+  const argument = args[index] ?? "";
+  if (argument === "--help" || argument === "-h") {
+    console.log(USAGE);
+    process.exit(0);
   }
-  problems.push(
-    `Node ${EXPECTED_NODE_MAJOR} is required (repo pins ${pinned}); found ${process.version}.\n` +
-      `  Node 25 breaks wrangler. Run \`nvm use\` (or \`nvm install ${pinned} && nvm use ${pinned}\`) and retry.`,
+  if (argument === "--expected-major" || argument.startsWith("--expected-major=")) {
+    const inline = argument.startsWith("--expected-major=");
+    const value = inline ? argument.slice(argument.indexOf("=") + 1) : args[index + 1];
+    if (value === undefined || !/^\d+$/.test(value)) {
+      fail(`--expected-major needs a major such as 22, got: ${value ?? "(nothing)"}\n\n${USAGE}`);
+    }
+    override = Number(value);
+    if (!inline) index += 1;
+    continue;
+  }
+  fail(`unknown argument: ${argument}\n\n${USAGE}`);
+}
+
+let expected: number;
+let pin: string;
+if (override !== undefined) {
+  expected = override;
+  pin = `--expected-major ${override}`;
+} else {
+  const nvmrcPath = path.join(ROOT, ".nvmrc");
+  if (!existsSync(nvmrcPath)) {
+    fail(
+      `no .nvmrc in ${ROOT}\n\n` +
+        "The pinned Node major is the contract; add one, e.g. `echo 22 > .nvmrc`.",
+    );
+  }
+  const raw = readText(nvmrcPath);
+  const parsed = parseMajor(raw);
+  if (parsed === null) {
+    fail(
+      `.nvmrc does not name a Node major: ${JSON.stringify(raw.trim())}\n\n` +
+        "Expected a major or version such as 22, 22.23.2 or v22.23.2.",
+    );
+  }
+  expected = parsed;
+  pin = `.nvmrc (${raw.trim()})`;
+}
+
+const actual = process.versions.node;
+const actualMajor = Number(actual.split(".")[0]);
+if (actualMajor !== expected) {
+  fail(
+    `expected Node ${expected} from ${pin}; found v${actual}.\n\n` +
+      `Fix: run \`nvm use\` (or \`nvm install ${expected} && nvm use ${expected}\`), then retry.`,
   );
 }
+
+const problems: string[] = [];
 
 let freeBytes = 0;
 let totalBytes = 0;
 try {
-  const fs = statfsSync(root);
+  const fs = statfsSync(ROOT);
   freeBytes = Number(fs.bavail) * Number(fs.bsize);
   totalBytes = Number(fs.blocks) * Number(fs.bsize);
   if (freeBytes < MIN_FREE_BYTES) {
     problems.push(
-      `Only ${formatBytes(freeBytes)} free of ${formatBytes(totalBytes)} on the filesystem holding ${root}.\n` +
+      `Only ${formatBytes(freeBytes)} free of ${formatBytes(totalBytes)} on the filesystem holding ${ROOT}.\n` +
         `  At least ${formatBytes(MIN_FREE_BYTES)} is required for installs and worktree hardlinks. Free some disk and retry.`,
     );
   }
 } catch (error) {
-  problems.push(`Could not read free space for ${root}: ${(error as Error).message}`);
+  problems.push(`Could not read free space for ${ROOT}: ${(error as Error).message}`);
 }
 
 const missing = SENTINELS.filter((relative) => {
-  const absolute = path.join(root, relative);
+  const absolute = path.join(ROOT, relative);
   if (!existsSync(absolute)) return true;
   try {
     return statSync(absolute).size === 0;
@@ -78,7 +143,7 @@ const missing = SENTINELS.filter((relative) => {
 if (missing.length > 0) {
   problems.push(
     `Install is missing or empty: ${missing.join(", ")}.\n` +
-      `  Reinstall with \`npm ci\` and \`npm --prefix web ci\` in ${root}.`,
+      `  Reinstall with \`npm ci\` and \`npm --prefix web ci\` in ${ROOT}.`,
   );
 }
 
@@ -88,6 +153,7 @@ if (problems.length > 0) {
 }
 
 console.log(
-  `preflight: OK (Node ${process.version}, ${formatBytes(freeBytes)} free of ${formatBytes(totalBytes)}, ` +
+  `preflight: OK (Node v${actual} matches major ${expected}, ` +
+    `${formatBytes(freeBytes)} free of ${formatBytes(totalBytes)}, ` +
     `${SENTINELS.length} install sentinels present)`,
 );

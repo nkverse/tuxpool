@@ -1,44 +1,100 @@
-# Spec contracts before implementation
+# Spec contracts
 
-Read this before implementing a spec that has tickets under `.scratch/<feature>/issues/`.
-A green build is not acceptance; the contract is what stops the implementation from
-drifting into a different product.
+What an agent may assume when it picks up a spec and its tickets, and what
+`npm run check:issues` enforces. This file is the contract; the checker is its executable
+form. Change both together.
 
-## Checklist
+## Layout
 
-- [ ] **Shared names and shapes are fixed first.** One vocabulary for slots, exits,
-      commands, sessions and config lives in the spec (and `GLOSSARY.md` where it
-      matters). Types in `src/pool/protocol.ts` match those names. If the tickets use a
-      different word for the same thing, resolve it in the spec before coding.
-- [ ] **Contradictions are listed for the operator.** Collect every place a ticket
-      conflicts with the spec or with another ticket (scope, field names, statuses,
-      acceptance steps) and put the list in the spec or the issue. Do not silently pick
-      a side; the operator decides before the wave starts.
-- [ ] **Action enablement is written down per action.** For each control (start, stop,
-      drain, rotate, config write), say when it is enabled, what it needs from the
-      snapshot, and why it is disabled. The UI and the API must agree.
-- [ ] **Empty states are specified.** For each table and view, write what shows when
-      there are no slots, no exits, no config, no commands, or a slot is still building.
-      "Blank" is not an empty state.
-- [ ] **Evidence ownership is explicit.** Mark each acceptance step agent-run (script,
-      test, browser scenario) or operator-run (real slot, real deploy, real rotate).
-      Agent-run evidence must be reproducible by a command; operator-run evidence must
-      name the command and what to record.
-- [ ] **Session and revocation semantics are stated.** Say how a session is created,
-      how long it lasts, and what revokes it. For HMAC tickets, `DELETE` clears the
-      browser cookie only; token rotation is the global revocation. Do not write
-      acceptance that assumes a replayed cookie is revoked.
-- [ ] **Deployment and acceptance assumptions are stated.** Name the deploy command,
-      the post-deploy check, the worker version/URL, the repo variables and secrets,
-      and which parts of acceptance wait on GitHub Actions (schedules can lag; manual
-      dispatch is the repeatable path).
+- One feature per directory: `.scratch/<feature>/`.
+- The spec is `.scratch/<feature>/spec.md`.
+- Tickets are one file per ticket: `.scratch/<feature>/issues/<NN>-<slug>.md`, numbered from
+  `01`, never combined into one file.
+- A wayfinding effort has `.scratch/<effort>/map.md` and child tickets in the same `issues/`
+  directory. Child tickets follow the ticket contract; the map is not a spec.
 
-## Sequencing
+## Spec contract
 
-1. Resolve names, shapes and contradictions with the operator.
-2. Write the enablement and empty-state rules into the spec.
-3. Split tickets so each has one observable outcome and one owner (agent or operator).
-4. Implement; after deploy run the committed checks (`npm run prod:check`) before
-   calling acceptance started.
-5. Record the evidence where the ticket says, and leave operator-run steps for the
-   operator.
+- The spec begins with a level-1 title and carries a `Status:` line near the top.
+- Spec status values are the triage vocabulary in `triage-labels.md`, plus `implemented` for a
+  spec whose work has shipped. Tickets use only the lifecycle vocabulary below.
+- The expected sections are Problem Statement, Solution, User Stories, Implementation
+  Decisions, Testing Decisions, Out of Scope, and Further Notes. A spec may add sections,
+  but these carry the decisions an implementer needs.
+- A spec names its test seams and the checks that prove it. If a seam is new, say so; prefer
+  extending an existing seam.
+
+## Ticket contract
+
+Each ticket file contains, in order:
+
+1. A level-1 title: `# <NN>: <title>`.
+2. A `What to build` field describing end-to-end behaviour from the user's perspective — not
+   a layer-by-layer implementation list.
+3. A `Blocked by` field: either `None (can start immediately)` or a comma-separated list of
+   ticket numbers in the same feature directory.
+4. A `Status:` field.
+5. At least one acceptance criterion as a task checkbox.
+
+Fields may be written plain (`Status: ready-for-agent`) or bold (`**Status:** ready-for-agent`);
+the checker accepts both. Bold is preferred for new tickets.
+
+**Blocked by** rules:
+
+- Every referenced number must exist as a ticket in the same feature.
+- A ticket may not block itself.
+- A blocker must have a lower number than the ticket it blocks. Tickets are numbered in
+  dependency order, so the frontier is always "open, unblocked, lowest number first".
+- The graph must be acyclic. Lower-number-only edges make cycles impossible, so the checker
+  treats a forward or self reference as the cycle error.
+- A ticket whose blockers are all `resolved` is unblocked. `ready-for-human`, `needs-info`,
+  `needs-triage`, `wontfix` and `claimed` are not resolved, so they hold their dependents.
+
+**Numbering** rules:
+
+- Files are prefixed with a two-digit number starting at `01`.
+- Numbers are contiguous. A gap means someone deleted a ticket instead of closing it, which
+  breaks the "blockers are lower-numbered" reading for every later ticket.
+
+## Status lifecycle
+
+| Status | Meaning |
+|---|---|
+| `needs-triage` | Not yet evaluated |
+| `needs-info` | Waiting on the reporter |
+| `ready-for-agent` | Fully specified, grabbable without a human |
+| `claimed` | An agent is working on it now |
+| `ready-for-human` | Requires human implementation or judgement |
+| `resolved` | Acceptance criteria are met and the evidence is recorded |
+| `wontfix` | Deliberately not actioned |
+
+An agent claims a ticket by setting `Status: claimed` before starting. It resolves a ticket by
+ticking the acceptance criteria, setting `Status: resolved`, and appending a `## Comments`
+entry with the branch, commit, and the checks that passed.
+
+## Definition of ready
+
+A ticket is ready for an agent when all of these hold:
+
+- Every blocker is `resolved`.
+- The behaviour to build is stated in user-visible terms.
+- Acceptance criteria are observable through a public surface (HTTP, WebSocket, or what a
+  browser can see and click), not through internal structure or class names.
+- The checks that prove it are named.
+
+## Definition of done
+
+- Every acceptance criterion is ticked.
+- The named checks pass locally.
+- The comment records the evidence: branch, commit, check results.
+- A check that was expected but could not run is reported as a failure to run, never as a
+  pass.
+
+## Checks
+
+- `npm run check:issues` — this contract, structurally.
+- `npm run lint` — typecheck, test typecheck, and unused-code analysis.
+- `npm test` — unit and model tests.
+- `npm run e2e:browser` — the browser acceptance seam against local workerd.
+- `npm run preflight` — the pinned Node major.
+- The Astryx doctor on built output, for any ticket that changes the web workspace.
