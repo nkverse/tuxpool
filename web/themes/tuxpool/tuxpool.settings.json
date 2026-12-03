@@ -1,0 +1,20 @@
+{
+  "name": "tuxpool",
+  "like": "neutral",
+  "mode": "both",
+  "settings": [
+    {
+      "thing": "spacing",
+      "value": "spacious",
+      "source": "dial",
+      "on": "table-row"
+    },
+    {
+      "thing": "spacing",
+      "value": "spacious",
+      "source": "dial",
+      "on": "section"
+    }
+  ],
+  "lifted": []
+}

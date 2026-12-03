@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode } from "react";
 
 import * as stylex from "@stylexjs/stylex";
 
@@ -110,6 +111,17 @@ const DEFAULT_COLUMNS: ExitColumnKey[] = [
   "age",
 ];
 
+/**
+ * The table template hides secondary columns on a compact surface rather than
+ * letting the row scroll sideways. These are the columns an operator still
+ * needs to identify and act on an exit from a phone.
+ */
+const COMPACT_COLUMNS: ReadonlySet<ExitColumnKey> = new Set([
+  "address",
+  "live",
+  "slot",
+]);
+
 const styles = stylex.create({
   pageShell: {
     height: "100%",
@@ -153,7 +165,7 @@ function columnsFor(): Record<ExitColumnKey, TableColumn<ExitRow>> {
     address: {
       key: "address",
       header: "Exit",
-      width: proportional(2, { minWidth: 190 }),
+      width: proportional(2, { minWidth: 120 }),
       sortable: true,
       renderCell: row => <Text hasTabularNumbers>{row.address}</Text>,
     },
@@ -180,7 +192,7 @@ function columnsFor(): Record<ExitColumnKey, TableColumn<ExitRow>> {
     slot: {
       key: "slot",
       header: "Slot",
-      width: pixel(110),
+      width: pixel(80),
       sortable: true,
     },
     age: {
@@ -194,7 +206,7 @@ function columnsFor(): Record<ExitColumnKey, TableColumn<ExitRow>> {
     live: {
       key: "live",
       header: "Status",
-      width: pixel(120),
+      width: pixel(104),
       sortable: true,
       renderCell: row => (
         <HStack gap={2} vAlign="center">
@@ -218,6 +230,8 @@ export interface ExitTableProps {
   snapshot: PoolSnapshot;
   /** A slot focus handed over by the slot inspector. */
   initialSlotFilter?: string;
+  /** The shell's stale-feed banner, placed inside the page header. */
+  staleBanner?: ReactNode;
 }
 
 /**
@@ -225,14 +239,18 @@ export interface ExitTableProps {
  * bar, column picker and density control over a full-bleed table, with a
  * resizable inspector for rotate.
  */
-export function ExitTable({ snapshot, initialSlotFilter }: ExitTableProps) {
+export function ExitTable({
+  snapshot,
+  initialSlotFilter,
+  staleBanner,
+}: ExitTableProps) {
   const [slotFilter, setSlotFilter] = useState<string>(
     initialSlotFilter ?? ALL,
   );
   const [countryFilter, setCountryFilter] = useState<string>(ALL);
   const [activeColumns, setActiveColumns] =
     useState<ExitColumnKey[]>(DEFAULT_COLUMNS);
-  const [density, setDensity] = useState<Density>("compact");
+  const [density, setDensity] = useState<Density>("balanced");
   const [activeId, setActiveId] = useState<string | null>(null);
   const [issued, setIssued] = useState<CommandRecord[]>([]);
   const [confirm, setConfirm] = useState<ExitRow | null>(null);
@@ -429,9 +447,14 @@ export function ExitTable({ snapshot, initialSlotFilter }: ExitTableProps) {
   );
 
   const allColumns = useMemo(() => columnsFor(), []);
-  const columns = activeColumns
-    .map(key => allColumns[key])
-    .filter((column): column is TableColumn<ExitRow> => column != null);
+  const columns = useMemo(() => {
+    const keys = isCompactSurface
+      ? activeColumns.filter(key => COMPACT_COLUMNS.has(key))
+      : activeColumns;
+    return keys
+      .map(key => allColumns[key])
+      .filter((column): column is TableColumn<ExitRow> => column != null);
+  }, [allColumns, activeColumns, isCompactSurface]);
 
   const active = rows.find(row => row.id === activeId) ?? null;
   const activeSlot = active == null ? undefined : slotByName.get(active.slot);
@@ -499,8 +522,8 @@ export function ExitTable({ snapshot, initialSlotFilter }: ExitTableProps) {
       />
       <Text type="supporting" color="secondary" data-testid="exit-count">
         {hasFilters
-          ? `${filtered.length} of ${rows.length} exits`
-          : `${rows.length} exits`}
+          ? `${filtered.length} of ${rows.length} ${rows.length === 1 ? "exit" : "exits"}`
+          : `${rows.length} ${rows.length === 1 ? "exit" : "exits"}`}
       </Text>
     </HStack>
   );
@@ -699,6 +722,8 @@ export function ExitTable({ snapshot, initialSlotFilter }: ExitTableProps) {
                   </StackItem>
                 </HStack>
 
+                {staleBanner}
+
                 <HStack gap={3} vAlign="center" wrap="wrap">
                   <StackItem size="fill">{filterBar}</StackItem>
                   <HStack gap={3} vAlign="center">
@@ -731,6 +756,8 @@ export function ExitTable({ snapshot, initialSlotFilter }: ExitTableProps) {
           </LayoutHeader>
         }
         content={
+          // The template's 16px gutter is deliberate: the table bleeds to the
+          // edges and re-applies this inset to its first and last cells.
           <LayoutContent padding={4} label="Exits">
             {rows.length === 0 ? (
               <EmptyState

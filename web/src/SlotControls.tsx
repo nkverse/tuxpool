@@ -20,12 +20,6 @@ import {
 import type { ActionResult } from "./slot-controls-model.ts";
 import { FIELD_BOUNDS, boundsText } from "./validation-bounds.ts";
 
-export interface SlotCommandIntent {
-  action: "start" | "stop" | "drain";
-  /** A new key per request, so the same action can be armed twice. */
-  key: number;
-}
-
 interface SlotControlsProps {
   slot: string;
   start: ActionResult;
@@ -34,9 +28,6 @@ interface SlotControlsProps {
   defaults: PoolDefaults;
   /** The snapshot's authoritative command log. */
   commands: CommandRecord[];
-  /** A row shortcut opened the inspector with this action armed. */
-  pendingIntent?: SlotCommandIntent | null;
-  onIntentHandled?: () => void;
 }
 
 /**
@@ -51,15 +42,12 @@ export function SlotControls({
   drain,
   defaults,
   commands,
-  pendingIntent = null,
-  onIntentHandled,
 }: SlotControlsProps) {
   const [issued, setIssued] = useState<CommandRecord[]>([]);
   const [transportError, setTransportError] = useState<string | null>(null);
   const [isDraining, setIsDraining] = useState(false);
   const announce = useAnnounce();
   const announced = useRef(new Map<string, string>());
-  const handledIntent = useRef<number | null>(null);
 
   const latest = latestSlotCommand(commands, issued, slot);
 
@@ -85,18 +73,6 @@ export function SlotControls({
     return result;
   }
 
-  // A row shortcut lands here already armed. Drain is immediate; start and
-  // stop open their own controls below.
-  useEffect(() => {
-    if (pendingIntent === null) return;
-    if (handledIntent.current === pendingIntent.key) return;
-    handledIntent.current = pendingIntent.key;
-    if (pendingIntent.action === "drain" && drain.enabled && !isDraining) {
-      void runDrain();
-    }
-    onIntentHandled?.();
-  }, [pendingIntent, drain.enabled, isDraining, onIntentHandled]);
-
   async function runDrain() {
     if (!drain.enabled || isDraining) return;
     setIsDraining(true);
@@ -114,9 +90,6 @@ export function SlotControls({
             action={start}
             defaults={defaults}
             onSend={send}
-            openRequestKey={
-              pendingIntent?.action === "start" ? pendingIntent.key : undefined
-            }
           />
           {!start.enabled && start.reason !== null ? (
             <Text type="supporting" color="secondary">
@@ -126,14 +99,7 @@ export function SlotControls({
         </VStack>
 
         <VStack gap={1}>
-          <StopControl
-            slot={slot}
-            action={stop}
-            onSend={send}
-            openRequestKey={
-              pendingIntent?.action === "stop" ? pendingIntent.key : undefined
-            }
-          />
+          <StopControl slot={slot} action={stop} onSend={send} />
           {!stop.enabled && stop.reason !== null ? (
             <Text type="supporting" color="secondary">
               {`${stop.label}: ${stop.reason}`}
@@ -177,16 +143,9 @@ interface StartControlProps {
   action: ActionResult;
   defaults: PoolDefaults;
   onSend: (body: CommandRequest) => Promise<CommandSendResult>;
-  openRequestKey?: number;
 }
 
-function StartControl({
-  slot,
-  action,
-  defaults,
-  onSend,
-  openRequestKey,
-}: StartControlProps) {
+function StartControl({ slot, action, defaults, onSend }: StartControlProps) {
   const [open, setOpen] = useState(false);
   const [country, setCountry] = useState(defaults.country);
   const [roots, setRoots] = useState(defaults.roots);
@@ -195,10 +154,6 @@ function StartControl({
   const [maxCycles, setMaxCycles] = useState(defaults.maxCycles);
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-
-  useEffect(() => {
-    if (openRequestKey !== undefined && action.enabled) setOpen(true);
-  }, [openRequestKey, action.enabled]);
 
   async function submit() {
     setIsSubmitting(true);
@@ -363,22 +318,12 @@ interface StopControlProps {
   slot: string;
   action: ActionResult;
   onSend: (body: CommandRequest) => Promise<CommandSendResult>;
-  openRequestKey?: number;
 }
 
-function StopControl({
-  slot,
-  action,
-  onSend,
-  openRequestKey,
-}: StopControlProps) {
+function StopControl({ slot, action, onSend }: StopControlProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isStopping, setIsStopping] = useState(false);
-
-  useEffect(() => {
-    if (openRequestKey !== undefined && action.enabled) setIsOpen(true);
-  }, [openRequestKey, action.enabled]);
 
   async function confirmStop() {
     setIsStopping(true);

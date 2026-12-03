@@ -43,13 +43,25 @@ const SCREENSHOT = production
 const NOTES_SCREENS = "/tmp/opencode/cockpit-ui-redo-notes/screens";
 const DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "05-inspector-desktop.png");
 const NARROW_SCREENSHOT = path.join(NOTES_SCREENS, "05-inspector-narrow.png");
-const FOCUS_SCREENSHOT = path.join(NOTES_SCREENS, "05-inspector-focus.png");
+const SLOTS_DESKTOP_SCREENSHOT = path.join(
+  NOTES_SCREENS,
+  "slots-desktop.png",
+);
+const SLOTS_NARROW_SCREENSHOT = path.join(NOTES_SCREENS, "slots-narrow.png");
+const EXITS_DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "exits-desktop.png");
+const EXITS_NARROW_SCREENSHOT = path.join(NOTES_SCREENS, "exits-390.png");
+const COMMANDS_DESKTOP_SCREENSHOT = path.join(
+  NOTES_SCREENS,
+  "commands-desktop.png",
+);
+const COMMANDS_NARROW_SCREENSHOT = path.join(
+  NOTES_SCREENS,
+  "commands-390.png",
+);
 const ACCEPTANCE_DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "10-desktop.png");
 const ACCEPTANCE_DRAWER_SCREENSHOT = path.join(NOTES_SCREENS, "10-narrow-drawer.png");
-const FIX_CONFIG_FOOTER_SCREENSHOT = path.join(
-  NOTES_SCREENS,
-  "fix-config-footer.png",
-);
+const CONFIG_DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "config-desktop.png");
+const CONFIG_NARROW_SCREENSHOT = path.join(NOTES_SCREENS, "config-390.png");
 const FIX_INSPECTOR_TIMELINE_SCREENSHOT = path.join(
   NOTES_SCREENS,
   "fix-inspector-timeline.png",
@@ -244,8 +256,10 @@ async function fillInput(selector: string, value: string): Promise<void> {
 }
 
 /**
- * A screenshot an operator can review is not a flat rectangle. Inflate the
- * PNG's pixel bytes and require more than a sliver of them to be non-zero.
+ * A screenshot an operator can review is not a flat rectangle. Decode the
+ * PNG's scanlines (they are filtered, so the IDAT bytes are not the pixels),
+ * then require more than a sliver of pixels to differ from the frame's own
+ * top-left colour.
  */
 function assertScreenshotHasPixels(file: string): void {
   const png = readFileSync(file);
@@ -282,17 +296,61 @@ function assertScreenshotHasPixels(file: string): void {
   assert.equal(depth, 8, `${file} is not an 8-bit PNG`);
 
   const raw = inflateSync(Buffer.concat(idat));
+  const stride = width * channels + 1;
   assert.equal(
     raw.length,
-    height * (width * channels + 1),
+    height * stride,
     `${file} pixel data is truncated`,
   );
 
+  // Undo the per-scanline filter (PNG spec 9.2) so the bytes are pixels again.
+  const pixels = Buffer.alloc(height * width * channels);
+  let previous = Buffer.alloc(width * channels);
+  for (let row = 0; row < height; row += 1) {
+    const filter = raw[row * stride];
+    const line = raw.subarray(row * stride + 1, row * stride + stride);
+    const current = Buffer.alloc(width * channels);
+    for (let index = 0; index < current.length; index += 1) {
+      const left = index >= channels ? current[index - channels] : 0;
+      const above = previous[index] ?? 0;
+      const aboveLeft = index >= channels ? previous[index - channels] : 0;
+      let value = line[index] ?? 0;
+      if (filter === 1) value += left;
+      else if (filter === 2) value += above;
+      else if (filter === 3) value += (left + above) >> 1;
+      else if (filter === 4) {
+        const estimate = left + above - aboveLeft;
+        const toLeft = Math.abs(estimate - left);
+        const toAbove = Math.abs(estimate - above);
+        const toAboveLeft = Math.abs(estimate - aboveLeft);
+        value +=
+          toLeft <= toAbove && toLeft <= toAboveLeft
+            ? left
+            : toAbove <= toAboveLeft
+              ? above
+              : aboveLeft;
+      }
+      current[index] = value & 0xff;
+    }
+    current.copy(pixels, row * current.length);
+    previous = current;
+  }
+
+  const [backR, backG, backB] = [pixels[0], pixels[1], pixels[2]];
   let painted = 0;
-  for (const byte of raw) if (byte !== 0) painted += 1;
+  for (let pixel = 0; pixel < width * height; pixel += 1) {
+    const at = pixel * channels;
+    if (
+      pixels[at] !== backR ||
+      pixels[at + 1] !== backG ||
+      pixels[at + 2] !== backB
+    ) {
+      painted += 1;
+    }
+  }
   assert.ok(
-    painted > raw.length * 0.01,
-    `${file} looks blank (${painted} non-zero pixel bytes)`,
+    painted > width * height * 0.01,
+    `${file} looks blank (${painted} painted pixels)`,
   );
 }
 
@@ -578,6 +636,8 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     30_000,
   );
   stamp("log in", loginStart);
+  await ab(["screenshot", SLOTS_DESKTOP_SCREENSHOT]);
+  assertScreenshotHasPixels(SLOTS_DESKTOP_SCREENSHOT);
 
   // Live slot data: the seeded runner's phase, bucket and allowance.
   const tablesStart = Date.now();
@@ -615,6 +675,8 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       );
     }
   }
+  await ab(["screenshot", EXITS_DESKTOP_SCREENSHOT]);
+  assertScreenshotHasPixels(EXITS_DESKTOP_SCREENSHOT);
   // Every destination is one click from the rail.
   await ab(["find", "testid", "destination-commands", "click"]);
   await browserWait(
@@ -624,7 +686,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   );
   await ab(["find", "testid", "destination-config", "click"]);
   await browserWait(
-    '[data-testid="config-save"]',
+    '[data-testid="config-add-slot"]',
     "the Config destination did not render",
     20_000,
   );
@@ -651,41 +713,18 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   );
   stamp("open slot inspector", inspectorStart);
 
-  // Row actions are quiet until the row is hovered or keyboard-focused. Prove
-  // focus alone reveals them, then capture hover and the compact inspector.
+  // The table template has no Actions column: the inspector is the only place
+  // slot commands live, and a row click is the way in.
   const revealStart = Date.now();
   const rowSelector = `[data-testid="slot-row-${SLOT}"]`;
-  const rowActions = `[data-testid="row-actions-${SLOT}"]`;
-  const rowActionsOpacity = `Number(getComputedStyle(document.querySelector('${rowActions}')).opacity)`;
-  await ab(["eval", "document.activeElement?.blur()"]);
-  await ab(["mouse", "move", "4", "4"]);
-  await browserWaitFn(
-    `${rowActionsOpacity} < 0.5`,
-    5_000,
-    "row actions were permanently visible before focus",
-  );
-  await ab(["focus", rowSelector]);
-  await browserWaitFn(
-    `${rowActionsOpacity} > 0.5`,
-    5_000,
-    "keyboard focus did not reveal the row actions",
-  );
-  await ab(["screenshot", FOCUS_SCREENSHOT]);
-  await ab(["eval", "document.activeElement?.blur()"]);
-  await ab(["mouse", "move", "4", "4"]);
-  await browserWaitFn(
-    `${rowActionsOpacity} < 0.5`,
-    5_000,
-    "row actions stayed visible after focus left the row",
+  const tableText = await browserText('table[aria-label="Slots"]');
+  assert.ok(
+    !tableText.includes("Actions"),
+    `the slot table still renders an Actions column: ${tableText.replace(/\s+/g, " ")}`,
   );
   await ab(["hover", rowSelector]);
-  await browserWaitFn(
-    `${rowActionsOpacity} > 0.5`,
-    5_000,
-    "hover did not reveal the row actions",
-  );
   await ab(["screenshot", DESKTOP_SCREENSHOT]);
-  stamp("row actions reveal on hover and focus", revealStart);
+  stamp("slot commands live in the inspector", revealStart);
 
   // The default columns and the compact action column must fit beside the
   // open inspector, and the longest phase must stay legible without scrolling.
@@ -917,7 +956,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   );
   stamp("rotate link focuses this slot on Exits", rotateStart);
 
-  // A row shortcut opens the inspector already armed with that action.
+  // A row click opens the inspector, where Start opens its prefilled popover.
   const rowActionStart = Date.now();
   await ab(["find", "testid", "destination-slots", "click"]);
   await browserWait(
@@ -925,15 +964,20 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     "the Slots destination did not return",
     20_000,
   );
-  await ab(["hover", '[data-testid="slot-row-slot-1"]']);
-  await ab(["find", "testid", "row-start-slot-1", "click"]);
+  await ab(["find", "testid", "slot-row-slot-1", "click"]);
+  await browserWait(
+    '[data-testid="slot-detail"]',
+    "the row click did not open the inspector",
+    20_000,
+  );
+  await ab(["find", "testid", "start-slot-1", "click"]);
   await browserWait(
     '[data-testid="confirm-start"]',
-    "the row start shortcut did not arm the inspector's start popover",
+    "the inspector's Start button did not open its popover",
     20_000,
   );
   await ab(["find", "role", "button", "click", "--name", "Cancel"]);
-  stamp("row shortcut arms the inspector", rowActionStart);
+  stamp("row opens the inspector", rowActionStart);
 
   // Commands is the operator's audit trail: both commands issued above must be
   // there with the server's status, the runner's result and who issued them.
@@ -991,15 +1035,24 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     `the start row does not show time, action, slot, issuer, status and result: ${JSON.stringify(commandRows)}`,
   );
   stamp("commands timeline shows the stop and start", commandsStart);
+  const railCount = Number(
+    (await ab(["get", "count", '[data-testid="command-rail"]'])).trim(),
+  );
+  assert.equal(
+    railCount,
+    commandRows.length - 1,
+    `the Commands timeline should show one rail per gap between ${commandRows.length} rows, found ${railCount}`,
+  );
+  await ab(["screenshot", COMMANDS_DESKTOP_SCREENSHOT]);
+  assertScreenshotHasPixels(COMMANDS_DESKTOP_SCREENSHOT);
 
-  // Config: change one default, save, and see the save acknowledged. In
-  // production the panel and its Save control are checked without touching
-  // the live configuration.
+  // Config: change one default and save it from the row itself. In production
+  // the panel is checked without touching the live configuration.
   const configStart = Date.now();
   await ab(["find", "testid", "destination-config", "click"]);
   await browserWait(
-    '[data-testid="config-save"]',
-    "the Config destination did not render its Save control",
+    '[data-testid="config-add-slot"]',
+    "the Config destination did not render its inventory panel",
     20_000,
   );
   await ab(["find", "role", "button", "click", "--name", "Defaults"]);
@@ -1008,13 +1061,10 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     "the Defaults panel did not render the Hold minutes row",
     20_000,
   );
-  // Capture the toolbar before a save raises its toast over the footer.
-  await ab(["screenshot", FIX_CONFIG_FOOTER_SCREENSHOT]);
-  assertScreenshotHasPixels(FIX_CONFIG_FOOTER_SCREENSHOT);
   if (production) {
     await ab(["screenshot", ACCEPTANCE_DESKTOP_SCREENSHOT]);
     assertScreenshotHasPixels(ACCEPTANCE_DESKTOP_SCREENSHOT);
-    stamp("config panel and Save control render (production: no edit)", configStart);
+    stamp("config panel and row affordances render (production: no edit)", configStart);
   } else {
     await ab(["find", "testid", "config-default-hold-minutes-edit", "click"]);
     await browserWait(
@@ -1037,12 +1087,20 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     // NumberInput keeps a text draft and commits it on Enter or blur.
     await ab(["focus", '[data-testid="config-default-hold-minutes"]']);
     await ab(["press", "Enter"]);
+    // The per-row Save is pinned inside the viewport at 1280×900, not merely
+    // scrolled into view by the click below.
     await browserWaitFn(
-      `document.querySelector('[data-testid="config-save"]')?.getAttribute('aria-disabled') !== 'true'`,
+      `(() => {
+        const save = document.querySelector('[data-testid="config-default-hold-minutes-save"]');
+        if (save === null) return false;
+        const rect = save.getBoundingClientRect();
+        return rect.top >= 0 && rect.bottom <= window.innerHeight;
+      })()`,
       10_000,
-      "Save config did not enable after editing Hold minutes",
+      "the per-row Config Save is not fully inside the 1280×900 viewport",
     );
-    await ab(["find", "testid", "config-save", "click"]);
+    stamp("config row Save stays above the fold", configStart);
+    await ab(["find", "testid", "config-default-hold-minutes-save", "click"]);
     await browserWait(
       '[data-testid="config-saved"]',
       "the config save was not acknowledged",
@@ -1055,33 +1113,42 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     );
     await ab(["screenshot", ACCEPTANCE_DESKTOP_SCREENSHOT]);
     assertScreenshotHasPixels(ACCEPTANCE_DESKTOP_SCREENSHOT);
-    stamp("config save acknowledged", configStart);
+    // The save closes the row; reopen it so the desktop capture shows the
+    // expanded row with its own Save/Cancel and no page-level footer.
+    await ab(["find", "testid", "config-default-hold-minutes-edit", "click"]);
+    await browserWait(
+      '[data-testid="config-default-hold-minutes-save"]',
+      "the Hold minutes row did not reopen after the save",
+      10_000,
+    );
+    await ab(["screenshot", CONFIG_DESKTOP_SCREENSHOT]);
+    assertScreenshotHasPixels(CONFIG_DESKTOP_SCREENSHOT);
+    stamp("config row save acknowledged", configStart);
   }
-
-  // The settings footer is pinned inside the viewport at 1280×900, not merely
-  // scrolled into view by the click above.
-  await browserWaitFn(
-    `(() => {
-      const save = document.querySelector('[data-testid="config-save"]');
-      if (save === null) return false;
-      const rect = save.getBoundingClientRect();
-      return rect.top >= 0 && rect.bottom <= window.innerHeight;
-    })()`,
-    5_000,
-    "the Config Save footer is not fully inside the 1280×900 viewport",
-  );
-  stamp("config footer stays above the fold", configStart);
 
   // Narrow width: every destination is reachable from the drawer, which has to
   // be reopened for each one. The drawer's own toggle is an existing Astryx
   // control with an accessible name ("Open navigation").
   const drawerStart = Date.now();
-  await ab(["set", "viewport", "700", "800"]);
+  await ab(["find", "testid", "destination-slots", "click"]);
+  await browserWait(
+    `[data-testid="slot-row-${SLOT}"]`,
+    "the Slots destination did not come back before the phone check",
+    20_000,
+  );
+  await ab(["set", "viewport", "390", "844"]);
   await browserWait(
     '[data-testid="mobile-nav-toggle"]',
     "the narrow-width navigation toggle did not render",
     20_000,
   );
+  await browserWait(
+    `[data-testid="slot-row-${SLOT}"]`,
+    "the slot table did not render at phone width",
+    20_000,
+  );
+  await ab(["screenshot", SLOTS_NARROW_SCREENSHOT]);
+  assertScreenshotHasPixels(SLOTS_NARROW_SCREENSHOT);
   const openDrawer = async (): Promise<void> => {
     await ab(["find", "testid", "mobile-nav-toggle", "click"]);
     await browserWaitFn(
@@ -1128,7 +1195,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     },
     {
       destination: "config",
-      marker: '[data-testid="config-save"]',
+      marker: '[data-testid="config-default-hold-minutes-edit"]',
       label: "Config",
       section: "Defaults",
     },
@@ -1160,6 +1227,86 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       `the narrow-width ${entry.label} destination did not render`,
       20_000,
     );
+    if (entry.destination === "exits") {
+      // The compact table keeps Exit, Status and Slot; it must not fall back to
+      // a sideways-scrolling row on a phone.
+      await ab(["screenshot", EXITS_NARROW_SCREENSHOT]);
+      assertScreenshotHasPixels(EXITS_NARROW_SCREENSHOT);
+      const exitFit = JSON.parse(
+        JSON.parse(
+          await ab([
+            "eval",
+            `JSON.stringify((() => {
+              const table = document.querySelector('table[aria-label="Exits"]');
+              if (!table) return {ok: false, why: 'exit table missing'};
+              return {ok: table.scrollWidth <= table.clientWidth + 1, scrollWidth: table.scrollWidth, clientWidth: table.clientWidth};
+            })())`,
+          ]),
+        ) as string,
+      ) as { ok: boolean; why?: string };
+      assert.ok(
+        exitFit.ok,
+        `the 390-wide exit table scrolls sideways: ${JSON.stringify(exitFit)}`,
+      );
+    }
+    if (entry.destination === "commands") {
+      // The anchored marker column must not push the timeline past the phone's
+      // content width; the region and every ancestor up to the page must fit.
+      await ab(["screenshot", COMMANDS_NARROW_SCREENSHOT]);
+      assertScreenshotHasPixels(COMMANDS_NARROW_SCREENSHOT);
+      const commandsFit = JSON.parse(
+        JSON.parse(
+          await ab([
+            "eval",
+            `JSON.stringify((() => {
+              const row = document.querySelector('[data-testid="command-row"]');
+              if (!row) return {ok: false, why: 'command rows missing'};
+              const region = row.parentElement ?? row;
+              const offenders = [];
+              for (let node = row; node !== null; node = node.parentElement) {
+                if (node.scrollWidth > node.clientWidth + 1) {
+                  offenders.push(node.tagName.toLowerCase() + ' ' + node.scrollWidth + '>' + node.clientWidth);
+                }
+              }
+              return {ok: offenders.length === 0, scrollWidth: region.scrollWidth, clientWidth: region.clientWidth, offenders};
+            })())`,
+          ]),
+        ) as string,
+      ) as { ok: boolean; why?: string; offenders?: string[] };
+      assert.ok(
+        commandsFit.ok,
+        `the 390-wide commands timeline overflows horizontally: ${JSON.stringify(commandsFit)}`,
+      );
+    }
+    if (entry.destination === "config") {
+      // Expand a row so the phone capture shows the row's own Save/Cancel and
+      // prove the Config page does not scroll sideways.
+      await ab(["find", "testid", "config-default-hold-minutes-edit", "click"]);
+      await browserWait(
+        '[data-testid="config-default-hold-minutes-save"]',
+        "the Hold minutes row did not open at phone width",
+        10_000,
+      );
+      await ab(["screenshot", CONFIG_NARROW_SCREENSHOT]);
+      assertScreenshotHasPixels(CONFIG_NARROW_SCREENSHOT);
+      const configFit = JSON.parse(
+        JSON.parse(
+          await ab([
+            "eval",
+            `JSON.stringify((() => {
+              const field = document.querySelector('[data-testid="config-default-hold-minutes"]');
+              const region = field?.closest('[role="main"]') ?? document.querySelector('[role="main"]');
+              if (!region) return {ok: false, why: 'config content region missing'};
+              return {ok: region.scrollWidth <= region.clientWidth + 1, scrollWidth: region.scrollWidth, clientWidth: region.clientWidth};
+            })())`,
+          ]),
+        ) as string,
+      ) as { ok: boolean; why?: string; scrollWidth?: number; clientWidth?: number };
+      assert.ok(
+        configFit.ok,
+        `the 390-wide config page scrolls sideways: ${JSON.stringify(configFit)}`,
+      );
+    }
   }
   stamp("narrow drawer reaches every destination", drawerStart);
 
