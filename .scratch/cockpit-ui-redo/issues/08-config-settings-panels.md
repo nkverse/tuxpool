@@ -22,7 +22,8 @@ toolbar and a toast when a save succeeds. Validation comes from the shared bound
 ## Comments
 
 - Branch: `ticket/08-config-settings`
-- Implementation commit: `6df53b9c` (merge of `feat/cockpit-ui-redo`: `29dde639`)
+- Implementation commit: `6df53b9c`; final merge of `feat/cockpit-ui-redo` (ticket 06 tip
+  `93764da3`): `2459fc25`; all checks rerun after that merge.
 - Frame: the Config destination is the shipped `settings-sidebar` template: `Layout` with the
   section navigator in `LayoutPanel` (`Inventory`, `Defaults`), `LayoutFooter` + `HStack` for
   Cancel/Save config, and the template's mobile master→detail `Toolbar` back row. The shell
