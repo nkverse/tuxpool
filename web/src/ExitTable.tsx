@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import * as stylex from "@stylexjs/stylex";
 
+import { Banner } from "@astryxdesign/core/Banner";
 import { BottomSheet } from "@astryxdesign/core/BottomSheet";
 import { Button } from "@astryxdesign/core/Button";
 import { CheckboxList, CheckboxListItem } from "@astryxdesign/core/CheckboxList";
@@ -56,6 +57,12 @@ import {
   latestSlotCommand,
   rotateAction,
 } from "./slot-controls-model.ts";
+import {
+  COMPACT_SURFACE_QUERY,
+  DENSITY_OPTIONS,
+  densityFrom,
+} from "./table-view.ts";
+import type { Density } from "./table-view.ts";
 import { rowTestIdPlugin } from "./table-plugins.ts";
 
 const ALL = "all";
@@ -79,7 +86,6 @@ type ExitRow = {
 };
 
 type ExitColumnKey = "address" | "city" | "country" | "slot" | "age" | "live";
-type Density = "compact" | "balanced" | "spacious";
 
 const EXIT_COLUMNS: ReadonlyArray<{
   key: ExitColumnKey;
@@ -103,19 +109,6 @@ const DEFAULT_COLUMNS: ExitColumnKey[] = [
   "slot",
   "age",
 ];
-
-const DENSITY_OPTIONS: ReadonlyArray<{ value: Density; label: string }> = [
-  { value: "compact", label: "Compact" },
-  { value: "balanced", label: "Balanced" },
-  { value: "spacious", label: "Spacious" },
-];
-
-/**
- * The table template swaps the docked panel for a sheet where a side-by-side
- * detail column would leave the table too narrow to read.
- */
-const COMPACT_SURFACE_QUERY =
-  "(max-width: 768px), (max-width: 1024px) and (pointer: coarse) and (hover: none)";
 
 const styles = stylex.create({
   pageShell: {
@@ -541,7 +534,7 @@ export function ExitTable({ snapshot, initialSlotFilter }: ExitTableProps) {
       <RadioList
         label="Density"
         value={density}
-        onChange={value => setDensity(value as Density)}>
+        onChange={value => setDensity(densityFrom(value))}>
         {DENSITY_OPTIONS.map(option => (
           <RadioListItem
             key={option.value}
@@ -742,7 +735,7 @@ export function ExitTable({ snapshot, initialSlotFilter }: ExitTableProps) {
             {rows.length === 0 ? (
               <EmptyState
                 title="No exits yet"
-                description="Exits appear here as slots register them."
+                description="Start a slot so it registers an exit here."
                 data-testid="exits-empty"
               />
             ) : filtered.length === 0 ? (
@@ -812,9 +805,12 @@ export function ExitTable({ snapshot, initialSlotFilter }: ExitTableProps) {
                     replacement appears as soon as the runner confirms.
                   </Text>
                   {dialogError !== null ? (
-                    <Text type="supporting" data-testid="rotate-error">
-                      {dialogError}
-                    </Text>
+                    <Banner
+                      status="error"
+                      title={dialogError}
+                      container="card"
+                      data-testid="rotate-error"
+                    />
                   ) : null}
                 </VStack>
               </LayoutContent>
