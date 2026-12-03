@@ -66,18 +66,25 @@ Shared state and control live in one Durable Object (`tuxpool-edge`). It is the
 single source of truth for exits; the old `pool-state` git branch is history now,
 not an input.
 
-- **Registry:** `POST /v1/register`, `/v1/heartbeat`, `/v1/prune`; `GET /v1/list`.
-  One object means the duplicate rule runs one-at-a-time, so there is no
-  compare-and-swap and no lost update.
-- **Control:** `POST /v1/command` with `{ action, slot, arg }`:
-  - `start` dispatches the slot workflow (no runner socket needed).
+- **Registry:** `POST /v1/register`, `/v1/heartbeat`, `/v1/prune`,
+  `/v1/unregister`; `GET /v1/list` and `GET /v1/snapshot`. One object means the
+  duplicate rule runs one-at-a-time, so there is no compare-and-swap and no lost
+  update.
+- **Control:** `POST /v1/command` with `{ action, slot, arg, params }`, plus
+  `GET /v1/config` and `PUT /v1/config` for the slot inventory and start defaults:
+  - `start` dispatches the slot workflow (no runner socket needed), using the
+    command's values and falling back to the stored config defaults.
   - `stop`, `drain`, `rotate` reach a connected runner. `stop` ends the slot and
     forbids re-dispatch; `drain` stops buying, finishes the hold, then recycles;
     `rotate` replaces one held exit (`arg` is its IP).
-  - A command is acked only after the runner applied it, not when it was received.
+  - A command is acked only after the owning runner applied it, not when it was
+    received.
 - **Live feed:** `POST /v1/ticket`, then `wss://<worker>/v1/socket?ticket=…`. UI
   sockets receive a full snapshot on every change; runner sockets receive commands.
-- **Auth:** `POOL_TOKEN` bearer for HTTP, a 120 s HMAC ticket for sockets. The token
+- **Auth:** `POST /v1/session` exchanges `POOL_TOKEN` for a 7-day `HttpOnly`
+  cookie; `GET` reports it, `DELETE` clears it. Every HTTP route accepts either
+  that cookie or `POOL_TOKEN` bearer; sockets use a 120 s HMAC ticket. A
+  cookie-authenticated mutation with a foreign `Origin` is refused. The token
   never appears in a URL or a log line.
 
 ```bash
@@ -85,6 +92,46 @@ npx wrangler dev --var POOL_TOKEN:dev-token
 node --import tsx scripts/edge-check.mts --url http://127.0.0.1:8787 --token dev-token
 npx wrangler deploy
 ```
+
+### Cockpit browser scenario
+
+`npm run e2e:browser` proves the cockpit in a real browser (agent-browser). In
+local mode it builds the web app, starts a throwaway `wrangler dev` on free
+ports with a fresh persist directory, points workflow dispatch at a local
+GitHub stub, seeds one running slot and one exit, and then drives the UI:
+
+- logs in with the pool token;
+- asserts the slot and exit tables render live data;
+- stops a slot, sees `delivered` then `acked`, and confirms its desired state is
+  `stopped`;
+- starts the slot and sees `workflow dispatched`;
+- fails non-zero on any page error, console error, missing ack or missing row.
+
+Everything is torn down afterwards (browser session, worker, stub, persist
+directory). The production token is never printed. Local mode generates a
+throwaway UUID, logs it nowhere, and passes it to `wrangler dev` as a `--var`
+argument, so it is visible in that child's process arguments; it is not a real
+credential and is discarded with the run.
+
+```bash
+npm run e2e:browser
+```
+
+The operator runs the same scenario against production after a deploy. This leg
+starts nothing, seeds nothing and stubs nothing, and it **mutates the chosen
+slot** (stop, then start), so pick a slot you mean to exercise. `TUXPOOL_URL`
+selects production mode; keep one host spelling for the whole run.
+
+```bash
+TUXPOOL_URL=https://pool.example.com \
+TUXPOOL_POOL_TOKEN=... \
+TUXPOOL_SCENARIO_SLOT=slot-0 \
+npm run e2e:browser
+```
+
+A screenshot of the passing local run is written to
+`/tmp/opencode/cockpit-run/t15-scenario.png` (production:
+`t15-scenario-production.png`).
 
 Worker secrets: `POOL_TOKEN`, `GITHUB_DISPATCH_TOKEN`. Runner config: repo variable
 `TUXPOOL_POOL_URL` and secret `TUXPOOL_POOL_TOKEN`. Without them a runner still

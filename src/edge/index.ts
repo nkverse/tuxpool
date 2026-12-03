@@ -8,12 +8,26 @@
  * The worker is a thin proxy on purpose. Routing, CORS, and the ticket trade are
  * all it knows; the registry rules stay in one place, the Durable Object.
  */
-import { bearerMatches, issueTicket, verifyTicket } from "./auth.ts";
+import {
+  SESSION_COOKIE,
+  bearerMatches,
+  clearSessionCookie,
+  issueSession,
+  issueTicket,
+  originAllowed,
+  readCookie,
+  sessionCookie,
+  tokenMatches,
+  verifySession,
+  verifyTicket,
+} from "./auth.ts";
 import type { PoolEnv } from "./pool-object.ts";
 
 export interface Env extends PoolEnv {
   /** Ticket-signing secret. Falls back to `POOL_TOKEN` when absent. */
   TICKET_SECRET?: string;
+  /** The built cockpit (`web/dist`), served as a single-page application. */
+  ASSETS: Fetcher;
 }
 
 export { PoolObject } from "./pool-object.ts";
@@ -22,7 +36,7 @@ const SERVICE = "tuxpool-edge";
 const CORS_HEADERS: Record<string, string> = {
   "access-control-allow-origin": "*",
   "access-control-allow-headers": "authorization, content-type",
-  "access-control-allow-methods": "GET, POST, OPTIONS",
+  "access-control-allow-methods": "GET, POST, PUT, OPTIONS",
   "access-control-max-age": "600",
 };
 
@@ -47,15 +61,17 @@ const PROXY_ROUTES: Record<string, string> = {
   "/v1/command": "/command",
   "/v1/list": "/list",
   "/v1/snapshot": "/snapshot",
+  "/v1/config": "/config",
 };
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
     try {
-      return await route(request, env);
+      return secure(await route(request, env), url);
     } catch {
       // Never echo an exception: it may quote a header or a ticket.
-      return json({ error: "internal error" }, 500);
+      return secure(json({ error: "internal error" }, 500), url);
     }
   },
 };
@@ -68,12 +84,19 @@ async function route(request: Request, env: Env): Promise<Response> {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
 
-  if (request.method === "GET" && (path === "/" || path === "/health")) {
+  // `/health` replaced the old `/` JSON response; `/` is the cockpit shell now.
+  if (request.method === "GET" && path === "/health") {
     return json({ ok: true, service: SERVICE, version: 1 });
   }
 
   if (request.method === "POST" && path === "/v1/ticket") {
     return issue(request, env);
+  }
+
+  if (path === "/v1/session") {
+    if (request.method === "POST") return createSession(request, env);
+    if (request.method === "GET") return readSession(request, env);
+    if (request.method === "DELETE") return deleteSession(request, url, env);
   }
 
   if (request.method === "GET" && path === "/v1/socket") {
@@ -85,12 +108,82 @@ async function route(request: Request, env: Env): Promise<Response> {
     return proxy(request, url, env, target);
   }
 
-  return json({ error: "not found" }, 404);
+  // An unknown API path is still an API response, never the SPA shell.
+  if (path === "/v1" || path.startsWith("/v1/")) {
+    return json({ error: "not found" }, 404);
+  }
+
+  // Everything else is the cockpit. The assets binding applies the
+  // single-page-application fallback, so deep links such as /slots return the
+  // shell too.
+  return env.ASSETS.fetch(request);
+}
+
+/** How a request proved it may act: the token, or the browser's session cookie. */
+interface Auth {
+  viaCookie: boolean;
+}
+
+/**
+ * A request is authenticated by `Authorization: Bearer <pool token>` or by a
+ * valid `tuxpool_session` cookie. Nothing downstream sees the credential.
+ */
+async function authenticate(request: Request, env: Env): Promise<Auth | null> {
+  if (bearerMatches(request.headers.get("authorization"), env.POOL_TOKEN)) {
+    return { viaCookie: false };
+  }
+
+  const value = readCookie(request.headers.get("cookie"), SESSION_COOKIE);
+  if (value === null || env.POOL_TOKEN === "") return null;
+  const claims = await verifySession(env.POOL_TOKEN, value);
+  return claims === null ? null : { viaCookie: true };
+}
+
+/** Trade the pool token for the HttpOnly session cookie. */
+async function createSession(request: Request, env: Env): Promise<Response> {
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: "invalid body" }, 400);
+  }
+
+  const token = (body as { token?: unknown } | null)?.token;
+  if (typeof token !== "string" || !tokenMatches(token, env.POOL_TOKEN)) {
+    // No cookie and no echo: a paste mistake must not leak the attempt.
+    return json({ error: "unauthorized" }, 401);
+  }
+
+  const value = await issueSession(env.POOL_TOKEN);
+  return jsonWithCookie({ ok: true }, sessionCookie(value));
+}
+
+/** Report whether the browser currently holds a valid session. */
+async function readSession(request: Request, env: Env): Promise<Response> {
+  const value = readCookie(request.headers.get("cookie"), SESSION_COOKIE);
+  const claims =
+    value === null || env.POOL_TOKEN === ""
+      ? null
+      : await verifySession(env.POOL_TOKEN, value);
+  return json({ valid: claims !== null });
+}
+
+/** Clear the cookie; the session value itself is stateless and expires. */
+async function deleteSession(request: Request, url: URL, env: Env): Promise<Response> {
+  // Authenticate first so a cookie-driven DELETE is held to the same origin
+  // rule as every other cookie mutation, even though clearing is idempotent.
+  const auth = await authenticate(request, env);
+  if (originRefused(auth, request, url)) return json({ error: "forbidden" }, 403);
+  return jsonWithCookie({ ok: true }, clearSessionCookie());
 }
 
 async function issue(request: Request, env: Env): Promise<Response> {
-  if (!bearerMatches(request.headers.get("authorization"), env.POOL_TOKEN)) {
+  const auth = await authenticate(request, env);
+  if (auth === null) {
     return json({ error: "unauthorized" }, 401);
+  }
+  if (originRefused(auth, request, new URL(request.url))) {
+    return json({ error: "forbidden" }, 403);
   }
 
   const secret = env.TICKET_SECRET ?? env.POOL_TOKEN;
@@ -110,6 +203,12 @@ async function issue(request: Request, env: Env): Promise<Response> {
   const role = input.role;
   if (role !== "runner" && role !== "ui") {
     return json({ error: "role required" }, 400);
+  }
+
+  // Read access must not silently become write access: a browser session may
+  // only mint the UI ticket it already is.
+  if (auth.viaCookie && role === "runner") {
+    return json({ error: "forbidden" }, 403);
   }
 
   if (role === "runner") {
@@ -163,8 +262,13 @@ async function proxy(
   env: Env,
   target: string,
 ): Promise<Response> {
-  if (!bearerMatches(request.headers.get("authorization"), env.POOL_TOKEN)) {
+  const auth = await authenticate(request, env);
+  if (auth === null) {
     return json({ error: "unauthorized" }, 401);
+  }
+
+  if (originRefused(auth, request, url)) {
+    return json({ error: "forbidden" }, 403);
   }
 
   const headers = new Headers();
@@ -172,6 +276,9 @@ async function proxy(
     const value = request.headers.get(name);
     if (value !== null) headers.set(name, value);
   }
+  // The claims are ours to set; any client-supplied values were left behind
+  // with `Headers` built from the allowlist above.
+  headers.set("x-pool-role", "ui");
 
   const init: RequestInit = { method: request.method, headers };
   if (request.method !== "GET" && request.method !== "HEAD") {
@@ -195,10 +302,86 @@ function json(body: unknown, status = 200): Response {
   );
 }
 
+function jsonWithCookie(body: unknown, cookie: string): Response {
+  return withCors(
+    new Response(JSON.stringify(body), {
+      status: 200,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "set-cookie": cookie,
+      },
+    }),
+  );
+}
+
+/** Methods a browser can use to change state, so a cookie needs an Origin. */
+function isUnsafe(method: string): boolean {
+  return method === "POST" || method === "PUT" || method === "DELETE";
+}
+
+/**
+ * A cookie rides a browser request automatically, so a cross-origin write must
+ * prove it came from this origin. Bearer requests carry no such risk, and a
+ * missing Origin is allowed (it is not a browser cross-origin request).
+ */
+function originRefused(auth: Auth | null, request: Request, url: URL): boolean {
+  return (
+    auth?.viaCookie === true &&
+    isUnsafe(request.method) &&
+    !originAllowed(request.headers.get("origin"), url)
+  );
+}
+
 function withCors(response: Response): Response {
   const headers = new Headers(response.headers);
   for (const [name, value] of Object.entries(CORS_HEADERS)) headers.set(name, value);
   return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+/**
+ * The directives the built cockpit needs: its own scripts, styles and fonts,
+ * `data:` images from the Astryx template, and the same-origin WebSocket.
+ * `style-src` needs `'unsafe-inline'` because Astryx injects `<style>` elements
+ * at runtime; that is an inline allowance, not a host wildcard.
+ */
+const BASE_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "font-src 'self'",
+  "img-src 'self' data:",
+  "frame-ancestors 'none'",
+  "base-uri 'none'",
+  "object-src 'none'",
+  "form-action 'self'",
+].join("; ");
+
+/**
+ * Add the browser-hardening headers to every response, including the shell and
+ * its hashed assets. The WebSocket source is derived from the request origin, so
+ * no wildcard is needed and a non-`'self'` engine still matches.
+ */
+function secure(response: Response, url: URL): Response {
+  const headers = new Headers(response.headers);
+  headers.set("x-frame-options", "DENY");
+  headers.set("referrer-policy", "no-referrer");
+  headers.set("x-content-type-options", "nosniff");
+  const ws = `${url.protocol === "https:" ? "wss:" : "ws:"}//${url.host}`;
+  headers.set("content-security-policy", `connect-src 'self' ${ws}; ${BASE_CSP}`);
+
+  // A 101 carries a webSocket handle; rebuilding the Response without it would
+  // drop the upgrade.
+  if (response.status === 101) {
+    if (response.webSocket === null) return response;
+    return new Response(null, { status: 101, webSocket: response.webSocket, headers });
+  }
+
+  const body = response.status === 204 || response.status === 304 ? null : response.body;
+  return new Response(body, {
     status: response.status,
     statusText: response.statusText,
     headers,

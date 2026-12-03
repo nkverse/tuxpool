@@ -16,16 +16,25 @@
  * Authentication is *not* here. The worker verifies the bearer token or the
  * signed ticket and forwards role/slot claims as headers; this object trusts them.
  */
+import {
+  buildDispatchInputs,
+  defaultPoolConfig,
+  validateCountry,
+  validatePoolConfig,
+  validateStartParams,
+  type PoolConfig,
+} from "../pool/config.ts";
 import { reconcile, type ExitRecord, type RegisterResult } from "../pool/registry.ts";
 import type {
   ClientMessage,
+  CommandAction,
   CommandRecord,
   CommandRequest,
   PoolSnapshot,
   RunnerReport,
   ServerMessage,
-  SlotPhase,
   SlotView,
+  StartParams,
 } from "../pool/protocol.ts";
 import { PROTOCOL_VERSION } from "../pool/protocol.ts";
 
@@ -41,12 +50,27 @@ export interface PoolEnv {
   SLOT_WORKFLOW?: string;
   /** Git ref to dispatch. Default `main`. */
   GITHUB_REF?: string;
+  /** GitHub API origin for dispatch. Default `https://api.github.com`; tests point it at a stub. */
+  GITHUB_API_BASE?: string;
 }
+
+/** What the operator asked for; kept apart from the runtime view so it outlives it. */
+interface DesiredEntry {
+  state: "running" | "stopped";
+  updatedAt: number;
+}
+
+/** The runtime half of a slot; `desired` is derived from intent when read. */
+type RuntimeSlotView = Omit<SlotView, "desired">;
 
 interface StoredState {
   version: 1;
   exits: Record<string, ExitRecord>;
-  slots: Record<string, SlotView>;
+  slots: Record<string, RuntimeSlotView>;
+  /** Never pruned and never written by a runner event. */
+  desired: Record<string, DesiredEntry>;
+  /** `null` means no document was ever written, so the defaults are effective. */
+  config: PoolConfig | null;
   commands: CommandRecord[];
   duplicatesRemoved: number;
 }
@@ -68,6 +92,8 @@ const emptyState = (): StoredState => ({
   version: 1,
   exits: {},
   slots: {},
+  desired: {},
+  config: null,
   commands: [],
   duplicatesRemoved: 0,
 });
@@ -86,6 +112,8 @@ const fail = (message: string, status = 400): Response => json({ error: message 
 export class PoolObject implements DurableObject {
   private state: StoredState = emptyState();
   private loaded = false;
+  /** Sockets in their close handler are no longer live runners. */
+  private readonly closingSockets = new Set<WebSocket>();
 
   constructor(
     private readonly ctx: DurableObjectState,
@@ -106,6 +134,10 @@ export class PoolObject implements DurableObject {
       version: 1,
       exits: stored.exits ?? {},
       slots: stored.slots ?? {},
+      // A document written before intent existed simply has none; `running` is the
+      // effective default, so no entry is the same as a running intent.
+      desired: stored.desired ?? {},
+      config: readStoredConfig(stored.config),
       commands: stored.commands ?? [],
       duplicatesRemoved: stored.duplicatesRemoved ?? 0,
     };
@@ -135,6 +167,11 @@ export class PoolObject implements DurableObject {
       return json(await this.list());
     }
 
+    if (path === "/config") {
+      if (request.method === "GET") return json(this.config());
+      if (request.method === "PUT") return this.handleConfig(request);
+    }
+
     if (request.method !== "POST") return fail("method not allowed", 405);
 
     let body: unknown;
@@ -154,7 +191,7 @@ export class PoolObject implements DurableObject {
       case "/unregister":
         return this.handleUnregister(body);
       case "/command":
-        return this.handleCommand(body);
+        return this.handleCommand(request, body);
       default:
         return fail("not found", 404);
     }
@@ -225,16 +262,23 @@ export class PoolObject implements DurableObject {
     const now = Date.now();
     const ttl = Math.min(Math.max(ttlMs, 10_000), MAX_EXIT_TTL_MS);
     const dropped: ExitRecord[] = [];
+    let changed = false;
     for (const [key, record] of Object.entries(this.state.exits)) {
       if (now - record.lastSeen > ttl) {
         delete this.state.exits[key];
         dropped.push(record);
+        changed = true;
       }
     }
     for (const [slot, view] of Object.entries(this.state.slots)) {
-      if (now - view.lastSeen > Math.max(ttl * 2, SLOT_TTL_MS)) delete this.state.slots[slot];
+      if (now - view.lastSeen > Math.max(ttl * 2, SLOT_TTL_MS)) {
+        delete this.state.slots[slot];
+        // A deleted slot view changes the snapshot even when no exit went with
+        // it, so it must be persisted and pushed like any other mutation.
+        changed = true;
+      }
     }
-    if (dropped.length > 0) {
+    if (changed) {
       await this.persist();
       this.broadcast();
     }
@@ -243,6 +287,86 @@ export class PoolObject implements DurableObject {
 
   async list(): Promise<ExitRecord[]> {
     return Object.values(this.state.exits).map((record) => ({ ...record }));
+  }
+
+  // --- config -------------------------------------------------------------
+
+  /** The effective document: stored config, or the defaults when none exists. */
+  config(): PoolConfig {
+    const stored = this.state.config;
+    if (stored === null) return defaultPoolConfig(0);
+    return {
+      slots: [...stored.slots],
+      defaults: { ...stored.defaults },
+      updatedAt: stored.updatedAt,
+    };
+  }
+
+  private async handleConfig(request: Request): Promise<Response> {
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return fail("invalid json");
+    }
+    // Validate before mutating anything: a refused write changes nothing.
+    const error = validatePoolConfig(body);
+    if (error !== null) return fail(error);
+
+    const input = body as PoolConfig;
+    const now = Date.now();
+    const current = this.config();
+    const next: PoolConfig = {
+      slots: [...input.slots],
+      defaults: {
+        country: input.defaults.country,
+        roots: input.defaults.roots,
+        branch: input.defaults.branch,
+        holdMinutes: input.defaults.holdMinutes,
+        maxCycles: input.defaults.maxCycles,
+      },
+      // The server owns the timestamp; a client cannot backdate a write.
+      updatedAt: now,
+    };
+
+    await this.applyConfig(current, next, request, now);
+    return json(next);
+  }
+
+  /**
+   * Inventory diff. Adding a slot is intent only, so configuring inventory never
+   * spends a change. Removing a slot is also intent, plus a stop for a runner
+   * that is still attached; the stopped record stays so a supervisor cycle
+   * cannot resurrect the slot.
+   */
+  private async applyConfig(
+    current: PoolConfig,
+    next: PoolConfig,
+    request: Request,
+    now: number,
+  ): Promise<void> {
+    const before = new Set(current.slots);
+    const after = new Set(next.slots);
+    const issuedBy = request.headers.get("x-pool-role") === "runner" ? "runner" : "ui";
+
+    for (const slot of next.slots) {
+      if (!before.has(slot)) this.setDesired(slot, "running", now);
+    }
+    this.state.config = next;
+
+    for (const slot of current.slots) {
+      if (after.has(slot)) continue;
+      this.setDesired(slot, "stopped", now);
+      // Removing an idle slot is intent only; issuing a stop for a runner that
+      // is not there would flood the command log on a first save.
+      if (this.runnerSockets(slot).length === 0) continue;
+      const command = this.newCommand("stop", slot, null, null, issuedBy, now);
+      this.stop(command);
+      this.recordCommand(command);
+    }
+
+    await this.persist();
+    this.broadcast();
   }
 
   private async handleUnregister(body: unknown): Promise<Response> {
@@ -269,8 +393,8 @@ export class PoolObject implements DurableObject {
 
   // --- commands -----------------------------------------------------------
 
-  private async handleCommand(body: unknown): Promise<Response> {
-    const input = (body ?? {}) as CommandRequest & { issuedBy?: string };
+  private async handleCommand(request: Request, body: unknown): Promise<Response> {
+    const input = (body ?? {}) as CommandRequest;
     const action = input.action;
     if (action !== "start" && action !== "stop" && action !== "rotate" && action !== "drain") {
       return fail("unknown action");
@@ -278,6 +402,8 @@ export class PoolObject implements DurableObject {
     if (action !== "start" && (typeof input.slot !== "string" || input.slot === "")) {
       return fail("slot required");
     }
+    // The worker forwards the verified role; a body field is never trusted.
+    const issuedBy = request.headers.get("x-pool-role") === "runner" ? "runner" : "ui";
     const command = await this.command({
       action,
       ...(typeof input.slot === "string" ? { slot: input.slot } : {}),
@@ -285,35 +411,111 @@ export class PoolObject implements DurableObject {
       ...(typeof input.params === "object" && input.params !== null
         ? { params: input.params }
         : {}),
-    }, input.issuedBy ?? "ui");
+    }, issuedBy);
     const status = command.status === "failed" ? 502 : 202;
     return json(command, status);
   }
 
   async command(request: CommandRequest, issuedBy = "ui"): Promise<CommandRecord> {
     const now = Date.now();
-    const command: CommandRecord = {
+    const command = this.newCommand(
+      request.action,
+      request.slot ?? null,
+      request.arg ?? null,
+      request.params ?? null,
+      issuedBy,
+      now,
+    );
+
+    switch (request.action) {
+      case "start": {
+        // Country rides as `arg`; numeric parameters ride as `params`. Validate
+        // both before touching intent or the network, so a bad value changes
+        // nothing and dispatches nothing.
+        const countryError =
+          request.arg === undefined ? null : validateCountry(request.arg);
+        const invalid = countryError ?? validateStartParams(request.params ?? {});
+        if (invalid !== null) {
+          command.status = "failed";
+          command.result = invalid;
+          break;
+        }
+        // Intent is recorded even when the dispatch is refused (a runner may
+        // have connected between the click and this request).
+        if (command.slot !== null) this.setDesired(command.slot, "running", now);
+        await this.dispatch(command);
+        break;
+      }
+      case "stop":
+        if (command.slot !== null) this.setDesired(command.slot, "stopped", now);
+        this.stop(command);
+        break;
+      default:
+        // Drain and rotate act on a live runner; intent is left alone.
+        this.deliver(command);
+    }
+
+    this.recordCommand(command);
+    await this.persist();
+    this.broadcast();
+    return command;
+  }
+
+  private newCommand(
+    action: CommandAction,
+    slot: string | null,
+    arg: string | null,
+    params: StartParams | null,
+    issuedBy: string,
+    now: number,
+  ): CommandRecord {
+    return {
       id: crypto.randomUUID(),
-      action: request.action,
-      slot: request.slot ?? null,
-      arg: request.arg ?? null,
-      params: request.params ?? null,
+      action,
+      slot,
+      arg,
+      params,
       issuedAt: now,
       issuedBy,
       status: "queued",
       result: null,
     };
+  }
 
-    if (request.action === "start") {
-      await this.dispatch(command);
-    } else {
-      this.deliver(command);
-    }
-
+  private recordCommand(command: CommandRecord): void {
     this.state.commands = [...this.state.commands, command].slice(-MAX_COMMANDS);
-    await this.persist();
-    this.broadcast();
-    return command;
+  }
+
+  /** Record durable intent; only `start` and `stop` call this. */
+  private setDesired(slot: string, state: DesiredEntry["state"], now: number): void {
+    this.state.desired[slot] = { state, updatedAt: now };
+  }
+
+  /**
+   * `stop` with no runner is already done: intent is durable, so there is nothing
+   * to deliver and pretending it failed would be a lie.
+   */
+  private stop(command: CommandRecord): void {
+    const slot = command.slot;
+    if (slot === null) {
+      command.status = "failed";
+      command.result = "slot required";
+      return;
+    }
+    const sockets = this.runnerSockets(slot);
+    if (sockets.length === 0) {
+      // Nothing to deliver: the durable intent is the ack. A view that exists
+      // has no runner to report a phase, so `stopped` is the confirmed state.
+      const view = this.state.slots[slot];
+      if (view !== undefined) {
+        view.phase = "stopped";
+        view.lastSeen = Date.now();
+      }
+      command.status = "acked";
+      command.result = "stopped; no runner connected";
+      return;
+    }
+    this.sendToRunners(sockets, command);
   }
 
   /** Send a command to the runner holding the slot. */
@@ -330,11 +532,23 @@ export class PoolObject implements DurableObject {
       command.result = "slot is not connected";
       return;
     }
-    const view = this.state.slots[slot];
-    if (view !== undefined) {
-      view.phase = phaseFor(command.action);
-      view.lastSeen = Date.now();
+    // Rotating spends one change. The cockpit disables the control at zero, but
+    // its snapshot can be one report stale; refuse here rather than deliver a
+    // change the bucket cannot pay for. A later runner ack still wins.
+    if (command.action === "rotate") {
+      const allowance = this.state.slots[slot]?.allowance;
+      if (allowance === 0) {
+        command.status = "failed";
+        command.result = "no change allowance left on this bucket";
+        return;
+      }
     }
+    // Delivery is not confirmation: the phase changes only when the runner acks
+    // or reports, so the cockpit never shows an optimistic state.
+    this.sendToRunners(sockets, command);
+  }
+
+  private sendToRunners(sockets: WebSocket[], command: CommandRecord): void {
     const payload = JSON.stringify({ type: "command", command } satisfies ServerMessage);
     for (const socket of sockets) {
       try {
@@ -348,6 +562,18 @@ export class PoolObject implements DurableObject {
 
   /** `start` goes to GitHub, because a slot with no runner has no socket. */
   private async dispatch(command: CommandRecord): Promise<void> {
+    const slot = command.slot;
+    if (slot === null) {
+      command.status = "failed";
+      command.result = "slot required";
+      return;
+    }
+    // Refuse before touching the network: a second run would race the first.
+    if (this.runnerSockets(slot).length > 0) {
+      command.status = "failed";
+      command.result = "slot is already connected";
+      return;
+    }
     const token = this.env.GITHUB_DISPATCH_TOKEN;
     const repo = this.env.GITHUB_REPO;
     if (token === undefined || token === "" || repo === undefined || repo === "") {
@@ -355,27 +581,20 @@ export class PoolObject implements DurableObject {
       command.result = "workflow dispatch is not configured";
       return;
     }
-    if (command.slot === null) {
-      command.status = "failed";
-      command.result = "slot required";
-      return;
-    }
 
     const workflow = this.env.SLOT_WORKFLOW ?? "slot.yml";
-    const inputs: Record<string, string> = {
-      slot: command.slot.replace(/^slot-/, ""),
-      ...(command.arg === null ? {} : { country: command.arg }),
-    };
-    // A cockpit may choose the shape of the slot; anything absent keeps the
-    // workflow's own default rather than being sent as a guess.
-    for (const [key, value] of Object.entries(command.params ?? {})) {
-      if (typeof value === "number" && Number.isFinite(value)) {
-        inputs[key] = String(Math.trunc(value));
-      }
-    }
+    // The cockpit's values win; anything it omitted comes from the pool config,
+    // never from the workflow's own defaults, so an edited default is honoured.
+    const inputs = buildDispatchInputs(
+      slot,
+      command.arg,
+      command.params,
+      this.config().defaults,
+    );
+    const apiBase = (this.env.GITHUB_API_BASE ?? "https://api.github.com").replace(/\/+$/, "");
     try {
       const response = await fetch(
-        `https://api.github.com/repos/${repo}/actions/workflows/${workflow}/dispatches`,
+        `${apiBase}/repos/${repo}/actions/workflows/${workflow}/dispatches`,
         {
           method: "POST",
           headers: {
@@ -393,8 +612,8 @@ export class PoolObject implements DurableObject {
         command.result = `dispatch failed (${response.status})`;
         return;
       }
-      const view = this.state.slots[command.slot];
-      if (view !== undefined) view.phase = "building";
+      // Dispatch is not a report: the slot's phase stays whatever the runner
+      // last said until the new runner connects and reports.
       command.status = "delivered";
       command.result = "workflow dispatched";
     } catch (error) {
@@ -484,10 +703,21 @@ export class PoolObject implements DurableObject {
         return;
       }
       case "ack": {
+        // Only the runner that owns the command's slot may ack it: a UI socket
+        // or another slot's runner must not turn `delivered` into `acked`.
+        if (attachment?.role !== "runner" || attachment.slot === null) return;
         const command = this.state.commands.find((entry) => entry.id === parsed.id);
-        if (command === undefined) return;
+        if (command === undefined || command.slot !== attachment.slot) return;
         command.status = parsed.ok ? "acked" : "failed";
         command.result = parsed.result ?? command.result;
+        if (parsed.ok) {
+          const view = this.state.slots[attachment.slot];
+          if (view !== undefined) {
+            if (command.action === "stop") view.phase = "stopped";
+            else if (command.action === "drain") view.phase = "draining";
+            // Rotate leaves the phase to the runner's own report.
+          }
+        }
         await this.persist();
         this.broadcast();
         return;
@@ -498,20 +728,27 @@ export class PoolObject implements DurableObject {
   }
 
   async webSocketClose(ws: WebSocket): Promise<void> {
-    const attachment = (ws.deserializeAttachment() as SocketAttachment | null) ?? null;
-    if (attachment?.role === "runner" && attachment.slot !== null) {
-      const view = this.state.slots[attachment.slot];
-      if (view !== undefined) {
-        view.connected = false;
-        view.phase = view.phase === "stopped" ? "stopped" : "offline";
-        // The tree is gone with the socket, so a stale report must not keep
-        // advertising exits the pool no longer has.
-        view.leasable = 0;
-        view.uniqueIps = 0;
-        view.lastSeen = Date.now();
+    // A close handler can still see its socket in `getWebSockets`; exclude it so
+    // the snapshot it broadcasts already reports the slot as disconnected.
+    this.closingSockets.add(ws);
+    try {
+      const attachment = (ws.deserializeAttachment() as SocketAttachment | null) ?? null;
+      if (attachment?.role === "runner" && attachment.slot !== null) {
+        const view = this.state.slots[attachment.slot];
+        if (view !== undefined) {
+          view.connected = false;
+          view.phase = view.phase === "stopped" ? "stopped" : "offline";
+          // The tree is gone with the socket, so a stale report must not keep
+          // advertising exits the pool no longer has.
+          view.leasable = 0;
+          view.uniqueIps = 0;
+          view.lastSeen = Date.now();
+        }
+        await this.persist();
+        this.broadcast();
       }
-      await this.persist();
-      this.broadcast();
+    } finally {
+      this.closingSockets.delete(ws);
     }
   }
 
@@ -529,6 +766,7 @@ export class PoolObject implements DurableObject {
 
   private runnerSockets(slot: string): WebSocket[] {
     return this.ctx.getWebSockets().filter((socket) => {
+      if (this.closingSockets.has(socket)) return false;
       const attachment = socket.deserializeAttachment() as SocketAttachment | null;
       return attachment?.role === "runner" && attachment.slot === slot;
     });
@@ -556,15 +794,24 @@ export class PoolObject implements DurableObject {
   // --- snapshot -----------------------------------------------------------
 
   snapshot(): PoolSnapshot {
+    const now = Date.now();
     const exits = Object.values(this.state.exits).sort(
       (a, b) => a.firstSeen - b.firstSeen || a.ip.localeCompare(b.ip),
     );
-    const slots = Object.values(this.state.slots).sort((a, b) => a.slot.localeCompare(b.slot));
+    // Intent outlives the runtime view, so a slot the operator stopped still shows
+    // up after its runner is gone and after a prune.
+    const names = new Set([
+      ...Object.keys(this.state.slots),
+      ...Object.keys(this.state.desired),
+    ]);
+    const slots = [...names]
+      .map((slot) => this.slotView(slot, now))
+      .sort((a, b) => a.slot.localeCompare(b.slot));
     const connected = slots.filter((slot) => slot.connected);
 
     return {
       version: PROTOCOL_VERSION,
-      now: Date.now(),
+      now,
       exits,
       slots,
       counts: {
@@ -578,6 +825,42 @@ export class PoolObject implements DurableObject {
         duplicatesRemoved: this.state.duplicatesRemoved,
       },
       commands: this.state.commands,
+      config: this.config(),
+      repo: this.env.GITHUB_REPO ?? "",
+    };
+  }
+
+  /** A runtime view, or an intent-only slot when no runner has reported yet. */
+  private slotView(slot: string, now: number): SlotView {
+    const intent = this.state.desired[slot];
+    const desired = intent?.state ?? "running";
+    const view = this.state.slots[slot];
+    if (view === undefined) {
+      return {
+        slot,
+        desired,
+        bucket: null,
+        country: null,
+        phase: "offline",
+        connected: false,
+        leasable: 0,
+        uniqueIps: 0,
+        changesSpent: 0,
+        allowance: null,
+        runId: null,
+        connectedAt: null,
+        lastSeen: intent?.updatedAt ?? now,
+      };
+    }
+    // A stored `connected` flag can outlive the socket after a worker restart.
+    // The live socket set is the truth; the phase follows the intent when there
+    // is no runner left to report one.
+    const connected = this.runnerSockets(slot).length > 0;
+    return {
+      ...view,
+      desired,
+      connected,
+      phase: connected ? view.phase : desired === "stopped" ? "stopped" : "offline",
     };
   }
 
@@ -607,19 +890,6 @@ export class PoolObject implements DurableObject {
   }
 }
 
-function phaseFor(action: CommandRequest["action"]): SlotPhase {
-  switch (action) {
-    case "stop":
-      return "stopped";
-    case "drain":
-      return "draining";
-    case "rotate":
-      return "holding";
-    default:
-      return "building";
-  }
-}
-
 function isReport(value: unknown): value is RunnerReport {
   if (value === null || typeof value !== "object") return false;
   const report = value as Record<string, unknown>;
@@ -630,6 +900,15 @@ function isReport(value: unknown): value is RunnerReport {
     typeof report.uniqueIps === "number" &&
     typeof report.changesSpent === "number"
   );
+}
+
+/** Storage outlives code: a config that fails today's validation reverts to defaults. */
+function readStoredConfig(value: unknown): PoolConfig | null {
+  if (value === null || typeof value !== "object") return null;
+  if (validatePoolConfig(value) !== null) return null;
+  const config = value as PoolConfig;
+  if (typeof config.updatedAt !== "number") return null;
+  return config;
 }
 
 /** Validate a record at the boundary; storage must never hold a malformed exit. */
