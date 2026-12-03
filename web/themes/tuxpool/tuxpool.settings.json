@@ -5,13 +5,13 @@
   "settings": [
     {
       "thing": "spacing",
-      "value": "roomy",
+      "value": "spacious",
       "source": "dial",
       "on": "table-row"
     },
     {
       "thing": "spacing",
-      "value": "roomy",
+      "value": "spacious",
       "source": "dial",
       "on": "section"
     }
