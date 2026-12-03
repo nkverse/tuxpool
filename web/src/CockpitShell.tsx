@@ -8,13 +8,25 @@ import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Icon } from "@astryxdesign/core/Icon";
+import { Layout, LayoutContent } from "@astryxdesign/core/Layout";
 import { NavIcon } from "@astryxdesign/core/NavIcon";
+import {
+  SideNav,
+  SideNavHeading,
+  SideNavItem,
+  SideNavSection,
+} from "@astryxdesign/core/SideNav";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
-import { Tab, TabList } from "@astryxdesign/core/TabList";
 import { Text } from "@astryxdesign/core/Text";
-import { TopNav, TopNavHeading } from "@astryxdesign/core/TopNav";
-import { ServerStackIcon } from "@heroicons/react/24/outline";
+import {
+  ArrowRightStartOnRectangleIcon,
+  ClockIcon,
+  Cog6ToothIcon,
+  CommandLineIcon,
+  GlobeAltIcon,
+  ServerStackIcon,
+} from "@heroicons/react/24/outline";
 
 import { CommandsDestination } from "./CommandsDestination";
 import { ConfigDestination } from "./ConfigDestination";
@@ -65,7 +77,7 @@ interface CockpitShellProps {
   onSignedIn: () => void;
 }
 
-/** The page frame: top bar, session state and the destination switcher. */
+/** The shell for the session screens that have no navigation rail. */
 export function CockpitShell({
   phase,
   notice,
@@ -73,167 +85,224 @@ export function CockpitShell({
   onLogout,
   onSignedIn,
 }: CockpitShellProps) {
+  if (phase === "signedIn") {
+    return <SignedInCockpit isLoggingOut={isLoggingOut} onLogout={onLogout} />;
+  }
+
   return (
-    <AppShell
-      variant="surface"
-      contentPadding={6}
-      topNav={
-        <TopNav
-          label="Cockpit navigation"
-          heading={
-            <TopNavHeading
-              heading="Tuxpool"
-              logo={<NavIcon icon={<Icon icon={ServerStackIcon} size="sm" />} />}
-            />
-          }
-          endContent={
-            phase === "signedIn" ? (
-              <HStack gap={3} vAlign="center" wrap="wrap">
-                <HStack gap={1.5} vAlign="center">
-                  <StatusDot variant="success" label="Signed in" />
-                  <Text type="supporting">Signed in</Text>
-                </HStack>
-                <Button
-                  label="Log out"
-                  variant="ghost"
-                  size="sm"
-                  isLoading={isLoggingOut}
-                  onClick={onLogout}
-                  data-testid="logout"
-                />
-              </HStack>
-            ) : null
-          }
-        />
-      }>
-      <VStack width="100%" hAlign="center">
-        {phase === "checking" ? (
-          <Text type="supporting">Checking session…</Text>
-        ) : phase === "signedIn" ? (
-          <SignedInCockpit />
-        ) : (
-          <LoginScreen notice={notice} onSignedIn={onSignedIn} />
-        )}
-      </VStack>
+    <AppShell variant="surface" contentPadding={0}>
+      <Layout
+        height="fill"
+        contentWidth={640}
+        content={
+          <LayoutContent padding={6}>
+            <VStack width="100%" hAlign="center">
+              {phase === "checking" ? (
+                <Text type="supporting">Checking session…</Text>
+              ) : (
+                <LoginScreen notice={notice} onSignedIn={onSignedIn} />
+              )}
+            </VStack>
+          </LayoutContent>
+        }
+      />
     </AppShell>
   );
 }
 
-/**
- * The authenticated cockpit body: totals, one honest connection line and a
- * stale banner while the feed is down. The tables, controls and config editor
- * arrive in later tickets.
- */
-function SignedInCockpit() {
+/** The session banner that shows whenever the live feed is not current. */
+function StaleFeedBanner({
+  status,
+  lastSnapshotAt,
+}: {
+  status: FeedStatus;
+  lastSnapshotAt: number | null;
+}) {
+  return (
+    <Banner
+      status={status === "offline" ? "error" : "warning"}
+      title="Live feed is down"
+      description={
+        lastSnapshotAt === null
+          ? "No snapshot has arrived yet. Reconnecting automatically."
+          : `Showing the last snapshot from ${formatTime(
+              lastSnapshotAt,
+            )}. Reconnecting automatically.`
+      }
+      container="section"
+    />
+  );
+}
+
+/** The authenticated cockpit inside the sidebar shell. */
+function SignedInCockpit({
+  isLoggingOut,
+  onLogout,
+}: {
+  isLoggingOut: boolean;
+  onLogout: () => void;
+}) {
   const { status, snapshot, lastSnapshotAt } = useLiveFeed();
   const totals = snapshot === null ? null : computeTotals(snapshot);
-  // The table's rows are config plus runtime; the tab badge must say the same.
+  // The table's rows are config plus runtime; the rail badge must say the same.
   const slotCount =
     snapshot === null
       ? 0
       : deriveSlotRows(snapshot.config.slots, snapshot.slots, snapshot.now).length;
   const isStale = status === "reconnecting" || status === "offline";
   const [view, setView] = useState<View>("slots");
+  const [isRailCollapsed, setIsRailCollapsed] = useState(false);
 
   return (
-    <VStack gap={4} width="100%" maxWidth={1100}>
-      <VStack gap={2}>
-        <Heading level={2}>Cockpit</Heading>
-        <HStack gap={3} vAlign="center" wrap="wrap">
-          <HStack gap={1.5} vAlign="center">
-            <StatusDot
-              variant={FEED_DOT[status]}
-              label={`Live feed ${FEED_LABEL[status]}`}
-              isPulsing={status === "connecting" || status === "reconnecting"}
+    <AppShell
+      contentPadding={0}
+      sideNav={
+        <SideNav
+          aria-label="Cockpit navigation"
+          collapsible={{
+            isCollapsed: isRailCollapsed,
+            onCollapsedChange: setIsRailCollapsed,
+          }}
+          resizable={{ defaultWidth: 300, minWidth: 220, maxWidth: 420 }}
+          header={
+            <SideNavHeading
+              heading="Tuxpool"
+              icon={<NavIcon icon={<Icon icon={ServerStackIcon} size="sm" />} />}
             />
-            <Text type="label" data-testid="feed-status">
-              {FEED_LABEL[status]}
-            </Text>
-          </HStack>
-          <Text
-            type="supporting"
-            color="secondary"
-            data-testid="last-snapshot">
-            {lastSnapshotAt === null
-              ? "No snapshot yet"
-              : `Last snapshot ${formatTime(lastSnapshotAt)}`}
-          </Text>
-        </HStack>
-      </VStack>
-
-      {isStale && (
-        <Banner
-          status={status === "offline" ? "error" : "warning"}
-          title="Live feed is down"
-          description={
-            lastSnapshotAt === null
-              ? "No snapshot has arrived yet. Reconnecting automatically."
-              : `Showing the last snapshot from ${formatTime(
-                  lastSnapshotAt,
-                )}. Reconnecting automatically.`
           }
-          container="section"
-        />
-      )}
-
-      {totals === null || snapshot === null ? (
-        <Text type="supporting">Waiting for the first snapshot…</Text>
-      ) : (
-        <>
-          <PoolTotals totals={totals} />
-
-          <TabList
-            value={view}
-            onChange={value => setView(value as View)}
-            role="tablist"
-            size="sm"
-            hasDivider>
-            <Tab
-              value="slots"
+          footer={
+            <SideNavSection title="Account" isHeaderHidden>
+              {isRailCollapsed ? (
+                <VStack gap={1} hAlign="center">
+                  <StatusDot
+                    variant={FEED_DOT[status]}
+                    label={`Live feed ${FEED_LABEL[status]}`}
+                    isPulsing={
+                      status === "connecting" || status === "reconnecting"
+                    }
+                  />
+                  <Button
+                    label="Log out"
+                    icon={
+                      <Icon icon={ArrowRightStartOnRectangleIcon} size="sm" />
+                    }
+                    variant="ghost"
+                    size="sm"
+                    isIconOnly
+                    isLoading={isLoggingOut}
+                    onClick={onLogout}
+                    data-testid="logout"
+                  />
+                </VStack>
+              ) : (
+                <VStack gap={2} padding={2}>
+                  <HStack gap={1.5} vAlign="center">
+                    <StatusDot
+                      variant={FEED_DOT[status]}
+                      label={`Live feed ${FEED_LABEL[status]}`}
+                      isPulsing={
+                        status === "connecting" || status === "reconnecting"
+                      }
+                    />
+                    <Text type="label" data-testid="feed-status">
+                      {FEED_LABEL[status]}
+                    </Text>
+                  </HStack>
+                  <Text
+                    type="supporting"
+                    color="secondary"
+                    data-testid="last-snapshot">
+                    {lastSnapshotAt === null
+                      ? "No snapshot yet"
+                      : `Last snapshot ${formatTime(lastSnapshotAt)}`}
+                  </Text>
+                  <Button
+                    label="Log out"
+                    icon={
+                      <Icon icon={ArrowRightStartOnRectangleIcon} size="sm" />
+                    }
+                    variant="ghost"
+                    size="sm"
+                    isLoading={isLoggingOut}
+                    onClick={onLogout}
+                    data-testid="logout"
+                  />
+                </VStack>
+              )}
+            </SideNavSection>
+          }>
+          <SideNavSection title="Cockpit" isHeaderHidden>
+            <SideNavItem
               label="Slots"
-              id="tab-slots"
-              data-testid="tab-slots"
-              panelId={view === "slots" ? "panel-slots" : undefined}
+              icon={ServerStackIcon}
+              isSelected={view === "slots"}
+              onClick={() => setView("slots")}
               endContent={<Badge label={slotCount} />}
+              data-testid="destination-slots"
             />
-            <Tab
-              value="exits"
+            <SideNavItem
               label="Exits"
-              id="tab-exits"
-              data-testid="tab-exits"
-              panelId={view === "exits" ? "panel-exits" : undefined}
+              icon={GlobeAltIcon}
+              isSelected={view === "exits"}
+              onClick={() => setView("exits")}
+              data-testid="destination-exits"
             />
-            <Tab
-              value="commands"
+            <SideNavItem
               label="Commands"
-              id="tab-commands"
-              data-testid="tab-commands"
-              panelId={view === "commands" ? "panel-commands" : undefined}
+              icon={CommandLineIcon}
+              isSelected={view === "commands"}
+              onClick={() => setView("commands")}
+              data-testid="destination-commands"
             />
-            <Tab
-              value="config"
+            <SideNavItem
               label="Config"
-              id="tab-config"
-              data-testid="tab-config"
-              panelId={view === "config" ? "panel-config" : undefined}
+              icon={Cog6ToothIcon}
+              isSelected={view === "config"}
+              onClick={() => setView("config")}
+              data-testid="destination-config"
             />
-          </TabList>
+          </SideNavSection>
+        </SideNav>
+      }>
+      <Layout
+        height="fill"
+        contentWidth={view === "config" ? 640 : undefined}
+        content={
+          <LayoutContent padding={6}>
+            <VStack gap={4} width="100%">
+              <Heading level={2}>Cockpit</Heading>
 
-          {view === "slots" && (
-            <SlotsDestination
-              snapshot={snapshot}
-              isFeedDown={isStale}
-              onOpenConfig={() => setView("config")}
-            />
-          )}
+              {isStale && (
+                <StaleFeedBanner status={status} lastSnapshotAt={lastSnapshotAt} />
+              )}
 
-          {view === "exits" && <ExitsDestination snapshot={snapshot} />}
+              {totals === null || snapshot === null ? (
+                <Text type="supporting">Waiting for the first snapshot…</Text>
+              ) : (
+                <>
+                  <PoolTotals totals={totals} />
 
-          {view === "commands" && <CommandsDestination snapshot={snapshot} />}
+                  {view === "slots" && (
+                    <SlotsDestination
+                      snapshot={snapshot}
+                      isFeedDown={isStale}
+                      onOpenConfig={() => setView("config")}
+                    />
+                  )}
 
-          {view === "config" && <ConfigDestination snapshot={snapshot} />}
-        </>
-      )}
-    </VStack>
+                  {view === "exits" && <ExitsDestination snapshot={snapshot} />}
+
+                  {view === "commands" && (
+                    <CommandsDestination snapshot={snapshot} />
+                  )}
+
+                  {view === "config" && <ConfigDestination snapshot={snapshot} />}
+                </>
+              )}
+            </VStack>
+          </LayoutContent>
+        }
+      />
+    </AppShell>
   );
 }

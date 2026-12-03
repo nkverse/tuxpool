@@ -495,7 +495,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     );
   }
 
-  await ab(["find", "testid", "tab-exits", "click"]);
+  await ab(["find", "testid", "destination-exits", "click"]);
   if (production) {
     // Production inventory is whatever the pool holds; require at least one.
     await browserWait(
@@ -521,7 +521,25 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       );
     }
   }
-  await ab(["find", "testid", "tab-slots", "click"]);
+  // Every destination is one click from the rail.
+  await ab(["find", "testid", "destination-commands", "click"]);
+  await browserWait(
+    '[data-testid="command-status"], [data-testid="commands-empty"]',
+    "the Commands destination did not render",
+    20_000,
+  );
+  await ab(["find", "testid", "destination-config", "click"]);
+  await browserWait(
+    '[data-testid="config-save"]',
+    "the Config destination did not render",
+    20_000,
+  );
+  await ab(["find", "testid", "destination-slots", "click"]);
+  await browserWait(
+    `[data-testid="slot-row-${SLOT}"]`,
+    `the Slots destination did not come back to ${SLOT}`,
+    20_000,
+  );
   stamp("slot and exit tables render live data", tablesStart);
 
   // Stop: confirm by accessible name (the test id is on the dialog root), see
