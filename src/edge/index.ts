@@ -26,6 +26,8 @@ import type { PoolEnv } from "./pool-object.ts";
 export interface Env extends PoolEnv {
   /** Ticket-signing secret. Falls back to `POOL_TOKEN` when absent. */
   TICKET_SECRET?: string;
+  /** The built cockpit (`web/dist`), served as a single-page application. */
+  ASSETS: Fetcher;
 }
 
 export { PoolObject } from "./pool-object.ts";
@@ -63,11 +65,12 @@ const PROXY_ROUTES: Record<string, string> = {
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
     try {
-      return await route(request, env);
+      return secure(await route(request, env), url);
     } catch {
       // Never echo an exception: it may quote a header or a ticket.
-      return json({ error: "internal error" }, 500);
+      return secure(json({ error: "internal error" }, 500), url);
     }
   },
 };
@@ -80,7 +83,8 @@ async function route(request: Request, env: Env): Promise<Response> {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
 
-  if (request.method === "GET" && (path === "/" || path === "/health")) {
+  // `/health` replaced the old `/` JSON response; `/` is the cockpit shell now.
+  if (request.method === "GET" && path === "/health") {
     return json({ ok: true, service: SERVICE, version: 1 });
   }
 
@@ -103,7 +107,15 @@ async function route(request: Request, env: Env): Promise<Response> {
     return proxy(request, url, env, target);
   }
 
-  return json({ error: "not found" }, 404);
+  // An unknown API path is still an API response, never the SPA shell.
+  if (path === "/v1" || path.startsWith("/v1/")) {
+    return json({ error: "not found" }, 404);
+  }
+
+  // Everything else is the cockpit. The assets binding applies the
+  // single-page-application fallback, so deep links such as /slots return the
+  // shell too.
+  return env.ASSETS.fetch(request);
 }
 
 /** How a request proved it may act: the token, or the browser's session cookie. */
@@ -309,6 +321,52 @@ function withCors(response: Response): Response {
   const headers = new Headers(response.headers);
   for (const [name, value] of Object.entries(CORS_HEADERS)) headers.set(name, value);
   return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+/**
+ * The directives the built cockpit needs: its own scripts, styles and fonts,
+ * `data:` images from the Astryx template, and the same-origin WebSocket.
+ * `style-src` needs `'unsafe-inline'` because Astryx injects `<style>` elements
+ * at runtime; that is an inline allowance, not a host wildcard.
+ */
+const BASE_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "font-src 'self'",
+  "img-src 'self' data:",
+  "frame-ancestors 'none'",
+  "base-uri 'none'",
+  "object-src 'none'",
+  "form-action 'self'",
+].join("; ");
+
+/**
+ * Add the browser-hardening headers to every response, including the shell and
+ * its hashed assets. The WebSocket source is derived from the request origin, so
+ * no wildcard is needed and a non-`'self'` engine still matches.
+ */
+function secure(response: Response, url: URL): Response {
+  const headers = new Headers(response.headers);
+  headers.set("x-frame-options", "DENY");
+  headers.set("referrer-policy", "no-referrer");
+  headers.set("x-content-type-options", "nosniff");
+  const ws = `${url.protocol === "https:" ? "wss:" : "ws:"}//${url.host}`;
+  headers.set("content-security-policy", `connect-src 'self' ${ws}; ${BASE_CSP}`);
+
+  // A 101 carries a webSocket handle; rebuilding the Response without it would
+  // drop the upgrade.
+  if (response.status === 101) {
+    if (response.webSocket === null) return response;
+    return new Response(null, { status: 101, webSocket: response.webSocket, headers });
+  }
+
+  const body = response.status === 204 || response.status === 304 ? null : response.body;
+  return new Response(body, {
     status: response.status,
     statusText: response.statusText,
     headers,
