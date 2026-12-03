@@ -26,8 +26,12 @@ export type SlotRowModel = {
   bucketLabel: string;
   countryLabel: string;
   spentLabel: string;
+  /** The numeric spend, so sorting never parses the visible label. */
+  spentValue: number;
   /** `unmetered`, a number, or `—` when no runner is connected. */
   allowanceLabel: string;
+  /** Numeric allowance rank: real numbers first, then unmetered, then none. */
+  allowanceRankValue: number;
   ageLabel: string;
   runHref: string | null;
   runLabel: string;
@@ -72,11 +76,17 @@ export function slotRowModel(
     bucketLabel: slot.bucket ?? NONE,
     countryLabel: slot.country ?? NONE,
     spentLabel: String(slot.changesSpent),
+    spentValue: slot.changesSpent,
     allowanceLabel: !slot.connected
       ? NONE
       : slot.allowance === null
         ? "unmetered"
         : String(slot.allowance),
+    allowanceRankValue: !slot.connected
+      ? Number.MAX_SAFE_INTEGER
+      : slot.allowance === null
+        ? Number.MAX_SAFE_INTEGER - 1
+        : slot.allowance,
     ageLabel: formatAge(now - since),
     runHref: runHref(repo, slot.runId),
     runLabel: slot.runId ?? NONE,
