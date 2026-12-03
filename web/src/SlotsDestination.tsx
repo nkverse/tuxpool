@@ -2,6 +2,7 @@
 
 import { SlotTable } from "./SlotTable";
 import type { PoolSnapshot } from "./protocol";
+import { computeTotals } from "./totals";
 
 export interface SlotsDestinationProps {
   snapshot: PoolSnapshot;
@@ -22,6 +23,7 @@ export function SlotsDestination({
       now={snapshot.now}
       defaults={snapshot.config.defaults}
       commands={snapshot.commands}
+      totals={computeTotals(snapshot)}
       isFeedDown={isFeedDown}
       onOpenConfig={onOpenConfig}
     />

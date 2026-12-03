@@ -6,10 +6,14 @@ import { AppShell } from "@astryxdesign/core/AppShell";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
-import { Heading } from "@astryxdesign/core/Heading";
 import { Icon } from "@astryxdesign/core/Icon";
-import { Layout, LayoutContent } from "@astryxdesign/core/Layout";
+import {
+  Layout,
+  LayoutContent,
+  LayoutHeader,
+} from "@astryxdesign/core/Layout";
 import { NavIcon } from "@astryxdesign/core/NavIcon";
+import { Section } from "@astryxdesign/core/Section";
 import {
   SideNav,
   SideNavHeading,
@@ -32,11 +36,9 @@ import { CommandsDestination } from "./CommandsDestination";
 import { ConfigDestination } from "./ConfigDestination";
 import { ExitsDestination } from "./ExitsDestination";
 import { LoginScreen } from "./LoginScreen";
-import { PoolTotals } from "./PoolTotals";
 import { SlotsDestination } from "./SlotsDestination";
 import type { FeedStatus } from "./feed";
 import { deriveSlotRows } from "./slot-table-model.ts";
-import { computeTotals } from "./totals";
 import { useLiveFeed } from "./use-live-feed";
 
 export type Phase = "checking" | "signedOut" | "signedIn";
@@ -135,7 +137,6 @@ function SignedInCockpit({
   onLogout: () => void;
 }) {
   const { status, snapshot, lastSnapshotAt } = useLiveFeed();
-  const totals = snapshot === null ? null : computeTotals(snapshot);
   // The table's rows are config plus runtime; the rail badge must say the same.
   const slotCount =
     snapshot === null
@@ -258,40 +259,48 @@ function SignedInCockpit({
       }>
       <Layout
         height="fill"
+        padding={0}
         contentWidth={view === "config" ? 640 : undefined}
+        header={
+          isStale ? (
+            <LayoutHeader hasDivider label="Live feed status">
+              <Section variant="transparent" padding={4}>
+                <StaleFeedBanner
+                  status={status}
+                  lastSnapshotAt={lastSnapshotAt}
+                />
+              </Section>
+            </LayoutHeader>
+          ) : undefined
+        }
         content={
-          <LayoutContent padding={6}>
-            <VStack gap={4} width="100%">
-              <Heading level={2}>Cockpit</Heading>
-
-              {isStale && (
-                <StaleFeedBanner status={status} lastSnapshotAt={lastSnapshotAt} />
-              )}
-
-              {totals === null || snapshot === null ? (
+          <LayoutContent
+            padding={
+              view === "slots" || view === "exits" ? 0 : 4
+            }>
+            {snapshot === null ? (
+              <Section variant="transparent" padding={4}>
                 <Text type="supporting">Waiting for the first snapshot…</Text>
-              ) : (
-                <>
-                  <PoolTotals totals={totals} />
+              </Section>
+            ) : (
+              <>
+                {view === "slots" && (
+                  <SlotsDestination
+                    snapshot={snapshot}
+                    isFeedDown={isStale}
+                    onOpenConfig={() => setView("config")}
+                  />
+                )}
 
-                  {view === "slots" && (
-                    <SlotsDestination
-                      snapshot={snapshot}
-                      isFeedDown={isStale}
-                      onOpenConfig={() => setView("config")}
-                    />
-                  )}
+                {view === "exits" && <ExitsDestination snapshot={snapshot} />}
 
-                  {view === "exits" && <ExitsDestination snapshot={snapshot} />}
+                {view === "commands" && (
+                  <CommandsDestination snapshot={snapshot} />
+                )}
 
-                  {view === "commands" && (
-                    <CommandsDestination snapshot={snapshot} />
-                  )}
-
-                  {view === "config" && <ConfigDestination snapshot={snapshot} />}
-                </>
-              )}
-            </VStack>
+                {view === "config" && <ConfigDestination snapshot={snapshot} />}
+              </>
+            )}
           </LayoutContent>
         }
       />
