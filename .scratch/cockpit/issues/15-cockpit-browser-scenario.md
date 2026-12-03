@@ -78,3 +78,44 @@ Note: an early draft closed the agent-browser session before opening it; that
 intermittently left a blank page. The scenario now relies on the unique
 per-run session name instead of a pre-open `close`. Seven consecutive local
 runs passed after that change.
+
+### 2026-12-03 — reconciled with ticket 12 (`06397231`)
+
+Merged `origin/feat/cockpit-v1` @ `06397231` (ticket 12, drain/rotate). The
+only overlap was `web/src/SlotTable.tsx`: the result keeps ticket 12's
+`drainAction` / phase wiring and this ticket's
+`data-testid="desired-<slot>"`; every other file is unchanged. The scenario
+now runs against the full UI (drain/rotate, command log, config editor).
+
+Two clean runs on the merged UI:
+
+```text
+attempt 1 — exit 0, 10.9s
+  ok  seed pool and runner (0.0s)
+  ok  log in (0.2s)
+  ok  slot and exit tables render live data (0.1s)
+  ok  stop delivered then acked, desired stopped (1.7s)
+  ok  start dispatched, desired running (0.1s)
+  base http://127.0.0.1:37547
+  acked acked: stopped by scenario · dispatched delivered: workflow dispatched
+
+attempt 2 — exit 0, 11.1s
+  ok  seed pool and runner (0.1s)
+  ok  log in (0.1s)
+  ok  slot and exit tables render live data (0.1s)
+  ok  stop delivered then acked, desired stopped (1.7s)
+  ok  start dispatched, desired running (0.2s)
+  base http://127.0.0.1:36341
+  acked acked: stopped by scenario · dispatched delivered: workflow dispatched
+```
+
+The screenshot now also shows the Drain action shipped by ticket 12.
+
+Cleanup proof after both runs: no `wt/15`/scenario processes, no
+`/home/cipherlogs/.cache/tuxpool-scenario-*` dirs, `agent-browser session
+list` reports no active sessions, and the script re-bound both worker ports
+without error.
+
+Gate on this head: `npm test` (261 pass), `npm run typecheck`,
+`npm run web:typecheck`, `npm run web:build`, `astryx doctor --built dist`
+(pass 26, warn 0, fail 0) all pass.
