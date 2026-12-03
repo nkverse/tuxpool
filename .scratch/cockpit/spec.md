@@ -330,6 +330,14 @@ production.
   command is introduced.
 - A seven-day session means a token rotation logs the operator out. That is accepted,
   and is the intended revocation mechanism.
+- Sessions are stateless HMAC tickets signed with the pool token. Nothing is stored
+  server-side, so logout (`DELETE /v1/session`) only clears the browser cookie; a
+  copied cookie stays valid until it expires. Token rotation is the only global
+  revocation, and no acceptance step may assume a replayed cookie is refused.
+- GitHub throttles the `*/10` supervisor schedule on this repository; observed gaps
+  between scheduled runs are roughly 1.5–2.5 hours, not ten minutes. Manual dispatch
+  is therefore the acceptance path for "stop stays stopped"; the schedule is a safety
+  net, not a timer to wait on.
 - The supervisor's fail-closed choice trades automatic capacity for control
   integrity. A failed supervisor run is the alarm; it is visible in the Actions tab.
 - The Astryx template decision is a hard constraint from the operator: use a shipped

@@ -65,7 +65,7 @@ const PROXY_ROUTES: Record<string, string> = {
 };
 
 export default {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     try {
       return secure(await route(request, env), url);

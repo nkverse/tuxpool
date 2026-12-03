@@ -47,7 +47,7 @@ export type ExitVerdict =
     };
 
 /** The only country this client serves. Not a default — a constraint. */
-export const REQUIRED_COUNTRY = "US";
+const REQUIRED_COUNTRY = "US";
 
 /**
  * Hosting and cloud providers a residential exit can never be. The list is a
@@ -245,7 +245,7 @@ export function parseCymruOrigin(
 }
 
 /** `"7018 | US | arin | 2000-03-30 | ATT-INTERNET4, US"` → the AS name. */
-export function parseCymruName(answers: string[]): string | null {
+function parseCymruName(answers: string[]): string | null {
   const text = answers.join(" ").trim();
   if (text === "") return null;
   const fields = text.split("|").map((field) => field.trim());
@@ -254,7 +254,7 @@ export function parseCymruName(answers: string[]): string | null {
 }
 
 /** The cache key for an address: its /24 for IPv4, its /48 for IPv6. */
-export function prefixKey(ip: string): string {
+function prefixKey(ip: string): string {
   const trimmed = ip.trim();
   if (reverseIPv4(trimmed) === null) {
     const expanded = expandIPv6(trimmed);

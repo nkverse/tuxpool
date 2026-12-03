@@ -9,7 +9,7 @@
 import { formatAge } from "./format.ts";
 import type { SlotView } from "./protocol.ts";
 
-export type SlotPhaseTone = "success" | "warning" | "error" | "neutral";
+type SlotPhaseTone = "success" | "warning" | "error" | "neutral";
 
 export type SlotRowModel = {
   slot: string;
@@ -84,7 +84,7 @@ export function slotRowModel(
 }
 
 /** `owner/repo` + run id → the run page; `null` when either is missing. */
-export function runHref(repo: string, runId: string | null): string | null {
+function runHref(repo: string, runId: string | null): string | null {
   if (repo.trim() === "" || runId === null || runId === "") return null;
   return `https://github.com/${repo}/actions/runs/${runId}`;
 }

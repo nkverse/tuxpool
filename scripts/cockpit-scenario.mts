@@ -682,7 +682,9 @@ async function main(): Promise<void> {
   } else {
     console.log("building the cockpit…");
     await run("npm", ["run", "web:build"]);
-    persistDir = await mkdtemp(path.join(os.homedir(), ".cache", "tuxpool-scenario-"));
+    const cacheParent = path.join(os.homedir(), ".cache");
+    mkdirSync(cacheParent, { recursive: true });
+    persistDir = await mkdtemp(path.join(cacheParent, "tuxpool-scenario-"));
     const stubBase = await startStub();
     await startWrangler(stubBase);
     // Registered after the worker so cleanup closes the browser first, then the

@@ -17,11 +17,11 @@ Status: ready-for-human
 
 ### Operator acceptance runbook (post-deploy)
 
-This ticket stays `ready-for-human`: the two-slot acceptance, supervisor cycle and real rotate are operator-run. Prerequisites: all GitHub checks green on `main`, Astryx doctor pass on the delivered build, and the cockpit deployed.
+This ticket stays `ready-for-human`: the two-slot acceptance, supervisor cycle and real rotate are operator-run. Prerequisites: all GitHub checks green on `main`, Astryx doctor pass on the delivered build, and the cockpit deployed. Deployment gate: `npm run deploy`, then verify the release with `npm run prod:check` (read-only, exits non-zero and never prints the token or cookie).
 
 1. **Two real slots.** Open the cockpit, pick two running slots. Stop one with Stop + confirm; the command must reach `acked` and the row must read desired `stopped`.
-2. **Manual supervisor run.** `gh workflow run supervisor.yml -R pilotxstudioinc/tuxpool`, then `gh run watch <run-id> -R pilotxstudioinc/tuxpool`. The log must show the stopped slot `skipped (desired stopped)` and fill only the others from `config.slots`/defaults.
-3. **Scheduled cycle.** Wait for the next `*/10` schedule (or inspect the run list) and confirm the stopped slot stays stopped.
+2. **Manual supervisor run.** First rehearse without dispatching: `gh workflow run supervisor.yml -R pilotxstudioinc/tuxpool -f dry_run=true`, then `gh run watch <run-id> -R pilotxstudioinc/tuxpool`. The log must show the stopped slot `skipped (desired stopped)` and the slots it would fill, with no workflow started. Then run it for real: `gh workflow run supervisor.yml -R pilotxstudioinc/tuxpool` and watch the same way.
+3. **Scheduled cycle.** The `*/10` schedule is throttled by GitHub on this repository; expect roughly 1.5–2.5 hours between runs, not ten minutes. Wait for a scheduled run in the run list (or inspect it afterwards) and confirm the stopped slot stays stopped. Do not block acceptance on the cron cadence.
 4. **Real rotate.** In the Exits view, pick a leasable exit on a connected slot, Rotate, accept the one-change warning, and confirm `acked` names the replacement. The old address must disappear from the next snapshot and changes spent must increase by one.
 5. **Production browser scenario.** `TUXPOOL_URL=https://tuxpool-edge.vonii.workers.dev TUXPOOL_POOL_TOKEN=<token> TUXPOOL_SCENARIO_SLOT=slot-0 npm run e2e:browser` — this issues a real stop/start, so run it deliberately and record the transcript here.
 6. **Capacity.** Restart any slot intentionally left stopped if the pool should be full.

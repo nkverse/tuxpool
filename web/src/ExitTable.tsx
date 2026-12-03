@@ -444,5 +444,3 @@ export function ExitTable({ snapshot }: ExitTableProps) {
     </VStack>
   );
 }
-
-export default ExitTable;

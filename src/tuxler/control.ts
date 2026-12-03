@@ -134,7 +134,7 @@ interface ProbeTarget {
   request: string;
 }
 
-export function parseProbeTargets(details: string): ProbeTarget[] {
+function parseProbeTargets(details: string): ProbeTarget[] {
   const pattern =
     /<CONNECTION><host>([\s\S]*?)<\/host><port>([\s\S]*?)<\/port><match>([\s\S]*?)<\/match><sendmessage>([\s\S]*?)<\/sendmessage><\/CONNECTION>/g;
   return [...details.matchAll(pattern)].map((match) => ({

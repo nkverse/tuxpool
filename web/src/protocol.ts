@@ -7,9 +7,9 @@
  * ignored, so an additive worker change cannot break this client.
  */
 
-export const PROTOCOL_VERSION = 1;
+const PROTOCOL_VERSION = 1;
 
-export type SlotPhase = "building" | "holding" | "draining" | "stopped" | "offline";
+type SlotPhase = "building" | "holding" | "draining" | "stopped" | "offline";
 
 export interface ExitRecord {
   ip: string;
@@ -42,7 +42,7 @@ export interface SlotView {
   lastSeen: number;
 }
 
-export interface PoolCounts {
+interface PoolCounts {
   exits: number;
   uniqueIps: number;
   leasable: number;

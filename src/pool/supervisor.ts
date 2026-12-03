@@ -8,7 +8,7 @@
  */
 import { validatePoolConfig, type PoolConfig } from "./config.ts";
 
-export type DesiredState = "running" | "stopped";
+type DesiredState = "running" | "stopped";
 
 /** The slice of a snapshot the supervisor relies on. */
 export interface SupervisorSnapshot {
@@ -35,7 +35,7 @@ export interface SupervisorDispatch {
   cycle: 1;
 }
 
-export interface SupervisorSkip {
+interface SupervisorSkip {
   slot: string;
   reason: "stopped" | "alive";
 }
@@ -100,7 +100,7 @@ export function isSlotRunAlive(run: LiveRun, workflowSlot: string): boolean {
 }
 
 /** Strip the `slot-` prefix so `slot-a` becomes the workflow input `a`. */
-export function workflowSlotName(slot: string): string {
+function workflowSlotName(slot: string): string {
   return slot.startsWith("slot-") ? slot.slice("slot-".length) : slot;
 }
 
