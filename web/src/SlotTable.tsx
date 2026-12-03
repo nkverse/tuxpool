@@ -23,6 +23,7 @@ import {
   MetadataList,
   MetadataListItem,
 } from "@astryxdesign/core/MetadataList";
+import { MoreMenu } from "@astryxdesign/core/MoreMenu";
 import { Popover } from "@astryxdesign/core/Popover";
 import { RadioList, RadioListItem } from "@astryxdesign/core/RadioList";
 import { ResizeHandle, useResizable } from "@astryxdesign/core/Resizable";
@@ -47,15 +48,23 @@ import type {
 } from "@astryxdesign/core/Table";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { Timestamp } from "@astryxdesign/core/Timestamp";
-import { useMediaQuery } from "@astryxdesign/core/hooks";
-import { ChevronDownIcon, XMarkIcon } from "@heroicons/react/24/outline";
+import { useContainerReveal, useMediaQuery } from "@astryxdesign/core/hooks";
+import {
+  ArrowDownTrayIcon,
+  ChevronDownIcon,
+  PlayIcon,
+  StopIcon,
+  XMarkIcon,
+} from "@heroicons/react/24/outline";
 
 import type {
   CommandRecord,
   PoolDefaults,
   SlotView,
 } from "./protocol.ts";
+import { commandRowModels } from "./command-log-model.ts";
 import { SlotControls } from "./SlotControls.tsx";
+import type { SlotCommandIntent } from "./SlotControls.tsx";
 import { drainAction, startAction, stopAction } from "./slot-controls-model.ts";
 import { deriveSlotRows, slotRowModel } from "./slot-table-model.ts";
 import type { SlotRowModel } from "./slot-table-model.ts";
@@ -80,6 +89,8 @@ interface SlotTableProps {
   /** A reconnecting feed must not disable control actions. */
   isFeedDown: boolean;
   onOpenConfig: () => void;
+  /** Rotate is exit-scoped, so this hands a slot focus to Exits. */
+  onOpenExits: (slot: string) => void;
 }
 
 type SlotColumnKey =
@@ -95,6 +106,7 @@ type SlotColumnKey =
   | "actions";
 
 type SlotDensity = "compact" | "balanced" | "spacious";
+type PendingIntent = SlotCommandIntent & { slot: string };
 
 const DEFAULT_COLUMNS: SlotColumnKey[] = [
   "slot",
@@ -191,21 +203,28 @@ export function SlotTable({
   totals,
   isFeedDown,
   onOpenConfig,
+  onOpenExits,
 }: SlotTableProps) {
   const isCompactSurface = useMediaQuery(COMPACT_SURFACE_QUERY);
   const detailWidth = useResizable({
-    defaultSize: 380,
+    defaultSize: 320,
     minSize: 320,
     maxSize: 560,
   });
+  const { getContainerProps, getContentRevealProps } = useContainerReveal();
 
   const [query, setQuery] = useState("");
   const [phaseFilter, setPhaseFilter] = useState<string | null>(null);
   const [density, setDensity] = useState<SlotDensity>("compact");
   const [activeSlot, setActiveSlot] = useState<string | null>(null);
+  const [hoveredSlot, setHoveredSlot] = useState<string | null>(null);
+  const [pendingIntent, setPendingIntent] = useState<PendingIntent | null>(
+    null,
+  );
   const [activeColumns, setActiveColumns] =
     useState<SlotColumnKey[]>(DEFAULT_COLUMNS);
   const lastRowRef = useRef<HTMLTableRowElement | null>(null);
+  const intentKey = useRef(0);
 
   const visible = useMemo(
     () => deriveSlotRows(configSlots, slots, now),
@@ -263,6 +282,15 @@ export function SlotTable({
     columnState.columnSettingsConfig,
   );
 
+  function openInspector(slot: string, action?: SlotCommandIntent["action"]) {
+    setActiveSlot(slot);
+    setPendingIntent(
+      action === undefined
+        ? null
+        : { slot, action, key: (intentKey.current += 1) },
+    );
+  }
+
   const rowTestId = useMemo(
     () => rowTestIdPlugin<SlotRowModel>(row => `slot-row-${row.slot}`),
     [],
@@ -271,6 +299,11 @@ export function SlotTable({
     () => ({
       transformBodyRow: (props, row) => {
         const isActive = row.slot === activeSlot;
+        const container = getContainerProps({
+          // Force the same active state the CSS hover branch would set, so a
+          // pointer reveal works even where the environment reports no hover.
+          forceState: hoveredSlot === row.slot ? "active" : undefined,
+        });
         return {
           ...props,
           htmlProps: {
@@ -278,6 +311,14 @@ export function SlotTable({
             ...({
               tabIndex: 0,
               "aria-current": isActive ? true : undefined,
+              className:
+                [props.htmlProps.className, container.className]
+                  .filter(Boolean)
+                  .join(" ") || undefined,
+              style: { ...props.htmlProps.style, ...container.style },
+              onMouseEnter: () => setHoveredSlot(row.slot),
+              onMouseLeave: () =>
+                setHoveredSlot(current => (current === row.slot ? null : current)),
               onClick: event => {
                 if (
                   (event.target as HTMLElement).closest(
@@ -287,14 +328,14 @@ export function SlotTable({
                   return;
                 }
                 lastRowRef.current = event.currentTarget;
-                setActiveSlot(row.slot);
+                openInspector(row.slot);
               },
               onKeyDown: event => {
                 if (event.target !== event.currentTarget) return;
                 if (event.key === "Enter" || event.key === " ") {
                   event.preventDefault();
                   lastRowRef.current = event.currentTarget;
-                  setActiveSlot(row.slot);
+                  openInspector(row.slot);
                 }
               },
             } as HTMLAttributes<HTMLTableRowElement>),
@@ -302,7 +343,7 @@ export function SlotTable({
         };
       },
     }),
-    [activeSlot],
+    [activeSlot, hoveredSlot, getContainerProps],
   );
 
   const plugins = useMemo(
@@ -322,7 +363,7 @@ export function SlotTable({
       slot: {
         key: "slot",
         header: "Slot",
-        width: proportional(1, { minWidth: 70 }),
+        width: proportional(1, { minWidth: 56 }),
         sortable: true,
         renderCell: row => (
           <Text weight="semibold" hasTabularNumbers>
@@ -333,33 +374,26 @@ export function SlotTable({
       phase: {
         key: "phase",
         header: "Phase",
-        width: proportional(2, { minWidth: 80 }),
+        width: proportional(2, { minWidth: 155 }),
         sortable: true,
         renderCell: row => (
           <HStack gap={1.5} vAlign="center">
             <StatusDot variant={row.phaseTone} label={row.phaseDescription} />
             <Text>{row.phaseLabel}</Text>
-            {!row.connected && (
-              <Text type="supporting" color="secondary">
-                not connected
-              </Text>
-            )}
           </HStack>
         ),
       },
       desired: {
         key: "desired",
         header: "Desired",
-        width: proportional(1, { minWidth: 70 }),
+        width: proportional(1, { minWidth: 60 }),
         sortable: true,
-        renderCell: row => (
-          <Text data-testid={`desired-${row.slot}`}>{row.desired}</Text>
-        ),
+        renderCell: row => <Text>{row.desired}</Text>,
       },
       bucket: {
         key: "bucket",
         header: "Bucket",
-        width: proportional(2, { minWidth: 80 }),
+        width: proportional(1, { minWidth: 68 }),
         sortable: true,
         renderCell: row => (
           <Text hasTabularNumbers color="secondary">
@@ -387,7 +421,7 @@ export function SlotTable({
       allowance: {
         key: "allowance",
         header: "Allowance",
-        width: proportional(1, { minWidth: 70 }),
+        width: proportional(1, { minWidth: 60 }),
         align: "end",
         sortable: true,
         renderCell: row => (
@@ -425,30 +459,80 @@ export function SlotTable({
       actions: {
         key: "actions",
         header: "Actions",
-        width: pixel(240),
-        renderCell: row => (
-          <SlotControls
-            slot={row.slot}
-            start={startAction({
-              desired: row.desired,
-              connected: row.connected,
-            })}
-            stop={stopAction({
-              desired: row.desired,
-              connected: row.connected,
-            })}
-            drain={drainAction({
-              connected: row.connected,
-              phase: row.phase,
-            })}
-            defaults={defaults}
-            commands={commands}
-            showReasons={false}
-          />
-        ),
+        width: pixel(84),
+        align: "end",
+        renderCell: row => {
+          const start = startAction({
+            desired: row.desired,
+            connected: row.connected,
+          });
+          const stop = stopAction({
+            desired: row.desired,
+            connected: row.connected,
+          });
+          const drain = drainAction({
+            connected: row.connected,
+            phase: row.phase,
+          });
+          const primary: {
+            action: SlotCommandIntent["action"];
+            label: string;
+            enabled: boolean;
+          } = start.enabled
+            ? { action: "start", label: start.label, enabled: true }
+            : stop.enabled
+              ? { action: "stop", label: stop.label, enabled: true }
+              : { action: "drain", label: drain.label, enabled: drain.enabled };
+          const others = [
+            { action: "start" as const, label: start.label, enabled: start.enabled },
+            { action: "stop" as const, label: stop.label, enabled: stop.enabled },
+            { action: "drain" as const, label: drain.label, enabled: drain.enabled },
+          ].filter(item => item.action !== primary.action);
+
+          return (
+            <HStack
+              {...getContentRevealProps()}
+              gap={1}
+              vAlign="center"
+              hAlign="end"
+              width="100%"
+              data-testid={`row-actions-${row.slot}`}>
+              <IconButton
+                label={primary.label}
+                size="sm"
+                variant="secondary"
+                isDisabled={!primary.enabled}
+                icon={
+                  <Icon
+                    icon={
+                      primary.action === "start"
+                        ? PlayIcon
+                        : primary.action === "stop"
+                          ? StopIcon
+                          : ArrowDownTrayIcon
+                    }
+                    size="sm"
+                  />
+                }
+                onClick={() => openInspector(row.slot, primary.action)}
+                data-testid={`row-${primary.action}-${row.slot}`}
+              />
+              <MoreMenu
+                size="sm"
+                label={`Actions for ${row.slot}`}
+                items={others.map(item => ({
+                  id: item.action,
+                  label: item.label,
+                  isDisabled: !item.enabled,
+                  onClick: () => openInspector(row.slot, item.action),
+                }))}
+              />
+            </HStack>
+          );
+        },
       },
     }),
-    [commands, defaults],
+    [getContentRevealProps],
   );
 
   const columns = useMemo(
@@ -468,9 +552,20 @@ export function SlotTable({
       ? null
       : (rows.find(row => row.slot === activeSlot) ?? null);
 
+  const recentCommands = useMemo(
+    () =>
+      activeSlot === null
+        ? []
+        : commandRowModels(
+            commands.filter(command => command.slot === activeSlot),
+          ).slice(-8),
+    [activeSlot, commands],
+  );
+
   function closeInspector() {
     const previousRow = lastRowRef.current;
     setActiveSlot(null);
+    setPendingIntent(null);
     requestAnimationFrame(() => previousRow?.focus());
   }
 
@@ -507,16 +602,64 @@ export function SlotTable({
         <Divider />
 
         <Section variant="transparent" padding={4}>
+          <VStack gap={4}>
+            <Heading level={3}>Actions</Heading>
+            <SlotControls
+              slot={activeRow.slot}
+              start={startAction({
+                desired: activeRow.desired,
+                connected: activeRow.connected,
+              })}
+              stop={stopAction({
+                desired: activeRow.desired,
+                connected: activeRow.connected,
+              })}
+              drain={drainAction({
+                connected: activeRow.connected,
+                phase: activeRow.phase,
+              })}
+              defaults={defaults}
+              commands={commands}
+              pendingIntent={
+                pendingIntent?.slot === activeRow.slot ? pendingIntent : null
+              }
+              onIntentHandled={() => setPendingIntent(null)}
+            />
+            <VStack gap={1}>
+              <Button
+                label="Rotate an exit…"
+                size="sm"
+                variant="secondary"
+                onClick={() => onOpenExits(activeRow.slot)}
+                data-testid="open-exits-rotate"
+              />
+              <Text type="supporting" color="secondary">
+                {`This spends one change from ${activeRow.slot}'s bucket.`}
+              </Text>
+            </VStack>
+          </VStack>
+        </Section>
+
+        <Divider />
+
+        <Section variant="transparent" padding={4}>
           <MetadataList
             columns="single"
             label={{ position: "start", width: 104 }}>
             <MetadataListItem label="Phase">
-              <Text data-testid="slot-detail-phase">
-                {activeRow.phaseLabel}
-              </Text>
+              <VStack gap={0.5}>
+                <Text data-testid="slot-detail-phase">
+                  {activeRow.phaseLabel}
+                </Text>
+                {!activeRow.connected ? (
+                  <Text type="supporting" color="secondary">
+                    not connected
+                  </Text>
+                ) : null}
+              </VStack>
             </MetadataListItem>
             <MetadataListItem label="Desired">
-              <Text data-testid="slot-detail-desired">
+              <Text data-testid={`desired-${activeRow.slot}`}>
                 {activeRow.desired}
               </Text>
             </MetadataListItem>
@@ -551,6 +694,46 @@ export function SlotTable({
               )}
             </MetadataListItem>
           </MetadataList>
+        </Section>
+
+        <Divider />
+
+        <Section variant="transparent" padding={4}>
+          <VStack gap={3}>
+            <Heading level={3}>Recent commands</Heading>
+            {recentCommands.length === 0 ? (
+              <Text type="supporting" color="secondary">
+                No commands for this slot yet.
+              </Text>
+            ) : (
+              recentCommands.map(command => (
+                <HStack key={command.id} gap={3} vAlign="start">
+                  <Text
+                    type="supporting"
+                    color="secondary"
+                    hasTabularNumbers>
+                    {command.timeLabel}
+                  </Text>
+                  <StackItem size="fill">
+                    <VStack gap={1}>
+                      <HStack gap={2} vAlign="center">
+                        <Text weight="medium">{command.actionLabel}</Text>
+                        <Text type="supporting" color="secondary">
+                          {command.statusLabel}
+                        </Text>
+                      </HStack>
+                      <Text
+                        type="supporting"
+                        color={command.hasResult ? undefined : "secondary"}
+                        maxLines={2}>
+                        {command.resultLabel}
+                      </Text>
+                    </VStack>
+                  </StackItem>
+                </HStack>
+              ))
+            )}
+          </VStack>
         </Section>
       </VStack>
     );
@@ -733,16 +916,18 @@ export function SlotTable({
         }
       />
 
-      <BottomSheet
-        isOpen={isCompactSurface && detailBody !== null}
-        onOpenChange={open => {
-          if (!open) closeInspector();
-        }}
-        label="Slot details"
-        height="tall"
-        padding={0}>
-        {detailBody}
-      </BottomSheet>
+      {isCompactSurface && detailBody !== null ? (
+        <BottomSheet
+          isOpen
+          onOpenChange={open => {
+            if (!open) closeInspector();
+          }}
+          label="Slot details"
+          height="tall"
+          padding={0}>
+          {detailBody}
+        </BottomSheet>
+      ) : null}
     </>
   );
 }

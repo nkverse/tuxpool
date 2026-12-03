@@ -223,6 +223,8 @@ const rowTestId = rowTestIdPlugin<ExitRow>(row => `exit-row-${row.address}`);
 export interface ExitTableProps {
   /** The current live snapshot; every socket message replaces it. */
   snapshot: PoolSnapshot;
+  /** A slot focus handed over by the slot inspector. */
+  initialSlotFilter?: string;
 }
 
 /**
@@ -230,8 +232,10 @@ export interface ExitTableProps {
  * bar, column picker and density control over a full-bleed table, with a
  * resizable inspector for rotate.
  */
-export function ExitTable({ snapshot }: ExitTableProps) {
-  const [slotFilter, setSlotFilter] = useState<string>(ALL);
+export function ExitTable({ snapshot, initialSlotFilter }: ExitTableProps) {
+  const [slotFilter, setSlotFilter] = useState<string>(
+    initialSlotFilter ?? ALL,
+  );
   const [countryFilter, setCountryFilter] = useState<string>(ALL);
   const [activeColumns, setActiveColumns] =
     useState<ExitColumnKey[]>(DEFAULT_COLUMNS);
