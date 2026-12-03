@@ -43,7 +43,11 @@ const SCREENSHOT = production
 const NOTES_SCREENS = "/tmp/opencode/cockpit-ui-redo-notes/screens";
 const DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "05-inspector-desktop.png");
 const NARROW_SCREENSHOT = path.join(NOTES_SCREENS, "05-inspector-narrow.png");
-const FOCUS_SCREENSHOT = path.join(NOTES_SCREENS, "05-inspector-focus.png");
+const SLOTS_DESKTOP_SCREENSHOT = path.join(
+  NOTES_SCREENS,
+  "slots-desktop.png",
+);
+const SLOTS_NARROW_SCREENSHOT = path.join(NOTES_SCREENS, "slots-narrow.png");
 const ACCEPTANCE_DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "10-desktop.png");
 const ACCEPTANCE_DRAWER_SCREENSHOT = path.join(NOTES_SCREENS, "10-narrow-drawer.png");
 const FIX_CONFIG_FOOTER_SCREENSHOT = path.join(
@@ -578,6 +582,8 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     30_000,
   );
   stamp("log in", loginStart);
+  await ab(["screenshot", SLOTS_DESKTOP_SCREENSHOT]);
+  assertScreenshotHasPixels(SLOTS_DESKTOP_SCREENSHOT);
 
   // Live slot data: the seeded runner's phase, bucket and allowance.
   const tablesStart = Date.now();
@@ -651,41 +657,18 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   );
   stamp("open slot inspector", inspectorStart);
 
-  // Row actions are quiet until the row is hovered or keyboard-focused. Prove
-  // focus alone reveals them, then capture hover and the compact inspector.
+  // The table template has no Actions column: the inspector is the only place
+  // slot commands live, and a row click is the way in.
   const revealStart = Date.now();
   const rowSelector = `[data-testid="slot-row-${SLOT}"]`;
-  const rowActions = `[data-testid="row-actions-${SLOT}"]`;
-  const rowActionsOpacity = `Number(getComputedStyle(document.querySelector('${rowActions}')).opacity)`;
-  await ab(["eval", "document.activeElement?.blur()"]);
-  await ab(["mouse", "move", "4", "4"]);
-  await browserWaitFn(
-    `${rowActionsOpacity} < 0.5`,
-    5_000,
-    "row actions were permanently visible before focus",
-  );
-  await ab(["focus", rowSelector]);
-  await browserWaitFn(
-    `${rowActionsOpacity} > 0.5`,
-    5_000,
-    "keyboard focus did not reveal the row actions",
-  );
-  await ab(["screenshot", FOCUS_SCREENSHOT]);
-  await ab(["eval", "document.activeElement?.blur()"]);
-  await ab(["mouse", "move", "4", "4"]);
-  await browserWaitFn(
-    `${rowActionsOpacity} < 0.5`,
-    5_000,
-    "row actions stayed visible after focus left the row",
+  const tableText = await browserText('table[aria-label="Slots"]');
+  assert.ok(
+    !tableText.includes("Actions"),
+    `the slot table still renders an Actions column: ${tableText.replace(/\s+/g, " ")}`,
   );
   await ab(["hover", rowSelector]);
-  await browserWaitFn(
-    `${rowActionsOpacity} > 0.5`,
-    5_000,
-    "hover did not reveal the row actions",
-  );
   await ab(["screenshot", DESKTOP_SCREENSHOT]);
-  stamp("row actions reveal on hover and focus", revealStart);
+  stamp("slot commands live in the inspector", revealStart);
 
   // The default columns and the compact action column must fit beside the
   // open inspector, and the longest phase must stay legible without scrolling.
@@ -917,7 +900,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   );
   stamp("rotate link focuses this slot on Exits", rotateStart);
 
-  // A row shortcut opens the inspector already armed with that action.
+  // A row click opens the inspector, where Start opens its prefilled popover.
   const rowActionStart = Date.now();
   await ab(["find", "testid", "destination-slots", "click"]);
   await browserWait(
@@ -925,15 +908,20 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     "the Slots destination did not return",
     20_000,
   );
-  await ab(["hover", '[data-testid="slot-row-slot-1"]']);
-  await ab(["find", "testid", "row-start-slot-1", "click"]);
+  await ab(["find", "testid", "slot-row-slot-1", "click"]);
+  await browserWait(
+    '[data-testid="slot-detail"]',
+    "the row click did not open the inspector",
+    20_000,
+  );
+  await ab(["find", "testid", "start-slot-1", "click"]);
   await browserWait(
     '[data-testid="confirm-start"]',
-    "the row start shortcut did not arm the inspector's start popover",
+    "the inspector's Start button did not open its popover",
     20_000,
   );
   await ab(["find", "role", "button", "click", "--name", "Cancel"]);
-  stamp("row shortcut arms the inspector", rowActionStart);
+  stamp("row opens the inspector", rowActionStart);
 
   // Commands is the operator's audit trail: both commands issued above must be
   // there with the server's status, the runner's result and who issued them.
@@ -1076,12 +1064,25 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   // be reopened for each one. The drawer's own toggle is an existing Astryx
   // control with an accessible name ("Open navigation").
   const drawerStart = Date.now();
-  await ab(["set", "viewport", "700", "800"]);
+  await ab(["find", "testid", "destination-slots", "click"]);
+  await browserWait(
+    `[data-testid="slot-row-${SLOT}"]`,
+    "the Slots destination did not come back before the phone check",
+    20_000,
+  );
+  await ab(["set", "viewport", "390", "844"]);
   await browserWait(
     '[data-testid="mobile-nav-toggle"]',
     "the narrow-width navigation toggle did not render",
     20_000,
   );
+  await browserWait(
+    `[data-testid="slot-row-${SLOT}"]`,
+    "the slot table did not render at phone width",
+    20_000,
+  );
+  await ab(["screenshot", SLOTS_NARROW_SCREENSHOT]);
+  assertScreenshotHasPixels(SLOTS_NARROW_SCREENSHOT);
   const openDrawer = async (): Promise<void> => {
     await ab(["find", "testid", "mobile-nav-toggle", "click"]);
     await browserWaitFn(

@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from "react";
-import type { HTMLAttributes } from "react";
+import type { HTMLAttributes, ReactNode } from "react";
 
 import { BottomSheet } from "@astryxdesign/core/BottomSheet";
 import { Button } from "@astryxdesign/core/Button";
@@ -23,7 +23,6 @@ import {
   MetadataList,
   MetadataListItem,
 } from "@astryxdesign/core/MetadataList";
-import { MoreMenu } from "@astryxdesign/core/MoreMenu";
 import { Popover } from "@astryxdesign/core/Popover";
 import { RadioList, RadioListItem } from "@astryxdesign/core/RadioList";
 import { ResizeHandle, useResizable } from "@astryxdesign/core/Resizable";
@@ -33,7 +32,6 @@ import { HStack, StackItem, VStack } from "@astryxdesign/core/Stack";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
 import {
   Table,
-  pixel,
   proportional,
   useTableColumnSettings,
   useTableColumnSettingsState,
@@ -48,14 +46,8 @@ import type {
 } from "@astryxdesign/core/Table";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { Timestamp } from "@astryxdesign/core/Timestamp";
-import { useContainerReveal, useMediaQuery } from "@astryxdesign/core/hooks";
-import {
-  ArrowDownTrayIcon,
-  ChevronDownIcon,
-  PlayIcon,
-  StopIcon,
-  XMarkIcon,
-} from "@heroicons/react/24/outline";
+import { useMediaQuery } from "@astryxdesign/core/hooks";
+import { ChevronDownIcon, XMarkIcon } from "@heroicons/react/24/outline";
 
 import type {
   CommandRecord,
@@ -65,7 +57,6 @@ import type {
 import { CommandTimeline } from "./CommandTimeline.tsx";
 import { commandRowModels } from "./command-log-model.ts";
 import { SlotControls } from "./SlotControls.tsx";
-import type { SlotCommandIntent } from "./SlotControls.tsx";
 import { drainAction, startAction, stopAction } from "./slot-controls-model.ts";
 import { deriveSlotRows, slotRowModel } from "./slot-table-model.ts";
 import type { SlotRowModel } from "./slot-table-model.ts";
@@ -87,10 +78,10 @@ interface SlotTableProps {
   defaults: PoolDefaults;
   /** Authoritative command log from the snapshot. */
   commands: CommandRecord[];
-  /** The seven pool-wide metrics shown above the table. */
+  /** The seven pool-wide metrics summarised in the page header. */
   totals: PoolTotals;
-  /** A reconnecting feed must not disable control actions. */
-  isFeedDown: boolean;
+  /** The shell's stale-feed banner, placed inside the page header. */
+  staleBanner?: ReactNode;
   onOpenConfig: () => void;
   /** Rotate is exit-scoped, so this hands a slot focus to Exits. */
   onOpenExits: (slot: string) => void;
@@ -105,10 +96,7 @@ type SlotColumnKey =
   | "spent"
   | "allowance"
   | "age"
-  | "run"
-  | "actions";
-
-type PendingIntent = SlotCommandIntent & { slot: string };
+  | "run";
 
 const DEFAULT_COLUMNS: SlotColumnKey[] = [
   "slot",
@@ -116,8 +104,18 @@ const DEFAULT_COLUMNS: SlotColumnKey[] = [
   "desired",
   "bucket",
   "allowance",
-  "actions",
 ];
+
+/**
+ * The table template hides secondary columns on a compact surface rather than
+ * letting the row scroll sideways. These are the columns an operator still
+ * needs to identify and act on a slot from a phone.
+ */
+const COMPACT_COLUMNS: ReadonlySet<SlotColumnKey> = new Set([
+  "slot",
+  "phase",
+  "desired",
+]);
 
 const COLUMN_OPTIONS: ReadonlyArray<ColumnSettingsOption<SlotColumnKey>> = [
   { key: "slot", label: "Slot", isAlwaysVisible: true },
@@ -129,10 +127,9 @@ const COLUMN_OPTIONS: ReadonlyArray<ColumnSettingsOption<SlotColumnKey>> = [
   { key: "allowance", label: "Allowance" },
   { key: "age", label: "Age" },
   { key: "run", label: "Run" },
-  { key: "actions", label: "Actions", isAlwaysVisible: true },
 ];
 
-const STAT_STRIP_METRICS = [
+const POOL_METRICS = [
   { label: "Exits", key: "exits", testId: "totals-exits" },
   { label: "Unique IPs", key: "uniqueIps", testId: "totals-unique-ips" },
   { label: "Leasable", key: "leasable", testId: "totals-leasable" },
@@ -158,27 +155,34 @@ const STAT_STRIP_METRICS = [
   },
 ] as const;
 
-function PoolStatStrip({ totals }: { totals: PoolTotals }) {
+/**
+ * Pool totals as one wrapping summary line in the page header. The table
+ * template has no stat tiles, and a line wraps whole metrics instead of
+ * breaking labels mid-word on a phone.
+ */
+function PoolSummary({ totals }: { totals: PoolTotals }) {
   return (
-    <HStack gap={4} vAlign="start">
-      {STAT_STRIP_METRICS.map(column => {
-        const value = totals[column.key];
-        const display = value === null ? "unmetered" : String(value);
+    <HStack gap={1.5} vAlign="center" wrap="wrap" data-testid="pool-summary">
+      {POOL_METRICS.map((metric, index) => {
+        const value = totals[metric.key];
         return (
-          <StackItem key={column.key} size="fill">
-            <VStack gap={1}>
-              <Text type="label" color="secondary">
-                {column.label}
+          <HStack key={metric.key} gap={1} vAlign="center">
+            {index > 0 ? (
+              <Text type="supporting" color="secondary">
+                ·
               </Text>
-              <Text
-                size="2xl"
-                weight="semibold"
-                hasTabularNumbers={typeof value === "number"}
-                data-testid={column.testId}>
-                {display}
-              </Text>
-            </VStack>
-          </StackItem>
+            ) : null}
+            <Text type="supporting" color="secondary">
+              {metric.label}
+            </Text>
+            <Text
+              type="supporting"
+              weight="semibold"
+              hasTabularNumbers={typeof value === "number"}
+              data-testid={metric.testId}>
+              {value === null ? "unmetered" : String(value)}
+            </Text>
+          </HStack>
         );
       })}
     </HStack>
@@ -194,7 +198,7 @@ export function SlotTable({
   defaults,
   commands,
   totals,
-  isFeedDown,
+  staleBanner,
   onOpenConfig,
   onOpenExits,
 }: SlotTableProps) {
@@ -204,20 +208,14 @@ export function SlotTable({
     minSize: 320,
     maxSize: 560,
   });
-  const { getContainerProps, getContentRevealProps } = useContainerReveal();
 
   const [query, setQuery] = useState("");
   const [phaseFilter, setPhaseFilter] = useState<string | null>(null);
   const [density, setDensity] = useState<Density>("compact");
   const [activeSlot, setActiveSlot] = useState<string | null>(null);
-  const [hoveredSlot, setHoveredSlot] = useState<string | null>(null);
-  const [pendingIntent, setPendingIntent] = useState<PendingIntent | null>(
-    null,
-  );
   const [activeColumns, setActiveColumns] =
     useState<SlotColumnKey[]>(DEFAULT_COLUMNS);
   const lastRowRef = useRef<HTMLTableRowElement | null>(null);
-  const intentKey = useRef(0);
 
   const visible = useMemo(
     () => deriveSlotRows(configSlots, slots, now),
@@ -277,13 +275,8 @@ export function SlotTable({
     columnState.columnSettingsConfig,
   );
 
-  function openInspector(slot: string, action?: SlotCommandIntent["action"]) {
+  function openInspector(slot: string) {
     setActiveSlot(slot);
-    setPendingIntent(
-      action === undefined
-        ? null
-        : { slot, action, key: (intentKey.current += 1) },
-    );
   }
 
   const rowTestId = useMemo(
@@ -294,11 +287,6 @@ export function SlotTable({
     () => ({
       transformBodyRow: (props, row) => {
         const isActive = row.slot === activeSlot;
-        const container = getContainerProps({
-          // Force the same active state the CSS hover branch would set, so a
-          // pointer reveal works even where the environment reports no hover.
-          forceState: hoveredSlot === row.slot ? "active" : undefined,
-        });
         return {
           ...props,
           htmlProps: {
@@ -306,14 +294,6 @@ export function SlotTable({
             ...({
               tabIndex: 0,
               "aria-current": isActive ? true : undefined,
-              className:
-                [props.htmlProps.className, container.className]
-                  .filter(Boolean)
-                  .join(" ") || undefined,
-              style: { ...props.htmlProps.style, ...container.style },
-              onMouseEnter: () => setHoveredSlot(row.slot),
-              onMouseLeave: () =>
-                setHoveredSlot(current => (current === row.slot ? null : current)),
               onClick: event => {
                 if (
                   (event.target as HTMLElement).closest(
@@ -338,7 +318,7 @@ export function SlotTable({
         };
       },
     }),
-    [activeSlot, hoveredSlot, getContainerProps],
+    [activeSlot],
   );
 
   const plugins = useMemo(
@@ -451,92 +431,18 @@ export function SlotTable({
             </Link>
           ),
       },
-      actions: {
-        key: "actions",
-        header: "Actions",
-        width: pixel(84),
-        align: "end",
-        renderCell: row => {
-          const start = startAction({
-            desired: row.desired,
-            connected: row.connected,
-          });
-          const stop = stopAction({
-            desired: row.desired,
-            connected: row.connected,
-          });
-          const drain = drainAction({
-            connected: row.connected,
-            phase: row.phase,
-          });
-          const primary: {
-            action: SlotCommandIntent["action"];
-            label: string;
-            enabled: boolean;
-          } = start.enabled
-            ? { action: "start", label: start.label, enabled: true }
-            : stop.enabled
-              ? { action: "stop", label: stop.label, enabled: true }
-              : { action: "drain", label: drain.label, enabled: drain.enabled };
-          const others = [
-            { action: "start" as const, label: start.label, enabled: start.enabled },
-            { action: "stop" as const, label: stop.label, enabled: stop.enabled },
-            { action: "drain" as const, label: drain.label, enabled: drain.enabled },
-          ].filter(item => item.action !== primary.action);
-
-          return (
-            <HStack
-              {...getContentRevealProps()}
-              gap={1}
-              vAlign="center"
-              hAlign="end"
-              width="100%"
-              data-testid={`row-actions-${row.slot}`}>
-              <IconButton
-                label={primary.label}
-                size="sm"
-                variant="secondary"
-                isDisabled={!primary.enabled}
-                icon={
-                  <Icon
-                    icon={
-                      primary.action === "start"
-                        ? PlayIcon
-                        : primary.action === "stop"
-                          ? StopIcon
-                          : ArrowDownTrayIcon
-                    }
-                    size="sm"
-                  />
-                }
-                onClick={() => openInspector(row.slot, primary.action)}
-                data-testid={`row-${primary.action}-${row.slot}`}
-              />
-              <MoreMenu
-                size="sm"
-                label={`Actions for ${row.slot}`}
-                items={others.map(item => ({
-                  id: item.action,
-                  label: item.label,
-                  isDisabled: !item.enabled,
-                  onClick: () => openInspector(row.slot, item.action),
-                }))}
-              />
-            </HStack>
-          );
-        },
-      },
     }),
-    [getContentRevealProps],
+    [],
   );
 
-  const columns = useMemo(
-    () =>
-      columnState.activeColumnKeys
-        .map(key => allColumns[key])
-        .filter((column): column is TableColumn<SlotRowModel> => Boolean(column)),
-    [allColumns, columnState.activeColumnKeys],
-  );
+  const columns = useMemo(() => {
+    const keys = isCompactSurface
+      ? columnState.activeColumnKeys.filter(key => COMPACT_COLUMNS.has(key))
+      : columnState.activeColumnKeys;
+    return keys
+      .map(key => allColumns[key])
+      .filter((column): column is TableColumn<SlotRowModel> => Boolean(column));
+  }, [allColumns, columnState.activeColumnKeys, isCompactSurface]);
 
   const activeView =
     activeSlot === null
@@ -560,7 +466,6 @@ export function SlotTable({
   function closeInspector() {
     const previousRow = lastRowRef.current;
     setActiveSlot(null);
-    setPendingIntent(null);
     requestAnimationFrame(() => previousRow?.focus());
   }
 
@@ -615,10 +520,6 @@ export function SlotTable({
               })}
               defaults={defaults}
               commands={commands}
-              pendingIntent={
-                pendingIntent?.slot === activeRow.slot ? pendingIntent : null
-              }
-              onIntentHandled={() => setPendingIntent(null)}
             />
             <VStack gap={1}>
               <Button
@@ -776,7 +677,9 @@ export function SlotTable({
                   </StackItem>
                 </HStack>
 
-                <PoolStatStrip totals={totals} />
+                {staleBanner}
+
+                <PoolSummary totals={totals} />
 
                 <HStack gap={3} vAlign="center" wrap="wrap">
                   <StackItem size="fill">
@@ -828,59 +731,52 @@ export function SlotTable({
           </LayoutHeader>
         }
         content={
-          <LayoutContent padding={4}>
+          <LayoutContent padding={0}>
             {visible.length === 0 ? (
-              <EmptyState
-                title="No slots yet"
-                description="Add a slot in the Config view so the supervisor knows what to fill."
-                actions={
-                  <Button
-                    label="Open Config"
-                    variant="secondary"
-                    onClick={onOpenConfig}
-                    data-testid="open-config-empty"
-                  />
-                }
-              />
-            ) : filtered.length === 0 ? (
-              <EmptyState
-                title="No slots match these filters"
-                description="Clear the search or phase filter to see the rest of the inventory."
-                actions={
-                  <Button
-                    label="Clear filters"
-                    variant="secondary"
-                    onClick={() => {
-                      setQuery("");
-                      setPhaseFilter(null);
-                    }}
-                  />
-                }
-              />
-            ) : (
-              <VStack gap={3}>
-                {isFeedDown && (
-                  <Text
-                    type="supporting"
-                    color="secondary"
-                    data-testid="commands-lag-note">
-                    The live feed is down. Commands still send over HTTP, but
-                    results may lag until the feed reconnects.
-                  </Text>
-                )}
-                <Table<SlotRowModel>
-                  aria-label="Slots"
-                  data={sortedData}
-                  columns={columns}
-                  idKey="slot"
-                  density={density}
-                  dividers="rows"
-                  hasHover
-                  textOverflow="truncate"
-                  plugins={plugins}
-                  rowCount={sortedData.length}
+              <Section variant="transparent" padding={6}>
+                <EmptyState
+                  title="No slots yet"
+                  description="Add a slot in the Config view so the supervisor knows what to fill."
+                  actions={
+                    <Button
+                      label="Open Config"
+                      variant="secondary"
+                      onClick={onOpenConfig}
+                      data-testid="open-config-empty"
+                    />
+                  }
                 />
-              </VStack>
+              </Section>
+            ) : filtered.length === 0 ? (
+              <Section variant="transparent" padding={6}>
+                <EmptyState
+                  title="No slots match these filters"
+                  description="Clear the search or phase filter to see the rest of the inventory."
+                  actions={
+                    <Button
+                      label="Clear filters"
+                      variant="secondary"
+                      onClick={() => {
+                        setQuery("");
+                        setPhaseFilter(null);
+                      }}
+                    />
+                  }
+                />
+              </Section>
+            ) : (
+              <Table<SlotRowModel>
+                aria-label="Slots"
+                data={sortedData}
+                columns={columns}
+                idKey="slot"
+                density={density}
+                dividers="rows"
+                hasHover
+                textOverflow="truncate"
+                plugins={plugins}
+                rowCount={sortedData.length}
+              />
             )}
           </LayoutContent>
         }

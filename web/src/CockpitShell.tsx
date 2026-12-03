@@ -5,13 +5,8 @@ import { useState } from "react";
 import { AppShell } from "@astryxdesign/core/AppShell";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
-import { Button } from "@astryxdesign/core/Button";
 import { Icon } from "@astryxdesign/core/Icon";
-import {
-  Layout,
-  LayoutContent,
-  LayoutHeader,
-} from "@astryxdesign/core/Layout";
+import { Layout, LayoutContent } from "@astryxdesign/core/Layout";
 import { NavIcon } from "@astryxdesign/core/NavIcon";
 import { Section } from "@astryxdesign/core/Section";
 import {
@@ -27,7 +22,6 @@ import { Tooltip } from "@astryxdesign/core/Tooltip";
 import { VisuallyHidden } from "@astryxdesign/core/VisuallyHidden";
 import {
   ArrowRightStartOnRectangleIcon,
-  ClockIcon,
   Cog6ToothIcon,
   CommandLineIcon,
   GlobeAltIcon,
@@ -174,7 +168,7 @@ function SignedInCockpit({
           footer={
             <SideNavSection title="Account" isHeaderHidden>
               {isRailCollapsed ? (
-                <VStack gap={1} hAlign="center">
+                <VStack gap={1}>
                   <Tooltip
                     placement="end"
                     content={
@@ -192,47 +186,42 @@ function SignedInCockpit({
                   </Tooltip>
                   <VisuallyHidden>{`Live feed ${FEED_LABEL[status]}`}</VisuallyHidden>
                   <VisuallyHidden>{lastSnapshotText}</VisuallyHidden>
-                  <Button
+                  <SideNavItem
                     label="Log out"
-                    icon={
-                      <Icon icon={ArrowRightStartOnRectangleIcon} size="sm" />
-                    }
-                    variant="ghost"
-                    size="sm"
-                    isIconOnly
-                    isLoading={isLoggingOut}
+                    icon={ArrowRightStartOnRectangleIcon}
+                    isDisabled={isLoggingOut}
                     onClick={onLogout}
                     data-testid="logout"
                   />
                 </VStack>
               ) : (
-                <VStack gap={2} padding={2}>
-                  <HStack gap={1.5} vAlign="center">
-                    <StatusDot
-                      variant={FEED_DOT[status]}
-                      label={`Live feed ${FEED_LABEL[status]}`}
-                      isPulsing={
-                        status === "connecting" || status === "reconnecting"
-                      }
-                    />
-                    <Text type="label" data-testid="feed-status">
-                      {FEED_LABEL[status]}
-                    </Text>
-                  </HStack>
-                  <Text
-                    type="supporting"
-                    color="secondary"
-                    data-testid="last-snapshot">
-                    {lastSnapshotText}
-                  </Text>
-                  <Button
+                <VStack gap={0}>
+                  <Section variant="transparent" paddingInline={3} paddingBlock={2}>
+                    <VStack gap={2}>
+                      <HStack gap={1.5} vAlign="center">
+                        <StatusDot
+                          variant={FEED_DOT[status]}
+                          label={`Live feed ${FEED_LABEL[status]}`}
+                          isPulsing={
+                            status === "connecting" || status === "reconnecting"
+                          }
+                        />
+                        <Text type="label" data-testid="feed-status">
+                          {FEED_LABEL[status]}
+                        </Text>
+                      </HStack>
+                      <Text
+                        type="supporting"
+                        color="secondary"
+                        data-testid="last-snapshot">
+                        {lastSnapshotText}
+                      </Text>
+                    </VStack>
+                  </Section>
+                  <SideNavItem
                     label="Log out"
-                    icon={
-                      <Icon icon={ArrowRightStartOnRectangleIcon} size="sm" />
-                    }
-                    variant="ghost"
-                    size="sm"
-                    isLoading={isLoggingOut}
+                    icon={ArrowRightStartOnRectangleIcon}
+                    isDisabled={isLoggingOut}
                     onClick={onLogout}
                     data-testid="logout"
                   />
@@ -276,67 +265,44 @@ function SignedInCockpit({
           </SideNavSection>
         </SideNav>
       }>
-      <Layout
-        height="fill"
-        padding={0}
-        contentWidth={view === "config" ? 640 : undefined}
-        header={
-          isStale ? (
-            <LayoutHeader hasDivider label="Live feed status">
-              <Section variant="transparent" padding={4}>
-                <StaleFeedBanner
-                  status={status}
-                  lastSnapshotAt={lastSnapshotAt}
-                />
-              </Section>
-            </LayoutHeader>
-          ) : undefined
-        }
-        content={
-          <LayoutContent
-            // The settings template brings its own padded Layout with a
-            // footer. Outer padding would push that fill-height footer past the
-            // viewport, so Config is flush to the shell's content region.
-            padding={
-              view === "slots" || view === "exits" || view === "config"
-                ? 0
-                : 4
-            }>
-            {snapshot === null ? (
-              <Section variant="transparent" padding={4}>
+      {snapshot === null ? (
+        <Layout
+          height="fill"
+          content={
+            <LayoutContent padding={6}>
+              <Section variant="transparent" padding={0}>
                 <Text type="supporting">Waiting for the first snapshot…</Text>
               </Section>
-            ) : (
-              <>
-                {view === "slots" && (
-                  <SlotsDestination
-                    snapshot={snapshot}
-                    isFeedDown={isStale}
-                    onOpenConfig={() => setView("config")}
-                    onOpenExits={slot => {
-                      setExitFocus(slot);
-                      setView("exits");
-                    }}
-                  />
-                )}
-
-                {view === "exits" && (
-                  <ExitsDestination
-                    snapshot={snapshot}
-                    initialSlotFilter={exitFocus ?? undefined}
-                  />
-                )}
-
-                {view === "commands" && (
-                  <CommandsDestination snapshot={snapshot} />
-                )}
-
-                {view === "config" && <ConfigDestination snapshot={snapshot} />}
-              </>
-            )}
-          </LayoutContent>
-        }
-      />
+            </LayoutContent>
+          }
+        />
+      ) : view === "slots" ? (
+        <SlotsDestination
+          snapshot={snapshot}
+          staleBanner={
+            isStale ? (
+              <StaleFeedBanner
+                status={status}
+                lastSnapshotAt={lastSnapshotAt}
+              />
+            ) : undefined
+          }
+          onOpenConfig={() => setView("config")}
+          onOpenExits={slot => {
+            setExitFocus(slot);
+            setView("exits");
+          }}
+        />
+      ) : view === "exits" ? (
+        <ExitsDestination
+          snapshot={snapshot}
+          initialSlotFilter={exitFocus ?? undefined}
+        />
+      ) : view === "commands" ? (
+        <CommandsDestination snapshot={snapshot} />
+      ) : (
+        <ConfigDestination snapshot={snapshot} />
+      )}
     </AppShell>
   );
 }
