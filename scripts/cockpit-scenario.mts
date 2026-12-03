@@ -39,6 +39,10 @@ const SESSION = `cockpit-scenario-${process.pid}-${Date.now()}`;
 const SCREENSHOT = production
   ? "/tmp/opencode/cockpit-run/t15-scenario-production.png"
   : "/tmp/opencode/cockpit-run/t15-scenario.png";
+const NOTES_SCREENS = "/tmp/opencode/cockpit-ui-redo-notes/screens";
+const DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "05-inspector-desktop.png");
+const NARROW_SCREENSHOT = path.join(NOTES_SCREENS, "05-inspector-narrow.png");
+const FOCUS_SCREENSHOT = path.join(NOTES_SCREENS, "05-inspector-focus.png");
 const RUN_ID = "scenario-run";
 const EXIT = {
   ip: "198.51.100.10",
@@ -464,10 +468,12 @@ interface BrowserOutcome {
 
 async function driveBrowser(): Promise<BrowserOutcome> {
   mkdirSync(path.dirname(SCREENSHOT), { recursive: true });
+  mkdirSync(NOTES_SCREENS, { recursive: true });
 
   // A named session keeps this run out of every other browser on the machine;
   // the name is unique per run, so there is no stale session to close first.
   await ab(["open", `${base}/`]);
+  await ab(["set", "viewport", "1280", "900"]);
   browserOpened = true;
   await browserWait(
     '[data-testid="login-submit"]',
@@ -541,6 +547,103 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     20_000,
   );
   stamp("slot and exit tables render live data", tablesStart);
+
+  // Open the slot inspector; every command is issued from inside it.
+  await ab(["find", "testid", `slot-row-${SLOT}`, "click"]);
+  await browserWait(
+    `[data-testid="desired-${SLOT}"]`,
+    `the slot inspector for ${SLOT} did not show its desired state`,
+    20_000,
+  );
+  const inspectorStart = Date.now();
+  assert.equal(
+    (await browserText(`[data-testid="desired-${SLOT}"]`)).toLowerCase(),
+    "running",
+    "the inspector did not show the seeded desired state",
+  );
+  stamp("open slot inspector", inspectorStart);
+
+  // Row actions are quiet until the row is hovered or keyboard-focused. Prove
+  // focus alone reveals them, then capture hover and the compact inspector.
+  const revealStart = Date.now();
+  const rowSelector = `[data-testid="slot-row-${SLOT}"]`;
+  const rowActions = `[data-testid="row-actions-${SLOT}"]`;
+  const rowActionsOpacity = `Number(getComputedStyle(document.querySelector('${rowActions}')).opacity)`;
+  await ab(["eval", "document.activeElement?.blur()"]);
+  await ab(["mouse", "move", "4", "4"]);
+  await browserWaitFn(
+    `${rowActionsOpacity} < 0.5`,
+    5_000,
+    "row actions were permanently visible before focus",
+  );
+  await ab(["focus", rowSelector]);
+  await browserWaitFn(
+    `${rowActionsOpacity} > 0.5`,
+    5_000,
+    "keyboard focus did not reveal the row actions",
+  );
+  await ab(["screenshot", FOCUS_SCREENSHOT]);
+  await ab(["eval", "document.activeElement?.blur()"]);
+  await ab(["mouse", "move", "4", "4"]);
+  await browserWaitFn(
+    `${rowActionsOpacity} < 0.5`,
+    5_000,
+    "row actions stayed visible after focus left the row",
+  );
+  await ab(["hover", rowSelector]);
+  await browserWaitFn(
+    `${rowActionsOpacity} > 0.5`,
+    5_000,
+    "hover did not reveal the row actions",
+  );
+  await ab(["screenshot", DESKTOP_SCREENSHOT]);
+  stamp("row actions reveal on hover and focus", revealStart);
+
+  // The default columns and the compact action column must fit beside the
+  // open inspector, and the longest phase must stay legible without scrolling.
+  const layoutFit = JSON.parse(
+    JSON.parse(
+      await ab([
+        "eval",
+        `JSON.stringify((() => {
+          const table = document.querySelector('table[aria-label="Slots"]');
+          const panel = document.querySelector('[data-testid="slot-detail"]');
+          if (!table || !panel) return {ok: false, why: 'table or inspector missing'};
+          const t = table.getBoundingClientRect();
+          const p = panel.getBoundingClientRect();
+          return {ok: t.right <= p.left + 1 && table.scrollWidth <= table.clientWidth + 1, tableRight: t.right, panelLeft: p.left, scrollWidth: table.scrollWidth, clientWidth: table.clientWidth};
+        })())`,
+      ]),
+    ) as string,
+  ) as { ok: boolean; why?: string };
+  assert.ok(
+    layoutFit.ok,
+    `the table does not fit beside the inspector: ${JSON.stringify(layoutFit)}`,
+  );
+  if (!production) {
+    const waitingRow = await browserText('[data-testid="slot-row-slot-1"]');
+    assert.ok(
+      waitingRow.includes("waiting for supervisor"),
+      `the longest phase is not legible: ${waitingRow.replace(/\s+/g, " ")}`,
+    );
+  }
+
+  await ab(["set", "viewport", "700", "800"]);
+  await browserWait(
+    `[data-testid="desired-${SLOT}"]`,
+    "the compact slot inspector did not render",
+    10_000,
+  );
+  await ab(["screenshot", NARROW_SCREENSHOT]);
+  await ab(["set", "viewport", "1280", "900"]);
+  // The compact sheet closes when the docked panel returns; reopen the row.
+  await delay(400);
+  await ab(["find", "testid", `slot-row-${SLOT}`, "click"]);
+  await browserWait(
+    `[data-testid="desired-${SLOT}"]`,
+    `the slot inspector for ${SLOT} did not reopen after the compact sheet`,
+    10_000,
+  );
 
   // Stop: confirm by accessible name (the test id is on the dialog root), see
   // `delivered` before the runner acknowledges, then `acked` with its result.
@@ -627,7 +730,67 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   );
   const desiredRunning = await browserText(`[data-testid="desired-${SLOT}"]`);
   assert.equal(desiredRunning.toLowerCase(), "running");
-  stamp("start dispatched, desired running", startStart);
+  const inspectorText = await browserText('[data-testid="slot-detail"]');
+  for (const expected of [
+    "Recent commands",
+    "stop",
+    "acked",
+    "stopped by scenario",
+    "start",
+    "workflow dispatched",
+  ]) {
+    assert.ok(
+      inspectorText.includes(expected),
+      `the inspector's recent commands are missing ${JSON.stringify(expected)}: ${inspectorText.replace(/\s+/g, " ")}`,
+    );
+  }
+  stamp("start dispatched, desired running, commands listed", startStart);
+
+  // Rotate is exit-scoped: the slot inspector links to Exits with this slot
+  // already filtered, and a plain rail click returns to all exits.
+  const rotateStart = Date.now();
+  await ab(["find", "testid", "open-exits-rotate", "click"]);
+  await browserWait(
+    '[data-testid="exit-slot-filter"]',
+    "the rotate link did not open the Exits destination",
+    20_000,
+  );
+  const focusedFilter = await browserText('[data-testid="exit-slot-filter"]');
+  assert.ok(
+    focusedFilter.includes(SLOT),
+    `the exit slot filter was not preset to ${SLOT}: ${focusedFilter}`,
+  );
+  await ab(["find", "testid", "destination-slots", "click"]);
+  await ab(["find", "testid", "destination-exits", "click"]);
+  await browserWait(
+    '[data-testid="exit-slot-filter"]',
+    "the Exits destination did not come back",
+    20_000,
+  );
+  const clearedFilter = await browserText('[data-testid="exit-slot-filter"]');
+  assert.ok(
+    clearedFilter.includes("All slots"),
+    `a rail click did not clear the slot focus: ${clearedFilter}`,
+  );
+  stamp("rotate link focuses this slot on Exits", rotateStart);
+
+  // A row shortcut opens the inspector already armed with that action.
+  const rowActionStart = Date.now();
+  await ab(["find", "testid", "destination-slots", "click"]);
+  await browserWait(
+    '[data-testid="slot-row-slot-1"]',
+    "the Slots destination did not return",
+    20_000,
+  );
+  await ab(["hover", '[data-testid="slot-row-slot-1"]']);
+  await ab(["find", "testid", "row-start-slot-1", "click"]);
+  await browserWait(
+    '[data-testid="confirm-start"]',
+    "the row start shortcut did not arm the inspector's start popover",
+    20_000,
+  );
+  await ab(["find", "role", "button", "click", "--name", "Cancel"]);
+  stamp("row shortcut arms the inspector", rowActionStart);
 
   await assertConsoleClean();
 

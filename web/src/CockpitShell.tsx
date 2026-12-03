@@ -145,6 +145,8 @@ function SignedInCockpit({
   const isStale = status === "reconnecting" || status === "offline";
   const [view, setView] = useState<View>("slots");
   const [isRailCollapsed, setIsRailCollapsed] = useState(false);
+  // Rotate is exit-scoped, so the slot inspector hands this slot to Exits.
+  const [exitFocus, setExitFocus] = useState<string | null>(null);
 
   return (
     <AppShell
@@ -237,7 +239,10 @@ function SignedInCockpit({
               label="Exits"
               icon={GlobeAltIcon}
               isSelected={view === "exits"}
-              onClick={() => setView("exits")}
+              onClick={() => {
+                setExitFocus(null);
+                setView("exits");
+              }}
               data-testid="destination-exits"
             />
             <SideNavItem
@@ -289,10 +294,19 @@ function SignedInCockpit({
                     snapshot={snapshot}
                     isFeedDown={isStale}
                     onOpenConfig={() => setView("config")}
+                    onOpenExits={slot => {
+                      setExitFocus(slot);
+                      setView("exits");
+                    }}
                   />
                 )}
 
-                {view === "exits" && <ExitsDestination snapshot={snapshot} />}
+                {view === "exits" && (
+                  <ExitsDestination
+                    snapshot={snapshot}
+                    initialSlotFilter={exitFocus ?? undefined}
+                  />
+                )}
 
                 {view === "commands" && (
                   <CommandsDestination snapshot={snapshot} />

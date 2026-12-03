@@ -8,12 +8,14 @@ export interface SlotsDestinationProps {
   snapshot: PoolSnapshot;
   isFeedDown: boolean;
   onOpenConfig: () => void;
+  onOpenExits: (slot: string) => void;
 }
 
 export function SlotsDestination({
   snapshot,
   isFeedDown,
   onOpenConfig,
+  onOpenExits,
 }: SlotsDestinationProps) {
   return (
     <SlotTable
@@ -26,6 +28,7 @@ export function SlotsDestination({
       totals={computeTotals(snapshot)}
       isFeedDown={isFeedDown}
       onOpenConfig={onOpenConfig}
+      onOpenExits={onOpenExits}
     />
   );
 }
