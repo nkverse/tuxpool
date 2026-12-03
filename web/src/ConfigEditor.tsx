@@ -327,6 +327,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
             isSaving={isSaving}>
             <TextInput
               label="Country"
+              isLabelHidden
               value={draft.country}
               onChange={country => updateDraft({ country })}
               description='ISO-2 code, or "any".'
@@ -348,6 +349,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
               isSaving={isSaving}>
               <NumberInput
                 label={label}
+                isLabelHidden
                 value={draft[field]}
                 onChange={value => updateDefault(field, value)}
                 description={boundsText(field)}
@@ -397,7 +399,11 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
         contentWidth={1200}
         start={
           isNarrow ? undefined : (
-            <LayoutPanel hasDivider padding={0} label="Configuration sections">
+            <LayoutPanel
+              hasDivider
+              padding={0}
+              width={220}
+              label="Configuration sections">
               {navList}
             </LayoutPanel>
           )
