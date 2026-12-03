@@ -4,7 +4,7 @@
 
 **Blocked by:** 02 (Durable desired intent).
 
-**Status:** ready-for-agent
+Status: ready-for-agent
 
 - [ ] A pool with no config reports the defaults: slots `slot-0` to `slot-9`, country `US`, roots 10, branch 5, hold 60 minutes, max cycles 50.
 - [ ] A read returns the config. A replace writes the whole document, persists it, broadcasts to UI sockets, and the snapshot exposes it.

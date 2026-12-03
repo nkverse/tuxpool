@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+Status: ready-for-agent
 
 - [ ] Git tracks the `web/` workspace (shell-top-nav scaffold, neutral theme in dark mode, StyleX compiler config, generated agent docs), the root `web:*` scripts and the agent docs. `web/dist/` and `node_modules/` stay ignored.
 - [ ] A clean checkout installs both workspaces and runs the unit tests, the node typecheck, the web typecheck and the web build with no errors.

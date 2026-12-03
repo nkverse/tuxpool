@@ -1,4 +1,3 @@
-import type { HTMLAttributes } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@astryxdesign/core/Button";
@@ -13,13 +12,19 @@ import { Text } from "@astryxdesign/core/Text";
 import { useAnnounce } from "@astryxdesign/core/hooks";
 
 import { sendCommand } from "./commands.ts";
+import { formatAge } from "./format.ts";
 import type {
   CommandRecord,
   ExitRecord,
   PoolSnapshot,
   SlotView,
 } from "./protocol.ts";
-import { commandStatusText, rotateAction } from "./slot-controls-model.ts";
+import {
+  commandStatusText,
+  latestSlotCommand,
+  rotateAction,
+} from "./slot-controls-model.ts";
+import { rowTestIdPlugin } from "./table-plugins.ts";
 
 const ALL = "all";
 const UNKNOWN_COUNTRY = "unknown";
@@ -40,16 +45,6 @@ type ExitRow = {
 
 /** `—` keeps a missing location visible without inventing a country. */
 const DASH = "—";
-
-function formatAge(milliseconds: number): string {
-  const seconds = Math.max(0, Math.floor(milliseconds / 1000));
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h`;
-  return `${Math.floor(hours / 24)}d`;
-}
 
 function rowFrom(exit: ExitRecord, now: number): ExitRow {
   const country = exit.country === "" ? null : exit.country;
@@ -152,24 +147,9 @@ function columnsFor(
   ];
 }
 
-/**
- * Rows are entities, not controls: this only adds the stable `data-testid` the
- * browser scenario uses to address a row by address.
- */
-const rowTestId: TablePlugin<ExitRow> = {
-  rowModel: "flat",
-  transformBodyRow: (props, row) => ({
-    ...props,
-    htmlProps: {
-      ...props.htmlProps,
-      ...({
-        "data-testid": `exit-row-${row.address}`,
-      } as HTMLAttributes<HTMLTableRowElement>),
-    },
-  }),
+const plugins: Record<string, TablePlugin<ExitRow>> = {
+  rowTestId: rowTestIdPlugin<ExitRow>((row) => `exit-row-${row.address}`),
 };
-
-const plugins: Record<string, TablePlugin<ExitRow>> = { rowTestId };
 
 export interface ExitTableProps {
   /** The current live snapshot; every socket message replaces it. */
@@ -246,17 +226,17 @@ export function ExitTable({ snapshot }: ExitTableProps) {
   // The snapshot's record for the same id replaces this tab's immediate reply.
   // A rotate that removes its row must still be able to report the ack, so the
   // latest issued command is shown above the table, not only in the row.
-  const latestRotate = useMemo(() => {
-    let latest: CommandRecord | null = null;
-    for (const local of issued) {
-      const resolved =
-        snapshot.commands.find(command => command.id === local.id) ?? local;
-      if (latest === null || resolved.issuedAt >= latest.issuedAt) {
-        latest = resolved;
-      }
-    }
-    return latest;
-  }, [issued, snapshot.commands]);
+  const issuedIds = useMemo(() => new Set(issued.map(command => command.id)), [issued]);
+  const latestRotate = useMemo(
+    () =>
+      latestSlotCommand(
+        snapshot.commands.filter(command => issuedIds.has(command.id)),
+        issued,
+        null,
+        "rotate",
+      ),
+    [issued, issuedIds, snapshot.commands],
+  );
 
   useEffect(() => {
     if (latestRotate === null) return;

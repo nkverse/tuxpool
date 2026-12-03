@@ -4,7 +4,7 @@
 
 **Blocked by:** 02 (Durable desired intent), 05 (Pool config), 08 (Live snapshot feed).
 
-**Status:** ready-for-agent
+Status: ready-for-agent
 
 - [ ] Each row shows slot, phase, desired, bucket, country, changes spent, allowance (or `unmetered`), age, and a link to the matching GitHub run.
 - [ ] A slot that exists only as intent shows stopped/offline, `connected: false`, and zero counts rather than stale numbers.
@@ -14,3 +14,14 @@
 - [ ] The table is labelled, keyboard reachable, and scrolls horizontally on narrow screens.
 - [ ] The Astryx doctor reports no warnings.
 - [ ] All GitHub checks are green on the pushed branch.
+
+## Comments
+
+### 2026-12-03 — review fix: the default inventory renders
+
+The slot table now derives rows from `snapshot.config.slots ∪ snapshot.slots`.
+A slot that only exists in config is desired `running`, offline, not connected,
+with zero counts and allowance `—`, so it reads "waiting for supervisor" with a
+"Start now" action. The empty state is therefore only for a config with no slots
+and no runtime slots, not for a fresh/default pool. Read the empty-state checkbox
+above with that expectation.

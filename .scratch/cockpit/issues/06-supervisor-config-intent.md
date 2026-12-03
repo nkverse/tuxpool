@@ -4,7 +4,7 @@
 
 **Blocked by:** 05 (Pool config with validation and inventory semantics).
 
-**Status:** ready-for-agent
+Status: ready-for-agent
 
 - [ ] Before any dispatch the supervisor reads the pool snapshot. If that read fails, the job fails and dispatches nothing.
 - [ ] It fills exactly the slot names in config, with the configured country, roots, branch, hold minutes and max cycles. No hardcoded slot count remains.

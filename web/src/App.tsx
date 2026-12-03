@@ -28,6 +28,7 @@ import { ExitTable } from "./ExitTable";
 import { SlotTable } from "./SlotTable";
 import type { FeedStatus } from "./feed";
 import { SESSION_EXPIRED_EVENT, checkSession, logIn, logOut } from "./session";
+import { deriveSlotRows } from "./slot-table-model.ts";
 import { computeTotals } from "./totals";
 import type { PoolTotals } from "./totals";
 import { useLiveFeed } from "./use-live-feed";
@@ -273,6 +274,11 @@ export default function Cockpit() {
 function LiveCockpit() {
   const { status, snapshot, lastSnapshotAt } = useLiveFeed();
   const totals = snapshot === null ? null : computeTotals(snapshot);
+  // The table's rows are config plus runtime; the tab badge must say the same.
+  const slotCount =
+    snapshot === null
+      ? 0
+      : deriveSlotRows(snapshot.config.slots, snapshot.slots, snapshot.now).length;
   const isStale = status === "reconnecting" || status === "offline";
   const [view, setView] = useState<View>("slots");
 
@@ -335,7 +341,7 @@ function LiveCockpit() {
               id="tab-slots"
               data-testid="tab-slots"
               panelId={view === "slots" ? "panel-slots" : undefined}
-              endContent={<Badge label={snapshot.slots.length} />}
+              endContent={<Badge label={slotCount} />}
             />
             <Tab
               value="exits"
@@ -370,6 +376,7 @@ function LiveCockpit() {
               dividers={["top"]}>
               <SlotTable
                 slots={snapshot.slots}
+                configSlots={snapshot.config.slots}
                 repo={snapshot.repo}
                 now={snapshot.now}
                 defaults={snapshot.config.defaults}

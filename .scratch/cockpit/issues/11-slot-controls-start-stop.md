@@ -4,7 +4,7 @@
 
 **Blocked by:** 02 (Durable desired intent), 05 (Pool config), 09 (Slot inventory table).
 
-**Status:** ready-for-agent
+Status: ready-for-agent
 
 - [ ] Start is enabled only when desired is stopped and no runner is connected. Stop is enabled only when desired is running. Every disabled action states its reason.
 - [ ] The start popover collects country, roots, branch, hold minutes and max cycles, prefilled from config defaults, and submits them as one command.

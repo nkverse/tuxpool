@@ -4,7 +4,7 @@
 
 **Blocked by:** 05 (Pool config), 09 (Slot inventory table), 11 (Slot controls: start and stop).
 
-**Status:** ready-for-agent
+Status: ready-for-agent
 
 - [ ] The editor shows the current slot list and defaults and saves a complete replacement.
 - [ ] Adding a valid slot shows it as `waiting for supervisor`, spends no change, and offers start-now.

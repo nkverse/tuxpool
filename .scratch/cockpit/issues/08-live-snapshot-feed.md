@@ -4,7 +4,7 @@
 
 **Blocked by:** 07 (Cockpit login and session lifecycle).
 
-**Status:** ready-for-agent
+Status: ready-for-agent
 
 - [ ] The screen trades its cookie for a ticket, opens the same-origin socket, and replaces its snapshot on every message.
 - [ ] Connecting, live, reconnecting and offline are visible, with the time of the last snapshot.

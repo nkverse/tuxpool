@@ -17,7 +17,9 @@
  * signed ticket and forwards role/slot claims as headers; this object trusts them.
  */
 import {
+  buildDispatchInputs,
   defaultPoolConfig,
+  validateCountry,
   validatePoolConfig,
   validateStartParams,
   type PoolConfig,
@@ -25,13 +27,14 @@ import {
 import { reconcile, type ExitRecord, type RegisterResult } from "../pool/registry.ts";
 import type {
   ClientMessage,
+  CommandAction,
   CommandRecord,
   CommandRequest,
   PoolSnapshot,
   RunnerReport,
   ServerMessage,
-  SlotPhase,
   SlotView,
+  StartParams,
 } from "../pool/protocol.ts";
 import { PROTOCOL_VERSION } from "../pool/protocol.ts";
 
@@ -109,6 +112,8 @@ const fail = (message: string, status = 400): Response => json({ error: message 
 export class PoolObject implements DurableObject {
   private state: StoredState = emptyState();
   private loaded = false;
+  /** Sockets in their close handler are no longer live runners. */
+  private readonly closingSockets = new Set<WebSocket>();
 
   constructor(
     private readonly ctx: DurableObjectState,
@@ -257,16 +262,23 @@ export class PoolObject implements DurableObject {
     const now = Date.now();
     const ttl = Math.min(Math.max(ttlMs, 10_000), MAX_EXIT_TTL_MS);
     const dropped: ExitRecord[] = [];
+    let changed = false;
     for (const [key, record] of Object.entries(this.state.exits)) {
       if (now - record.lastSeen > ttl) {
         delete this.state.exits[key];
         dropped.push(record);
+        changed = true;
       }
     }
     for (const [slot, view] of Object.entries(this.state.slots)) {
-      if (now - view.lastSeen > Math.max(ttl * 2, SLOT_TTL_MS)) delete this.state.slots[slot];
+      if (now - view.lastSeen > Math.max(ttl * 2, SLOT_TTL_MS)) {
+        delete this.state.slots[slot];
+        // A deleted slot view changes the snapshot even when no exit went with
+        // it, so it must be persisted and pushed like any other mutation.
+        changed = true;
+      }
     }
-    if (dropped.length > 0) {
+    if (changed) {
       await this.persist();
       this.broadcast();
     }
@@ -345,21 +357,12 @@ export class PoolObject implements DurableObject {
     for (const slot of current.slots) {
       if (after.has(slot)) continue;
       this.setDesired(slot, "stopped", now);
-      // Reuse the command path: it marks the view stopped and delivers to a
-      // connected runner, or acks that there was nothing to stop.
-      const command: CommandRecord = {
-        id: crypto.randomUUID(),
-        action: "stop",
-        slot,
-        arg: null,
-        params: null,
-        issuedAt: now,
-        issuedBy,
-        status: "queued",
-        result: null,
-      };
+      // Removing an idle slot is intent only; issuing a stop for a runner that
+      // is not there would flood the command log on a first save.
+      if (this.runnerSockets(slot).length === 0) continue;
+      const command = this.newCommand("stop", slot, null, null, issuedBy, now);
       this.stop(command);
-      this.state.commands = [...this.state.commands, command].slice(-MAX_COMMANDS);
+      this.recordCommand(command);
     }
 
     await this.persist();
@@ -415,26 +418,23 @@ export class PoolObject implements DurableObject {
 
   async command(request: CommandRequest, issuedBy = "ui"): Promise<CommandRecord> {
     const now = Date.now();
-    const command: CommandRecord = {
-      id: crypto.randomUUID(),
-      action: request.action,
-      slot: request.slot ?? null,
-      arg: request.arg ?? null,
-      params: request.params ?? null,
-      issuedAt: now,
+    const command = this.newCommand(
+      request.action,
+      request.slot ?? null,
+      request.arg ?? null,
+      request.params ?? null,
       issuedBy,
-      status: "queued",
-      result: null,
-    };
+      now,
+    );
 
     switch (request.action) {
       case "start": {
-        // The popover's country rides as `arg`; numeric parameters ride as
-        // `params`. Validate the composed start before touching intent or the
-        // network, so a bad value changes nothing and dispatches nothing.
-        const start = { ...(request.params ?? {}) } as Record<string, unknown>;
-        if (request.arg !== undefined) start.country = request.arg;
-        const invalid = validateStartParams(start);
+        // Country rides as `arg`; numeric parameters ride as `params`. Validate
+        // both before touching intent or the network, so a bad value changes
+        // nothing and dispatches nothing.
+        const countryError =
+          request.arg === undefined ? null : validateCountry(request.arg);
+        const invalid = countryError ?? validateStartParams(request.params ?? {});
         if (invalid !== null) {
           command.status = "failed";
           command.result = invalid;
@@ -455,10 +455,35 @@ export class PoolObject implements DurableObject {
         this.deliver(command);
     }
 
-    this.state.commands = [...this.state.commands, command].slice(-MAX_COMMANDS);
+    this.recordCommand(command);
     await this.persist();
     this.broadcast();
     return command;
+  }
+
+  private newCommand(
+    action: CommandAction,
+    slot: string | null,
+    arg: string | null,
+    params: StartParams | null,
+    issuedBy: string,
+    now: number,
+  ): CommandRecord {
+    return {
+      id: crypto.randomUUID(),
+      action,
+      slot,
+      arg,
+      params,
+      issuedAt: now,
+      issuedBy,
+      status: "queued",
+      result: null,
+    };
+  }
+
+  private recordCommand(command: CommandRecord): void {
+    this.state.commands = [...this.state.commands, command].slice(-MAX_COMMANDS);
   }
 
   /** Record durable intent; only `start` and `stop` call this. */
@@ -477,13 +502,15 @@ export class PoolObject implements DurableObject {
       command.result = "slot required";
       return;
     }
-    const view = this.state.slots[slot];
-    if (view !== undefined) {
-      view.phase = "stopped";
-      view.lastSeen = Date.now();
-    }
     const sockets = this.runnerSockets(slot);
     if (sockets.length === 0) {
+      // Nothing to deliver: the durable intent is the ack. A view that exists
+      // has no runner to report a phase, so `stopped` is the confirmed state.
+      const view = this.state.slots[slot];
+      if (view !== undefined) {
+        view.phase = "stopped";
+        view.lastSeen = Date.now();
+      }
       command.status = "acked";
       command.result = "stopped; no runner connected";
       return;
@@ -516,11 +543,8 @@ export class PoolObject implements DurableObject {
         return;
       }
     }
-    const view = this.state.slots[slot];
-    if (view !== undefined) {
-      view.phase = phaseFor(command.action);
-      view.lastSeen = Date.now();
-    }
+    // Delivery is not confirmation: the phase changes only when the runner acks
+    // or reports, so the cockpit never shows an optimistic state.
     this.sendToRunners(sockets, command);
   }
 
@@ -559,17 +583,14 @@ export class PoolObject implements DurableObject {
     }
 
     const workflow = this.env.SLOT_WORKFLOW ?? "slot.yml";
-    const inputs: Record<string, string> = {
-      slot: slot.replace(/^slot-/, ""),
-      ...(command.arg === null ? {} : { country: command.arg }),
-    };
-    // A cockpit may choose the shape of the slot; anything absent keeps the
-    // workflow's own default rather than being sent as a guess.
-    for (const [key, value] of Object.entries(command.params ?? {})) {
-      if (typeof value === "number" && Number.isFinite(value)) {
-        inputs[key] = String(Math.trunc(value));
-      }
-    }
+    // The cockpit's values win; anything it omitted comes from the pool config,
+    // never from the workflow's own defaults, so an edited default is honoured.
+    const inputs = buildDispatchInputs(
+      slot,
+      command.arg,
+      command.params,
+      this.config().defaults,
+    );
     const apiBase = (this.env.GITHUB_API_BASE ?? "https://api.github.com").replace(/\/+$/, "");
     try {
       const response = await fetch(
@@ -591,8 +612,8 @@ export class PoolObject implements DurableObject {
         command.result = `dispatch failed (${response.status})`;
         return;
       }
-      const view = this.state.slots[slot];
-      if (view !== undefined) view.phase = "building";
+      // Dispatch is not a report: the slot's phase stays whatever the runner
+      // last said until the new runner connects and reports.
       command.status = "delivered";
       command.result = "workflow dispatched";
     } catch (error) {
@@ -682,10 +703,21 @@ export class PoolObject implements DurableObject {
         return;
       }
       case "ack": {
+        // Only the runner that owns the command's slot may ack it: a UI socket
+        // or another slot's runner must not turn `delivered` into `acked`.
+        if (attachment?.role !== "runner" || attachment.slot === null) return;
         const command = this.state.commands.find((entry) => entry.id === parsed.id);
-        if (command === undefined) return;
+        if (command === undefined || command.slot !== attachment.slot) return;
         command.status = parsed.ok ? "acked" : "failed";
         command.result = parsed.result ?? command.result;
+        if (parsed.ok) {
+          const view = this.state.slots[attachment.slot];
+          if (view !== undefined) {
+            if (command.action === "stop") view.phase = "stopped";
+            else if (command.action === "drain") view.phase = "draining";
+            // Rotate leaves the phase to the runner's own report.
+          }
+        }
         await this.persist();
         this.broadcast();
         return;
@@ -696,20 +728,27 @@ export class PoolObject implements DurableObject {
   }
 
   async webSocketClose(ws: WebSocket): Promise<void> {
-    const attachment = (ws.deserializeAttachment() as SocketAttachment | null) ?? null;
-    if (attachment?.role === "runner" && attachment.slot !== null) {
-      const view = this.state.slots[attachment.slot];
-      if (view !== undefined) {
-        view.connected = false;
-        view.phase = view.phase === "stopped" ? "stopped" : "offline";
-        // The tree is gone with the socket, so a stale report must not keep
-        // advertising exits the pool no longer has.
-        view.leasable = 0;
-        view.uniqueIps = 0;
-        view.lastSeen = Date.now();
+    // A close handler can still see its socket in `getWebSockets`; exclude it so
+    // the snapshot it broadcasts already reports the slot as disconnected.
+    this.closingSockets.add(ws);
+    try {
+      const attachment = (ws.deserializeAttachment() as SocketAttachment | null) ?? null;
+      if (attachment?.role === "runner" && attachment.slot !== null) {
+        const view = this.state.slots[attachment.slot];
+        if (view !== undefined) {
+          view.connected = false;
+          view.phase = view.phase === "stopped" ? "stopped" : "offline";
+          // The tree is gone with the socket, so a stale report must not keep
+          // advertising exits the pool no longer has.
+          view.leasable = 0;
+          view.uniqueIps = 0;
+          view.lastSeen = Date.now();
+        }
+        await this.persist();
+        this.broadcast();
       }
-      await this.persist();
-      this.broadcast();
+    } finally {
+      this.closingSockets.delete(ws);
     }
   }
 
@@ -727,6 +766,7 @@ export class PoolObject implements DurableObject {
 
   private runnerSockets(slot: string): WebSocket[] {
     return this.ctx.getWebSockets().filter((socket) => {
+      if (this.closingSockets.has(socket)) return false;
       const attachment = socket.deserializeAttachment() as SocketAttachment | null;
       return attachment?.role === "runner" && attachment.slot === slot;
     });
@@ -812,7 +852,16 @@ export class PoolObject implements DurableObject {
         lastSeen: intent?.updatedAt ?? now,
       };
     }
-    return { ...view, desired };
+    // A stored `connected` flag can outlive the socket after a worker restart.
+    // The live socket set is the truth; the phase follows the intent when there
+    // is no runner left to report one.
+    const connected = this.runnerSockets(slot).length > 0;
+    return {
+      ...view,
+      desired,
+      connected,
+      phase: connected ? view.phase : desired === "stopped" ? "stopped" : "offline",
+    };
   }
 
   private broadcast(): void {
@@ -838,19 +887,6 @@ export class PoolObject implements DurableObject {
   async alarm(): Promise<void> {
     await this.prune(DEFAULT_EXIT_TTL_MS);
     await this.ctx.storage.setAlarm(Date.now() + ALARM_MS);
-  }
-}
-
-function phaseFor(action: CommandRequest["action"]): SlotPhase {
-  switch (action) {
-    case "stop":
-      return "stopped";
-    case "drain":
-      return "draining";
-    case "rotate":
-      return "holding";
-    default:
-      return "building";
   }
 }
 

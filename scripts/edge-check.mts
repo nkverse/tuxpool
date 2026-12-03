@@ -125,6 +125,28 @@ function waitNext(
   return waitFor(state, match, label, timeoutMs);
 }
 
+const delay = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Every response — shell, API, asset — carries the browser-hardening headers. */
+function assertSecurityHeaders(response: Response, label: string): void {
+  assert.equal(response.headers.get("x-frame-options"), "DENY", `${label}: X-Frame-Options`);
+  assert.equal(
+    response.headers.get("referrer-policy"),
+    "no-referrer",
+    `${label}: Referrer-Policy`,
+  );
+  assert.equal(
+    response.headers.get("x-content-type-options"),
+    "nosniff",
+    `${label}: X-Content-Type-Options`,
+  );
+  const csp = response.headers.get("content-security-policy") ?? "";
+  assert.match(csp, /default-src 'self'/, `${label}: CSP default-src`);
+  assert.match(csp, /frame-ancestors 'none'/, `${label}: CSP frame-ancestors`);
+  assert.doesNotMatch(csp, /(?:script-src|connect-src)[^;]*\*/, `${label}: CSP wildcard`);
+}
+
 async function socket(claims: unknown): Promise<{ ws: WebSocket; state: Pending }> {
   const ticket = await api<{ ticket: string }>("/v1/ticket", claims);
   assert.ok(ticket.ticket.length > 20, "ticket looks real");
@@ -161,6 +183,43 @@ async function main(): Promise<void> {
   const health = await api<{ ok: boolean }>("/health");
   assert.equal(health.ok, true);
   ok("health");
+
+  // --- same-origin delivery (read-only, safe against production) ------------
+  // Ticket 04: the worker serves the built cockpit at `/` and on a deep link,
+  // keeps `/health` and unknown `/v1/*` as JSON, and stamps every response with
+  // the browser-hardening headers.
+  const shell = await fetch(`${url}/`);
+  assert.equal(shell.status, 200, "/ did not return the cockpit shell");
+  assert.match(shell.headers.get("content-type") ?? "", /text\/html/i);
+  const shellHtml = await shell.text();
+  assert.match(shellHtml, /<!doctype html/i, "the shell is HTML");
+  assert.match(shellHtml, /<div id="root"/i, "the shell carries the app root");
+  assertSecurityHeaders(shell, "/");
+
+  const assetPath = /(?:src|href)="(\/assets\/[^"]+)"/i.exec(shellHtml)?.[1];
+  assert.ok(assetPath !== undefined, "the shell references a built asset");
+  const asset = await fetch(`${url}${assetPath}`);
+  assert.equal(asset.status, 200, `${assetPath} did not load`);
+  assertSecurityHeaders(asset, assetPath);
+
+  const deepLink = await fetch(`${url}/slots/deep-link-check`);
+  assert.equal(deepLink.status, 200, "a deep link did not return the shell");
+  assert.match(deepLink.headers.get("content-type") ?? "", /text\/html/i);
+  assert.match(await deepLink.text(), /<div id="root"/i);
+  assertSecurityHeaders(deepLink, "/slots/deep-link-check");
+
+  const healthResponse = await fetch(`${url}/health`);
+  assert.equal(healthResponse.status, 200);
+  assert.deepEqual(await healthResponse.json(), { ok: true, service: "tuxpool-edge", version: 1 });
+  assertSecurityHeaders(healthResponse, "/health");
+
+  const unknownApi = await fetch(`${url}/v1/not-a-route`);
+  assert.equal(unknownApi.status, 404, "an unknown /v1 path must stay a JSON 404");
+  assert.match(unknownApi.headers.get("content-type") ?? "", /application\/json/i);
+  assert.deepEqual(await unknownApi.json(), { error: "not found" });
+  assertSecurityHeaders(unknownApi, "/v1/not-a-route");
+  ok("same-origin shell, deep link, asset, health and JSON 404 carry the security headers");
+  // --- end same-origin delivery ---------------------------------------------
 
   const unauthorized = await fetch(`${url}/v1/list`);
   assert.equal(unauthorized.status, 401);
@@ -261,6 +320,27 @@ async function main(): Promise<void> {
   )) as Extract<ServerMessage, { type: "command" }>;
   assert.equal(delivered.command.action, "drain");
   ok("command is delivered to the connected runner");
+
+  const commandStatus = async (): Promise<string | undefined> => {
+    const snapshot = await api<PoolSnapshot>("/v1/snapshot");
+    return snapshot.commands.find((entry) => entry.id === command.id)?.status;
+  };
+
+  // A UI socket must not be able to ack, even with the correct command id.
+  ui.ws.send(JSON.stringify({ type: "ack", id: command.id, ok: true, result: "ui ack" }));
+  await delay(100);
+  assert.equal(await commandStatus(), "delivered", "a UI ack must be ignored");
+
+  // Another slot's runner must not be able to ack it either.
+  const wrongRunner = await socket({ role: "runner", slot: "edge-slot-0" });
+  await waitFor(wrongRunner.state, (m) => m.type === "hello", "wrong runner hello");
+  wrongRunner.ws.send(
+    JSON.stringify({ type: "ack", id: command.id, ok: true, result: "wrong slot" }),
+  );
+  await delay(100);
+  assert.equal(await commandStatus(), "delivered", "a wrong-slot runner ack must be ignored");
+  wrongRunner.ws.close();
+  ok("acks are ignored from a UI socket and another slot's runner");
 
   runner.ws.send(JSON.stringify({ type: "ack", id: command.id, ok: true, result: "draining" }));
   const acked = (await waitFor(
@@ -406,6 +486,46 @@ async function main(): Promise<void> {
   });
   assert.notEqual(bearer.status, 403, "bearer requests are not origin-checked");
   ok("bearer requests are unaffected by the origin rule");
+
+  // The origin rule covers every cookie mutation, not only the proxy routes.
+  const foreignTicket = await fetch(`${url}/v1/ticket`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: "https://evil.example", ...cookie },
+    body: JSON.stringify({ role: "ui" }),
+  });
+  assert.equal(foreignTicket.status, 403, "a cookie ticket with a foreign Origin is refused");
+
+  const ownTicket = await fetch(`${url}/v1/ticket`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...cookie },
+    body: JSON.stringify({ role: "ui" }),
+  });
+  assert.equal(ownTicket.status, 200, "a cookie ticket with no Origin is allowed");
+
+  const foreignLogout = await fetch(`${url}/v1/session`, {
+    method: "DELETE",
+    headers: { origin: "https://evil.example", ...cookie },
+  });
+  assert.equal(foreignLogout.status, 403, "a cookie logout with a foreign Origin is refused");
+  assert.equal(foreignLogout.headers.get("set-cookie"), null, "a refused logout clears nothing");
+
+  const ownLogout = await fetch(`${url}/v1/session`, {
+    method: "DELETE",
+    headers: cookie,
+  });
+  assert.equal(ownLogout.status, 200, "a cookie logout with no Origin is allowed");
+
+  const bearerTicket = await fetch(`${url}/v1/ticket`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${token}`,
+      origin: "https://evil.example",
+    },
+    body: JSON.stringify({ role: "ui" }),
+  });
+  assert.equal(bearerTicket.status, 200, "bearer ticket requests are not origin-checked");
+  ok("the same-origin rule covers cookie ticket and logout requests, not bearer");
   // --- end browser session authentication -----------------------------------
 
   // --- durable desired intent and honest command acks ----------------------
@@ -554,6 +674,28 @@ async function main(): Promise<void> {
       "stopped",
     );
     ok("a runner disconnecting cannot overwrite stopped intent");
+
+    // Prune must persist and push its deletions. The exit TTL floor is ten
+    // seconds, so age one exit past it and watch the cockpit receive the change.
+    const pruneExitIp = ip(9);
+    await api("/v1/register", {
+      record: exit({ ip: pruneExitIp, port: 30_099, slot: "edge-prune", firstSeen: Date.now() }),
+    });
+    await delay(10_500);
+    const pruneDelivery = waitNext(
+      intentUi.state,
+      (m) =>
+        m.type === "snapshot" &&
+        m.snapshot.exits.every((record) => record.ip !== pruneExitIp),
+      "prune broadcast",
+    );
+    const dropped = await api<ExitRecord[]>("/v1/prune", { ttlMs: 10_000 });
+    assert.ok(
+      dropped.some((record) => record.ip === pruneExitIp),
+      "prune reports the stale exit it dropped",
+    );
+    await pruneDelivery;
+    ok("prune persists and broadcasts a dropped exit");
     intentUi.ws.close();
   }
 
@@ -670,6 +812,35 @@ async function main(): Promise<void> {
     assert.equal(afterRemove.slots.find((slot) => slot.slot === "slot-extra")?.desired, "stopped");
     ok("removal records stopped intent");
 
+    // Removing an idle slot is intent only: no runner means no stop command to
+    // record, so a first save cannot flood the command log.
+    const idleRemovalSlot = "slot-removal-idle";
+    const currentConfig = await readConfig();
+    const withIdleSlot: PoolConfig = {
+      ...currentConfig,
+      slots: [...currentConfig.slots, idleRemovalSlot],
+    };
+    const addIdle = await putConfig(withIdleSlot);
+    assert.equal(addIdle.status, 200, `adding an idle slot failed: ${(await addIdle.text()).slice(0, 200)}`);
+    const beforeIdleRemoval = await api<PoolSnapshot>("/v1/snapshot");
+    const removeIdle = await putConfig({ ...withIdleSlot, slots: currentConfig.slots });
+    assert.equal(
+      removeIdle.status,
+      200,
+      `removing an idle slot failed: ${(await removeIdle.text()).slice(0, 200)}`,
+    );
+    const afterIdleRemoval = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(
+      afterIdleRemoval.slots.find((slot) => slot.slot === idleRemovalSlot)?.desired,
+      "stopped",
+    );
+    assert.equal(
+      afterIdleRemoval.commands.length,
+      beforeIdleRemoval.commands.length,
+      "removing an idle slot records no stop command",
+    );
+    ok("removing an idle slot records stopped intent with no stop command");
+
     extraRunner.ws.send(
       JSON.stringify({ type: "ack", id: stopCommand.command.id, ok: true, result: "stopped" }),
     );
@@ -706,8 +877,22 @@ async function main(): Promise<void> {
       params: { roots: 10, branch: 5, holdMinutes: 60, maxCycles: 50 },
     });
     assert.equal(badCountry.status, "failed");
-    assert.equal(badCountry.result, 'params.country must be "any" or a two-letter code');
+    assert.equal(badCountry.result, 'country must be "any" or a two-letter code');
     ok("an invalid start country fails with the validator message");
+
+    const paramsCountry = await control({
+      action: "start",
+      slot: invalidSlot,
+      arg: "US",
+      params: { country: "US", roots: 10, branch: 5, holdMinutes: 60, maxCycles: 50 },
+    });
+    assert.equal(paramsCountry.status, "failed");
+    assert.equal(
+      paramsCountry.result,
+      "params.country is not a start parameter; send country in arg",
+      "a country in params must not be silently ignored",
+    );
+    ok("a start country in params is rejected rather than ignored");
 
     const badRoots = await control({
       action: "start",

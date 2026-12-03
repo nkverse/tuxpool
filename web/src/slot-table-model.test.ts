@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { formatAge } from "./format.ts";
 import type { SlotView } from "./protocol.ts";
-import { formatAge, slotRowModel } from "./slot-table-model.ts";
+import { deriveSlotRows, slotRowModel } from "./slot-table-model.ts";
 
 const NOW = 1_700_000_000_000;
 
@@ -48,7 +49,7 @@ test("intent-only stopped slot shows offline, not connected and zeros", () => {
 
   assert.equal(row.phaseLabel, "offline");
   assert.equal(row.connected, false);
-  assert.equal(row.desiredLabel, "stopped");
+  assert.equal(row.desired, "stopped");
   assert.equal(row.spentLabel, "0");
   assert.equal(row.allowanceLabel, "—");
   assert.equal(row.bucketLabel, "—");
@@ -120,6 +121,46 @@ test("the row carries the raw phase for control decisions", () => {
     slotRowModel(slot({ connected: true, phase: "draining" }), NOW).phase,
     "draining",
   );
+});
+
+test("a config-only slot is desired running, offline and waiting for the supervisor", () => {
+  const [row] = deriveSlotRows(["slot-0"], [], NOW);
+
+  assert.ok(row !== undefined);
+  assert.equal(row.slot, "slot-0");
+  assert.equal(row.desired, "running");
+  assert.equal(row.phase, "offline");
+  assert.equal(row.connected, false);
+  assert.equal(row.changesSpent, 0);
+  assert.equal(row.allowance, null);
+
+  const model = slotRowModel(row, NOW);
+  assert.equal(model.phaseLabel, "waiting for supervisor");
+  assert.equal(model.allowanceLabel, "—");
+  assert.deepEqual(
+    {
+      desired: model.desired,
+      connected: model.connected,
+      spent: model.spentLabel,
+    },
+    { desired: "running", connected: false, spent: "0" },
+  );
+});
+
+test("configured slots and runtime slots are unioned without duplicates", () => {
+  const runtime = slot({ slot: "slot-1", connected: true, phase: "holding" });
+  const rows = deriveSlotRows(["slot-0", "slot-1"], [runtime, slot({ slot: "slot-9" })], NOW);
+
+  assert.deepEqual(
+    rows.map((row) => row.slot),
+    ["slot-0", "slot-1", "slot-9"],
+  );
+  assert.equal(rows.find((row) => row.slot === "slot-1")?.connected, true);
+  assert.equal(rows.find((row) => row.slot === "slot-9")?.desired, "running");
+});
+
+test("no configured and no runtime slots is the only empty table", () => {
+  assert.deepEqual(deriveSlotRows([], [], NOW), []);
 });
 
 test("formatAge is compact and never negative", () => {

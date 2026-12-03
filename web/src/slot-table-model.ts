@@ -6,6 +6,7 @@
  * browser. Pure: the caller passes the snapshot's `now` for deterministic ages.
  */
 
+import { formatAge } from "./format.ts";
 import type { SlotView } from "./protocol.ts";
 
 export type SlotPhaseTone = "success" | "warning" | "error" | "neutral";
@@ -20,7 +21,8 @@ export type SlotRowModel = {
   /** Spoken phase description; carries connectivity so colour is not alone. */
   phaseDescription: string;
   connected: boolean;
-  desiredLabel: "running" | "stopped";
+  /** The raw durable intent, for control decisions. */
+  desired: "running" | "stopped";
   bucketLabel: string;
   countryLabel: string;
   spentLabel: string;
@@ -66,7 +68,7 @@ export function slotRowModel(
     phaseTone: isWaiting ? "warning" : TONE[slot.phase],
     phaseDescription,
     connected: slot.connected,
-    desiredLabel: slot.desired,
+    desired: slot.desired,
     bucketLabel: slot.bucket ?? NONE,
     countryLabel: slot.country ?? NONE,
     spentLabel: String(slot.changesSpent),
@@ -87,14 +89,36 @@ export function runHref(repo: string, runId: string | null): string | null {
   return `https://github.com/${repo}/actions/runs/${runId}`;
 }
 
-/** Compact relative duration: `45s`, `12m`, `3h`, `2d`. */
-export function formatAge(ms: number): string {
-  if (!Number.isFinite(ms) || ms < 0) return NONE;
-  const seconds = Math.floor(ms / 1_000);
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 48) return `${hours}h`;
-  return `${Math.floor(hours / 24)}d`;
+/**
+ * The table's rows are the configured inventory plus any runtime slot the pool
+ * still holds. A configured slot with no runtime view is desired running and
+ * waiting for the supervisor: offline, disconnected, zero counts and no
+ * allowance. Only an empty config *and* empty runtime means no rows at all.
+ */
+export function deriveSlotRows(
+  configSlots: readonly string[],
+  runtimeSlots: readonly SlotView[],
+  now: number,
+): SlotView[] {
+  const runtime = new Map(runtimeSlots.map((slot) => [slot.slot, slot]));
+  const names = new Set<string>([...configSlots, ...runtimeSlots.map((slot) => slot.slot)]);
+  return [...names].sort((a, b) => a.localeCompare(b)).map((name) => {
+    const view = runtime.get(name);
+    if (view !== undefined) return view;
+    return {
+      slot: name,
+      desired: "running",
+      bucket: null,
+      country: null,
+      phase: "offline",
+      connected: false,
+      leasable: 0,
+      uniqueIps: 0,
+      changesSpent: 0,
+      allowance: null,
+      runId: null,
+      connectedAt: null,
+      lastSeen: now,
+    };
+  });
 }

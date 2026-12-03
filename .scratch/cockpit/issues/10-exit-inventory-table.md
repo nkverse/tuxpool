@@ -4,7 +4,7 @@
 
 **Blocked by:** 08 (Live snapshot feed).
 
-**Status:** ready-for-agent
+Status: ready-for-agent
 
 - [ ] Each row shows the exit address, city, country, owning slot, first-seen age, and whether it is leasable.
 - [ ] A slot filter and a country filter each narrow the table, and they combine.

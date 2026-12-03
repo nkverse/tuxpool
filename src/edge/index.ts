@@ -96,7 +96,7 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (path === "/v1/session") {
     if (request.method === "POST") return createSession(request, env);
     if (request.method === "GET") return readSession(request, env);
-    if (request.method === "DELETE") return deleteSession();
+    if (request.method === "DELETE") return deleteSession(request, url, env);
   }
 
   if (request.method === "GET" && path === "/v1/socket") {
@@ -169,7 +169,11 @@ async function readSession(request: Request, env: Env): Promise<Response> {
 }
 
 /** Clear the cookie; the session value itself is stateless and expires. */
-function deleteSession(): Response {
+async function deleteSession(request: Request, url: URL, env: Env): Promise<Response> {
+  // Authenticate first so a cookie-driven DELETE is held to the same origin
+  // rule as every other cookie mutation, even though clearing is idempotent.
+  const auth = await authenticate(request, env);
+  if (originRefused(auth, request, url)) return json({ error: "forbidden" }, 403);
   return jsonWithCookie({ ok: true }, clearSessionCookie());
 }
 
@@ -177,6 +181,9 @@ async function issue(request: Request, env: Env): Promise<Response> {
   const auth = await authenticate(request, env);
   if (auth === null) {
     return json({ error: "unauthorized" }, 401);
+  }
+  if (originRefused(auth, request, new URL(request.url))) {
+    return json({ error: "forbidden" }, 403);
   }
 
   const secret = env.TICKET_SECRET ?? env.POOL_TOKEN;
@@ -260,13 +267,7 @@ async function proxy(
     return json({ error: "unauthorized" }, 401);
   }
 
-  // A cookie rides a browser request automatically, so a cross-origin write
-  // must prove it came from this origin. Bearer requests carry no such risk.
-  if (
-    auth.viaCookie &&
-    isUnsafe(request.method) &&
-    !originAllowed(request.headers.get("origin"), url)
-  ) {
+  if (originRefused(auth, request, url)) {
     return json({ error: "forbidden" }, 403);
   }
 
@@ -316,6 +317,19 @@ function jsonWithCookie(body: unknown, cookie: string): Response {
 /** Methods a browser can use to change state, so a cookie needs an Origin. */
 function isUnsafe(method: string): boolean {
   return method === "POST" || method === "PUT" || method === "DELETE";
+}
+
+/**
+ * A cookie rides a browser request automatically, so a cross-origin write must
+ * prove it came from this origin. Bearer requests carry no such risk, and a
+ * missing Origin is allowed (it is not a browser cross-origin request).
+ */
+function originRefused(auth: Auth | null, request: Request, url: URL): boolean {
+  return (
+    auth?.viaCookie === true &&
+    isUnsafe(request.method) &&
+    !originAllowed(request.headers.get("origin"), url)
+  );
 }
 
 function withCors(response: Response): Response {

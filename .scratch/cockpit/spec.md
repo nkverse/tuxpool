@@ -235,10 +235,12 @@ Within that shell:
 - A command response is shown immediately as returned; the authoritative status
   arrives in the next snapshot. The UI never invents `acked`.
 - No client-side router; tabs switch views in memory. History is not added.
-- Action enabling rules: start only when desired is stopped and not connected; stop
-  only when desired is running; drain only when connected and not already draining;
-  rotate only when connected, leasable, and allowance is not zero. Every disabled
-  action names its reason.
+- Action enabling rules: start only when desired is stopped and not connected;
+  a desired-running slot with no connected runner is waiting for the supervisor
+  and may also be started deliberately with "Start now". Stop only when desired
+  is running; drain only when connected and not already draining; rotate only
+  when connected, leasable, and allowance is not zero. Every disabled action
+  names its reason.
 
 ### Supervisor
 
