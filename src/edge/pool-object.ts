@@ -16,6 +16,11 @@
  * Authentication is *not* here. The worker verifies the bearer token or the
  * signed ticket and forwards role/slot claims as headers; this object trusts them.
  */
+import {
+  defaultPoolConfig,
+  validatePoolConfig,
+  type PoolConfig,
+} from "../pool/config.ts";
 import { reconcile, type ExitRecord, type RegisterResult } from "../pool/registry.ts";
 import type {
   ClientMessage,
@@ -60,6 +65,8 @@ interface StoredState {
   slots: Record<string, RuntimeSlotView>;
   /** Never pruned and never written by a runner event. */
   desired: Record<string, DesiredEntry>;
+  /** `null` means no document was ever written, so the defaults are effective. */
+  config: PoolConfig | null;
   commands: CommandRecord[];
   duplicatesRemoved: number;
 }
@@ -82,6 +89,7 @@ const emptyState = (): StoredState => ({
   exits: {},
   slots: {},
   desired: {},
+  config: null,
   commands: [],
   duplicatesRemoved: 0,
 });
@@ -123,6 +131,7 @@ export class PoolObject implements DurableObject {
       // A document written before intent existed simply has none; `running` is the
       // effective default, so no entry is the same as a running intent.
       desired: stored.desired ?? {},
+      config: readStoredConfig(stored.config),
       commands: stored.commands ?? [],
       duplicatesRemoved: stored.duplicatesRemoved ?? 0,
     };
@@ -150,6 +159,11 @@ export class PoolObject implements DurableObject {
 
     if (path === "/list" && request.method === "GET") {
       return json(await this.list());
+    }
+
+    if (path === "/config") {
+      if (request.method === "GET") return json(this.config());
+      if (request.method === "PUT") return this.handleConfig(request);
     }
 
     if (request.method !== "POST") return fail("method not allowed", 405);
@@ -260,6 +274,95 @@ export class PoolObject implements DurableObject {
 
   async list(): Promise<ExitRecord[]> {
     return Object.values(this.state.exits).map((record) => ({ ...record }));
+  }
+
+  // --- config -------------------------------------------------------------
+
+  /** The effective document: stored config, or the defaults when none exists. */
+  config(): PoolConfig {
+    const stored = this.state.config;
+    if (stored === null) return defaultPoolConfig(0);
+    return {
+      slots: [...stored.slots],
+      defaults: { ...stored.defaults },
+      updatedAt: stored.updatedAt,
+    };
+  }
+
+  private async handleConfig(request: Request): Promise<Response> {
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return fail("invalid json");
+    }
+    // Validate before mutating anything: a refused write changes nothing.
+    const error = validatePoolConfig(body);
+    if (error !== null) return fail(error);
+
+    const input = body as PoolConfig;
+    const now = Date.now();
+    const current = this.config();
+    const next: PoolConfig = {
+      slots: [...input.slots],
+      defaults: {
+        country: input.defaults.country,
+        roots: input.defaults.roots,
+        branch: input.defaults.branch,
+        holdMinutes: input.defaults.holdMinutes,
+        maxCycles: input.defaults.maxCycles,
+      },
+      // The server owns the timestamp; a client cannot backdate a write.
+      updatedAt: now,
+    };
+
+    await this.applyConfig(current, next, request, now);
+    return json(next);
+  }
+
+  /**
+   * Inventory diff. Adding a slot is intent only, so configuring inventory never
+   * spends a change. Removing a slot is also intent, plus a stop for a runner
+   * that is still attached; the stopped record stays so a supervisor cycle
+   * cannot resurrect the slot.
+   */
+  private async applyConfig(
+    current: PoolConfig,
+    next: PoolConfig,
+    request: Request,
+    now: number,
+  ): Promise<void> {
+    const before = new Set(current.slots);
+    const after = new Set(next.slots);
+    const issuedBy = request.headers.get("x-pool-role") === "runner" ? "runner" : "ui";
+
+    for (const slot of next.slots) {
+      if (!before.has(slot)) this.setDesired(slot, "running", now);
+    }
+    this.state.config = next;
+
+    for (const slot of current.slots) {
+      if (after.has(slot)) continue;
+      this.setDesired(slot, "stopped", now);
+      // Reuse the command path: it marks the view stopped and delivers to a
+      // connected runner, or acks that there was nothing to stop.
+      const command: CommandRecord = {
+        id: crypto.randomUUID(),
+        action: "stop",
+        slot,
+        arg: null,
+        params: null,
+        issuedAt: now,
+        issuedBy,
+        status: "queued",
+        result: null,
+      };
+      this.stop(command);
+      this.state.commands = [...this.state.commands, command].slice(-MAX_COMMANDS);
+    }
+
+    await this.persist();
+    this.broadcast();
   }
 
   private async handleUnregister(body: unknown): Promise<Response> {
@@ -658,6 +761,8 @@ export class PoolObject implements DurableObject {
         duplicatesRemoved: this.state.duplicatesRemoved,
       },
       commands: this.state.commands,
+      config: this.config(),
+      repo: this.env.GITHUB_REPO ?? "",
     };
   }
 
@@ -735,6 +840,15 @@ function isReport(value: unknown): value is RunnerReport {
     typeof report.uniqueIps === "number" &&
     typeof report.changesSpent === "number"
   );
+}
+
+/** Storage outlives code: a config that fails today's validation reverts to defaults. */
+function readStoredConfig(value: unknown): PoolConfig | null {
+  if (value === null || typeof value !== "object") return null;
+  if (validatePoolConfig(value) !== null) return null;
+  const config = value as PoolConfig;
+  if (typeof config.updatedAt !== "number") return null;
+  return config;
 }
 
 /** Validate a record at the boundary; storage must never hold a malformed exit. */

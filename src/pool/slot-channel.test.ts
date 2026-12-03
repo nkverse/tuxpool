@@ -128,6 +128,12 @@ function snapshot(): PoolSnapshot {
     slots: [],
     counts: { exits: 0, uniqueIps: 0, leasable: 0, slots: 0, connectedSlots: 0, duplicatesRemoved: 0 },
     commands: [],
+    config: {
+      slots: [],
+      defaults: { country: "US", roots: 10, branch: 5, holdMinutes: 60, maxCycles: 50 },
+      updatedAt: 0,
+    },
+    repo: "owner/repo",
   };
 }
 
