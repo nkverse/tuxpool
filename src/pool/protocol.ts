@@ -10,7 +10,10 @@
  * Messages carry no credentials. The worker authenticates the HTTP request or the
  * WebSocket ticket before the Durable Object ever sees it.
  */
+import type { PoolConfig } from "./config.ts";
 import type { ExitRecord } from "./registry.ts";
+
+export type { PoolConfig, PoolDefaults } from "./config.ts";
 
 export const PROTOCOL_VERSION = 1;
 
@@ -56,6 +59,10 @@ export interface PoolSnapshot {
   counts: PoolCounts;
   /** Most recent commands, newest last. Bounded by the Durable Object. */
   commands: CommandRecord[];
+  /** Effective pool config: defaults until the operator stores one. */
+  config: PoolConfig;
+  /** `owner/repo` the slot workflow runs in; empty when the worker is unconfigured. */
+  repo: string;
 }
 
 export type CommandAction = "start" | "stop" | "rotate" | "drain";

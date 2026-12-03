@@ -36,7 +36,7 @@ const SERVICE = "tuxpool-edge";
 const CORS_HEADERS: Record<string, string> = {
   "access-control-allow-origin": "*",
   "access-control-allow-headers": "authorization, content-type",
-  "access-control-allow-methods": "GET, POST, OPTIONS",
+  "access-control-allow-methods": "GET, POST, PUT, OPTIONS",
   "access-control-max-age": "600",
 };
 
@@ -61,6 +61,7 @@ const PROXY_ROUTES: Record<string, string> = {
   "/v1/command": "/command",
   "/v1/list": "/list",
   "/v1/snapshot": "/snapshot",
+  "/v1/config": "/config",
 };
 
 export default {
