@@ -22,7 +22,7 @@ buttons, divider, signup link or terms block.
 ## Comments
 
 - Branch: `ticket/09-login-template`
-- Commit: `aa1768af`
+- Commit: `f0c9849d`
 - Rebuilt `web/src/LoginScreen.tsx` from the Basic Login template: Tuxpool mark above one
   Card capped at 400 units, logo/heading/card gaps and `padding={8}` kept. One password
   token field, one primary button, the template's `Banner` for a rejected token and the
