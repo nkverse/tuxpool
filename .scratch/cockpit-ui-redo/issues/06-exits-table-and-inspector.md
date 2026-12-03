@@ -7,7 +7,7 @@ and its refusal reason when allowance is spent.
 
 **Blocked by:** 03.
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] Exits can be filtered by slot and by country through the template's filter bar.
 - [ ] Column visibility, density and sorting come from the template, not hand-made controls.
