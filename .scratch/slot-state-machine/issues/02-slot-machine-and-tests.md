@@ -4,7 +4,7 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 ## Context
 
@@ -14,16 +14,28 @@ A slot added to config is `awaiting-supervisor` with no deadline. A slot with a 
 
 ## Acceptance
 
-- [ ] Every legal runtime edge in the spec's transition table is covered by a test.
-- [ ] Every illegal event leaves both regions untouched, including a start while holding and a second drain while draining.
-- [ ] A runner event can change runtime but never intent.
-- [ ] A stopped slot has no deadline that moves it to another runtime state.
-- [ ] An added slot is `awaiting-supervisor` with no deadline; a dispatched slot is `awaiting-supervisor` with a deadline.
-- [ ] Deadlines advance under mocked timers and land in the documented state: `awaiting-supervisor`, `building` and `draining` reach `lost`; `stopping` reaches `stopped`.
-- [ ] A reachability walk proves no path reaches `holding` without a runner report and none reaches `stopped` from a start.
-- [ ] `GLOSSARY.md` and `docs/state-map.md` are committed with the model.
-- [ ] Nothing in the worker or the cockpit imports the machine yet.
+- [x] Every legal runtime edge in the spec's transition table is covered by a test.
+- [x] Every illegal event leaves both regions untouched, including a start while holding and a second drain while draining.
+- [x] A runner event can change runtime but never intent.
+- [x] A stopped slot has no deadline that moves it to another runtime state.
+- [x] An added slot is `awaiting-supervisor` with no deadline; a dispatched slot is `awaiting-supervisor` with a deadline.
+- [x] Deadlines advance under mocked timers and land in the documented state: `awaiting-supervisor`, `building` and `draining` reach `lost`; `stopping` reaches `stopped`.
+- [x] A reachability walk proves no path reaches `holding` without a runner report and none reaches `stopped` from a start.
+- [x] `GLOSSARY.md` and `docs/state-map.md` are committed with the model.
+- [x] Nothing in the worker or the cockpit imports the machine yet.
 
 ## Notes
 
 The machine library becomes a dependency of the shared package. It must not pull React or a development inspector into the worker bundle. Runtime deadline values live in one table, not scattered constants.
+
+## Comments
+
+- Branch: `ticket/02-slot-machine`
+- Code commit: `f3544a8e` — adds the `lost` + `RUNNER_CONNECTED` → `building` edge on top of `eecb298d` (machine and deadline table)
+- Files: `packages/protocol/src/deadlines.ts`, `packages/protocol/src/machines/slot.ts`, `packages/protocol/src/machines/slot.test.ts`, `tsconfig.worker.json`
+- `node --import tsx --test 'packages/protocol/src/**/*.test.ts'` — pass, 82/82
+- `npm test` — pass, 379/379
+- `npm run lint` — pass
+- `npm run check:issues` — pass (8 tickets)
+- `tsconfig.worker.json` excludes `packages/**/*.test.ts` so worker type-checking does not need `node:test` types; production files still compile there.
+- `GLOSSARY.md` and `docs/state-map.md` needed no correction: the added slot (no deadline), dispatched slot (waiting with a deadline), start-now retry and removal-while-attached behaviour all match the committed wording.
