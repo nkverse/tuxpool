@@ -353,6 +353,21 @@ for (const edge of legalEdges) {
   });
 }
 
+test("a runner may connect to a lost slot, but not a stopped one", () => {
+  const before = lost();
+  const connected = apply(before, { type: "RUNNER_CONNECTED", at: AT });
+  assert.equal(connected.accepted, true);
+  assert.equal(connected.state.intent, "running");
+  assert.equal(connected.state.runtime, "building");
+  assert.equal(connected.state.runtimeSince, AT);
+  assert.equal(connected.state.deadlineAt, AT + SLOT_DEADLINES.building);
+
+  const stoppedIntent = slot({ intent: "stopped", runtime: "lost", deadlineAt: null });
+  const refused = apply(stoppedIntent, { type: "RUNNER_CONNECTED", at: AT });
+  assert.equal(refused.accepted, false);
+  assert.deepEqual(refused.state, stoppedIntent);
+});
+
 interface IllegalCase {
   name: string;
   from: SlotState;
@@ -477,11 +492,6 @@ const illegalCases: IllegalCase[] = [
   {
     name: "runner connects while stopped",
     from: stopped(),
-    event: { type: "RUNNER_CONNECTED", at: AT },
-  },
-  {
-    name: "runner connects while lost",
-    from: lost(),
     event: { type: "RUNNER_CONNECTED", at: AT },
   },
   {

@@ -339,6 +339,11 @@ export function createSlotMachine(input: SlotState): AnyStateMachine {
           },
           lost: {
             on: {
+              RUNNER_CONNECTED: {
+                guard: "running",
+                target: "building",
+                actions: assign(runtimeAction("building", "runtime")),
+              },
               START_ACCEPTED: {
                 target: "awaiting-supervisor",
                 actions: assign(runtimeAction("awaiting-supervisor", "dispatch")),
