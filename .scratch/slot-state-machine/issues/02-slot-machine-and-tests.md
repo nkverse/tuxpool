@@ -31,7 +31,8 @@ The machine library becomes a dependency of the shared package. It must not pull
 ## Comments
 
 - Branch: `ticket/02-slot-machine`
-- Commit: `eecb298d` (code) — `packages/protocol/src/deadlines.ts`, `packages/protocol/src/machines/slot.ts`, `packages/protocol/src/machines/slot.test.ts`
+- Code commit: `f3544a8e` — adds the `lost` + `RUNNER_CONNECTED` → `building` edge on top of `eecb298d` (machine and deadline table)
+- Files: `packages/protocol/src/deadlines.ts`, `packages/protocol/src/machines/slot.ts`, `packages/protocol/src/machines/slot.test.ts`, `tsconfig.worker.json`
 - `node --import tsx --test 'packages/protocol/src/**/*.test.ts'` — pass, 82/82
 - `npm test` — pass, 379/379
 - `npm run lint` — pass
