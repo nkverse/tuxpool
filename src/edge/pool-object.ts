@@ -30,7 +30,6 @@ import {
   applySlotEvent,
   slotActions,
   type CommandState,
-  type SlotActionView,
   type SlotState,
 } from "@tuxpool/protocol/machines";
 
@@ -43,10 +42,16 @@ import type {
   RunnerReport,
   RuntimeState,
   ServerMessage,
+  SlotActionView,
   SlotView,
   StartParams,
 } from "../pool/protocol.ts";
-import { PROTOCOL_VERSION } from "../pool/protocol.ts";
+import {
+  PROTOCOL_VERSION,
+  normaliseDeadlineScale,
+  runtimeDeadlineMs,
+  runtimePresentation,
+} from "../pool/protocol.ts";
 
 export interface PoolEnv {
   POOL: DurableObjectNamespace;
@@ -810,18 +815,22 @@ export class PoolObject implements DurableObject {
     }
   }
 
+  /** Every action the machine would decide, in its published order. */
+  private actionsFor(slot: string, now: number): SlotActionView[] {
+    const view = this.state.slots[slot];
+    return slotActions(this.slotStateFor(slot, now), {
+      connected: this.runnerSockets(slot).length > 0,
+      allowance: view?.allowance ?? null,
+    });
+  }
+
   private actionFor(
     slot: string,
     action: CommandAction,
     now: number,
   ): SlotActionView {
-    const view = this.state.slots[slot];
-    const actions = slotActions(this.slotStateFor(slot, now), {
-      connected: this.runnerSockets(slot).length > 0,
-      allowance: view?.allowance ?? null,
-    });
     return (
-      actions.find((entry) => entry.action === action) ?? {
+      this.actionsFor(slot, now).find((entry) => entry.action === action) ?? {
         action,
         enabled: false,
         label: action,
@@ -1232,6 +1241,9 @@ export class PoolObject implements DurableObject {
     const desired = intent?.state ?? "running";
     const view = this.state.slots[slot];
     if (view === undefined) {
+      const runtime: RuntimeState =
+        desired === "stopped" ? "stopped" : "awaiting-supervisor";
+      const presentation = runtimePresentation(runtime);
       return {
         slot,
         desired,
@@ -1246,15 +1258,20 @@ export class PoolObject implements DurableObject {
         runId: null,
         connectedAt: null,
         lastSeen: intent?.updatedAt ?? now,
-        runtime: desired === "stopped" ? "stopped" : "awaiting-supervisor",
+        runtime,
+        runtimeLabel: presentation.label,
+        runtimeTone: presentation.tone,
         runtimeSince: intent?.updatedAt ?? now,
+        runtimeDeadlineMs: null,
         runtimeDeadlineAt: null,
+        actions: this.actionsFor(slot, now),
       };
     }
     // A stored `connected` flag can outlive the socket after a worker restart.
     // The live socket set is the truth; the phase follows the intent when there
     // is no runner left to report one.
     const connected = this.runnerSockets(slot).length > 0;
+    const presentation = runtimePresentation(view.runtime);
     return {
       slot: view.slot,
       desired,
@@ -1270,8 +1287,15 @@ export class PoolObject implements DurableObject {
       connectedAt: view.connectedAt,
       lastSeen: view.lastSeen,
       runtime: view.runtime,
+      runtimeLabel: presentation.label,
+      runtimeTone: presentation.tone,
       runtimeSince: view.runtimeSince,
+      // A state can have a table window and still be waiting without one: an
+      // added slot is awaiting-supervisor with no expected runner.
+      runtimeDeadlineMs:
+        view.deadlineAt === null ? null : runtimeDeadlineMs(view.runtime, this.deadlineScale),
       runtimeDeadlineAt: view.deadlineAt,
+      actions: this.actionsFor(slot, now),
     };
   }
 
@@ -1369,8 +1393,7 @@ function legacyPhase(runtime: RuntimeState): SlotView["phase"] {
 
 function readDeadlineScale(value: string | undefined): number {
   if (value === undefined || value === "") return 1;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+  return normaliseDeadlineScale(Number(value));
 }
 
 /** Keep the wire `CommandRecord` shape and order; drop pool bookkeeping. */

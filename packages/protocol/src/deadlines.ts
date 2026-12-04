@@ -40,13 +40,24 @@ const RUNTIME_DEADLINE_KIND: Partial<Record<RuntimeState, SlotDeadlineKind>> = {
 };
 
 /**
+ * The test-only window multiplier, identical for the machine and the published
+ * window. A real window is always the default: production never sets a scale.
+ */
+export function normaliseDeadlineScale(value: number | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 1;
+}
+
+/**
  * The window for a runtime state, or `null` when the state has no inherent one.
  * `awaiting-supervisor` answers with its dispatch window; the caller must only
  * use it when a runner is expected, because an added slot has no deadline.
+ * `scale` is the test-only multiplier the machine also applies.
  */
-export function runtimeDeadlineMs(runtime: RuntimeState): number | null {
+export function runtimeDeadlineMs(runtime: RuntimeState, scale = 1): number | null {
   const kind = RUNTIME_DEADLINE_KIND[runtime];
-  return kind === undefined ? null : SLOT_DEADLINES[kind];
+  return kind === undefined
+    ? null
+    : SLOT_DEADLINES[kind] * normaliseDeadlineScale(scale);
 }
 
 /**

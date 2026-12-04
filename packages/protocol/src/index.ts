@@ -21,9 +21,23 @@ import type { RuntimeState } from "./deadlines.ts";
 export const PROTOCOL_VERSION = 1;
 
 export type { RuntimeState, SlotIntent } from "./deadlines.ts";
+export { normaliseDeadlineScale, runtimeDeadlineMs } from "./deadlines.ts";
+export { runtimePresentation, type RuntimePresentation } from "./presentation.ts";
 
 /** What a slot is doing, as the cockpit should show it. */
 export type SlotPhase = "building" | "holding" | "draining" | "stopped" | "offline";
+
+/** How a published runtime state reads: a tone the cockpit can tokenise. */
+export type SlotTone = "success" | "warning" | "error" | "neutral";
+
+/** One operator action and the machine's decision to accept or refuse it. */
+export interface SlotActionView {
+  action: CommandAction;
+  enabled: boolean;
+  label: string;
+  /** Non-null exactly when `enabled` is false. */
+  reason: string | null;
+}
 
 export interface ExitRecord {
   /** The exit address the relay gave us. Two records with the same IP are duplicates. */
@@ -63,10 +77,17 @@ export interface SlotView {
   lastSeen: number;
   /** What the slot is actually doing now; independent of `desired`. */
   runtime: RuntimeState;
+  /** The published wording and tone for `runtime`; one map in the protocol. */
+  runtimeLabel: string;
+  runtimeTone: SlotTone;
   /** Epoch ms when `runtime` last changed. */
   runtimeSince: number;
+  /** Window length for `runtime` from the one deadline table; `null` when none. */
+  runtimeDeadlineMs: number | null;
   /** When the runtime window closes, or `null` when it has none. */
   runtimeDeadlineAt: number | null;
+  /** Exactly start, stop, drain, rotate; the machine decides each one. */
+  actions: SlotActionView[];
 }
 
 export interface PoolCounts {
