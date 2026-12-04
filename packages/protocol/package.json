@@ -5,7 +5,8 @@
   "type": "module",
   "description": "The wire contract and the one state-machine definition shared by the worker and the cockpit.",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./machines": "./src/machines/index.ts"
   },
   "dependencies": {
     "xstate": "^5.33.4"

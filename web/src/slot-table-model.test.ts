@@ -22,6 +22,9 @@ function slot(overrides: Partial<SlotView>): SlotView {
     runId: null,
     connectedAt: null,
     lastSeen: NOW - 5_000,
+    runtime: "awaiting-supervisor",
+    runtimeSince: NOW - 5_000,
+    runtimeDeadlineAt: null,
     ...overrides,
   };
 }

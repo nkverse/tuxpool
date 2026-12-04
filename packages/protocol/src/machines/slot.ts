@@ -18,6 +18,7 @@ import {
   type RuntimeState,
   type SlotIntent,
 } from "../deadlines.ts";
+import type { CommandAction } from "../index.ts";
 
 export interface SlotState {
   intent: SlotIntent;
@@ -45,6 +46,23 @@ type InternalEvent = SlotEvent & { at?: number };
 interface SlotContext extends SlotState {
   /** Monotonic acceptance marker; not part of the published `SlotState`. */
   acceptedCount: number;
+  /** Test-only window multiplier; not part of the published `SlotState`. */
+  deadlineScale: number;
+}
+
+/** One action the operator may take, with the machine's decision and its reason. */
+export interface SlotActionView {
+  action: CommandAction;
+  enabled: boolean;
+  label: string;
+  /** Non-null exactly when `enabled` is false. */
+  reason: string | null;
+}
+
+/** What the pool knows about a slot that is not part of its state. */
+export interface SlotActionFacts {
+  connected: boolean;
+  allowance: number | null;
 }
 
 export interface SlotTransitionResult {
@@ -72,10 +90,11 @@ function nextRuntime(
   const runtimeSince = changed ? at : context.runtimeSince;
   let deadlineAt: number | null = null;
   if (deadline === "dispatch") {
-    deadlineAt = at + SLOT_DEADLINES.awaitingSupervisor;
+    deadlineAt = at + SLOT_DEADLINES.awaitingSupervisor * context.deadlineScale;
   } else if (deadline === "runtime") {
     const window = runtimeDeadlineMs(to);
-    deadlineAt = window === null ? null : (changed ? at : runtimeSince) + window;
+    deadlineAt =
+      window === null ? null : (changed ? at : runtimeSince) + window * context.deadlineScale;
   }
   return {
     runtime: to,
@@ -146,11 +165,18 @@ const slotSetup = setup({
  * `sendSlotEvent` is the small wrapper that makes a refusal observable on an
  * actor; `applySlotEvent` is the same surface without keeping an actor.
  */
-export function createSlotMachine(input: SlotState): AnyStateMachine {
+export function createSlotMachine(
+  input: SlotState,
+  options: { deadlineScale?: number } = {},
+): AnyStateMachine {
   return slotSetup.createMachine({
     id: "slot",
     type: "parallel",
-    context: { ...input, acceptedCount: 0 },
+    context: {
+      ...input,
+      acceptedCount: 0,
+      deadlineScale: normaliseDeadlineScale(options.deadlineScale),
+    },
     states: {
       intent: {
         initial: input.intent,
@@ -386,6 +412,77 @@ function readContext(snapshot: unknown): SlotContext {
   return context as SlotContext;
 }
 
+function normaliseDeadlineScale(value: number | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 1;
+}
+
+/**
+ * The one permission table for operator actions.
+ *
+ * The pool asks this before accepting a command, and the cockpit will render
+ * the same array once ticket 06 publishes it. Do not add a second table in the
+ * worker or the cockpit.
+ */
+export function slotActions(state: SlotState, facts: SlotActionFacts): SlotActionView[] {
+  const { connected, allowance } = facts;
+
+  const canStart =
+    !connected &&
+    (state.runtime === "stopped" ||
+      state.runtime === "lost" ||
+      state.runtime === "awaiting-supervisor");
+  const startReason = canStart
+    ? null
+    : connected
+      ? "slot is already connected"
+      : state.runtime === "draining"
+        ? "slot is draining"
+        : state.runtime === "stopping"
+          ? "slot is stopping"
+          : "slot is already running";
+  const startLabel = state.intent === "running" && canStart ? "Start now" : "Start";
+
+  const canStop =
+    state.intent === "running" &&
+    state.runtime !== "draining" &&
+    state.runtime !== "stopping" &&
+    state.runtime !== "stopped";
+  const stopReason = canStop
+    ? null
+    : state.runtime === "draining"
+      ? "slot is draining"
+      : state.runtime === "stopping"
+        ? "slot is stopping"
+        : "slot is already stopped";
+
+  const canDrain = connected && (state.runtime === "building" || state.runtime === "holding");
+  const drainReason = canDrain
+    ? null
+    : !connected
+      ? "slot is not connected"
+      : state.runtime === "draining"
+        ? "slot is already draining"
+        : state.runtime === "stopping"
+          ? "slot is stopping"
+          : "slot is not ready";
+
+  const canRotate = connected && allowance !== 0 && state.runtime !== "stopping";
+  const rotateReason = canRotate
+    ? null
+    : !connected
+      ? "slot is not connected"
+      : allowance === 0
+        ? "no change allowance left on this bucket"
+        : "slot is stopping";
+
+  return [
+    { action: "start", enabled: canStart, label: startLabel, reason: startReason },
+    { action: "stop", enabled: canStop, label: "Stop", reason: stopReason },
+    { action: "drain", enabled: canDrain, label: "Drain", reason: drainReason },
+    { action: "rotate", enabled: canRotate, label: "Rotate", reason: rotateReason },
+  ];
+}
+
 /** Read the public `SlotState` from an actor snapshot or a persisted state. */
 export function slotState(snapshot: unknown): SlotState {
   const context = readContext(snapshot);
@@ -410,8 +507,9 @@ export function applySlotEvent(
   state: SlotState,
   event: SlotEvent,
   now: number,
+  options: { deadlineScale?: number } = {},
 ): SlotTransitionResult {
-  const actor = createActor(createSlotMachine(state)).start();
+  const actor = createActor(createSlotMachine(state, options)).start();
   const before = readContext(actor.getSnapshot()).acceptedCount;
   actor.send(withEventTime(event, now));
   const snapshot = actor.getSnapshot();

@@ -21,6 +21,7 @@ import {
   applySlotEvent,
   createSlotMachine,
   sendSlotEvent,
+  slotActions,
   slotState,
   type SlotEvent,
   type SlotState,
@@ -618,6 +619,87 @@ test("runner events change runtime but never intent", () => {
       );
     }
   }
+});
+
+test("slotActions is the one permission table, in start/stop/drain/rotate order", () => {
+  const facts = (connected: boolean, allowance: number | null = null) => ({
+    connected,
+    allowance,
+  });
+
+  const awaiting = slotActions(slot(), facts(false));
+  assert.deepEqual(
+    awaiting.map((entry) => entry.action),
+    ["start", "stop", "drain", "rotate"],
+  );
+  assert.deepEqual(awaiting[0], {
+    action: "start",
+    enabled: true,
+    label: "Start now",
+    reason: null,
+  });
+  assert.deepEqual(slotActions(stopped(), facts(false))[0], {
+    action: "start",
+    enabled: true,
+    label: "Start",
+    reason: null,
+  });
+  assert.deepEqual(slotActions(holding(), facts(true))[0], {
+    action: "start",
+    enabled: false,
+    label: "Start",
+    reason: "slot is already connected",
+  });
+
+  assert.equal(slotActions(slot(), facts(false))[1]?.enabled, true);
+  assert.equal(slotActions(stopped(), facts(false))[1]?.reason, "slot is already stopped");
+  assert.equal(slotActions(draining(), facts(true))[1]?.reason, "slot is draining");
+  assert.equal(slotActions(stopping(), facts(true))[1]?.reason, "slot is stopping");
+  assert.equal(slotActions(lost(), facts(false))[1]?.enabled, true);
+
+  assert.equal(slotActions(slot(), facts(false))[2]?.reason, "slot is not connected");
+  assert.equal(slotActions(holding(), facts(true))[2]?.enabled, true);
+  assert.equal(slotActions(draining(), facts(true))[2]?.reason, "slot is already draining");
+
+  assert.equal(
+    slotActions(holding(), facts(false, 10))[3]?.reason,
+    "slot is not connected",
+  );
+  assert.equal(
+    slotActions(holding(), facts(true, 0))[3]?.reason,
+    "no change allowance left on this bucket",
+  );
+  assert.equal(slotActions(stopping(), facts(true, 10))[3]?.reason, "slot is stopping");
+  assert.equal(slotActions(holding(), facts(true, 10))[3]?.enabled, true);
+});
+
+test("a deadline scale shortens every computed window uniformly", () => {
+  const scale = 0.25;
+  const options = { deadlineScale: scale };
+
+  const started = applySlotEvent(stopped(), { type: "START_ACCEPTED" }, AT, options);
+  assert.equal(started.state.deadlineAt, AT + SLOT_DEADLINES.awaitingSupervisor * scale);
+
+  const connected = applySlotEvent(
+    dispatched(),
+    { type: "RUNNER_CONNECTED", at: AT },
+    AT,
+    options,
+  );
+  assert.equal(connected.state.deadlineAt, AT + SLOT_DEADLINES.building * scale);
+
+  const drained = applySlotEvent(holding(), { type: "DRAIN_ACKED", at: AT }, AT, options);
+  assert.equal(drained.state.deadlineAt, AT + SLOT_DEADLINES.draining * scale);
+
+  const stoppingState = applySlotEvent(building(), { type: "STOP_ACCEPTED" }, AT, options);
+  assert.equal(stoppingState.state.deadlineAt, AT + SLOT_DEADLINES.stopping * scale);
+
+  const actor = createActor(createSlotMachine(dispatched(), options)).start();
+  actor.send({ type: "RUNNER_CONNECTED", at: AT });
+  assert.equal(
+    slotState(actor.getSnapshot()).deadlineAt,
+    AT + SLOT_DEADLINES.building * scale,
+  );
 });
 
 test("a stopped slot has no deadline and ignores DEADLINE_ELAPSED", () => {

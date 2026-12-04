@@ -555,6 +555,7 @@ async function main(): Promise<void> {
     );
     const idle = afterStop.slots.find((slot) => slot.slot === idleSlot);
     assert.equal(idle?.desired, "stopped");
+    assert.equal(idle?.runtime, "stopped");
     assert.equal(idle?.phase, "offline");
     assert.equal(idle?.connected, false);
     assert.equal(idle?.bucket, null);
@@ -572,6 +573,7 @@ async function main(): Promise<void> {
     const afterPrune = await api<PoolSnapshot>("/v1/snapshot");
     const pruned = afterPrune.slots.find((slot) => slot.slot === idleSlot);
     assert.equal(pruned?.desired, "stopped");
+    assert.equal(pruned?.runtime, "stopped");
     assert.equal(pruned?.phase, "offline");
     ok("prune at the TTL floor keeps the intent and its intent-only slot");
 
@@ -640,24 +642,32 @@ async function main(): Promise<void> {
       intentUi.state,
       (m) =>
         m.type === "snapshot" &&
-        m.snapshot.slots.some((slot) => slot.slot === runnerSlot && slot.phase === "holding"),
+        m.snapshot.slots.some(
+          (slot) => slot.slot === runnerSlot && slot.country === "US",
+        ),
       "runner report",
     )) as Extract<ServerMessage, { type: "snapshot" }>;
-    assert.equal(
-      reported.snapshot.slots.find((slot) => slot.slot === runnerSlot)?.desired,
-      "stopped",
-    );
-    ok("a runner report cannot overwrite stopped intent");
+    const reportedView = reported.snapshot.slots.find((slot) => slot.slot === runnerSlot);
+    assert.equal(reportedView?.desired, "stopped");
+    assert.equal(reportedView?.runtime, "stopped");
+    assert.equal(reportedView?.phase, "stopped");
+    ok("a runner report cannot overwrite stopped intent and a stopped slot stays stopped");
 
     const refusedStart = await control({ action: "start", slot: runnerSlot });
     assert.equal(refusedStart.status, "failed");
     assert.equal(refusedStart.result, "slot is already connected");
-    ok("start while connected is refused with an exact reason and no dispatch");
+    const afterRefusedStart = await api<PoolSnapshot>("/v1/snapshot");
+    const refusedStartView = afterRefusedStart.slots.find((slot) => slot.slot === runnerSlot);
+    assert.equal(refusedStartView?.desired, "stopped");
+    assert.equal(refusedStartView?.runtime, "stopped");
+    ok("start while connected is refused with an exact reason and changes no intent or runtime");
 
-    // Put intent back to stopped while the runner is still attached, so the close
-    // is not the thing that produced the intent.
-    const stoppedConnected = await control({ action: "stop", slot: runnerSlot });
-    assert.equal(stoppedConnected.status, "delivered");
+    // Acceptance is the transition: a stop on an already-stopped slot is refused
+    // rather than delivered a second time.
+    const refusedSecondStop = await control({ action: "stop", slot: runnerSlot });
+    assert.equal(refusedSecondStop.status, "failed");
+    assert.equal(refusedSecondStop.result, "slot is already stopped");
+    ok("a stop on an already-stopped slot is refused and changes nothing");
 
     runnerSocket.ws.close();
     const disconnected = (await waitNext(
@@ -669,11 +679,164 @@ async function main(): Promise<void> {
         ),
       "runner disconnect",
     )) as Extract<ServerMessage, { type: "snapshot" }>;
-    assert.equal(
-      disconnected.snapshot.slots.find((slot) => slot.slot === runnerSlot)?.desired,
-      "stopped",
+    const disconnectedView = disconnected.snapshot.slots.find(
+      (slot) => slot.slot === runnerSlot,
     );
+    assert.equal(disconnectedView?.desired, "stopped");
+    assert.equal(disconnectedView?.runtime, "stopped");
     ok("a runner disconnecting cannot overwrite stopped intent");
+
+    // A dispatched slot with no runner must be named lost when its window closes.
+    // The window is only short when the worker runs with POOL_DEADLINE_SCALE.
+    const lostSlot = "edge-intent-lost";
+    const dispatched = await control({ action: "start", slot: lostSlot });
+    assert.ok(
+      dispatched.result === "workflow dispatched" ||
+        dispatched.result === "workflow dispatch is not configured",
+      `a start without a runner attempts a dispatch, got: ${dispatched.result}`,
+    );
+    const afterDispatch = await api<PoolSnapshot>("/v1/snapshot");
+    const dispatchedView = afterDispatch.slots.find((slot) => slot.slot === lostSlot);
+    assert.equal(dispatchedView?.desired, "running");
+    assert.equal(dispatchedView?.runtime, "awaiting-supervisor");
+    assert.equal(typeof dispatchedView?.runtimeDeadlineAt, "number");
+    const windowMs = (dispatchedView?.runtimeDeadlineAt ?? 0) - afterDispatch.now;
+    if (windowMs > 30_000) {
+      console.log("  --  lost deadline check skipped: POOL_DEADLINE_SCALE is not set");
+    } else {
+      const lost = (await waitFor(
+        intentUi.state,
+        (m) =>
+          m.type === "snapshot" &&
+          m.snapshot.slots.some(
+            (slot) => slot.slot === lostSlot && slot.runtime === "lost",
+          ),
+        "slot lost",
+        Math.max(15_000, windowMs + 8_000),
+      )) as Extract<ServerMessage, { type: "snapshot" }>;
+      const lostView = lost.snapshot.slots.find((slot) => slot.slot === lostSlot);
+      assert.equal(lostView?.desired, "running");
+      assert.equal(lostView?.runtime, "lost");
+      assert.equal(lostView?.runtimeDeadlineAt, null);
+      assert.equal(lostView?.phase, "offline");
+      ok("a dispatched slot with no runner reaches lost when its deadline elapses");
+    }
+
+    // A second drain is refused by the same table the cockpit will render.
+    const drainSlot = "edge-intent-drain";
+    const drainRunner = await socket({ role: "runner", slot: drainSlot, runId: "run-drain" });
+    await waitFor(drainRunner.state, (m) => m.type === "hello", "drain runner hello");
+    drainRunner.ws.send(
+      JSON.stringify({
+        type: "report",
+        report: {
+          slot: drainSlot,
+          bucket: "203.0.113.9",
+          country: "US",
+          phase: "holding",
+          leasable: 0,
+          uniqueIps: 0,
+          changesSpent: 0,
+          allowance: null,
+          runId: "run-drain",
+        },
+      }),
+    );
+    await waitFor(
+      intentUi.state,
+      (m) =>
+        m.type === "snapshot" &&
+        m.snapshot.slots.some((slot) => slot.slot === drainSlot && slot.runtime === "holding"),
+      "drain slot holding",
+    );
+    const firstDrain = await control({ action: "drain", slot: drainSlot });
+    assert.equal(firstDrain.status, "delivered");
+    await waitFor(
+      drainRunner.state,
+      (m) => m.type === "command" && m.command.id === firstDrain.id,
+      "drain delivery",
+    );
+    drainRunner.ws.send(
+      JSON.stringify({ type: "ack", id: firstDrain.id, ok: true, result: "draining" }),
+    );
+    await waitFor(
+      intentUi.state,
+      (m) =>
+        m.type === "snapshot" &&
+        m.snapshot.slots.some((slot) => slot.slot === drainSlot && slot.runtime === "draining"),
+      "drain acked",
+    );
+    const secondDrain = await control({ action: "drain", slot: drainSlot });
+    assert.equal(secondDrain.status, "failed");
+    assert.equal(secondDrain.result, "slot is already draining");
+    ok("a second drain is refused with the machine's exact reason");
+    drainRunner.ws.close();
+
+    // A delivered command that is never acknowledged ages into a stale failure.
+    const staleSlot = "edge-intent-stale";
+    const staleRunner = await socket({ role: "runner", slot: staleSlot, runId: "run-stale" });
+    await waitFor(staleRunner.state, (m) => m.type === "hello", "stale runner hello");
+    staleRunner.ws.send(
+      JSON.stringify({
+        type: "report",
+        report: {
+          slot: staleSlot,
+          bucket: "203.0.113.9",
+          country: "US",
+          phase: "holding",
+          leasable: 0,
+          uniqueIps: 0,
+          changesSpent: 0,
+          allowance: null,
+          runId: "run-stale",
+        },
+      }),
+    );
+    await waitFor(
+      intentUi.state,
+      (m) =>
+        m.type === "snapshot" &&
+        m.snapshot.slots.some((slot) => slot.slot === staleSlot && slot.runtime === "holding"),
+      "stale slot holding",
+    );
+    const staleCommand = await control({
+      action: "rotate",
+      slot: staleSlot,
+      arg: "203.0.113.7",
+    });
+    assert.equal(staleCommand.status, "delivered");
+    const stale = (await waitFor(
+      intentUi.state,
+      (m) =>
+        m.type === "snapshot" &&
+        m.snapshot.commands.some(
+          (command) =>
+            command.id === staleCommand.id &&
+            command.status === "failed" &&
+            command.result === "stale: no acknowledgement before the deadline",
+        ),
+      "stale command",
+      20_000,
+    )) as Extract<ServerMessage, { type: "snapshot" }>;
+    const staleRecord = stale.snapshot.commands.find(
+      (command) => command.id === staleCommand.id,
+    );
+    assert.equal(staleRecord?.status, "failed");
+    assert.equal(staleRecord?.result, "stale: no acknowledgement before the deadline");
+    assert.equal("ackDeadlineAt" in (staleRecord ?? {}), false, "internal fields stay off the wire");
+    ok("a delivered command that is never acked ages to failed with the stale result");
+    staleRunner.ws.close();
+
+    const carries = await api<PoolSnapshot>("/v1/snapshot");
+    assert.ok(
+      carries.slots.every(
+        (slot) =>
+          typeof slot.runtime === "string" &&
+          (slot.desired === "running" || slot.desired === "stopped"),
+      ),
+      "every slot carries a runtime and a desired state",
+    );
+    ok("the snapshot carries runtime state and desired state");
 
     // Prune must persist and push its deletions. The exit TTL floor is ten
     // seconds, so age one exit past it and watch the cockpit receive the change.

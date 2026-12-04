@@ -6,7 +6,8 @@
     "moduleResolution": "bundler",
     "baseUrl": ".",
     "paths": {
-      "@tuxpool/protocol": ["./packages/protocol/src/index.ts"]
+      "@tuxpool/protocol": ["./packages/protocol/src/index.ts"],
+      "@tuxpool/protocol/machines": ["./packages/protocol/src/machines/index.ts"]
     },
     "strict": true,
     "noUnusedLocals": true,

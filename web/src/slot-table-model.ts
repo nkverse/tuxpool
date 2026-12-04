@@ -129,6 +129,9 @@ export function deriveSlotRows(
       runId: null,
       connectedAt: null,
       lastSeen: now,
+      runtime: "awaiting-supervisor",
+      runtimeSince: now,
+      runtimeDeadlineAt: null,
     };
   });
 }
