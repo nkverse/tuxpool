@@ -4,7 +4,7 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 ## Context
 
@@ -14,9 +14,22 @@ The two acknowledgement deadlines differ because a command that lands in `holdin
 
 ## Acceptance
 
-- [ ] `queued → delivered → acked` and `queued → delivered → failed` are covered, and a terminal status never leaves.
-- [ ] A delivered command that lands in `holding` ages to `failed(stale)` at the `holding` deadline.
-- [ ] The same command landing in `building` gets the longer `building` deadline.
-- [ ] A request covers `idle → editing → submitting → accepted`, `rejected` and `timed-out`.
-- [ ] No request transition writes slot state.
-- [ ] Nothing in production imports either machine yet.
+- [x] `queued → delivered → acked` and `queued → delivered → failed` are covered, and a terminal status never leaves.
+- [x] A delivered command that lands in `holding` ages to `failed(stale)` at the `holding` deadline.
+- [x] The same command landing in `building` gets the longer `building` deadline.
+- [x] A request covers `idle → editing → submitting → accepted`, `rejected` and `timed-out`.
+- [x] No request transition writes slot state.
+- [x] Nothing in production imports either machine yet.
+
+## Comments
+
+- Branch: `ticket/03-command-request-machines`
+- Code commit: `6a700459` — command and request machines plus their tests
+- Files: `packages/protocol/src/machines/command.ts`, `packages/protocol/src/machines/command.test.ts`, `packages/protocol/src/machines/request.ts`, `packages/protocol/src/machines/request.test.ts`
+- `node --import tsx --test 'packages/protocol/src/**/*.test.ts'` — pass, 114/114
+- `npm test` — pass, 411/411
+- `npm run lint` — pass
+- `npm run check:issues` — pass (8 tickets)
+- Neither machine is exported from `packages/protocol/src/index.ts`; no file under `src/` or `web/src/` imports either one.
+- `REQUEST_TIMEOUT_MS` (30 s) lives in `request.ts`, documented as the browser request window rather than a slot deadline; the slot deadline table is untouched.
+- `FAILED` is also accepted from `queued`, matching the wire comment that `failed` means "had nowhere to go" (a command that can never be delivered). The acceptance paths above are unaffected.
