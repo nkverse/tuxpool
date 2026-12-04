@@ -661,7 +661,6 @@ async function main(): Promise<void> {
     const idle = afterStop.slots.find((slot) => slot.slot === idleSlot);
     assert.equal(idle?.desired, "stopped");
     assert.equal(idle?.runtime, "stopped");
-    assert.equal(idle?.phase, "offline");
     assert.equal(idle?.connected, false);
     assert.equal(idle?.bucket, null);
     assert.equal(idle?.country, null);
@@ -672,14 +671,13 @@ async function main(): Promise<void> {
     assert.equal(idle?.runId, null);
     assert.equal(idle?.connectedAt, null);
     assert.equal(typeof idle?.lastSeen, "number");
-    ok("stop without a runner acks, records stopped intent, and shows an offline slot");
+    ok("stop without a runner acks, records stopped intent, and shows a stopped slot");
 
     await api("/v1/prune", { ttlMs: 10_000 });
     const afterPrune = await api<PoolSnapshot>("/v1/snapshot");
     const pruned = afterPrune.slots.find((slot) => slot.slot === idleSlot);
     assert.equal(pruned?.desired, "stopped");
     assert.equal(pruned?.runtime, "stopped");
-    assert.equal(pruned?.phase, "offline");
     // A no-view slot still publishes the full action list, from intent/runtime.
     assert.deepEqual(decision(pruned, "start"), {
       action: "start",
@@ -784,7 +782,6 @@ async function main(): Promise<void> {
     const reportedView = reported.snapshot.slots.find((slot) => slot.slot === runnerSlot);
     assert.equal(reportedView?.desired, "stopped");
     assert.equal(reportedView?.runtime, "stopped");
-    assert.equal(reportedView?.phase, "stopped");
     ok("a runner report cannot overwrite stopped intent and a stopped slot stays stopped");
 
     const refusedStart = await control({ action: "start", slot: runnerSlot });
@@ -809,7 +806,7 @@ async function main(): Promise<void> {
       (m) =>
         m.type === "snapshot" &&
         m.snapshot.slots.some(
-          (slot) => slot.slot === runnerSlot && !slot.connected && slot.phase === "stopped",
+          (slot) => slot.slot === runnerSlot && !slot.connected && slot.runtime === "stopped",
         ),
       "runner disconnect",
     )) as Extract<ServerMessage, { type: "snapshot" }>;
@@ -835,7 +832,6 @@ async function main(): Promise<void> {
     assert.equal(dispatchedView?.runtime, "awaiting-supervisor");
     assert.equal(dispatchedView?.runtimeLabel, "waiting for supervisor");
     assert.equal(dispatchedView?.runtimeTone, "warning");
-    assert.equal(dispatchedView?.phase, "offline");
     assert.equal(typeof dispatchedView?.runtimeDeadlineAt, "number");
     assert.equal(
       dispatchedView?.runtimeDeadlineMs,
@@ -865,7 +861,6 @@ async function main(): Promise<void> {
       assert.equal(lostView?.runtimeTone, "error");
       assert.equal(lostView?.runtimeDeadlineAt, null);
       assert.equal(lostView?.runtimeDeadlineMs, null);
-      assert.equal(lostView?.phase, "offline");
       // Intent is still running, so the retry keeps the "Start now" wording.
       assert.deepEqual(decision(lostView, "start"), {
         action: "start",
@@ -906,7 +901,7 @@ async function main(): Promise<void> {
     const holdingView = holding.snapshot.slots.find((slot) => slot.slot === drainSlot);
     // A connected holding slot: start is refused, the live-runner actions open.
     assert.equal(holdingView?.desired, "running");
-    assert.equal(holdingView?.phase, "holding");
+    assert.equal(holdingView?.runtime, "holding");
     assert.equal(holdingView?.runtimeLabel, "holding");
     assert.equal(holdingView?.runtimeTone, "success");
     assert.equal(holdingView?.runtimeDeadlineMs, null);
@@ -1071,7 +1066,7 @@ async function main(): Promise<void> {
     // The new fields did not move the existing snapshot shape.
     const finalIdle = carries.slots.find((slot) => slot.slot === idleSlot);
     assert.equal(finalIdle?.desired, "stopped");
-    assert.equal(finalIdle?.phase, "offline");
+    assert.equal(finalIdle?.runtime, "stopped");
     ok("the snapshot carries runtime state and desired state");
 
     // Prune must persist and push its deletions. The exit TTL floor is ten
@@ -1171,7 +1166,8 @@ async function main(): Promise<void> {
     const addedSlot = afterAdd.slots.find((slot) => slot.slot === "slot-extra");
     assert.equal(addedSlot?.desired, "running");
     assert.equal(addedSlot?.connected, false);
-    assert.equal(addedSlot?.phase, "offline");
+    assert.equal(addedSlot?.runtime, "awaiting-supervisor");
+    assert.equal(addedSlot?.runtimeLabel, "waiting for supervisor");
     assert.equal(
       afterAdd.commands.some((command) => command.slot === "slot-extra"),
       false,

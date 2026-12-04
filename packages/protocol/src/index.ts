@@ -24,7 +24,7 @@ export type { RuntimeState, SlotIntent } from "./deadlines.ts";
 export { normaliseDeadlineScale, runtimeDeadlineMs } from "./deadlines.ts";
 export { runtimePresentation, type RuntimePresentation } from "./presentation.ts";
 
-/** What a slot is doing, as the cockpit should show it. */
+/** What a runner reports it is doing; the runner-facing protocol does not change. */
 export type SlotPhase = "building" | "holding" | "draining" | "stopped" | "offline";
 
 /** How a published runtime state reads: a tone the cockpit can tokenise. */
@@ -63,7 +63,6 @@ export interface SlotView {
   /** The runner's own egress IP — its bucket. */
   bucket: string | null;
   country: string | null;
-  phase: SlotPhase;
   /** True while a runner socket is attached. */
   connected: boolean;
   leasable: number;

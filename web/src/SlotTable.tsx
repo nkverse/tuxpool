@@ -57,7 +57,6 @@ import type {
 import { CommandTimeline } from "./CommandTimeline.tsx";
 import { commandRowModels } from "./command-log-model.ts";
 import { SlotControls } from "./SlotControls.tsx";
-import { drainAction, startAction, stopAction } from "./slot-controls-model.ts";
 import { deriveSlotRows, slotRowModel } from "./slot-table-model.ts";
 import type { SlotRowModel } from "./slot-table-model.ts";
 import { COMPACT_SURFACE_QUERY, DENSITY_OPTIONS, densityFrom } from "./table-view.ts";
@@ -119,7 +118,7 @@ const COMPACT_COLUMNS: ReadonlySet<SlotColumnKey> = new Set([
 
 const COLUMN_OPTIONS: ReadonlyArray<ColumnSettingsOption<SlotColumnKey>> = [
   { key: "slot", label: "Slot", isAlwaysVisible: true },
-  { key: "phase", label: "Phase" },
+  { key: "phase", label: "Runtime" },
   { key: "desired", label: "Desired" },
   { key: "bucket", label: "Bucket" },
   { key: "country", label: "Country" },
@@ -228,14 +227,14 @@ export function SlotTable({
 
   const phaseOptions = useMemo(() => {
     const labels = new Set<string>();
-    for (const row of rows) labels.add(row.phaseLabel);
+    for (const row of rows) labels.add(row.runtimeLabel);
     return [...labels].sort((a, b) => a.localeCompare(b));
   }, [rows]);
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return rows.filter(row => {
-      if (phaseFilter !== null && row.phaseLabel !== phaseFilter) return false;
+      if (phaseFilter !== null && row.runtimeLabel !== phaseFilter) return false;
       if (needle === "") return true;
       return (
         row.slot.toLowerCase().includes(needle) ||
@@ -348,13 +347,20 @@ export function SlotTable({
       },
       phase: {
         key: "phase",
-        header: "Phase",
+        header: "Runtime",
         width: proportional(2, { minWidth: 155 }),
         sortable: true,
         renderCell: row => (
           <HStack gap={1.5} vAlign="center">
-            <StatusDot variant={row.phaseTone} label={row.phaseDescription} />
-            <Text>{row.phaseLabel}</Text>
+            <StatusDot variant={row.runtimeTone} label={row.runtimeDescription} />
+            <VStack gap={0}>
+              <Text>{row.runtimeLabel}</Text>
+              {row.runtime === "awaiting-supervisor" ? (
+                <Text type="supporting" color="secondary">
+                  {`waited ${row.waitedLabel}`}
+                </Text>
+              ) : null}
+            </VStack>
           </HStack>
         ),
       },
@@ -478,11 +484,11 @@ export function SlotTable({
               <VStack gap={2}>
                 <HStack gap={1.5} vAlign="center">
                   <StatusDot
-                    variant={activeRow.phaseTone}
-                    label={activeRow.phaseDescription}
+                    variant={activeRow.runtimeTone}
+                    label={activeRow.runtimeDescription}
                   />
                   <Text type="supporting" color="secondary">
-                    {activeRow.phaseLabel}
+                    {activeRow.runtimeLabel}
                   </Text>
                 </HStack>
                 <Heading level={2}>{activeRow.slot}</Heading>
@@ -506,18 +512,7 @@ export function SlotTable({
             <Heading level={3}>Actions</Heading>
             <SlotControls
               slot={activeRow.slot}
-              start={startAction({
-                desired: activeRow.desired,
-                connected: activeRow.connected,
-              })}
-              stop={stopAction({
-                desired: activeRow.desired,
-                connected: activeRow.connected,
-              })}
-              drain={drainAction({
-                connected: activeRow.connected,
-                phase: activeRow.phase,
-              })}
+              actions={activeView.actions}
               defaults={defaults}
               commands={commands}
             />
@@ -542,10 +537,10 @@ export function SlotTable({
           <MetadataList
             columns="single"
             label={{ position: "start", width: 104 }}>
-            <MetadataListItem label="Phase">
+            <MetadataListItem label="Runtime">
               <VStack gap={0.5}>
                 <Text data-testid="slot-detail-phase">
-                  {activeRow.phaseLabel}
+                  {activeRow.runtimeLabel}
                 </Text>
                 {!activeRow.connected ? (
                   <Text type="supporting" color="secondary">
@@ -554,6 +549,14 @@ export function SlotTable({
                 ) : null}
               </VStack>
             </MetadataListItem>
+            <MetadataListItem label="Waited">
+              <Text hasTabularNumbers>{activeRow.waitedLabel}</Text>
+            </MetadataListItem>
+            {activeRow.deadlineLabel === null ? null : (
+              <MetadataListItem label="Deadline in">
+                <Text hasTabularNumbers>{activeRow.deadlineLabel}</Text>
+              </MetadataListItem>
+            )}
             <MetadataListItem label="Desired">
               <Text data-testid={`desired-${activeRow.slot}`}>
                 {activeRow.desired}
@@ -695,9 +698,9 @@ export function SlotTable({
                         hasClear
                       />
                       <Selector
-                        label="Phase"
+                        label="Runtime"
                         isLabelHidden
-                        placeholder="Phase"
+                        placeholder="Runtime"
                         size="sm"
                         width={180}
                         hasClear
@@ -750,7 +753,7 @@ export function SlotTable({
             ) : filtered.length === 0 ? (
               <EmptyState
                 title="No slots match these filters"
-                description="Clear the search or phase filter to see the rest of the inventory."
+                description="Clear the search or runtime filter to see the rest of the inventory."
                 actions={
                   <Button
                     label="Clear filters"

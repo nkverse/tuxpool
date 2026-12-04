@@ -56,7 +56,6 @@ import type {
 import {
   commandStatusText,
   latestSlotCommand,
-  rotateAction,
 } from "./slot-controls-model.ts";
 import {
   COMPACT_SURFACE_QUERY,
@@ -253,7 +252,8 @@ export function ExitTable({
   const [density, setDensity] = useState<Density>("balanced");
   const [activeId, setActiveId] = useState<string | null>(null);
   const [issued, setIssued] = useState<CommandRecord[]>([]);
-  const [confirm, setConfirm] = useState<ExitRow | null>(null);
+  /** The rotate dialog's target id; the row is resolved from the snapshot. */
+  const [confirmId, setConfirmId] = useState<string | null>(null);
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [isRotating, setIsRotating] = useState(false);
   const announce = useAnnounce();
@@ -347,17 +347,30 @@ export function ExitTable({
 
   function openRotate(row: ExitRow) {
     setDialogError(null);
-    setConfirm(row);
+    setConfirmId(row.id);
   }
 
+  // The dialog describes the exit the snapshot holds now, not a copy from when
+  // it opened. A disappeared exit closes the dialog rather than ageing silently.
+  const confirmExit =
+    confirmId === null
+      ? undefined
+      : snapshot.exits.find(exit => `${exit.ip}:${exit.port}` === confirmId);
+
+  useEffect(() => {
+    if (confirmId === null || confirmExit !== undefined) return;
+    setConfirmId(null);
+    setDialogError(null);
+  }, [confirmId, confirmExit]);
+
   async function confirmRotate() {
-    if (confirm === null || isRotating) return;
+    if (confirmExit === undefined || isRotating) return;
     setIsRotating(true);
     setDialogError(null);
     const result = await sendCommand({
       action: "rotate",
-      slot: confirm.slot,
-      arg: confirm.ip,
+      slot: confirmExit.slot,
+      arg: confirmExit.ip,
     });
     setIsRotating(false);
 
@@ -373,7 +386,7 @@ export function ExitTable({
       setDialogError(commandStatusText(record));
       return;
     }
-    setConfirm(null);
+    setConfirmId(null);
   }
 
   const filtered = useMemo(
@@ -458,14 +471,16 @@ export function ExitTable({
 
   const active = rows.find(row => row.id === activeId) ?? null;
   const activeSlot = active == null ? undefined : slotByName.get(active.slot);
+  // Rotate is the slot's published decision. The exit contributes only its own
+  // lease state: a held exit cannot be replaced.
+  const publishedRotate =
+    activeSlot?.actions.find(action => action.action === "rotate") ?? null;
   const activeAction =
-    active == null
+    active === null || publishedRotate === null
       ? null
-      : rotateAction({
-          connected: activeSlot?.connected ?? false,
-          live: active.live,
-          allowance: activeSlot?.allowance ?? null,
-        });
+      : active.live
+        ? publishedRotate
+        : { ...publishedRotate, enabled: false, reason: "exit is not leasable" };
 
   const hasFilters = slotFilter !== ALL || countryFilter !== ALL;
   const clearFilters = () => {
@@ -799,12 +814,12 @@ export function ExitTable({
 
       {detailSheet}
 
-      {confirm !== null ? (
+      {confirmExit !== undefined ? (
         <Dialog
           isOpen
           onOpenChange={isOpen => {
             if (!isOpen) {
-              setConfirm(null);
+              setConfirmId(null);
               setDialogError(null);
             }
           }}
@@ -814,11 +829,11 @@ export function ExitTable({
           <Layout
             header={
               <DialogHeader
-                title={`Rotate ${confirm.address}?`}
-                subtitle={`This spends one change from ${confirm.slot}'s bucket.`}
+                title={`Rotate ${confirmExit.ip}:${confirmExit.port}?`}
+                subtitle={`This spends one change from ${confirmExit.slot}'s bucket.`}
                 onOpenChange={isOpen => {
                   if (!isOpen) {
-                    setConfirm(null);
+                    setConfirmId(null);
                     setDialogError(null);
                   }
                 }}
@@ -849,7 +864,7 @@ export function ExitTable({
                     label="Cancel"
                     variant="secondary"
                     onClick={() => {
-                      setConfirm(null);
+                      setConfirmId(null);
                       setDialogError(null);
                     }}
                   />

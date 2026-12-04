@@ -1249,7 +1249,6 @@ export class PoolObject implements DurableObject {
         desired,
         bucket: null,
         country: null,
-        phase: "offline",
         connected: false,
         leasable: 0,
         uniqueIps: 0,
@@ -1277,7 +1276,6 @@ export class PoolObject implements DurableObject {
       desired,
       bucket: view.bucket,
       country: view.country,
-      phase: connected ? legacyPhase(view.runtime) : desired === "stopped" ? "stopped" : "offline",
       connected,
       leasable: view.leasable,
       uniqueIps: view.uniqueIps,
@@ -1373,22 +1371,6 @@ const RUNTIME_STATES: ReadonlySet<string> = new Set<RuntimeState>([
 
 function isRuntimeState(value: unknown): value is RuntimeState {
   return typeof value === "string" && RUNTIME_STATES.has(value);
-}
-
-/** The legacy projection the cockpit and edge checks still read until ticket 07. */
-function legacyPhase(runtime: RuntimeState): SlotView["phase"] {
-  switch (runtime) {
-    case "building":
-    case "holding":
-    case "draining":
-    case "stopped":
-      return runtime;
-    case "stopping":
-      return "draining";
-    case "awaiting-supervisor":
-    case "lost":
-      return "offline";
-  }
 }
 
 function readDeadlineScale(value: string | undefined): number {

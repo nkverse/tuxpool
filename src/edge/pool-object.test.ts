@@ -207,13 +207,13 @@ test("snapshot derives connected from live sockets, not the stored flag", async 
 
   const offline = pool.snapshot();
   assert.equal(offline.slots[0]?.connected, false);
-  assert.equal(offline.slots[0]?.phase, "stopped");
+  assert.equal(offline.slots[0]?.runtime, "holding");
   assert.equal(offline.counts.connectedSlots, 0);
 
   fake.sockets.push(fakeSocket({ role: "runner", slot: "slot-a", runId: null }));
   const online = pool.snapshot();
   assert.equal(online.slots[0]?.connected, true);
-  assert.equal(online.slots[0]?.phase, "holding");
+  assert.equal(online.slots[0]?.runtime, "holding");
   assert.equal(online.counts.connectedSlots, 1);
 });
 
@@ -574,7 +574,6 @@ test("a stopped slot stays stopped after its old view is pruned", async () => {
   const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
   assert.equal(slot?.runtime, "stopped");
   assert.equal(slot?.desired, "stopped");
-  assert.equal(slot?.phase, "offline");
   assert.equal(slot?.runtimeDeadlineAt, null);
 });
 

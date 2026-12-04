@@ -1,27 +1,32 @@
 /**
  * Presentation decisions for one slot inventory row.
  *
- * Kept out of the component so the honesty rules (offline is never hidden,
- * unmetered is not a number, no stale allowance) are cheap to test without a
- * browser. Pure: the caller passes the snapshot's `now` for deterministic ages.
+ * The server publishes the runtime label and tone, so this module only copies
+ * them into the row shape the table renders. Kept out of the component so the
+ * honesty rules (unmetered is not a number, no stale allowance) are cheap to test
+ * without a browser. Pure: the caller passes the snapshot's `now` for ages.
  */
 
 import { formatAge } from "./format.ts";
-import { runtimePresentation, type SlotView } from "@tuxpool/protocol";
-
-type SlotPhaseTone = "success" | "warning" | "error" | "neutral";
+import {
+  runtimePresentation,
+  type RuntimeState,
+  type SlotTone,
+  type SlotView,
+} from "@tuxpool/protocol";
 
 export type SlotRowModel = {
   slot: string;
-  /** The snapshot's raw phase, for control decisions. */
-  phase: SlotView["phase"];
-  /** Visible phase. `waiting for supervisor` replaces a missing runner. */
-  phaseLabel: string;
-  phaseTone: SlotPhaseTone;
-  /** Spoken phase description; carries connectivity so colour is not alone. */
-  phaseDescription: string;
+  /** The snapshot's raw runtime, for the table and the filter. */
+  runtime: RuntimeState;
+  /** The server's wording for `runtime`; never decided here. */
+  runtimeLabel: string;
+  /** The server's tone for `runtime`; never decided here. */
+  runtimeTone: SlotTone;
+  /** Spoken runtime description; carries connectivity so colour is not alone. */
+  runtimeDescription: string;
   connected: boolean;
-  /** The raw durable intent, for control decisions. */
+  /** The raw durable intent. */
   desired: "running" | "stopped";
   bucketLabel: string;
   countryLabel: string;
@@ -32,6 +37,10 @@ export type SlotRowModel = {
   allowanceLabel: string;
   /** Numeric allowance rank: real numbers first, then unmetered, then none. */
   allowanceRankValue: number;
+  /** How long the slot has been in this runtime state. */
+  waitedLabel: string;
+  /** Time remaining on the published runtime window, or `null` when it has none. */
+  deadlineLabel: string | null;
   ageLabel: string;
   runHref: string | null;
   runLabel: string;
@@ -39,27 +48,15 @@ export type SlotRowModel = {
 
 const NONE = "—";
 
-const TONE: Record<SlotView["phase"], SlotPhaseTone> = {
-  building: "warning",
-  holding: "success",
-  draining: "warning",
-  stopped: "neutral",
-  offline: "neutral",
-};
-
 /** Build the display model for one slot. */
 export function slotRowModel(
   slot: SlotView,
   now: number,
   repo = "",
 ): SlotRowModel {
-  const isWaiting = !slot.connected && slot.desired === "running";
-  const phaseLabel = isWaiting ? "waiting for supervisor" : slot.phase;
-  const phaseDescription = isWaiting
-    ? "Waiting for supervisor — slot is not connected"
-    : slot.connected
-      ? `Phase ${slot.phase}`
-      : `Offline — slot is not connected`;
+  const runtimeDescription = slot.connected
+    ? `Runtime ${slot.runtimeLabel}`
+    : `Runtime ${slot.runtimeLabel} — slot is not connected`;
 
   const since = slot.connected
     ? (slot.connectedAt ?? slot.lastSeen)
@@ -67,10 +64,10 @@ export function slotRowModel(
 
   return {
     slot: slot.slot,
-    phase: slot.phase,
-    phaseLabel,
-    phaseTone: isWaiting ? "warning" : TONE[slot.phase],
-    phaseDescription,
+    runtime: slot.runtime,
+    runtimeLabel: slot.runtimeLabel,
+    runtimeTone: slot.runtimeTone,
+    runtimeDescription,
     connected: slot.connected,
     desired: slot.desired,
     bucketLabel: slot.bucket ?? NONE,
@@ -87,6 +84,11 @@ export function slotRowModel(
       : slot.allowance === null
         ? Number.MAX_SAFE_INTEGER - 1
         : slot.allowance,
+    waitedLabel: formatAge(now - slot.runtimeSince),
+    deadlineLabel:
+      slot.runtimeDeadlineAt === null
+        ? null
+        : formatAge(Math.max(0, slot.runtimeDeadlineAt - now)),
     ageLabel: formatAge(now - since),
     runHref: runHref(repo, slot.runId),
     runLabel: slot.runId ?? NONE,
@@ -101,9 +103,9 @@ function runHref(repo: string, runId: string | null): string | null {
 
 /**
  * The table's rows are the configured inventory plus any runtime slot the pool
- * still holds. A configured slot with no runtime view is desired running and
- * waiting for the supervisor: offline, disconnected, zero counts and no
- * allowance. Only an empty config *and* empty runtime means no rows at all.
+ * still holds. A configured slot the server has not sent a view for is desired
+ * running and waiting for the supervisor: no runtime window, no counts and no
+ * published actions. Only an empty config *and* empty runtime means no rows.
  */
 export function deriveSlotRows(
   configSlots: readonly string[],
@@ -121,7 +123,6 @@ export function deriveSlotRows(
       desired: "running",
       bucket: null,
       country: null,
-      phase: "offline",
       connected: false,
       leasable: 0,
       uniqueIps: 0,

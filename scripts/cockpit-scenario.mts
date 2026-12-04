@@ -479,11 +479,44 @@ async function stopWrangler(): Promise<void> {
 }
 
 interface SeedSnapshot {
-  slots: { slot: string; phase: string; connected: boolean; desired: string }[];
+  slots: { slot: string; runtime: string; connected: boolean; desired: string }[];
   exits: { ip: string; port: number }[];
 }
 
+/**
+ * Store the inventory the way an operator would. The default slots are a config
+ * document, not intent, so removing and restoring `slot-1` gives it a
+ * server-published awaiting-supervisor view and action list. Without a server
+ * view the cockpit has no labels or actions to render, by design.
+ */
+async function putDefaultConfig(omitSlot: string | null): Promise<void> {
+  const slots = Array.from({ length: 10 }, (_, index) => `slot-${index}`).filter(
+    slot => slot !== omitSlot,
+  );
+  const response = await fetch(`${base}/v1/config`, {
+    method: "PUT",
+    headers: {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      slots,
+      defaults: { country: "US", roots: 10, branch: 5, holdMinutes: 60, maxCycles: 50 },
+      updatedAt: 0,
+    }),
+  });
+  const text = await response.text();
+  assert.equal(
+    response.status,
+    200,
+    `PUT /v1/config returned ${response.status}: ${tail(text, 300)}`,
+  );
+}
+
 async function seedPool(): Promise<void> {
+  await putDefaultConfig("slot-1");
+  await putDefaultConfig(null);
+
   const ticket = await api<{ ticket: string }>("/v1/ticket", {
     role: "runner",
     slot: SLOT,
@@ -550,7 +583,7 @@ async function seedPool(): Promise<void> {
     const exit = snapshot.exits.find(
       entry => entry.ip === EXIT.ip && entry.port === EXIT.port,
     );
-    if (slot?.connected === true && slot.phase === "holding" && exit !== undefined) {
+    if (slot?.connected === true && slot.runtime === "holding" && exit !== undefined) {
       return;
     }
     await delay(200);
