@@ -14,11 +14,12 @@ import { assign, createActor, setup, type AnyStateMachine } from "xstate";
 
 import {
   SLOT_DEADLINES,
+  normaliseDeadlineScale,
   runtimeDeadlineMs,
   type RuntimeState,
   type SlotIntent,
 } from "../deadlines.ts";
-import type { CommandAction } from "../index.ts";
+import type { SlotActionView } from "../index.ts";
 
 export interface SlotState {
   intent: SlotIntent;
@@ -48,15 +49,6 @@ interface SlotContext extends SlotState {
   acceptedCount: number;
   /** Test-only window multiplier; not part of the published `SlotState`. */
   deadlineScale: number;
-}
-
-/** One action the operator may take, with the machine's decision and its reason. */
-export interface SlotActionView {
-  action: CommandAction;
-  enabled: boolean;
-  label: string;
-  /** Non-null exactly when `enabled` is false. */
-  reason: string | null;
 }
 
 /** What the pool knows about a slot that is not part of its state. */
@@ -410,10 +402,6 @@ function readContext(snapshot: unknown): SlotContext {
     throw new TypeError("a slot snapshot does not carry a valid SlotState");
   }
   return context as SlotContext;
-}
-
-function normaliseDeadlineScale(value: number | undefined): number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 1;
 }
 
 /**

@@ -7,7 +7,7 @@
  */
 
 import { formatAge } from "./format.ts";
-import type { SlotView } from "@tuxpool/protocol";
+import { runtimePresentation, type SlotView } from "@tuxpool/protocol";
 
 type SlotPhaseTone = "success" | "warning" | "error" | "neutral";
 
@@ -115,6 +115,7 @@ export function deriveSlotRows(
   return [...names].sort((a, b) => a.localeCompare(b)).map((name) => {
     const view = runtime.get(name);
     if (view !== undefined) return view;
+    const presentation = runtimePresentation("awaiting-supervisor");
     return {
       slot: name,
       desired: "running",
@@ -130,8 +131,12 @@ export function deriveSlotRows(
       connectedAt: null,
       lastSeen: now,
       runtime: "awaiting-supervisor",
+      runtimeLabel: presentation.label,
+      runtimeTone: presentation.tone,
       runtimeSince: now,
+      runtimeDeadlineMs: null,
       runtimeDeadlineAt: null,
+      actions: [],
     };
   });
 }
