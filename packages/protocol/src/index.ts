@@ -1,0 +1,216 @@
+/**
+ * The one wire contract between runners, the cockpit, and the pool Durable Object.
+ *
+ * Both the worker and the cockpit compile against this module, so a field can
+ * only change in one place. It holds pure types and constants and imports
+ * nothing: the browser bundle must not pull in worker code, and the worker must
+ * not pull in React.
+ *
+ * Everything above `PoolRegistry` already speaks `ExitRecord`; the Durable Object
+ * speaks the same record over HTTP and pushes whole snapshots over a WebSocket.
+ * A snapshot instead of deltas is deliberate: the pool is tens of records, and a
+ * full state on every change means a client that reconnects after a gap is correct
+ * immediately, with no replay log to keep.
+ *
+ * Messages carry no credentials. The worker authenticates the HTTP request or the
+ * WebSocket ticket before the Durable Object ever sees it.
+ */
+
+import type { RuntimeState } from "./deadlines.ts";
+
+export const PROTOCOL_VERSION = 1;
+
+export type { RuntimeState, SlotIntent } from "./deadlines.ts";
+export {
+  isRuntimeState,
+  normaliseDeadlineScale,
+  runtimeDeadlineMs,
+} from "./deadlines.ts";
+export { runtimePresentation, type RuntimePresentation } from "./presentation.ts";
+
+/** What a runner reports it is doing; the runner-facing protocol does not change. */
+export type SlotPhase = "building" | "holding" | "draining" | "stopped" | "offline";
+
+/** How a published runtime state reads: a tone the cockpit can tokenise. */
+export type SlotTone = "success" | "warning" | "error" | "neutral";
+
+/** One operator action and the machine's decision to accept or refuse it. */
+export interface SlotActionView {
+  action: CommandAction;
+  enabled: boolean;
+  label: string;
+  /** Non-null exactly when `enabled` is false. */
+  reason: string | null;
+}
+
+export interface ExitRecord {
+  /** The exit address the relay gave us. Two records with the same IP are duplicates. */
+  ip: string;
+  /** The relay's port for that exit; the pair identifies one held tunnel. */
+  port: number;
+  country: string | null;
+  city: string | null;
+  /** The slot (or runner) that holds it, e.g. `slot-3`. */
+  slot: string;
+  /** The runner's own egress IP — its bucket. */
+  bucket: string | null;
+  /** True while the holder's session still answers. */
+  live: boolean;
+  firstSeen: number;
+  lastSeen: number;
+}
+
+export interface SlotView {
+  slot: string;
+  /** Durable operator intent, independent of any runner. */
+  desired: "running" | "stopped";
+  /** The runner's own egress IP — its bucket. */
+  bucket: string | null;
+  country: string | null;
+  /** True while a runner socket is attached. */
+  connected: boolean;
+  leasable: number;
+  uniqueIps: number;
+  changesSpent: number;
+  /** Changes this slot may still spend; `null` is unmetered. */
+  allowance: number | null;
+  /** GitHub Actions run id, when the runner was started by the workflow. */
+  runId: string | null;
+  connectedAt: number | null;
+  lastSeen: number;
+  /** What the slot is actually doing now; independent of `desired`. */
+  runtime: RuntimeState;
+  /** The published wording and tone for `runtime`; one map in the protocol. */
+  runtimeLabel: string;
+  runtimeTone: SlotTone;
+  /** Epoch ms when `runtime` last changed. */
+  runtimeSince: number;
+  /** Window length for `runtime` from the one deadline table; `null` when none. */
+  runtimeDeadlineMs: number | null;
+  /** When the runtime window closes, or `null` when it has none. */
+  runtimeDeadlineAt: number | null;
+  /** Exactly start, stop, drain, rotate; the machine decides each one. */
+  actions: SlotActionView[];
+}
+
+export interface PoolCounts {
+  exits: number;
+  uniqueIps: number;
+  leasable: number;
+  slots: number;
+  connectedSlots: number;
+  /** Duplicates evicted since this pool document was created. */
+  duplicatesRemoved: number;
+}
+
+export interface PoolDefaults {
+  /** ISO-2 country code, or `any`. */
+  country: string;
+  roots: number;
+  branch: number;
+  holdMinutes: number;
+  maxCycles: number;
+}
+
+export interface PoolConfig {
+  /** Ordered inventory; the supervisor fills exactly these slots. */
+  slots: string[];
+  defaults: PoolDefaults;
+  /** Server-set when the document is written; `0` means the defaults were never stored. */
+  updatedAt: number;
+}
+
+export interface PoolSnapshot {
+  version: typeof PROTOCOL_VERSION;
+  now: number;
+  exits: ExitRecord[];
+  slots: SlotView[];
+  counts: PoolCounts;
+  /** Most recent commands, newest last. Bounded by the Durable Object. */
+  commands: CommandRecord[];
+  /** Effective pool config: defaults until the operator stores one. */
+  config: PoolConfig;
+  /** `owner/repo` the slot workflow runs in; empty when the worker is unconfigured. */
+  repo: string;
+}
+
+export type CommandAction = "start" | "stop" | "rotate" | "drain";
+
+/**
+ * `queued` was accepted but not yet handed to a runner; `delivered` reached a
+ * connected runner; `acked` was confirmed; `failed` had nowhere to go.
+ */
+export type CommandStatus = "queued" | "delivered" | "acked" | "failed";
+
+export interface CommandRequest {
+  action: CommandAction;
+  /** Required for every action except `start`. */
+  slot?: string;
+  /** `rotate`: the exit IP to replace. `start`: a country code such as `US`. */
+  arg?: string;
+  /** `start` only: how the slot should be dispatched. */
+  params?: StartParams;
+}
+
+/** Workflow inputs a cockpit may choose when it starts a slot. */
+export interface StartParams {
+  roots?: number;
+  branch?: number;
+  holdMinutes?: number;
+  maxCycles?: number;
+}
+
+export interface CommandRecord {
+  id: string;
+  action: CommandAction;
+  slot: string | null;
+  arg: string | null;
+  /** `start` only: the dispatch inputs that were requested. */
+  params: StartParams | null;
+  issuedAt: number;
+  /** `ui`, `runner`, or `alarm`. */
+  issuedBy: string;
+  status: CommandStatus;
+  result: string | null;
+}
+
+/** A runner's periodic self-report; the cockpit shows it without guessing. */
+export interface RunnerReport {
+  slot: string;
+  bucket: string | null;
+  country: string | null;
+  phase: SlotPhase;
+  leasable: number;
+  uniqueIps: number;
+  changesSpent: number;
+  allowance: number | null;
+  runId: string | null;
+}
+
+export type ClientMessage =
+  | { type: "hello"; role: "runner" | "ui" }
+  | { type: "report"; report: RunnerReport }
+  | { type: "ack"; id: string; ok: boolean; result?: string }
+  | { type: "ping" };
+
+export type ServerMessage =
+  | { type: "hello"; role: "runner" | "ui"; slot: string | null; snapshot: PoolSnapshot }
+  | { type: "snapshot"; snapshot: PoolSnapshot }
+  | { type: "command"; command: CommandRecord }
+  | { type: "pong"; at: number }
+  | { type: "error"; message: string };
+
+export interface TicketResponse {
+  ticket: string;
+  expiresAt: number;
+}
+
+/** The role and slot a verified ticket grants, forwarded to the Durable Object. */
+export interface TicketClaims {
+  role: "runner" | "ui";
+  slot: string | null;
+  /** `runId` and `bucket` ride along so the cockpit knows the workflow run. */
+  runId: string | null;
+  bucket: string | null;
+  expiresAt: number;
+}

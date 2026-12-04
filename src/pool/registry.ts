@@ -15,22 +15,9 @@
  * above it knows which one is behind the interface.
  */
 
-export interface ExitRecord {
-  /** The exit address the relay gave us. Two records with the same IP are duplicates. */
-  ip: string;
-  /** The relay's port for that exit; the pair identifies one held tunnel. */
-  port: number;
-  country: string | null;
-  city: string | null;
-  /** The slot (or runner) that holds it, e.g. `slot-3`. */
-  slot: string;
-  /** The runner's own egress IP — its bucket. */
-  bucket: string | null;
-  /** True while the holder's session still answers. */
-  live: boolean;
-  firstSeen: number;
-  lastSeen: number;
-}
+import type { ExitRecord } from "@tuxpool/protocol";
+
+export type { ExitRecord };
 
 export interface RegisterResult {
   /** `kept` when the caller's own record won; `shadowed` when it lost. */

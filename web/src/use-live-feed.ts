@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 
 import { startLiveFeed } from "./feed.ts";
 import type { FeedStatus } from "./feed.ts";
-import type { PoolSnapshot } from "./protocol.ts";
+import type { PoolSnapshot } from "@tuxpool/protocol";
 
 export interface LiveFeedState {
   status: FeedStatus;

@@ -25,6 +25,17 @@ import {
   type PoolConfig,
 } from "../pool/config.ts";
 import { reconcile, type ExitRecord, type RegisterResult } from "../pool/registry.ts";
+import {
+  applyCommandEvent,
+  createSlotActor,
+  sendSlotEvent,
+  slotActions,
+  slotState,
+  type CommandState,
+  type SlotActor,
+  type SlotState,
+} from "@tuxpool/protocol/machines";
+
 import type {
   ClientMessage,
   CommandAction,
@@ -32,11 +43,19 @@ import type {
   CommandRequest,
   PoolSnapshot,
   RunnerReport,
+  RuntimeState,
   ServerMessage,
+  SlotActionView,
   SlotView,
   StartParams,
 } from "../pool/protocol.ts";
-import { PROTOCOL_VERSION } from "../pool/protocol.ts";
+import {
+  PROTOCOL_VERSION,
+  isRuntimeState,
+  normaliseDeadlineScale,
+  runtimeDeadlineMs,
+  runtimePresentation,
+} from "../pool/protocol.ts";
 
 export interface PoolEnv {
   POOL: DurableObjectNamespace;
@@ -52,6 +71,8 @@ export interface PoolEnv {
   GITHUB_REF?: string;
   /** GitHub API origin for dispatch. Default `https://api.github.com`; tests point it at a stub. */
   GITHUB_API_BASE?: string;
+  /** Test-only window multiplier for local workerd and CI; absent in production. */
+  POOL_DEADLINE_SCALE?: string;
 }
 
 /** What the operator asked for; kept apart from the runtime view so it outlives it. */
@@ -61,21 +82,47 @@ interface DesiredEntry {
 }
 
 /** The runtime half of a slot; `desired` is derived from intent when read. */
-type RuntimeSlotView = Omit<SlotView, "desired">;
+interface RuntimeSlotView {
+  slot: string;
+  bucket: string | null;
+  country: string | null;
+  connected: boolean;
+  leasable: number;
+  uniqueIps: number;
+  changesSpent: number;
+  allowance: number | null;
+  runId: string | null;
+  connectedAt: number | null;
+  lastSeen: number;
+  runtime: RuntimeState;
+  runtimeSince: number;
+  deadlineAt: number | null;
+  /** The attachment id of the socket that owns this slot's runner connection. */
+  ownerSocketId: string | null;
+}
+
+/** A command record plus the pool's private delivery bookkeeping. */
+interface StoredCommand extends CommandRecord {
+  ackDeadlineAt: number | null;
+  landedRuntime: RuntimeState | null;
+  deliveredTo: string | null;
+}
 
 interface StoredState {
-  version: 1;
+  version: 2;
   exits: Record<string, ExitRecord>;
   slots: Record<string, RuntimeSlotView>;
   /** Never pruned and never written by a runner event. */
   desired: Record<string, DesiredEntry>;
   /** `null` means no document was ever written, so the defaults are effective. */
   config: PoolConfig | null;
-  commands: CommandRecord[];
+  commands: StoredCommand[];
   duplicatesRemoved: number;
 }
 
 interface SocketAttachment {
+  /** Stable id for this socket; absent on an attachment hibernated by older code. */
+  socketId: string;
   role: "runner" | "ui";
   slot: string | null;
   runId: string | null;
@@ -89,7 +136,7 @@ const DEFAULT_EXIT_TTL_MS = 180_000;
 const MAX_EXIT_TTL_MS = 60 * 60_000;
 
 const emptyState = (): StoredState => ({
-  version: 1,
+  version: 2,
   exits: {},
   slots: {},
   desired: {},
@@ -112,6 +159,13 @@ const fail = (message: string, status = 400): Response => json({ error: message 
 export class PoolObject implements DurableObject {
   private state: StoredState = emptyState();
   private loaded = false;
+  private readonly deadlineScale: number;
+  /**
+   * One live actor per slot, created lazily from the persisted state. Every
+   * transition goes through this actor so the pool never rebuilds a throwaway
+   * machine for each event.
+   */
+  private readonly slotActors = new Map<string, SlotActor>();
   /** Sockets in their close handler are no longer live runners. */
   private readonly closingSockets = new Set<WebSocket>();
 
@@ -119,37 +173,134 @@ export class PoolObject implements DurableObject {
     private readonly ctx: DurableObjectState,
     private readonly env: PoolEnv,
   ) {
+    this.deadlineScale = readDeadlineScale(env.POOL_DEADLINE_SCALE);
     this.ctx.blockConcurrencyWhile(async () => {
       this.state = await this.load();
+      // Storage may outlive an earlier actor; rebuild every slot actor lazily
+      // from the loaded map so no stale context can outlive a load.
+      this.slotActors.clear();
+      this.reconcileSockets();
       this.loaded = true;
-      await this.armAlarm();
+      await this.persist();
     });
   }
 
   private async load(): Promise<StoredState> {
-    const stored = (await this.ctx.storage.get<StoredState>("pool")) ?? null;
+    const stored = (await this.ctx.storage.get<StoredState & { version?: number }>("pool")) ?? null;
     if (stored === null) return emptyState();
+    const desired = (stored.desired ?? {}) as Record<string, DesiredEntry>;
+    const now = Date.now();
     // Storage outlives code, so never trust a document written by an older shape.
+    // A v1 slot carries `phase` and no runtime: intent decides whether it is
+    // lost (running) or stopped (stopped), and every runner fact is preserved.
+    const slots: Record<string, RuntimeSlotView> = {};
+    for (const [slot, value] of Object.entries(stored.slots ?? {})) {
+      slots[slot] = migrateSlot(slot, value, desired[slot]?.state ?? "running", now);
+    }
     return {
-      version: 1,
+      version: 2,
       exits: stored.exits ?? {},
-      slots: stored.slots ?? {},
+      slots,
       // A document written before intent existed simply has none; `running` is the
       // effective default, so no entry is the same as a running intent.
-      desired: stored.desired ?? {},
+      desired,
       config: readStoredConfig(stored.config),
-      commands: stored.commands ?? [],
+      commands: (stored.commands ?? []).map((command) => migrateCommand(command, now)),
       duplicatesRemoved: stored.duplicatesRemoved ?? 0,
     };
   }
 
-  private async persist(): Promise<void> {
-    await this.ctx.storage.put("pool", this.state);
+  /** Live sockets are the truth; a document written before a restart may disagree. */
+  private reconcileSockets(): void {
+    const now = Date.now();
+    // Ownership is the live socket's attachment id, so a close from another
+    // socket can be told apart after hibernation.
+    const live = new Map<string, string>();
+    for (const socket of this.ctx.getWebSockets()) {
+      if (this.closingSockets.has(socket)) continue;
+      const attachment = this.attachmentFor(socket);
+      if (attachment?.role === "runner" && attachment.slot !== null) {
+        live.set(attachment.slot, attachment.socketId);
+      }
+    }
+
+    for (const [slot, view] of Object.entries(this.state.slots)) {
+      const intent = this.state.desired[slot]?.state ?? "running";
+      const ownerSocketId = live.get(slot);
+      if (ownerSocketId !== undefined) {
+        view.ownerSocketId = ownerSocketId;
+        view.connected = true;
+        if (
+          intent === "running" &&
+          canAcceptRunnerConnection(view.runtime)
+        ) {
+          this.applySlotTransition(slot, { type: "RUNNER_CONNECTED", at: now }, now, { touch: false });
+        }
+        continue;
+      }
+      const wasAttached = view.connected;
+      view.connected = false;
+      view.ownerSocketId = null;
+      if (wasAttached) {
+        this.applySlotTransition(slot, { type: "RUNNER_DISCONNECTED", at: now }, now, { touch: false });
+        if (intent === "stopped") this.settleStopped(slot, now);
+      }
+    }
+
+    for (const [slot, socketId] of live) {
+      if (this.state.slots[slot] !== undefined) continue;
+      const intent = this.state.desired[slot]?.state ?? "running";
+      this.ensureView(slot, now, {
+        connected: true,
+        runtime: intent === "stopped" ? "stopped" : "awaiting-supervisor",
+        runtimeSince: now,
+        deadlineAt: null,
+        ownerSocketId: socketId,
+      });
+      if (intent === "running") {
+        this.applySlotTransition(slot, { type: "RUNNER_CONNECTED", at: now }, now, { touch: false });
+      }
+    }
   }
 
+  /**
+   * A socket's attachment, assigning an id on first use. Storage outlives code:
+   * an attachment hibernated before ownership existed gets an id and is
+   * reserialized instead of being rejected.
+   */
+  private attachmentFor(socket: WebSocket): SocketAttachment | null {
+    const attachment = socket.deserializeAttachment() as SocketAttachment | null;
+    if (attachment === null) return null;
+    if (typeof attachment.socketId === "string" && attachment.socketId !== "") {
+      return attachment;
+    }
+    const upgraded: SocketAttachment = { ...attachment, socketId: crypto.randomUUID() };
+    try {
+      socket.serializeAttachment(upgraded);
+    } catch {
+      /* a closed socket cannot persist; the id is still usable this run */
+    }
+    return upgraded;
+  }
+
+  private async persist(): Promise<void> {
+    await this.ctx.storage.put("pool", this.state);
+    await this.armAlarm();
+  }
+
+  /** Arm at the nearest window, never later than the ordinary 60 s cadence. */
   private async armAlarm(): Promise<void> {
-    const current = await this.ctx.storage.getAlarm();
-    if (current === null) await this.ctx.storage.setAlarm(Date.now() + ALARM_MS);
+    const now = Date.now();
+    let target = now + ALARM_MS;
+    for (const view of Object.values(this.state.slots)) {
+      if (view.deadlineAt !== null) target = Math.min(target, view.deadlineAt);
+    }
+    for (const command of this.state.commands) {
+      if (command.status === "delivered" && command.ackDeadlineAt !== null) {
+        target = Math.min(target, command.ackDeadlineAt);
+      }
+    }
+    await this.ctx.storage.setAlarm(Math.max(target, now + 1));
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -271,12 +422,16 @@ export class PoolObject implements DurableObject {
       }
     }
     for (const [slot, view] of Object.entries(this.state.slots)) {
-      if (now - view.lastSeen > Math.max(ttl * 2, SLOT_TTL_MS)) {
-        delete this.state.slots[slot];
-        // A deleted slot view changes the snapshot even when no exit went with
-        // it, so it must be persisted and pushed like any other mutation.
-        changed = true;
-      }
+      if (now - view.lastSeen <= Math.max(ttl * 2, SLOT_TTL_MS)) continue;
+      // Intent outlives the runtime, but a running slot's runtime is the fact
+      // we must keep: pruning a `lost` view would re-derive `awaiting-supervisor`
+      // with no deadline and make a dead start look like a fresh wait.
+      if ((this.state.desired[slot]?.state ?? "running") === "running") continue;
+      delete this.state.slots[slot];
+      this.slotActors.delete(slot);
+      // A deleted slot view changes the snapshot even when no exit went with
+      // it, so it must be persisted and pushed like any other mutation.
+      changed = true;
     }
     if (changed) {
       await this.persist();
@@ -350,18 +505,46 @@ export class PoolObject implements DurableObject {
     const issuedBy = request.headers.get("x-pool-role") === "runner" ? "runner" : "ui";
 
     for (const slot of next.slots) {
-      if (!before.has(slot)) this.setDesired(slot, "running", now);
+      if (before.has(slot)) continue;
+      // Adding a slot is intent only, and the runtime waits without a deadline
+      // because nothing was dispatched.
+      const accepted = this.applySlotTransition(slot, { type: "CONFIG_ADDED", at: now }, now);
+      if (!accepted) {
+        this.setDesired(slot, "running", now);
+        this.ensureView(slot, now, {
+          runtime: "awaiting-supervisor",
+          runtimeSince: now,
+          deadlineAt: null,
+        });
+      }
     }
     this.state.config = next;
 
     for (const slot of current.slots) {
       if (after.has(slot)) continue;
-      this.setDesired(slot, "stopped", now);
-      // Removing an idle slot is intent only; issuing a stop for a runner that
-      // is not there would flood the command log on a first save.
-      if (this.runnerSockets(slot).length === 0) continue;
+      const sockets = this.runnerSockets(slot);
+      // A removal is intent, plus a stop for a runner that is still attached;
+      // an idle slot issues no command. The stopped record stays so a supervisor
+      // cycle cannot resurrect the slot.
+      const accepted = this.applySlotTransition(slot, { type: "CONFIG_REMOVED", at: now }, now);
+      if (!accepted) {
+        this.setDesired(slot, "stopped", now);
+        // An intent-only slot needs no view; one that exists is brought to rest.
+        const existing = this.state.slots[slot];
+        if (existing !== undefined) {
+          existing.runtime = "stopped";
+          existing.runtimeSince = now;
+          existing.deadlineAt = null;
+          existing.connected = false;
+          existing.lastSeen = now;
+          // This refusal path writes the view directly, so any live actor must
+          // be discarded rather than keeping a context the view no longer has.
+          this.slotActors.delete(slot);
+        }
+      }
+      if (sockets.length === 0) continue;
       const command = this.newCommand("stop", slot, null, null, issuedBy, now);
-      this.stop(command);
+      this.deliver(command, now);
       this.recordCommand(command);
     }
 
@@ -430,35 +613,87 @@ export class PoolObject implements DurableObject {
     switch (request.action) {
       case "start": {
         // Country rides as `arg`; numeric parameters ride as `params`. Validate
-        // both before touching intent or the network, so a bad value changes
-        // nothing and dispatches nothing.
+        // both before asking the machine, so a bad value changes nothing and
+        // dispatches nothing.
         const countryError =
           request.arg === undefined ? null : validateCountry(request.arg);
         const invalid = countryError ?? validateStartParams(request.params ?? {});
         if (invalid !== null) {
-          command.status = "failed";
-          command.result = invalid;
+          this.failCommand(command, invalid);
           break;
         }
-        // Intent is recorded even when the dispatch is refused (a runner may
-        // have connected between the click and this request).
-        if (command.slot !== null) this.setDesired(command.slot, "running", now);
+        const slot = command.slot;
+        if (slot === null) {
+          this.failCommand(command, "slot required");
+          break;
+        }
+        const decision = this.actionFor(slot, "start", now);
+        if (!decision.enabled) {
+          this.failCommand(command, decision.reason ?? "start refused");
+          break;
+        }
+        // Acceptance is the transition, and only then does the dispatch happen.
+        if (!this.applySlotTransition(slot, { type: "START_ACCEPTED" }, now)) {
+          this.failCommand(command, decision.reason ?? "start refused");
+          break;
+        }
         await this.dispatch(command);
         break;
       }
-      case "stop":
-        if (command.slot !== null) this.setDesired(command.slot, "stopped", now);
-        this.stop(command);
+      case "stop": {
+        const slot = command.slot;
+        if (slot === null) {
+          this.failCommand(command, "slot required");
+          break;
+        }
+        const decision = this.actionFor(slot, "stop", now);
+        if (!decision.enabled) {
+          this.failCommand(command, decision.reason ?? "stop refused");
+          break;
+        }
+        // A stop with no view and no runner leaves no runtime view: the intent
+        // is the whole fact, and the snapshot derives `stopped` from it.
+        if (
+          !this.applySlotTransition(
+            slot,
+            { type: "STOP_ACCEPTED" },
+            now,
+            { materialise: this.state.slots[slot] !== undefined },
+          )
+        ) {
+          this.failCommand(command, decision.reason ?? "stop refused");
+          break;
+        }
+        if (this.runnerSockets(slot).length === 0) {
+          // Nothing to deliver: durable intent already is the ack.
+          command.status = "acked";
+          command.result = "stopped; no runner connected";
+          command.ackDeadlineAt = null;
+        } else {
+          this.deliver(command, now);
+        }
         break;
-      default:
+      }
+      default: {
+        const slot = command.slot;
+        if (slot === null) {
+          this.failCommand(command, "slot required");
+          break;
+        }
         // Drain and rotate act on a live runner; intent is left alone.
-        this.deliver(command);
+        const decision = this.actionFor(slot, request.action, now);
+        if (!decision.enabled) {
+          this.failCommand(command, decision.reason ?? `${request.action} refused`);
+          break;
+        }
+        this.deliver(command, now);
+      }
     }
 
     this.recordCommand(command);
     await this.persist();
     this.broadcast();
-    return command;
+    return toWireCommand(command);
   }
 
   private newCommand(
@@ -468,7 +703,7 @@ export class PoolObject implements DurableObject {
     params: StartParams | null,
     issuedBy: string,
     now: number,
-  ): CommandRecord {
+  ): StoredCommand {
     return {
       id: crypto.randomUUID(),
       action,
@@ -479,106 +714,233 @@ export class PoolObject implements DurableObject {
       issuedBy,
       status: "queued",
       result: null,
+      ackDeadlineAt: null,
+      landedRuntime: null,
+      deliveredTo: null,
     };
   }
 
-  private recordCommand(command: CommandRecord): void {
+  private recordCommand(command: StoredCommand): void {
     this.state.commands = [...this.state.commands, command].slice(-MAX_COMMANDS);
   }
 
-  /** Record durable intent; only `start` and `stop` call this. */
+  private failCommand(command: StoredCommand, result: string): void {
+    command.status = "failed";
+    command.result = result;
+    command.ackDeadlineAt = null;
+  }
+
+  /** Record durable intent; only an accepted intent transition calls this. */
   private setDesired(slot: string, state: DesiredEntry["state"], now: number): void {
     this.state.desired[slot] = { state, updatedAt: now };
   }
 
+  /** The machine's current state for a slot, including an intent-only slot. */
+  private slotStateFor(slot: string, now: number): SlotState {
+    const entry = this.state.desired[slot];
+    const intent = entry?.state ?? "running";
+    const view = this.state.slots[slot];
+    if (view === undefined) {
+      return {
+        intent,
+        runtime: intent === "stopped" ? "stopped" : "awaiting-supervisor",
+        runtimeSince: entry?.updatedAt ?? now,
+        deadlineAt: null,
+      };
+    }
+    return {
+      intent,
+      runtime: view.runtime,
+      runtimeSince: view.runtimeSince,
+      deadlineAt: view.deadlineAt,
+    };
+  }
+
+  private ensureView(
+    slot: string,
+    now: number,
+    seed: Partial<RuntimeSlotView> = {},
+  ): RuntimeSlotView {
+    const existing = this.state.slots[slot];
+    if (existing !== undefined) return existing;
+    const intent = this.state.desired[slot]?.state ?? "running";
+    const view: RuntimeSlotView = {
+      slot,
+      bucket: null,
+      country: null,
+      connected: false,
+      leasable: 0,
+      uniqueIps: 0,
+      changesSpent: 0,
+      allowance: null,
+      runId: null,
+      connectedAt: null,
+      lastSeen: now,
+      runtime: intent === "stopped" ? "stopped" : "awaiting-supervisor",
+      runtimeSince: now,
+      deadlineAt: null,
+      ownerSocketId: null,
+      ...seed,
+    };
+    this.state.slots[slot] = view;
+    // A slot created from intent-only state must not keep an actor built from
+    // that older context; the next transition rebuilds it from this view.
+    this.slotActors.delete(slot);
+    return view;
+  }
+
+  /** The live actor for a slot, built lazily from its persisted state. */
+  private actorFor(slot: string, now: number): SlotActor {
+    const existing = this.slotActors.get(slot);
+    if (existing !== undefined) return existing;
+    const actor = createSlotActor(this.slotStateFor(slot, now), {
+      deadlineScale: this.deadlineScale,
+    });
+    this.slotActors.set(slot, actor);
+    return actor;
+  }
+
   /**
-   * `stop` with no runner is already done: intent is durable, so there is nothing
-   * to deliver and pretending it failed would be a lie.
+   * Drive the slot actor and write its result back. `touch` is false during
+   * load reconciliation so an old view's `lastSeen` still expires normally;
+   * `materialise` is false when acceptance must change no view (a stop with no
+   * runner leaves intent as the whole fact).
    */
-  private stop(command: CommandRecord): void {
-    const slot = command.slot;
-    if (slot === null) {
-      command.status = "failed";
-      command.result = "slot required";
-      return;
+  private applySlotTransition(
+    slot: string,
+    event: Parameters<typeof sendSlotEvent>[1],
+    now: number,
+    options: { touch?: boolean; materialise?: boolean } = {},
+  ): boolean {
+    const touch = options.touch ?? true;
+    const materialise = options.materialise ?? true;
+    const before = this.slotStateFor(slot, now);
+    const actor = this.actorFor(slot, now);
+    if (!sendSlotEvent(actor, event, now)) return false;
+    const after = slotState(actor.getSnapshot());
+
+    if (after.intent !== before.intent) {
+      this.setDesired(slot, after.intent, now);
     }
-    const sockets = this.runnerSockets(slot);
-    if (sockets.length === 0) {
-      // Nothing to deliver: the durable intent is the ack. A view that exists
-      // has no runner to report a phase, so `stopped` is the confirmed state.
-      const view = this.state.slots[slot];
-      if (view !== undefined) {
-        view.phase = "stopped";
-        view.lastSeen = Date.now();
-      }
-      command.status = "acked";
-      command.result = "stopped; no runner connected";
-      return;
-    }
-    this.sendToRunners(sockets, command);
+    const existing = this.state.slots[slot];
+    if (existing === undefined && !materialise) return true;
+    const view = existing ?? this.ensureView(slot, now);
+    view.runtime = after.runtime;
+    view.runtimeSince = after.runtimeSince;
+    view.deadlineAt = after.deadlineAt;
+    view.connected = this.runnerSockets(slot).length > 0;
+    if (touch) view.lastSeen = now;
+    return true;
   }
 
-  /** Send a command to the runner holding the slot. */
-  private deliver(command: CommandRecord): void {
-    const slot = command.slot;
-    if (slot === null) {
-      command.status = "failed";
-      command.result = "slot required";
+  /** Bring a stopped intent to rest after its runner has gone. */
+  private settleStopped(slot: string, now: number): void {
+    const runtime = this.slotStateFor(slot, now).runtime;
+    if (runtime === "stopped") return;
+    if (runtime === "stopping") {
+      this.applySlotTransition(slot, { type: "COMMAND_ACKED", at: now }, now, { touch: false });
       return;
     }
-    const sockets = this.runnerSockets(slot);
-    if (sockets.length === 0) {
-      command.status = "failed";
-      command.result = "slot is not connected";
+    if (runtime === "building" || runtime === "holding" || runtime === "draining") {
+      // Any attached runtime retires through stopping.
+      this.applySlotTransition(slot, { type: "CONFIG_REMOVED", at: now }, now, { touch: false });
+      this.applySlotTransition(slot, { type: "COMMAND_ACKED", at: now }, now, { touch: false });
       return;
     }
-    // Rotating spends one change. The cockpit disables the control at zero, but
-    // its snapshot can be one report stale; refuse here rather than deliver a
-    // change the bucket cannot pay for. A later runner ack still wins.
-    if (command.action === "rotate") {
-      const allowance = this.state.slots[slot]?.allowance;
-      if (allowance === 0) {
-        command.status = "failed";
-        command.result = "no change allowance left on this bucket";
-        return;
-      }
+    if (runtime === "awaiting-supervisor" || runtime === "lost") {
+      this.applySlotTransition(slot, { type: "CONFIG_REMOVED", at: now }, now, { touch: false });
     }
-    // Delivery is not confirmation: the phase changes only when the runner acks
-    // or reports, so the cockpit never shows an optimistic state.
-    this.sendToRunners(sockets, command);
   }
 
-  private sendToRunners(sockets: WebSocket[], command: CommandRecord): void {
-    const payload = JSON.stringify({ type: "command", command } satisfies ServerMessage);
-    for (const socket of sockets) {
-      try {
-        socket.send(payload);
-      } catch {
-        /* a broken socket is handled by its close event */
+  /** Every action the machine would decide, in its published order. */
+  private actionsFor(slot: string, now: number): SlotActionView[] {
+    const view = this.state.slots[slot];
+    return slotActions(this.slotStateFor(slot, now), {
+      connected: this.runnerSockets(slot).length > 0,
+      allowance: view?.allowance ?? null,
+    });
+  }
+
+  private actionFor(
+    slot: string,
+    action: CommandAction,
+    now: number,
+  ): SlotActionView {
+    return (
+      this.actionsFor(slot, now).find((entry) => entry.action === action) ?? {
+        action,
+        enabled: false,
+        label: action,
+        reason: "unknown action",
       }
+    );
+  }
+
+  /** Send a command to the runner socket that owns the slot. */
+  private deliver(command: StoredCommand, now: number): void {
+    const slot = command.slot;
+    if (slot === null) {
+      this.failCommand(command, "slot required");
+      return;
     }
-    command.status = "delivered";
+    const entries = this.runnerSocketEntries(slot);
+    if (entries.length === 0) {
+      this.failCommand(command, "slot is not connected");
+      return;
+    }
+    const view = this.state.slots[slot];
+    const owner =
+      entries.find((entry) => entry.attachment.socketId === view?.ownerSocketId) ?? entries[0];
+    if (owner === undefined) {
+      this.failCommand(command, "slot is not connected");
+      return;
+    }
+    const runtime = this.slotStateFor(slot, now).runtime;
+    const transition = applyCommandEvent(
+      { status: "queued", deadlineAt: null, result: null },
+      { type: "DELIVERED", runtime, at: now },
+      now,
+    );
+    if (!transition.accepted) {
+      this.failCommand(command, "command could not be delivered");
+      return;
+    }
+    // Delivery is not confirmation: the slot moves only when the runner acks or
+    // reports, so the cockpit never shows an optimistic state.
+    command.status = transition.state.status;
+    command.result = transition.state.result;
+    // The command machine picks the window from the landed runtime; the test
+    // scale applies to it exactly as it applies to the slot windows.
+    command.ackDeadlineAt =
+      transition.state.deadlineAt === null
+        ? null
+        : now + (transition.state.deadlineAt - now) * this.deadlineScale;
+    command.landedRuntime = runtime;
+    // Only the socket that received the command may settle it. The owner is
+    // recorded on the slot so a reconnecting close cannot steal the claim.
+    command.deliveredTo = owner.attachment.socketId;
+    if (view !== undefined && view.ownerSocketId === null) {
+      view.ownerSocketId = owner.attachment.socketId;
+    }
+    this.send(owner.ws, { type: "command", command: toWireCommand(command) });
   }
 
   /** `start` goes to GitHub, because a slot with no runner has no socket. */
-  private async dispatch(command: CommandRecord): Promise<void> {
+  private async dispatch(command: StoredCommand): Promise<void> {
     const slot = command.slot;
     if (slot === null) {
-      command.status = "failed";
-      command.result = "slot required";
+      this.failCommand(command, "slot required");
       return;
     }
     // Refuse before touching the network: a second run would race the first.
     if (this.runnerSockets(slot).length > 0) {
-      command.status = "failed";
-      command.result = "slot is already connected";
+      this.failCommand(command, "slot is already connected");
       return;
     }
     const token = this.env.GITHUB_DISPATCH_TOKEN;
     const repo = this.env.GITHUB_REPO;
     if (token === undefined || token === "" || repo === undefined || repo === "") {
-      command.status = "failed";
-      command.result = "workflow dispatch is not configured";
+      this.failCommand(command, "workflow dispatch is not configured");
       return;
     }
 
@@ -608,17 +970,16 @@ export class PoolObject implements DurableObject {
         },
       );
       if (!response.ok) {
-        command.status = "failed";
-        command.result = `dispatch failed (${response.status})`;
+        this.failCommand(command, `dispatch failed (${response.status})`);
         return;
       }
-      // Dispatch is not a report: the slot's phase stays whatever the runner
-      // last said until the new runner connects and reports.
+      // The dispatch is not a report: the slot stays awaiting a runner until one
+      // connects. The command itself is delivered with no acknowledgement window.
       command.status = "delivered";
       command.result = "workflow dispatched";
+      command.ackDeadlineAt = null;
     } catch (error) {
-      command.status = "failed";
-      command.result = `dispatch failed (${(error as Error).message})`;
+      this.failCommand(command, `dispatch failed (${(error as Error).message})`);
     }
   }
 
@@ -632,10 +993,17 @@ export class PoolObject implements DurableObject {
     const slot = request.headers.get("x-pool-slot");
     const runId = request.headers.get("x-pool-run-id");
     const attachment: SocketAttachment = {
+      socketId: crypto.randomUUID(),
       role,
       slot: role === "runner" ? slot : null,
       runId,
     };
+
+    // A slot holds one runner. Refuse the second before accepting the upgrade so
+    // the existing socket keeps ownership and the caller sees a clear 409.
+    if (role === "runner" && slot !== null && this.runnerSocketEntries(slot).length > 0) {
+      return fail("slot already has a runner", 409);
+    }
 
     const pair = new WebSocketPair();
     const client = pair[0] as unknown as WebSocket;
@@ -645,21 +1013,18 @@ export class PoolObject implements DurableObject {
 
     if (role === "runner" && slot !== null) {
       const now = Date.now();
-      const existing = this.state.slots[slot];
-      this.state.slots[slot] = {
-        slot,
-        bucket: request.headers.get("x-pool-bucket") ?? existing?.bucket ?? null,
-        country: request.headers.get("x-pool-country") ?? existing?.country ?? null,
-        phase: existing?.phase ?? "building",
-        connected: true,
-        leasable: existing?.leasable ?? 0,
-        uniqueIps: existing?.uniqueIps ?? 0,
-        changesSpent: existing?.changesSpent ?? 0,
-        allowance: existing?.allowance ?? null,
-        runId: runId ?? existing?.runId ?? null,
-        connectedAt: now,
-        lastSeen: now,
-      };
+      const view = this.ensureView(slot, now);
+      view.bucket = request.headers.get("x-pool-bucket") ?? view.bucket ?? null;
+      view.country = request.headers.get("x-pool-country") ?? view.country ?? null;
+      view.connected = true;
+      view.ownerSocketId = attachment.socketId;
+      view.runId = runId ?? view.runId ?? null;
+      view.connectedAt = now;
+      view.lastSeen = now;
+      const intent = this.state.desired[slot]?.state ?? "running";
+      if (intent === "running" && canAcceptRunnerConnection(view.runtime)) {
+        this.applySlotTransition(slot, { type: "RUNNER_CONNECTED", at: now }, now);
+      }
       void this.persist();
     }
 
@@ -689,7 +1054,7 @@ export class PoolObject implements DurableObject {
     } catch {
       return;
     }
-    const attachment = (ws.deserializeAttachment() as SocketAttachment | null) ?? null;
+    const attachment = this.attachmentFor(ws);
 
     switch (parsed.type) {
       case "ping":
@@ -697,26 +1062,64 @@ export class PoolObject implements DurableObject {
         return;
       case "report": {
         if (attachment?.role !== "runner" || !isReport(parsed.report)) return;
+        // A report is only about the socket's own slot; naming another one would
+        // let any runner rewrite any slot's view.
+        if (attachment.slot === null || parsed.report.slot !== attachment.slot) {
+          this.send(ws, {
+            type: "error",
+            message: "report slot does not match the socket claim",
+          });
+          return;
+        }
         this.applyReport(parsed.report);
         await this.persist();
         this.broadcast();
         return;
       }
       case "ack": {
-        // Only the runner that owns the command's slot may ack it: a UI socket
-        // or another slot's runner must not turn `delivered` into `acked`.
-        if (attachment?.role !== "runner" || attachment.slot === null) return;
         const command = this.state.commands.find((entry) => entry.id === parsed.id);
-        if (command === undefined || command.slot !== attachment.slot) return;
-        command.status = parsed.ok ? "acked" : "failed";
-        command.result = parsed.result ?? command.result;
+        if (command === undefined) {
+          // A refusal is visible to the caller, exactly like the other guards.
+          this.send(ws, { type: "error", message: "command not found" });
+          return;
+        }
+        // Terminal commands never move; only a delivered command is settled by
+        // the command machine.
+        if (command.status !== "delivered") {
+          this.send(ws, { type: "error", message: "command is already settled" });
+          return;
+        }
+        // Only the socket the command was actually delivered to may settle it:
+        // a UI socket or another slot's runner must not turn it into `acked`.
+        if (attachment === null || attachment.socketId !== command.deliveredTo) {
+          this.send(ws, { type: "error", message: "ack does not belong to this socket" });
+          return;
+        }
+        const before: CommandState = {
+          status: "delivered",
+          deadlineAt: command.ackDeadlineAt,
+          result: command.result,
+        };
+        const settled = applyCommandEvent(
+          before,
+          parsed.ok
+            ? { type: "ACKED", result: parsed.result ?? undefined }
+            : { type: "FAILED", result: parsed.result ?? undefined },
+          Date.now(),
+        );
+        if (!settled.accepted) return;
+        command.status = settled.state.status;
+        command.result = settled.state.result;
+        command.ackDeadlineAt = settled.state.deadlineAt;
         if (parsed.ok) {
-          const view = this.state.slots[attachment.slot];
-          if (view !== undefined) {
-            if (command.action === "stop") view.phase = "stopped";
-            else if (command.action === "drain") view.phase = "draining";
-            // Rotate leaves the phase to the runner's own report.
+          const now = Date.now();
+          const slot = command.slot;
+          if (slot !== null && command.action === "stop") {
+            this.applySlotTransition(slot, { type: "COMMAND_ACKED", at: now }, now);
+          } else if (slot !== null && command.action === "drain") {
+            this.applySlotTransition(slot, { type: "DRAIN_ACKED", at: now }, now);
           }
+          // Rotate leaves the runtime to the runner's own report.
         }
         await this.persist();
         this.broadcast();
@@ -732,17 +1135,34 @@ export class PoolObject implements DurableObject {
     // the snapshot it broadcasts already reports the slot as disconnected.
     this.closingSockets.add(ws);
     try {
-      const attachment = (ws.deserializeAttachment() as SocketAttachment | null) ?? null;
+      const attachment = this.attachmentFor(ws);
       if (attachment?.role === "runner" && attachment.slot !== null) {
         const view = this.state.slots[attachment.slot];
         if (view !== undefined) {
+          // A socket that does not own the slot must not zero it; only the owner
+          // close ends the runtime.
+          if (view.ownerSocketId !== null && view.ownerSocketId !== attachment.socketId) {
+            return;
+          }
+          const now = Date.now();
           view.connected = false;
-          view.phase = view.phase === "stopped" ? "stopped" : "offline";
+          view.ownerSocketId = null;
           // The tree is gone with the socket, so a stale report must not keep
           // advertising exits the pool no longer has.
           view.leasable = 0;
           view.uniqueIps = 0;
-          view.lastSeen = Date.now();
+          view.lastSeen = now;
+          this.applySlotTransition(
+            attachment.slot,
+            { type: "RUNNER_DISCONNECTED", at: now },
+            now,
+            { touch: false },
+          );
+          // A stopped intent stays stopped even if a runner had connected after
+          // the operator stopped the slot.
+          if ((this.state.desired[attachment.slot]?.state ?? "running") === "stopped") {
+            this.settleStopped(attachment.slot, now);
+          }
         }
         await this.persist();
         this.broadcast();
@@ -764,31 +1184,57 @@ export class PoolObject implements DurableObject {
     }
   }
 
+  private runnerSocketEntries(
+    slot: string,
+  ): Array<{ ws: WebSocket; attachment: SocketAttachment }> {
+    const entries: Array<{ ws: WebSocket; attachment: SocketAttachment }> = [];
+    for (const socket of this.ctx.getWebSockets()) {
+      if (this.closingSockets.has(socket)) continue;
+      const attachment = this.attachmentFor(socket);
+      if (attachment?.role === "runner" && attachment.slot === slot) {
+        entries.push({ ws: socket, attachment });
+      }
+    }
+    return entries;
+  }
+
   private runnerSockets(slot: string): WebSocket[] {
-    return this.ctx.getWebSockets().filter((socket) => {
-      if (this.closingSockets.has(socket)) return false;
-      const attachment = socket.deserializeAttachment() as SocketAttachment | null;
-      return attachment?.role === "runner" && attachment.slot === slot;
-    });
+    return this.runnerSocketEntries(slot).map((entry) => entry.ws);
   }
 
   private applyReport(report: RunnerReport): void {
     const now = Date.now();
-    const existing = this.state.slots[report.slot];
-    this.state.slots[report.slot] = {
-      slot: report.slot,
-      bucket: report.bucket,
-      country: report.country,
-      phase: report.phase,
-      connected: true,
-      leasable: report.leasable,
-      uniqueIps: report.uniqueIps,
-      changesSpent: report.changesSpent,
-      allowance: report.allowance,
-      runId: report.runId ?? existing?.runId ?? null,
-      connectedAt: existing?.connectedAt ?? now,
-      lastSeen: now,
-    };
+    const view = this.ensureView(report.slot, now);
+    view.bucket = report.bucket;
+    view.country = report.country;
+    view.leasable = report.leasable;
+    view.uniqueIps = report.uniqueIps;
+    view.changesSpent = report.changesSpent;
+    view.allowance = report.allowance;
+    view.runId = report.runId ?? view.runId ?? null;
+    view.connected = true;
+    view.connectedAt = view.connectedAt ?? now;
+    view.lastSeen = now;
+
+    // A report is an input, never a write: a stopped intent leaves the runtime
+    // alone, and a non-holding report only refreshes the facts.
+    const intent = this.state.desired[report.slot]?.state ?? "running";
+    if (intent !== "running") return;
+    if (canAcceptRunnerConnection(view.runtime)) {
+      this.applySlotTransition(report.slot, { type: "RUNNER_CONNECTED", at: now }, now, { touch: false });
+    }
+    if (
+      report.phase === "building" ||
+      report.phase === "holding" ||
+      report.phase === "draining"
+    ) {
+      this.applySlotTransition(
+        report.slot,
+        { type: "RUNNER_REPORTED", phase: report.phase, at: now },
+        now,
+        { touch: false },
+      );
+    }
   }
 
   // --- snapshot -----------------------------------------------------------
@@ -799,10 +1245,12 @@ export class PoolObject implements DurableObject {
       (a, b) => a.firstSeen - b.firstSeen || a.ip.localeCompare(b.ip),
     );
     // Intent outlives the runtime view, so a slot the operator stopped still shows
-    // up after its runner is gone and after a prune.
+    // up after its runner is gone and after a prune. Configured inventory is a
+    // slot too: a fresh pool's default config must publish its action list.
     const names = new Set([
       ...Object.keys(this.state.slots),
       ...Object.keys(this.state.desired),
+      ...this.config().slots,
     ]);
     const slots = [...names]
       .map((slot) => this.slotView(slot, now))
@@ -824,7 +1272,7 @@ export class PoolObject implements DurableObject {
         connectedSlots: connected.length,
         duplicatesRemoved: this.state.duplicatesRemoved,
       },
-      commands: this.state.commands,
+      commands: this.state.commands.map(toWireCommand),
       config: this.config(),
       repo: this.env.GITHUB_REPO ?? "",
     };
@@ -836,12 +1284,14 @@ export class PoolObject implements DurableObject {
     const desired = intent?.state ?? "running";
     const view = this.state.slots[slot];
     if (view === undefined) {
+      const runtime: RuntimeState =
+        desired === "stopped" ? "stopped" : "awaiting-supervisor";
+      const presentation = runtimePresentation(runtime);
       return {
         slot,
         desired,
         bucket: null,
         country: null,
-        phase: "offline",
         connected: false,
         leasable: 0,
         uniqueIps: 0,
@@ -850,17 +1300,43 @@ export class PoolObject implements DurableObject {
         runId: null,
         connectedAt: null,
         lastSeen: intent?.updatedAt ?? now,
+        runtime,
+        runtimeLabel: presentation.label,
+        runtimeTone: presentation.tone,
+        runtimeSince: intent?.updatedAt ?? now,
+        runtimeDeadlineMs: null,
+        runtimeDeadlineAt: null,
+        actions: this.actionsFor(slot, now),
       };
     }
     // A stored `connected` flag can outlive the socket after a worker restart.
     // The live socket set is the truth; the phase follows the intent when there
     // is no runner left to report one.
     const connected = this.runnerSockets(slot).length > 0;
+    const presentation = runtimePresentation(view.runtime);
     return {
-      ...view,
+      slot: view.slot,
       desired,
+      bucket: view.bucket,
+      country: view.country,
       connected,
-      phase: connected ? view.phase : desired === "stopped" ? "stopped" : "offline",
+      leasable: view.leasable,
+      uniqueIps: view.uniqueIps,
+      changesSpent: view.changesSpent,
+      allowance: view.allowance,
+      runId: view.runId,
+      connectedAt: view.connectedAt,
+      lastSeen: view.lastSeen,
+      runtime: view.runtime,
+      runtimeLabel: presentation.label,
+      runtimeTone: presentation.tone,
+      runtimeSince: view.runtimeSince,
+      // A state can have a table window and still be waiting without one: an
+      // added slot is awaiting-supervisor with no expected runner.
+      runtimeDeadlineMs:
+        view.deadlineAt === null ? null : runtimeDeadlineMs(view.runtime, this.deadlineScale),
+      runtimeDeadlineAt: view.deadlineAt,
+      actions: this.actionsFor(slot, now),
     };
   }
 
@@ -886,8 +1362,139 @@ export class PoolObject implements DurableObject {
 
   async alarm(): Promise<void> {
     await this.prune(DEFAULT_EXIT_TTL_MS);
-    await this.ctx.storage.setAlarm(Date.now() + ALARM_MS);
+    const now = Date.now();
+    let changed = false;
+
+    for (const slot of Object.keys(this.state.slots)) {
+      const view = this.state.slots[slot];
+      if (view === undefined || view.deadlineAt === null || now < view.deadlineAt) continue;
+      if (this.applySlotTransition(slot, { type: "DEADLINE_ELAPSED", at: now }, now)) {
+        changed = true;
+      }
+    }
+
+    for (const command of this.state.commands) {
+      if (
+        command.status !== "delivered" ||
+        command.ackDeadlineAt === null ||
+        now < command.ackDeadlineAt
+      ) {
+        continue;
+      }
+      const settled = applyCommandEvent(
+        { status: "delivered", deadlineAt: command.ackDeadlineAt, result: command.result },
+        { type: "DEADLINE_ELAPSED", at: now },
+        now,
+      );
+      if (!settled.accepted) continue;
+      command.status = settled.state.status;
+      command.result = settled.state.result;
+      command.ackDeadlineAt = settled.state.deadlineAt;
+      changed = true;
+    }
+
+    if (changed) {
+      await this.persist();
+      this.broadcast();
+    }
+    // Persist already re-arms; this covers the no-change case too.
+    await this.armAlarm();
   }
+}
+
+/**
+ * A runner may attach only to a runtime that is waiting for one. Building,
+ * holding, draining and stopping already have a runner.
+ */
+function canAcceptRunnerConnection(runtime: RuntimeState): boolean {
+  return runtime === "lost" || runtime === "awaiting-supervisor";
+}
+
+function readDeadlineScale(value: string | undefined): number {
+  if (value === undefined || value === "") return 1;
+  return normaliseDeadlineScale(Number(value));
+}
+
+/** Keep the wire `CommandRecord` shape and order; drop pool bookkeeping. */
+function toWireCommand(command: StoredCommand): CommandRecord {
+  return {
+    id: command.id,
+    action: command.action,
+    slot: command.slot,
+    arg: command.arg,
+    params: command.params,
+    issuedAt: command.issuedAt,
+    issuedBy: command.issuedBy,
+    status: command.status,
+    result: command.result,
+  };
+}
+
+/**
+ * A v1 slot has `phase` and no runtime. The operator's intent decides whether it
+ * is lost (running) or stopped (stopped); every runner fact is preserved.
+ */
+function migrateSlot(
+  slot: string,
+  value: unknown,
+  intent: DesiredEntry["state"],
+  now: number,
+): RuntimeSlotView {
+  const record = (value ?? {}) as Record<string, unknown>;
+  const runtime = isRuntimeState(record.runtime)
+    ? record.runtime
+    : intent === "stopped"
+      ? "stopped"
+      : "lost";
+  return {
+    slot,
+    bucket: typeof record.bucket === "string" ? record.bucket : null,
+    country: typeof record.country === "string" ? record.country : null,
+    connected: record.connected === true,
+    leasable: typeof record.leasable === "number" ? record.leasable : 0,
+    uniqueIps: typeof record.uniqueIps === "number" ? record.uniqueIps : 0,
+    changesSpent: typeof record.changesSpent === "number" ? record.changesSpent : 0,
+    allowance: typeof record.allowance === "number" ? record.allowance : null,
+    runId: typeof record.runId === "string" ? record.runId : null,
+    connectedAt: typeof record.connectedAt === "number" ? record.connectedAt : null,
+    lastSeen: typeof record.lastSeen === "number" ? record.lastSeen : now,
+    runtime,
+    runtimeSince: typeof record.runtimeSince === "number" ? record.runtimeSince : now,
+    deadlineAt: typeof record.deadlineAt === "number" ? record.deadlineAt : null,
+    ownerSocketId: typeof record.ownerSocketId === "string" ? record.ownerSocketId : null,
+  };
+}
+
+function migrateCommand(value: unknown, now: number): StoredCommand {
+  const record = (value ?? {}) as Record<string, unknown>;
+  const action: CommandAction =
+    record.action === "start" ||
+    record.action === "stop" ||
+    record.action === "rotate" ||
+    record.action === "drain"
+      ? record.action
+      : "stop";
+  const status: CommandRecord["status"] =
+    record.status === "queued" ||
+    record.status === "delivered" ||
+    record.status === "acked" ||
+    record.status === "failed"
+      ? record.status
+      : "failed";
+  return {
+    id: typeof record.id === "string" ? record.id : crypto.randomUUID(),
+    action,
+    slot: typeof record.slot === "string" ? record.slot : null,
+    arg: typeof record.arg === "string" ? record.arg : null,
+    params: (record.params ?? null) as StartParams | null,
+    issuedAt: typeof record.issuedAt === "number" ? record.issuedAt : now,
+    issuedBy: typeof record.issuedBy === "string" ? record.issuedBy : "ui",
+    status,
+    result: typeof record.result === "string" ? record.result : null,
+    ackDeadlineAt: typeof record.ackDeadlineAt === "number" ? record.ackDeadlineAt : null,
+    landedRuntime: isRuntimeState(record.landedRuntime) ? record.landedRuntime : null,
+    deliveredTo: typeof record.deliveredTo === "string" ? record.deliveredTo : null,
+  };
 }
 
 function isReport(value: unknown): value is RunnerReport {

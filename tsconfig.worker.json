@@ -4,6 +4,11 @@
     "lib": ["ES2022"],
     "module": "esnext",
     "moduleResolution": "bundler",
+    "baseUrl": ".",
+    "paths": {
+      "@tuxpool/protocol": ["./packages/protocol/src/index.ts"],
+      "@tuxpool/protocol/machines": ["./packages/protocol/src/machines/index.ts"]
+    },
     "strict": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
@@ -12,6 +17,6 @@
     "allowImportingTsExtensions": true,
     "types": ["@cloudflare/workers-types"]
   },
-  "include": ["src/edge/**/*.ts"],
-  "exclude": ["src/edge/**/*.test.ts"]
+  "include": ["src/edge/**/*.ts", "packages/**/*.ts"],
+  "exclude": ["src/edge/**/*.test.ts", "packages/**/*.test.ts"]
 }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { CommandRecord, CommandStatus } from "./protocol.ts";
+import type { CommandRecord, CommandStatus } from "@tuxpool/protocol";
 import {
   commandRowModel,
   commandRowModels,

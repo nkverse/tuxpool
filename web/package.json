@@ -18,11 +18,14 @@
     "@astryxdesign/theme-neutral": "0.7.17",
     "@heroicons/react": "^2.2.0",
     "@stylexjs/stylex": "^0.19.2",
+    "@xstate/react": "^6.1.0",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "xstate": "^5.33.4"
   },
   "devDependencies": {
     "@astryxdesign/cli": "0.7.17",
+    "@statelyai/inspect": "^0.7.2",
     "@stylexjs/unplugin": "^0.19.2",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",

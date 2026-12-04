@@ -27,7 +27,7 @@ import {
   ChevronRightIcon,
   ServerStackIcon,
 } from "@heroicons/react/24/outline";
-import { useEffect, useState, type MouseEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 
 import { saveConfig } from "./config-api.ts";
 import type { ConfigWrite, DefaultsDraft } from "./config-editor-model.ts";
@@ -39,7 +39,9 @@ import {
   defaultsError,
   removeSlot,
 } from "./config-editor-model.ts";
-import type { PoolConfig } from "./protocol.ts";
+import type { PoolConfig } from "@tuxpool/protocol";
+import { requestErrorText } from "./request-model.ts";
+import { useRequest } from "./use-request.ts";
 import type { BoundsField } from "./validation-bounds.ts";
 import { boundsError, boundsText } from "./validation-bounds.ts";
 
@@ -94,17 +96,20 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
   const [draft, setDraft] = useState<DefaultsDraft>(() => defaultsDraft(config));
   const [slotName, setSlotName] = useState("");
   const [removeTarget, setRemoveTarget] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<string | null>(null);
-  const [isSaving, setIsSaving] = useState(false);
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const saveRequest = useRequest();
+  const dirty = useRef(false);
+  const feedback = validationError ?? requestErrorText(saveRequest.state);
 
-  // A new stored config replaces the draft, including one saved by another
-  // open cockpit. An unchanged snapshot leaves unsaved typing alone.
+  // A new stored config replaces the draft only when the operator has not typed
+  // into it. An unchanged snapshot leaves unsaved typing alone.
   const configKey = `${config.updatedAt}|${JSON.stringify(config.slots)}|${JSON.stringify(
     config.defaults,
   )}`;
   useEffect(() => {
+    if (dirty.current) return;
     setDraft(defaultsDraft(config));
-    setFeedback(null);
+    setValidationError(null);
   }, [configKey]);
 
   function selectSection(section: SectionLabel) {
@@ -113,6 +118,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
   }
 
   function updateDraft(patch: Partial<DefaultsDraft>) {
+    dirty.current = true;
     setDraft(current => ({ ...current, ...patch }));
   }
 
@@ -122,30 +128,40 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
   }
 
   function updateDefault(field: BoundsField, value: number | null) {
+    dirty.current = true;
     setDraft(current => ({ ...current, [field]: value }));
   }
 
   async function persist(write: ConfigWrite): Promise<boolean> {
-    if (isSaving) return false;
-    setIsSaving(true);
-    setFeedback(null);
+    if (saveRequest.isPending) return false;
+    setValidationError(null);
 
-    const result = await saveConfig(write);
-    setIsSaving(false);
+    const outcome = await saveRequest.submit({
+      awaitsSnapshot: false,
+      run: async () => {
+        const result = await saveConfig(write);
+        return result.ok
+          ? { ok: true }
+          : { ok: false, reason: result.error };
+      },
+    });
 
-    if (!result.ok) {
-      setFeedback(result.error);
-      announce(result.error, "assertive");
-      return false;
+    if (outcome.status === "accepted") {
+      dirty.current = false;
+      return true;
     }
-
-    return true;
+    const reason =
+      outcome.status === "rejected"
+        ? outcome.reason
+        : "The pool did not answer the save; try again.";
+    announce(reason, "assertive");
+    return false;
   }
 
   async function handleSave() {
     const invalid = defaultsError(draft);
     if (invalid !== null) {
-      setFeedback(invalid);
+      setValidationError(invalid);
       announce(invalid, "assertive");
       return;
     }
@@ -164,15 +180,16 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
   }
 
   function handleCancel() {
+    dirty.current = false;
     setDraft(defaultsDraft(config));
     setExpandedRow(null);
-    setFeedback(null);
+    setValidationError(null);
   }
 
   async function handleAdd() {
     const change = addSlot(config, draft, slotName);
     if (!change.ok) {
-      setFeedback(change.message);
+      setValidationError(change.message);
       announce(change.message, "assertive");
       return;
     }
@@ -255,7 +272,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
           <Button
             label="Add slot"
             variant="secondary"
-            isLoading={isSaving}
+            isLoading={saveRequest.isPending}
             onClick={() => void handleAdd()}
             data-testid="config-add-slot"
           />
@@ -294,7 +311,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
                   aria-label={`Remove ${slot}`}
                   size="sm"
                   variant="ghost"
-                  isDisabled={isSaving}
+                  isDisabled={saveRequest.isPending}
                   onClick={() => setRemoveTarget(slot)}
                   data-testid={`config-remove-${slot}`}
                 />
@@ -324,7 +341,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
             onEdit={() => setExpandedRow("country")}
             onSave={() => void handleSave()}
             onCancel={handleCancel}
-            isSaving={isSaving}>
+            isSaving={saveRequest.isPending}>
             <TextInput
               label="Country"
               value={draft.country}
@@ -345,7 +362,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
               onEdit={() => setExpandedRow(field)}
               onSave={() => void handleSave()}
               onCancel={handleCancel}
-              isSaving={isSaving}>
+              isSaving={saveRequest.isPending}>
               <NumberInput
                 label={label}
                 value={draft[field]}
@@ -451,7 +468,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
         description="The slot leaves the inventory and stays stopped across supervisor cycles. A connected runner is stopped now. Add it back and start it to bring it up again."
         actionLabel="Remove slot"
         actionVariant="destructive"
-        isActionLoading={isSaving}
+        isActionLoading={saveRequest.isPending}
         onAction={() => void handleRemove()}
         data-testid="confirm-remove-slot"
       />

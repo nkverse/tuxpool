@@ -80,6 +80,7 @@ const EXIT = {
 };
 const ACK_RESULT = "stopped by scenario";
 const ACK_DELAY_MS = 1_500;
+const DISPATCH_DELAY_MS = 1_500;
 const ACK_TIMEOUT_MS = production ? 45_000 : 15_000;
 const DISPATCH_TIMEOUT_MS = 30_000;
 
@@ -378,13 +379,18 @@ async function api<T>(route: string, body?: unknown): Promise<T> {
 
 async function startStub(): Promise<string> {
   const port = await freePort();
-  const server = http.createServer((request, response) => {
+  const server = http.createServer(async (request, response) => {
     const dispatch =
       request.method === "POST" &&
       /^\/repos\/[^/]+\/[^/]+\/actions\/workflows\/[^/]+\/dispatches$/.test(
         request.url ?? "",
       );
-    if (dispatch) stubDispatches += 1;
+    if (dispatch) {
+      stubDispatches += 1;
+      // A real GitHub dispatch is not instantaneous. Hold the response so the
+      // cockpit's submitting state is observable before the pool accepts.
+      await delay(DISPATCH_DELAY_MS);
+    }
     response.writeHead(dispatch ? 204 : 404).end();
   });
   await new Promise<void>((resolve, reject) => {
@@ -479,7 +485,7 @@ async function stopWrangler(): Promise<void> {
 }
 
 interface SeedSnapshot {
-  slots: { slot: string; phase: string; connected: boolean; desired: string }[];
+  slots: { slot: string; runtime: string; connected: boolean; desired: string }[];
   exits: { ip: string; port: number }[];
 }
 
@@ -550,7 +556,7 @@ async function seedPool(): Promise<void> {
     const exit = snapshot.exits.find(
       entry => entry.ip === EXIT.ip && entry.port === EXIT.port,
     );
-    if (slot?.connected === true && slot.phase === "holding" && exit !== undefined) {
+    if (slot?.connected === true && slot.runtime === "holding" && exit !== undefined) {
       return;
     }
     await delay(200);
@@ -837,7 +843,60 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     `the start popover for ${SLOT} did not open`,
     30_000,
   );
+
+  // Refusal: the pool, not the browser, refuses an invalid country. The
+  // popover must stay open with the server's exact words and nothing moves.
+  await fillInput(`[data-testid="start-country-${SLOT}"]`, "USA");
   await ab(["find", "testid", "confirm-start", "click"]);
+  await browserWait(
+    `[data-testid="start-error-${SLOT}"]`,
+    `the refused start for ${SLOT} did not show its reason`,
+    20_000,
+  );
+  const refusal = await browserText(`[data-testid="start-error-${SLOT}"]`);
+  assert.ok(
+    refusal.includes('country must be "any" or a two-letter code'),
+    `the refused start did not carry the server's reason: ${refusal}`,
+  );
+  assert.equal(
+    (await browserText(`[data-testid="desired-${SLOT}"]`)).trim().toLowerCase(),
+    "stopped",
+    "a refused start moved the desired state",
+  );
+  const refusalRow = await browserText(`[data-testid="slot-row-${SLOT}"]`);
+  assert.ok(
+    refusalRow.includes("stopped"),
+    `a refused start moved the slot row: ${refusalRow.replace(/\s+/g, " ")}`,
+  );
+  assert.equal(
+    (await ab(["get", "count", '[data-testid="confirm-start"]'])).trim(),
+    "1",
+    "the start popover closed on a refusal",
+  );
+  stamp("refused start keeps the popover open and the row unchanged", startStart);
+
+  // Retry from the same popover. The local dispatch stub holds its response so
+  // the busy state is observable before the pool accepts the start.
+  await fillInput(`[data-testid="start-country-${SLOT}"]`, "any");
+  await ab(["find", "testid", "confirm-start", "click"]);
+  if (!production) {
+    await browserWaitFn(
+      `(() => {
+        const button = document.querySelector('[data-testid="confirm-start"]');
+        if (button === null) return false;
+        return button.getAttribute('aria-busy') === 'true' ||
+          button.getAttribute('aria-disabled') === 'true';
+      })()`,
+      2_000,
+      `start ${SLOT} did not show progress before the response`,
+    );
+    assert.equal(
+      (await browserText(`[data-testid="desired-${SLOT}"]`)).trim().toLowerCase(),
+      "stopped",
+      "the desired state moved before the server accepted the start",
+    );
+    stamp("start button is busy before the row moves", startStart);
+  }
 
   await browserWaitFn(
     `document.querySelector('${statusSelector}')?.textContent?.includes('workflow dispatched') === true`,

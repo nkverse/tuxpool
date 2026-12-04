@@ -4,6 +4,11 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "module": "ESNext",
     "moduleResolution": "bundler",
+    "baseUrl": ".",
+    "paths": {
+      "@tuxpool/protocol": ["../packages/protocol/src/index.ts"],
+      "@tuxpool/protocol/machines": ["../packages/protocol/src/machines/index.ts"]
+    },
     "jsx": "react-jsx",
     "strict": true,
     "noEmit": true,
@@ -14,6 +19,6 @@
     "useDefineForClassFields": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src", "vite.config.ts"],
+  "include": ["src", "vite.config.ts", "../packages/protocol/src/**/*.ts"],
   "exclude": ["src/**/*.test.ts"]
 }

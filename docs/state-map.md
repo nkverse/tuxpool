@@ -1,0 +1,201 @@
+# State map
+
+Every piece of state in tuxpool: what owns it, how long it lives, who may write it, and which
+surfaces read it. Written before the slot-state-machine refactor so that "nothing is ignored"
+can be checked against a document instead of a memory.
+
+Companion documents: `.scratch/slot-state-machine/spec.md` (the chart and the plan),
+`GLOSSARY.md` (canonical terms).
+
+## Owners
+
+One fact, one owner. "Owner" is who is allowed to decide the value; everyone else projects it.
+
+| Owner | Holds | Lives in | Rule |
+|---|---|---|---|
+| Slot actor | Intent and runtime state of one slot | Durable Object, persisted | The only writer of slot state. Runner events are *inputs*, never writes. |
+| Command actor | Lifecycle of one command (`queued → delivered → acked \| failed`) | Durable Object, persisted | Separate from slot state; a command is not a slot state. |
+| Session actor | Authenticated / signed out / expired | Browser | Mirrors a server cookie; never invented locally. |
+| Transport actor | Live / reconnecting / stale, plus backoff | Browser | Owns the socket lifecycle; UI only reads the status. |
+| Request actor | One in-flight operator action | Browser, per command | Born on click, dies on resolution. Holds optimism and its error. |
+| View state | Destination, filters, sorts, columns, density, selection, inspector, rail | Browser `useState` | Every value is legal; no transitions. Never sent to the server. |
+| Form draft | What the operator is typing | Browser `useState` | Seeded from the server, then owned by the operator until submitted or cancelled. |
+| Derived projection | Rows, totals, labels, action enablement | Computed per render | Never stored. If it can be computed, it must not be written. |
+
+The rule that decides the first four: **if you can name the illegal values or the deadline, it
+is an actor; if every value is legal, it is a field.**
+
+## 1. Server state — authoritative
+
+All of it is one document under storage key `"pool"` (`src/edge/pool-object.ts:66-76`),
+rewritten whole on every persist (`:146-148`). One instance named `pool`
+(`src/edge/index.ts:292-294`), one writer, serialized by `blockConcurrencyWhile` (`:122-127`).
+
+### 1.1 Inventory and intent
+
+| Atom | Field | Written by | Lifetime / invariant |
+|---|---|---|---|
+| Slot inventory | `config.slots` | `applyConfig` `:355` from `PUT /v1/config` | Forever. Ordered, names match `/^slot-[a-z0-9-]{1,24}$/`, max 50 (`src/pool/config.ts:27-28,57-65`). |
+| Start defaults | `config.defaults` | `applyConfig` `:355` | Forever. Ranges enforced by `validatePoolConfig` (`src/pool/config.ts:73-81`). |
+| Config timestamp | `config.updatedAt` | `handleConfig` `:329` | Server-owned; a client cannot backdate. Not currently compared on write — see §6. |
+| Intent | `desired[slot] {state, updatedAt}` | `setDesired` `:490-492` only, from start/stop/config add/remove | **Never pruned, never written by a runner event** (`:70-71`). Absent entry means running (`:835-836`). |
+
+### 1.2 Runtime — what the machine replaces
+
+| Atom | Field | Written by | Note |
+|---|---|---|---|
+| Phase | `slots[slot].phase` | socket open `:653`, report `:782`, stop `:511`, ack `:716-717`, close `:740`, re-derived on read `:863` | Replaced by the machine's runtime state. `offline` disappears. |
+| Connected | `slots[slot].connected` | `:654, :248, :783, :739` | Stored, but never trusted: the live socket set wins (`:855-858`). Keep as a projection, not state. |
+| Leasable / unique IPs | `slots[slot]` | `:655-656, :784-785`, zeroed on close `:743-744` | A capability report; zeroed when the socket goes. |
+| Changes spent / allowance | `slots[slot]` | `:657-658, :786-787` | `allowance: null` means unmetered (`src/pool/protocol.ts:36`). Gates rotate (`:539`). |
+| Bucket / country / run id / connectedAt | `slots[slot]` | `:651-652, :659-660`, report `:780-789` | Identity of the runner; from headers at connect, from the report after. |
+| Last seen | `slots[slot].lastSeen` | `:661, :247, :512, :745, :790` | Drives the 30-minute view prune (`:274`). The cause of `stopped → offline`. |
+| Slot view TTL | — | `prune` `:274-279`, alarm `:887-890` | Views older than `max(ttl*2, 30 min)` are dropped. Intent survives. |
+
+### 1.3 Exits and commands
+
+| Atom | Field | Written by | Invariant |
+|---|---|---|---|
+| Exit registry | `exits[\`ip:port\`]` | register `:219-224`, heartbeat `:243`, prune `:269`, unregister `:388` | Exactly one record per IP (`src/pool/registry.ts:78`). Only the holding slot may remove (`:383-387`). `firstSeen` preserved so a refresh cannot outrank an older record (`:216`, `registry.ts:68`). |
+| Exit liveness | `exits[*].live` | `register` only | Never re-evaluated after registration; heartbeat touches `lastSeen` only (`:243`). |
+| Command log | `commands[]` | `recordCommand` `:485-487`, status updates `:439, :514, :560, :611-621, :711` | Last 50 (`:84`). `issuedBy` is `"ui"` in practice only. |
+| Duplicates removed | `duplicatesRemoved` | register `:224` | Monotonic counter; never corrected when an evicted exit returns. |
+
+### 1.4 Events into the machine
+
+These are inputs, not writes. Each currently mutates the document directly; after the
+refactor each becomes a transition request that the machine accepts or rejects.
+
+| Event | Entry | Currently changes |
+|---|---|---|
+| `StartAccepted` | `POST /v1/command start` `:419-448` | intent (before dispatch — a bug), command record |
+| `StopAccepted` | `POST /v1/command stop` `:498-519` | intent, phase if no runner, command record |
+| `DrainAccepted` | `POST /v1/command drain` → `deliver` `:522-549` | command record only; phase on ack |
+| `RotateAccepted` | `POST /v1/command rotate` → `deliver` `:522-549` | command record only; allowance gate |
+| `RunnerConnected` | socket open `:627-682` | creates/overwrites the view, `phase: building` |
+| `RunnerReported` | WS `report` `:698-704` → `:775-792` | replaces the view wholesale |
+| `CommandAcked` | WS `ack` `:705-724` | command status, phase for stop/drain |
+| `RunnerDisconnected` | close `:730-757` | `connected`, phase, leasable, unique IPs |
+| `DeadlineElapsed` | alarm `:887-890` (60 s) | nothing today — prune only |
+| `ConfigChanged` | `PUT /v1/config` `:342-370` | intent per added/removed slot, possibly a stop command |
+
+## 2. Client state
+
+One WebSocket (`web/src/feed.ts`), one snapshot holder (`web/src/use-live-feed.ts:23`), props
+downward. There is no client cache library and no second copy of slot data.
+
+### 2.1 Session — becomes a session actor
+
+| Atom | Where | Notes |
+|---|---|---|
+| `phase` | `App.tsx:15` | `checking \| signedOut \| signedIn`; plus an expired-notice path. Three states and one event set: a machine. |
+| `notice` | `App.tsx:16` | Explains an expiry; belongs to the `signedOut` state, not beside it. |
+| `isLoggingOut` | `App.tsx:17` | Request state; folds into the session actor's `signingOut`. |
+| `cancelled` ×2 | `App.tsx:28,52` | Effect-local race guards; disappear when the actor owns the check. |
+
+### 2.2 Transport — becomes a transport actor
+
+| Atom | Where | Notes |
+|---|---|---|
+| `status` | `feed.ts:39` closure + `use-live-feed.ts:29` React | Held twice; the closure copy drives backoff, the React copy drives render. |
+| `failures` | `feed.ts:38` | Reconnect counter → backoff. |
+| `retryTimer`, `handshakeTimer`, `socket`, `stopped`, `ws`, `down` | `feed.ts:34-38, 80, 89` | Connection mechanics; all legal values, but they have a lifecycle and deadlines, so the actor owns them and the component reads a status. |
+
+### 2.3 View state — stays `useState`
+
+| Surface | Atoms | Where |
+|---|---|---|
+| Shell | `view`, `isRailCollapsed`, `exitFocus` | `CockpitShell.tsx:146-149` |
+| Slots table | `query`, `phaseFilter`, `density`, `activeSlot`, `activeColumns`/`columnState`, `detailWidth`, `isCompactSurface` | `SlotTable.tsx:205-217, 268-273` |
+| Exits table | `slotFilter`, `countryFilter`, `activeColumns`, `density`, `activeId`, `detailWidth`, `isCompactSurface` | `ExitTable.tsx:247-266` |
+| Config | `activeSection`, `mobileView`, `isNarrow`, `expandedRow` | `ConfigEditor.tsx:89-93` |
+
+### 2.4 Form drafts — stay `useState`
+
+| Draft | Where | Seeded from |
+|---|---|---|
+| Start popover `country/roots/branch/holdMinutes/maxCycles` | `SlotControls.tsx:150-154` | Snapshot defaults, **at mount only** — a new snapshot never reaches an open draft (intentional: don't clobber typing, but it must re-seed on open). |
+| Config `draft` | `ConfigEditor.tsx:94` | Snapshot defaults, re-synced by `configKey` (`:102-108`) and on cancel (`:167`). |
+| New slot `slotName` | `ConfigEditor.tsx:95` | Operator only. |
+| Login `token` | `LoginScreen.tsx:29` | Operator only; cleared when the request starts. |
+
+### 2.5 Request state — the six ad-hoc flags become request actors
+
+| Flag | Where | Replaced by |
+|---|---|---|
+| `isSubmitting`, `error` (start) | `SlotControls.tsx:155-156` | Request actor per start |
+| `isStopping`, `error` (stop) | `SlotControls.tsx:325-326` | Request actor per stop |
+| `isDraining` | `SlotControls.tsx:48` | Request actor per drain |
+| `isRotating`, `dialogError` | `ExitTable.tsx:257-258` | Request actor per rotate |
+| `isSaving`, `feedback` | `ConfigEditor.tsx:97-98` | Request actor per config write |
+| `issued: CommandRecord[]` ×2 | `SlotControls.tsx:46`, `ExitTable.tsx:255` | The request actor holds the one record it created; dropped once the snapshot carries that id. |
+| `transportError` | `SlotControls.tsx:47` | Belongs to the request actor, not the control. |
+
+Six booleans, six error strings, two local command arrays — all expressing one shape:
+`idle → submitting → accepted | rejected | timed-out`.
+
+### 2.6 Ephemeral — stays local
+
+`open` (start popover, `SlotControls.tsx:149`), `isOpen` (stop dialog, `:324`), `confirm` +
+`removeTarget` (dialogs, `ExitTable.tsx:256`, `ConfigEditor.tsx:96`), `announced` dedupe maps
+(`SlotControls.tsx:50`, `ExitTable.tsx:260`), toast queue (`ConfigEditor.tsx:157-163`),
+`lastRowRef` focus restore (`SlotTable.tsx:218`), resize widths (`SlotTable.tsx:206`,
+`ExitTable.tsx:261`).
+
+One defect here: `confirm` holds a **copy** of an exit row (`ExitTable.tsx:350`), so the rotate
+dialog can show an exit that has already left the snapshot. It should hold the id like
+`activeId` does.
+
+### 2.7 Derived — never stored
+
+Rows (`SlotTable.tsx:220-227`, `ExitTable.tsx:274-283`), phase options (`:229`), filtered sets
+(`:235`, `ExitTable.tsx:379`), recent commands (`SlotTable.tsx:456`), totals
+(`web/src/totals.ts:23`), action enablement (`web/src/slot-controls-model.ts:26-87`), labels
+(`web/src/slot-table-model.ts:51-94`), badge count (`CockpitShell.tsx:137-140`), stale flag
+(`:141`).
+
+## 3. Relations — mirrors and rulings
+
+| Mirror | Where | Ruling |
+|---|---|---|
+| `latest` merge of local `issued` vs `snapshot.commands` | `slot-controls-model.ts:126-161` | Collapse: the snapshot is the truth; the request actor contributes exactly one record until the snapshot echoes it. |
+| Feed `status` in closure and React | `feed.ts:39`, `use-live-feed.ts:29` | Transport actor owns it; React subscribes. |
+| `isLoggingOut` vs `isSubmitting` (login) | `App.tsx:17`, `LoginScreen.tsx:31` | Two names, one transition → session actor. |
+| `exitFocus` → `initialSlotFilter` → `slotFilter` | `CockpitShell.tsx:149,299` → `ExitTable.tsx:247-249` | Keep as a one-shot intent owned by the shell; the table applies it and may then diverge. |
+| Rotate dialog row copy vs `activeId` | `ExitTable.tsx:254` vs `:256` | Collapse to id; resolve from the snapshot at render. |
+| Columns held twice in the slot table | `SlotTable.tsx:216` vs `:268-273` | Collapse: `columnState` is the controller, `activeColumns` its value. |
+| `slotCount` and `visible` both call `deriveSlotRows` | `CockpitShell.tsx:140`, `SlotTable.tsx:221` | Compute once in the shell, pass down. |
+| Totals partially re-summed | `totals.ts:23-44` re-sums two of seven | Server computes all seven; the client copies. |
+| Two clocks: browser receive time vs `snapshot.now` | `use-live-feed.ts:29` vs `SlotTable.tsx:225` | **Keep both, name them.** One is feed staleness, the other domain age. Not a mirror. |
+| Actions computed in the browser | `slot-controls-model.ts:26-87` | Delete the rules; render the server-computed `actions[]`. |
+
+## 4. Actions and their effects
+
+What the operator sees for each action, across every surface. This is the table the refactor
+must make true.
+
+| Action | Trigger (button) | Dialog | Row / inspector | Command log |
+|---|---|---|---|---|
+| Start (stopped slot) | `submitting` on click: spinner, disabled | closes on accept, stays open with reason on refuse | intent running; runtime `awaiting-supervisor` immediately, `building` on connect, `holding` on first report | new command `queued → delivered` or `failed` |
+| Start now (waiting, disconnected) | same | same | runtime re-enters `awaiting-supervisor` with a fresh deadline | new command |
+| Stop | confirm dialog names the slot | closes on accept | `stopping` → `stopped`; no decay afterwards | command |
+| Drain | disabled unless connected, reason from server | — | `draining` → `awaiting-supervisor` when the runner leaves (recycle) | command |
+| Rotate | disabled when allowance is 0, reason from server | closes on accept | exit row unchanged until the runner rotates; command status carries the outcome | command |
+| Add slot | per-row save | — | new row `awaiting-supervisor` **with no deadline** (nothing was dispatched) | none — config does not dispatch |
+| Remove slot | confirm | — | intent stopped; `stopped` once the runner leaves | stop command only if a runner is attached (`:363-365`) |
+| Edit defaults | per-row save | — | nothing until the next dispatch | none |
+
+## 5. Decisions taken
+
+1. **Ownership checks**: the guards that protect a slot's model — a report naming another slot,
+   an acknowledgement from a socket that did not receive the command, a second runner on a held
+   slot — belong to the slot-state refactor. The boundary ones (pool-wide prune with a caller's
+   window, exit registration for arbitrary slots, configuration writes without a timestamp
+   comparison) are tracked in `.scratch/pool-authorization/spec.md`.
+2. **Deadlines** live in one table in the slot-state spec. The acknowledgement deadline is read
+   from the runtime state a command landed in, because a command issued during a build is only
+   applied at a root boundary and would otherwise be failed while it is still legitimate.
+3. **Config write shape**: deferred with the authorization spec. The cause is the missing
+   timestamp comparison; a patch narrows the window without closing it.
+4. **Totals**: deferred to its own change. Moving two numbers to server-side counts is a display
+   correction, not a state-model one.
