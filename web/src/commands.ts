@@ -7,7 +7,7 @@
  */
 
 import { readJson, reportIfUnauthorized } from "./http.ts";
-import type { CommandAction, CommandRecord, StartParams } from "./protocol.ts";
+import type { CommandAction, CommandRecord, StartParams } from "@tuxpool/protocol";
 
 export interface CommandRequest {
   action: CommandAction;

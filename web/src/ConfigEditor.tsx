@@ -39,7 +39,7 @@ import {
   defaultsError,
   removeSlot,
 } from "./config-editor-model.ts";
-import type { PoolConfig } from "./protocol.ts";
+import type { PoolConfig } from "@tuxpool/protocol";
 import type { BoundsField } from "./validation-bounds.ts";
 import { boundsError, boundsText } from "./validation-bounds.ts";
 

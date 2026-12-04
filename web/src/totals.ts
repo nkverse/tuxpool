@@ -1,4 +1,4 @@
-import type { PoolSnapshot } from "./protocol.ts";
+import type { PoolSnapshot } from "@tuxpool/protocol";
 
 /** The headline totals the cockpit shows above the tables. */
 export interface PoolTotals {

@@ -6,7 +6,7 @@
  * only transient request state; this module owns every word the operator reads.
  */
 
-import type { CommandAction, CommandRecord, SlotView } from "./protocol.ts";
+import type { CommandAction, CommandRecord, SlotView } from "@tuxpool/protocol";
 
 export interface ActionResult {
   enabled: boolean;

@@ -12,7 +12,7 @@
  */
 
 import { SESSION_EXPIRED_EVENT, mintUiTicket } from "./session.ts";
-import type { PoolSnapshot, ServerMessage } from "./protocol.ts";
+import type { PoolSnapshot, ServerMessage } from "@tuxpool/protocol";
 
 export type FeedStatus = "connecting" | "live" | "reconnecting" | "offline";
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { CommandRecord, SlotView } from "./protocol.ts";
+import type { CommandRecord, SlotView } from "@tuxpool/protocol";
 import {
   commandStatusText,
   drainAction,

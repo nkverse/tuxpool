@@ -3,7 +3,7 @@
 import type { ReactNode } from "react";
 
 import { ExitTable } from "./ExitTable";
-import type { PoolSnapshot } from "./protocol";
+import type { PoolSnapshot } from "@tuxpool/protocol";
 
 export interface ExitsDestinationProps {
   snapshot: PoolSnapshot;

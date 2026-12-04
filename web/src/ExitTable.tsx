@@ -52,7 +52,7 @@ import type {
   ExitRecord,
   PoolSnapshot,
   SlotView,
-} from "./protocol.ts";
+} from "@tuxpool/protocol";
 import {
   commandStatusText,
   latestSlotCommand,

@@ -7,22 +7,9 @@
  * start popover.
  */
 
-export interface PoolDefaults {
-  /** ISO-2 country code, or `any`. */
-  country: string;
-  roots: number;
-  branch: number;
-  holdMinutes: number;
-  maxCycles: number;
-}
+import type { PoolConfig, PoolDefaults } from "@tuxpool/protocol";
 
-export interface PoolConfig {
-  /** Ordered inventory; the supervisor fills exactly these slots. */
-  slots: string[];
-  defaults: PoolDefaults;
-  /** Server-set when the document is written; `0` means the defaults were never stored. */
-  updatedAt: number;
-}
+export type { PoolConfig, PoolDefaults };
 
 const SLOT_NAME_PATTERN = /^slot-[a-z0-9-]{1,24}$/;
 export const MAX_SLOTS = 50;

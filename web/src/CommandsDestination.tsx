@@ -3,7 +3,7 @@
 import type { ReactNode } from "react";
 
 import { CommandLog } from "./CommandLog";
-import type { PoolSnapshot } from "./protocol";
+import type { PoolSnapshot } from "@tuxpool/protocol";
 
 export interface CommandsDestinationProps {
   snapshot: PoolSnapshot;

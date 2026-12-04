@@ -7,7 +7,7 @@
  * an invented value.
  */
 
-import type { CommandRecord, CommandStatus } from "./protocol.ts";
+import type { CommandRecord, CommandStatus } from "@tuxpool/protocol";
 
 type CommandStatusTone = "success" | "warning" | "error" | "accent";
 
