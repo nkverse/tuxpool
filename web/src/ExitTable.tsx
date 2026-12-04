@@ -47,16 +47,17 @@ import {
 
 import { sendCommand } from "./commands.ts";
 import { formatAge } from "./format.ts";
-import type {
-  CommandRecord,
-  ExitRecord,
-  PoolSnapshot,
-  SlotView,
-} from "@tuxpool/protocol";
 import {
   commandStatusText,
   latestSlotCommand,
 } from "./slot-controls-model.ts";
+import {
+  failureReason,
+  requestErrorText,
+  requestProgressText,
+} from "./request-model.ts";
+import type { ExitRecord, PoolSnapshot, SlotView } from "@tuxpool/protocol";
+import { useRequest } from "./use-request.ts";
 import {
   COMPACT_SURFACE_QUERY,
   DENSITY_OPTIONS,
@@ -251,11 +252,9 @@ export function ExitTable({
     useState<ExitColumnKey[]>(DEFAULT_COLUMNS);
   const [density, setDensity] = useState<Density>("balanced");
   const [activeId, setActiveId] = useState<string | null>(null);
-  const [issued, setIssued] = useState<CommandRecord[]>([]);
   /** The rotate dialog's target id; the row is resolved from the snapshot. */
   const [confirmId, setConfirmId] = useState<string | null>(null);
-  const [dialogError, setDialogError] = useState<string | null>(null);
-  const [isRotating, setIsRotating] = useState(false);
+  const rotateRequest = useRequest(snapshot.commands);
   const announce = useAnnounce();
   const announced = useRef(new Map<string, string>());
   const detailWidth = useResizable({
@@ -317,36 +316,33 @@ export function ExitTable({
     if (!known) setCountryFilter(ALL);
   }, [countryFilter, countryOptions]);
 
-  // The snapshot's record for the same id replaces this tab's immediate reply.
-  // A rotate that removes its row must still be able to report the ack, so the
-  // latest issued command is shown above the table, not only in the row.
-  const issuedIds = useMemo(
-    () => new Set(issued.map(command => command.id)),
-    [issued],
-  );
-  const latestRotate = useMemo(
-    () =>
-      latestSlotCommand(
-        snapshot.commands.filter(command => issuedIds.has(command.id)),
-        issued,
-        null,
-        "rotate",
-      ),
-    [issued, issuedIds, snapshot.commands],
-  );
+  // The snapshot's record for the id this dialog issued, or the newest rotate
+  // the snapshot holds. A rotate that removes its row still reports its ack
+  // above the table, because the row is not the command's home.
+  const latestRotate = useMemo(() => {
+    if (rotateRequest.serverId !== null) {
+      return (
+        snapshot.commands.find(
+          command => command.id === rotateRequest.serverId,
+        ) ?? null
+      );
+    }
+    return latestSlotCommand(snapshot.commands, null, "rotate");
+  }, [rotateRequest.serverId, snapshot.commands]);
 
   useEffect(() => {
-    if (latestRotate === null) return;
-    const key = `${latestRotate.status}|${latestRotate.result ?? ""}`;
-    if (announced.current.get(latestRotate.id) === key) return;
-    announced.current.set(latestRotate.id, key);
-    announce(
-      `Rotate ${latestRotate.arg ?? "exit"} ${commandStatusText(latestRotate)}`,
-    );
-  }, [latestRotate, announce]);
+    const id = rotateRequest.serverId;
+    if (id === null) return;
+    const record = snapshot.commands.find(command => command.id === id);
+    if (record === undefined) return;
+    const key = `${record.status}|${record.result ?? ""}`;
+    if (announced.current.get(record.id) === key) return;
+    announced.current.set(record.id, key);
+    announce(`Rotate ${record.arg ?? "exit"} ${commandStatusText(record)}`);
+  }, [rotateRequest.serverId, snapshot.commands, announce]);
 
   function openRotate(row: ExitRow) {
-    setDialogError(null);
+    rotateRequest.reset();
     setConfirmId(row.id);
   }
 
@@ -360,33 +356,33 @@ export function ExitTable({
   useEffect(() => {
     if (confirmId === null || confirmExit !== undefined) return;
     setConfirmId(null);
-    setDialogError(null);
+    rotateRequest.reset();
   }, [confirmId, confirmExit]);
 
   async function confirmRotate() {
-    if (confirmExit === undefined || isRotating) return;
-    setIsRotating(true);
-    setDialogError(null);
-    const result = await sendCommand({
-      action: "rotate",
-      slot: confirmExit.slot,
-      arg: confirmExit.ip,
+    if (confirmExit === undefined || rotateRequest.isPending) return;
+    const exit = confirmExit;
+    const outcome = await rotateRequest.submit({
+      awaitsSnapshot: true,
+      run: async () => {
+        const result = await sendCommand({
+          action: "rotate",
+          slot: exit.slot,
+          arg: exit.ip,
+        });
+        if (result.record === null) {
+          return { ok: false, reason: result.error };
+        }
+        if (result.record.status === "failed") {
+          // A refusal is the answer; do not wait for the snapshot copy.
+          return { ok: false, reason: failureReason(result.record) };
+        }
+        return { ok: true, commandId: result.record.id };
+      },
     });
-    setIsRotating(false);
-
-    const record = result.record;
-    if (record === null) {
-      setDialogError(result.error);
-      return;
-    }
-    setIssued(current => [...current, record]);
-    // A failed result is the operator's answer, not something to hide behind a
-    // closed dialog. Only a delivered/queued command dismisses the warning.
-    if (record.status === "failed") {
-      setDialogError(commandStatusText(record));
-      return;
-    }
-    setConfirmId(null);
+    // A refusal is the operator's answer, not something to hide behind a closed
+    // dialog. Only acceptance dismisses it.
+    if (outcome.status === "accepted") setConfirmId(null);
   }
 
   const filtered = useMemo(
@@ -758,12 +754,14 @@ export function ExitTable({
                   </HStack>
                 </HStack>
 
-                {latestRotate !== null ? (
+                {latestRotate !== null || rotateRequest.isPending ? (
                   <Text
                     type="supporting"
                     color="secondary"
                     data-testid="rotate-status">
-                    {`Rotate ${latestRotate.arg ?? "exit"}: ${commandStatusText(latestRotate)}`}
+                    {latestRotate === null
+                      ? requestProgressText("rotate")
+                      : `Rotate ${latestRotate.arg ?? "exit"}: ${commandStatusText(latestRotate)}`}
                   </Text>
                 ) : null}
               </VStack>
@@ -819,8 +817,9 @@ export function ExitTable({
           isOpen
           onOpenChange={isOpen => {
             if (!isOpen) {
+              if (rotateRequest.isPending) return;
               setConfirmId(null);
-              setDialogError(null);
+              rotateRequest.reset();
             }
           }}
           width={440}
@@ -833,8 +832,9 @@ export function ExitTable({
                 subtitle={`This spends one change from ${confirmExit.slot}'s bucket.`}
                 onOpenChange={isOpen => {
                   if (!isOpen) {
+                    if (rotateRequest.isPending) return;
                     setConfirmId(null);
-                    setDialogError(null);
+                    rotateRequest.reset();
                   }
                 }}
               />
@@ -846,10 +846,10 @@ export function ExitTable({
                     The old exit is released and a fresh address is leased. The
                     replacement appears as soon as the runner confirms.
                   </Text>
-                  {dialogError !== null ? (
+                  {requestErrorText(rotateRequest.state) !== null ? (
                     <Banner
                       status="error"
-                      title={dialogError}
+                      title={requestErrorText(rotateRequest.state) ?? ""}
                       container="card"
                       data-testid="rotate-error"
                     />
@@ -863,15 +863,17 @@ export function ExitTable({
                   <Button
                     label="Cancel"
                     variant="secondary"
+                    isDisabled={rotateRequest.isPending}
                     onClick={() => {
                       setConfirmId(null);
-                      setDialogError(null);
+                      rotateRequest.reset();
                     }}
                   />
                   <Button
                     label="Rotate exit"
                     variant="primary"
-                    isLoading={isRotating}
+                    isLoading={rotateRequest.isPending}
+                    isDisabled={rotateRequest.isPending}
                     onClick={() => void confirmRotate()}
                     data-testid="confirm-rotate"
                   />

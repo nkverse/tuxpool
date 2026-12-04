@@ -38,11 +38,12 @@ test("command status never invents an ack", () => {
   );
 });
 
-test("the snapshot record for an id replaces the local response", () => {
-  const local = command({ id: "cmd-1", status: "delivered", result: null });
+test("the snapshot is the only command source", () => {
   const authoritative = command({ id: "cmd-1", status: "acked", result: "stopped by runner" });
+  const older = command({ id: "cmd-0", issuedAt: NOW - 1_000, status: "delivered" });
 
-  const resolved = latestSlotCommand([authoritative], [local], "slot-0");
+  const resolved = latestSlotCommand([older, authoritative], "slot-0");
+  assert.equal(resolved?.id, "cmd-1");
   assert.equal(resolved?.status, "acked");
   assert.equal(resolved?.result, "stopped by runner");
 });
@@ -51,8 +52,8 @@ test("the newest command for a slot wins", () => {
   const older = command({ id: "old", issuedAt: NOW - 1_000, status: "acked" });
   const newer = command({ id: "new", issuedAt: NOW, status: "delivered" });
 
-  assert.equal(latestSlotCommand([older, newer], [], "slot-0")?.id, "new");
-  assert.equal(latestSlotCommand([older, newer], [], "slot-1"), null);
+  assert.equal(latestSlotCommand([older, newer], "slot-0")?.id, "new");
+  assert.equal(latestSlotCommand([older, newer], "slot-1"), null);
 });
 
 test("a cross-slot lookup can narrow to one action", () => {
@@ -64,6 +65,6 @@ test("a cross-slot lookup can narrow to one action", () => {
     issuedAt: NOW + 1_000,
   });
 
-  assert.equal(latestSlotCommand([stop, rotate], [], null, "rotate")?.id, "rotate");
-  assert.equal(latestSlotCommand([stop, rotate], [], null, "rotate")?.slot, "slot-1");
+  assert.equal(latestSlotCommand([stop, rotate], null, "rotate")?.id, "rotate");
+  assert.equal(latestSlotCommand([stop, rotate], null, "rotate")?.slot, "slot-1");
 });
