@@ -135,6 +135,9 @@ function cookieHeader(value: string): string {
   return `${SESSION_COOKIE}=${value}`;
 }
 
+const delay = (ms: number): Promise<void> =>
+  new Promise(resolve => setTimeout(resolve, ms));
+
 async function main(): Promise<void> {
   loadEnvFile();
 
@@ -267,7 +270,19 @@ async function main(): Promise<void> {
     headers: { cookie: cookieHeader(cookie) },
   });
   expectStatus(snapshotResponse, 200, "snapshot status");
-  const snapshot = await jsonBody(snapshotResponse, "snapshot JSON");
+  let snapshot = await jsonBody(snapshotResponse, "snapshot JSON");
+  // An immediate code update restarts the object lazily on its next request,
+  // so a correct deploy can answer from the old class for a few seconds. Wait
+  // the restart out before treating a schema mismatch as a release failure.
+  const schemaDeadline = Date.now() + 30_000;
+  while (snapshot.schema !== SNAPSHOT_SCHEMA && Date.now() < schemaDeadline) {
+    await delay(1_000);
+    const retryResponse = await get(`${base}/v1/snapshot`, {
+      headers: { cookie: cookieHeader(cookie) },
+    });
+    expectStatus(retryResponse, 200, "snapshot status while waiting for the object");
+    snapshot = await jsonBody(retryResponse, "snapshot JSON");
+  }
   if (snapshot.version !== 1) {
     fail("snapshot JSON", `version is ${JSON.stringify(snapshot.version)}, expected protocol 1`);
   }
