@@ -7,6 +7,9 @@ const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 const protocolModule = fileURLToPath(
   new URL("../packages/protocol/src/index.ts", import.meta.url),
 );
+const machinesModule = fileURLToPath(
+  new URL("../packages/protocol/src/machines/index.ts", import.meta.url),
+);
 
 // `stylex.vite()` compiles only your own source. Astryx packages ship prebuilt
 // CSS; the plugin exists because some page templates carry their layout in
@@ -18,6 +21,9 @@ export default defineConfig({
       // The shared wire contract lives outside this npm project, so the worker,
       // the cockpit and the tests all compile against one file rather than a
       // hand-copied mirror.
+      // The machines subpath comes first so it is not swallowed by the package
+      // root alias.
+      "@tuxpool/protocol/machines": machinesModule,
       "@tuxpool/protocol": protocolModule,
     },
   },

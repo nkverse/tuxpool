@@ -7,16 +7,34 @@ import { createRoot } from "react-dom/client";
 
 import App from "./App";
 import { defaultThemeSlug, themes } from "./astryx-themes";
+import { setRequestInspector } from "./request-inspector.ts";
 
 const root = document.getElementById("root");
 if (root === null) throw new Error("missing #root element");
 
-createRoot(root).render(
-  <StrictMode>
-    {/* The cockpit is dark by contract; `data-theme` on <html> keeps the first
-        paint dark before React runs. */}
-    <Theme theme={themes[defaultThemeSlug]} mode="dark">
-      <App />
-    </Theme>
-  </StrictMode>,
-);
+async function start(): Promise<void> {
+  // The v5 inspector is a development toy. It is imported dynamically and only
+  // under DEV, so a production build has no path to it.
+  if (import.meta.env.DEV) {
+    try {
+      const { createBrowserInspector } = await import("@statelyai/inspect");
+      const inspector = createBrowserInspector({ autoStart: false });
+      inspector.start();
+      setRequestInspector(inspector.inspect);
+    } catch {
+      // An unavailable inspector must never keep the cockpit from rendering.
+    }
+  }
+
+  createRoot(root as HTMLElement).render(
+    <StrictMode>
+      {/* The cockpit is dark by contract; `data-theme` on <html> keeps the first
+          paint dark before React runs. */}
+      <Theme theme={themes[defaultThemeSlug]} mode="dark">
+        <App />
+      </Theme>
+    </StrictMode>,
+  );
+}
+
+void start();
