@@ -1,0 +1,142 @@
+# tuxpool
+
+The pool of GitHub runners that hold egress capacity, and the cockpit an operator uses to run it.
+
+## Capacity
+
+**Slot**:
+One GitHub Actions runner with one egress IP, and therefore one bucket.
+_Avoid_: worker, node, agent
+
+**Pool**:
+The whole set of slots the operator manages, together with the exits those slots hold.
+_Avoid_: cluster, fleet
+
+**Runner**:
+The process inside a **slot** that builds and holds **exits**.
+_Avoid_: worker, agent, job
+
+**Bucket**:
+The account and egress IP pair that search changes are spent against, named by the **runner**'s
+own egress IP.
+_Avoid_: quota key, identity
+
+**Exit**:
+One held `ip:port` relay tunnel, supplied by a **slot**.
+_Avoid_: proxy, node, tunnel
+
+**Allowance**:
+How many changes a **bucket** may still spend. An unmetered **bucket** has no allowance.
+_Avoid_: budget, quota, credits
+
+**Change**:
+One spent bucket mutation: a **rotate**, or the search that proves a **bucket** is alive.
+_Avoid_: spend, hit, request
+
+**Cycle**:
+One generation of a **slot**: the workflow run, its build and its hold.
+_Avoid_: iteration, attempt
+
+**Supervisor**:
+The external scheduler that starts **runners** the **pool** is missing. It never stops anything.
+_Avoid_: reconciler, controller, autoscaler
+
+## Slot state
+
+**Intent**:
+What the operator wants for a **slot**: running or stopped. Runner events never change it.
+_Avoid_: desired state, target, spec
+
+**Runtime state**:
+What a **slot** is actually doing now. One of: waiting for supervisor, building, holding,
+draining, stopping, stopped, lost.
+_Avoid_: phase, status, health
+
+**Waiting for supervisor**:
+**Intent** is running and no **runner** is attached; either a dispatch is in flight or the
+**supervisor** is expected to fill the **slot**.
+_Avoid_: pending, idle, offline
+
+**Building**:
+A **runner** is attached to the **slot** and has not yet reported readiness.
+_Avoid_: starting, booting, provisioning
+
+**Holding**:
+The **runner** reports the **slot** as ready and leasable.
+_Avoid_: ready, running, active
+
+**Draining**:
+The **slot** is being retired so its capacity moves on, and it is expected to return.
+_Avoid_: rotating, recycling, retiring
+
+**Stopping**:
+The operator stopped the **slot** and the **runner** is shutting down.
+_Avoid_: terminating, killing
+
+**Stopped**:
+**Intent** is stopped and no **runner** is attached.
+_Avoid_: offline, down, idle
+
+**Lost**:
+A **runner** was expected and none arrived in time, or one left and nothing replaced it.
+_Avoid_: offline, dead, failed
+
+## Commands
+
+**Command**:
+One operator instruction for a **slot**: start, stop, drain or rotate.
+_Avoid_: job, task, action
+
+**Dispatch**:
+The act of asking GitHub to create a **runner** for a **slot**. A dispatch is not a runner.
+_Avoid_: start, trigger, launch
+
+**Queued**:
+A **command** has been accepted and not yet reached a **runner**.
+_Avoid_: pending, sent
+
+**Delivered**:
+A **command** reached a connected **runner**.
+_Avoid_: sent, applied
+
+**Acked**:
+A **runner** confirmed it applied the **command**.
+_Avoid_: done, completed, succeeded
+
+**Failed**:
+A **command** had nowhere to go, was refused, or was never acknowledged.
+_Avoid_: error, rejected
+
+## Cockpit
+
+**Cockpit**:
+The operator's web interface to the **pool**.
+_Avoid_: dashboard, console, admin
+
+**Destination**:
+One top-level screen of the **cockpit**: Slots, Exits, Commands or Config.
+_Avoid_: page, tab, route
+
+**Inspector**:
+The detail panel opened from a table row.
+_Avoid_: drawer, sidebar, detail pane
+
+**Command log**:
+The chronological record of **commands**.
+_Avoid_: activity feed, history, events
+
+**Summary line**:
+The one-line totals above the slot table.
+_Avoid_: stat strip, tiles, cards
+
+**Live feed**:
+The push channel that delivers snapshots of the **pool**.
+_Avoid_: websocket, stream, socket
+
+**Snapshot**:
+The complete **pool** state as last delivered by the **live feed**.
+_Avoid_: state dump, payload
+
+**Session**:
+An operator's authenticated access to the **cockpit**.
+_Avoid_: login, auth token, account
