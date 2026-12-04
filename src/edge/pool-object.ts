@@ -1204,10 +1204,12 @@ export class PoolObject implements DurableObject {
       (a, b) => a.firstSeen - b.firstSeen || a.ip.localeCompare(b.ip),
     );
     // Intent outlives the runtime view, so a slot the operator stopped still shows
-    // up after its runner is gone and after a prune.
+    // up after its runner is gone and after a prune. Configured inventory is a
+    // slot too: a fresh pool's default config must publish its action list.
     const names = new Set([
       ...Object.keys(this.state.slots),
       ...Object.keys(this.state.desired),
+      ...this.config().slots,
     ]);
     const slots = [...names]
       .map((slot) => this.slotView(slot, now))
