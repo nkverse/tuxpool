@@ -308,6 +308,40 @@ async function main(): Promise<void> {
   assert.equal(runnerHello.slot, "edge-slot-1");
   ok("runner socket connects with its slot");
 
+  // A report may only name the slot the socket claimed; another slot is refused
+  // and no fact about it changes.
+  const beforeReport = await api<PoolSnapshot>("/v1/snapshot");
+  const otherSlotBefore = beforeReport.slots.find((slot) => slot.slot === "edge-slot-0") ?? null;
+  runner.ws.send(
+    JSON.stringify({
+      type: "report",
+      report: {
+        slot: "edge-slot-0",
+        bucket: "198.51.100.9",
+        country: "ZZ",
+        phase: "holding",
+        leasable: 99,
+        uniqueIps: 99,
+        changesSpent: 99,
+        allowance: 99,
+        runId: "intruder",
+      },
+    }),
+  );
+  const reportRefusal = (await waitNext(
+    runner.state,
+    (m) => m.type === "error",
+    "report refusal",
+  )) as Extract<ServerMessage, { type: "error" }>;
+  assert.equal(reportRefusal.message, "report slot does not match the socket claim");
+  const afterReport = await api<PoolSnapshot>("/v1/snapshot");
+  assert.deepEqual(
+    afterReport.slots.find((slot) => slot.slot === "edge-slot-0") ?? null,
+    otherSlotBefore,
+    "a mismatched report must change no slot fact",
+  );
+  ok("a report naming another slot is refused and changes nothing");
+
   const command = await api<{ id: string; status: string }>(
     "/v1/command",
     { action: "drain", slot: "edge-slot-1" },
@@ -331,16 +365,23 @@ async function main(): Promise<void> {
   await delay(100);
   assert.equal(await commandStatus(), "delivered", "a UI ack must be ignored");
 
-  // Another slot's runner must not be able to ack it either.
+  // Another slot's runner must not be able to ack it either, and the refusal is
+  // visible to the caller rather than silently dropped.
   const wrongRunner = await socket({ role: "runner", slot: "edge-slot-0" });
   await waitFor(wrongRunner.state, (m) => m.type === "hello", "wrong runner hello");
   wrongRunner.ws.send(
     JSON.stringify({ type: "ack", id: command.id, ok: true, result: "wrong slot" }),
   );
+  const wrongAck = (await waitNext(
+    wrongRunner.state,
+    (m) => m.type === "error",
+    "wrong-slot ack refusal",
+  )) as Extract<ServerMessage, { type: "error" }>;
+  assert.equal(wrongAck.message, "ack does not belong to this socket");
   await delay(100);
   assert.equal(await commandStatus(), "delivered", "a wrong-slot runner ack must be ignored");
   wrongRunner.ws.close();
-  ok("acks are ignored from a UI socket and another slot's runner");
+  ok("acks are refused from a UI socket and another slot's runner");
 
   runner.ws.send(JSON.stringify({ type: "ack", id: command.id, ok: true, result: "draining" }));
   const acked = (await waitFor(
@@ -353,6 +394,54 @@ async function main(): Promise<void> {
   const record = acked.snapshot.commands.find((c) => c.id === command.id);
   assert.equal(record?.result, "draining");
   ok("ack updates the command and reaches the cockpit");
+
+  // A settled command is terminal: a second ack is refused and moves nothing.
+  runner.ws.send(JSON.stringify({ type: "ack", id: command.id, ok: false, result: "again" }));
+  const settledRefusal = (await waitNext(
+    runner.state,
+    (m) => m.type === "error",
+    "terminal ack refusal",
+  )) as Extract<ServerMessage, { type: "error" }>;
+  assert.equal(settledRefusal.message, "command is already settled");
+  assert.equal(await commandStatus(), "acked", "a terminal ack must not move the command");
+  ok("a terminal command cannot be re-acked");
+
+  // A second runner on the same slot must not open; the first keeps ownership.
+  const wsBase = url.replace(/^http/, "ws");
+  const secondTicket = await api<{ ticket: string }>("/v1/ticket", {
+    role: "runner",
+    slot: "edge-slot-1",
+    runId: "run-second",
+  });
+  const secondRunner = new WebSocket(
+    `${wsBase}/v1/socket?ticket=${encodeURIComponent(secondTicket.ticket)}`,
+  );
+  const secondOutcome = await new Promise<string>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("second runner did not settle")), 5_000);
+    secondRunner.addEventListener(
+      "open",
+      () => {
+        clearTimeout(timer);
+        secondRunner.close();
+        resolve("open");
+      },
+      { once: true },
+    );
+    secondRunner.addEventListener(
+      "error",
+      () => {
+        clearTimeout(timer);
+        resolve("refused");
+      },
+      { once: true },
+    );
+  });
+  assert.equal(secondOutcome, "refused", "a second runner must not get a socket");
+  runner.ws.send(JSON.stringify({ type: "ping" }));
+  await waitNext(runner.state, (m) => m.type === "pong", "owner pong");
+  assert.equal(await commandStatus(), "acked", "the existing runner keeps the slot");
+  ok("a second runner on the same slot is refused while the first still works");
+
 
   const nowhere = await api<{ status: string }>(
     "/v1/command",
