@@ -1,6 +1,6 @@
 # Slot state machine — one authoritative model, two hosts
 
-Status: ready-for-agent
+Status: implemented
 
 Related: ADR-0001 §8 and §10, ADR-0002, `GLOSSARY.md`, `docs/state-map.md`
 

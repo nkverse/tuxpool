@@ -21,7 +21,11 @@ import type { RuntimeState } from "./deadlines.ts";
 export const PROTOCOL_VERSION = 1;
 
 export type { RuntimeState, SlotIntent } from "./deadlines.ts";
-export { normaliseDeadlineScale, runtimeDeadlineMs } from "./deadlines.ts";
+export {
+  isRuntimeState,
+  normaliseDeadlineScale,
+  runtimeDeadlineMs,
+} from "./deadlines.ts";
 export { runtimePresentation, type RuntimePresentation } from "./presentation.ts";
 
 /** What a runner reports it is doing; the runner-facing protocol does not change. */

@@ -18,6 +18,21 @@ export type RuntimeState =
   | "stopped"
   | "lost";
 
+const RUNTIME_STATES: ReadonlySet<string> = new Set<RuntimeState>([
+  "awaiting-supervisor",
+  "building",
+  "holding",
+  "draining",
+  "stopping",
+  "stopped",
+  "lost",
+]);
+
+/** The one runtime-state guard; storage and actors both read it. */
+export function isRuntimeState(value: unknown): value is RuntimeState {
+  return typeof value === "string" && RUNTIME_STATES.has(value);
+}
+
 /** What the operator wants for a slot. Runner events never change it. */
 export type SlotIntent = "running" | "stopped";
 

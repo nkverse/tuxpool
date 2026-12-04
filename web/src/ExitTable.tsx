@@ -45,17 +45,13 @@ import {
   XMarkIcon,
 } from "@heroicons/react/24/outline";
 
-import { sendCommand } from "./commands.ts";
+import { sendCommand, submitCommandRequest } from "./commands.ts";
 import { formatAge } from "./format.ts";
 import {
   commandStatusText,
   latestSlotCommand,
 } from "./slot-controls-model.ts";
-import {
-  failureReason,
-  requestErrorText,
-  requestProgressText,
-} from "./request-model.ts";
+import { requestErrorText, requestProgressText } from "./request-model.ts";
 import type { ExitRecord, PoolSnapshot, SlotView } from "@tuxpool/protocol";
 import { useRequest } from "./use-request.ts";
 import {
@@ -364,21 +360,11 @@ export function ExitTable({
     const exit = confirmExit;
     const outcome = await rotateRequest.submit({
       awaitsSnapshot: true,
-      run: async () => {
-        const result = await sendCommand({
-          action: "rotate",
-          slot: exit.slot,
-          arg: exit.ip,
-        });
-        if (result.record === null) {
-          return { ok: false, reason: result.error };
-        }
-        if (result.record.status === "failed") {
-          // A refusal is the answer; do not wait for the snapshot copy.
-          return { ok: false, reason: failureReason(result.record) };
-        }
-        return { ok: true, commandId: result.record.id };
-      },
+      run: () =>
+        submitCommandRequest(
+          { action: "rotate", slot: exit.slot, arg: exit.ip },
+          sendCommand,
+        ),
     });
     // A refusal is the operator's answer, not something to hide behind a closed
     // dialog. Only acceptance dismisses it.
@@ -468,7 +454,9 @@ export function ExitTable({
   const active = rows.find(row => row.id === activeId) ?? null;
   const activeSlot = active == null ? undefined : slotByName.get(active.slot);
   // Rotate is the slot's published decision. The exit contributes only its own
-  // lease state: a held exit cannot be replaced.
+  // lease state: a held exit cannot be replaced. `live` is an exit property,
+  // not a slot action, so the machine's action list knows nothing about it and
+  // this override deliberately stays here.
   const publishedRotate =
     activeSlot?.actions.find(action => action.action === "rotate") ?? null;
   const activeAction =

@@ -10,7 +10,14 @@
  * `ACCEPT` only resolves the submission it names, so a late acknowledgement for
  * an earlier command cannot mark a new action accepted.
  */
-import { assign, createActor, setup, type AnyStateMachine } from "xstate";
+import { assign, setup, type AnyStateMachine } from "xstate";
+
+import {
+  applyMachineEvent,
+  readMachineContext,
+  sendMachineEvent,
+  type MachineActor,
+} from "./harness.ts";
 
 /**
  * How long the browser waits for a submitted action to be answered. This is the
@@ -197,25 +204,15 @@ const REQUEST_STATUSES = new Set<RequestStatus>([
 ]);
 
 function readContext(snapshot: unknown): RequestContext {
-  if (typeof snapshot !== "object" || snapshot === null) {
-    throw new TypeError("a request snapshot must be an object");
-  }
-  const candidate = snapshot as { context?: unknown };
-  const context = candidate.context ?? snapshot;
-  if (typeof context !== "object" || context === null) {
-    throw new TypeError("a request snapshot must carry a context");
-  }
-  const requestContext = context as Partial<RequestContext>;
-  if (
-    typeof requestContext.status !== "string" ||
-    !REQUEST_STATUSES.has(requestContext.status as RequestStatus) ||
-    (requestContext.commandId !== null && typeof requestContext.commandId !== "string") ||
-    (requestContext.deadlineAt !== null && typeof requestContext.deadlineAt !== "number") ||
-    (requestContext.reason !== null && typeof requestContext.reason !== "string")
-  ) {
-    throw new TypeError("a request snapshot does not carry a valid RequestState");
-  }
-  return context as RequestContext;
+  return readMachineContext<RequestContext>(snapshot, "request", "RequestState", (context) => {
+    return (
+      typeof context.status === "string" &&
+      REQUEST_STATUSES.has(context.status as RequestStatus) &&
+      (context.commandId === null || typeof context.commandId === "string") &&
+      (context.deadlineAt === null || typeof context.deadlineAt === "number") &&
+      (context.reason === null || typeof context.reason === "string")
+    );
+  });
 }
 
 /** Read the public `RequestState` from an actor snapshot or a persisted state. */
@@ -229,10 +226,8 @@ export function requestState(snapshot: unknown): RequestState {
   };
 }
 
-function withEventTime(event: RequestEvent, now: number): InternalEvent {
-  const at = (event as { at?: unknown }).at;
-  return (typeof at === "number" ? event : { ...event, at: now }) as InternalEvent;
-}
+/** The minimal actor surface `sendRequestEvent` needs. */
+export type RequestActor = MachineActor<InternalEvent>;
 
 /**
  * A pure one-step transition. This creates and drives the same XState machine,
@@ -243,19 +238,13 @@ export function applyRequestEvent(
   event: RequestEvent,
   now: number,
 ): RequestTransitionResult {
-  const actor = createActor(createRequestMachine(state)).start();
-  const before = readContext(actor.getSnapshot()).acceptedCount;
-  actor.send(withEventTime(event, now));
-  const snapshot = actor.getSnapshot();
-  const wasAccepted = readContext(snapshot).acceptedCount > before;
-  actor.stop();
-  return { state: requestState(snapshot), accepted: wasAccepted };
-}
-
-/** The minimal actor surface `sendRequestEvent` needs. */
-export interface RequestActor {
-  send(event: InternalEvent): void;
-  getSnapshot(): unknown;
+  return applyMachineEvent(
+    () => createRequestMachine(state),
+    readContext,
+    requestState,
+    event,
+    now,
+  );
 }
 
 /**
@@ -263,7 +252,5 @@ export interface RequestActor {
  * cockpit must learn about a refusal, not discover it by comparing snapshots.
  */
 export function sendRequestEvent(actor: RequestActor, event: RequestEvent, now: number): boolean {
-  const before = readContext(actor.getSnapshot()).acceptedCount;
-  actor.send(withEventTime(event, now));
-  return readContext(actor.getSnapshot()).acceptedCount > before;
+  return sendMachineEvent(actor, event, now, readContext);
 }

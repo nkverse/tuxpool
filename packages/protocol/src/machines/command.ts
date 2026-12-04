@@ -11,10 +11,16 @@
  * `acked` and `failed` are terminal. Every other event is refused and leaves the
  * state untouched; `accepted` makes that refusal visible instead of silent.
  */
-import { assign, createActor, setup, type AnyStateMachine } from "xstate";
+import { assign, setup, type AnyStateMachine } from "xstate";
 
 import { deliveryDeadlineMs, type RuntimeState } from "../deadlines.ts";
 import type { CommandStatus } from "../index.ts";
+import {
+  applyMachineEvent,
+  readMachineContext,
+  sendMachineEvent,
+  type MachineActor,
+} from "./harness.ts";
 
 export interface CommandState {
   status: CommandStatus;
@@ -151,24 +157,14 @@ export function createCommandMachine(input: CommandState): AnyStateMachine {
 const COMMAND_STATUSES = new Set<CommandStatus>(["queued", "delivered", "acked", "failed"]);
 
 function readContext(snapshot: unknown): CommandContext {
-  if (typeof snapshot !== "object" || snapshot === null) {
-    throw new TypeError("a command snapshot must be an object");
-  }
-  const candidate = snapshot as { context?: unknown };
-  const context = candidate.context ?? snapshot;
-  if (typeof context !== "object" || context === null) {
-    throw new TypeError("a command snapshot must carry a context");
-  }
-  const commandContext = context as Partial<CommandContext>;
-  if (
-    typeof commandContext.status !== "string" ||
-    !COMMAND_STATUSES.has(commandContext.status as CommandStatus) ||
-    (commandContext.deadlineAt !== null && typeof commandContext.deadlineAt !== "number") ||
-    (commandContext.result !== null && typeof commandContext.result !== "string")
-  ) {
-    throw new TypeError("a command snapshot does not carry a valid CommandState");
-  }
-  return context as CommandContext;
+  return readMachineContext<CommandContext>(snapshot, "command", "CommandState", (context) => {
+    return (
+      typeof context.status === "string" &&
+      COMMAND_STATUSES.has(context.status as CommandStatus) &&
+      (context.deadlineAt === null || typeof context.deadlineAt === "number") &&
+      (context.result === null || typeof context.result === "string")
+    );
+  });
 }
 
 /** Read the public `CommandState` from an actor snapshot or a persisted state. */
@@ -181,10 +177,8 @@ export function commandState(snapshot: unknown): CommandState {
   };
 }
 
-function withEventTime(event: CommandEvent, now: number): InternalEvent {
-  const at = (event as { at?: unknown }).at;
-  return (typeof at === "number" ? event : { ...event, at: now }) as InternalEvent;
-}
+/** The minimal actor surface `sendCommandEvent` needs. */
+export type CommandActor = MachineActor<InternalEvent>;
 
 /**
  * A pure one-step transition. This creates and drives the same XState machine,
@@ -195,19 +189,13 @@ export function applyCommandEvent(
   event: CommandEvent,
   now: number,
 ): CommandTransitionResult {
-  const actor = createActor(createCommandMachine(state)).start();
-  const before = readContext(actor.getSnapshot()).acceptedCount;
-  actor.send(withEventTime(event, now));
-  const snapshot = actor.getSnapshot();
-  const wasAccepted = readContext(snapshot).acceptedCount > before;
-  actor.stop();
-  return { state: commandState(snapshot), accepted: wasAccepted };
-}
-
-/** The minimal actor surface `sendCommandEvent` needs. */
-export interface CommandActor {
-  send(event: InternalEvent): void;
-  getSnapshot(): unknown;
+  return applyMachineEvent(
+    () => createCommandMachine(state),
+    readContext,
+    commandState,
+    event,
+    now,
+  );
 }
 
 /**
@@ -215,7 +203,5 @@ export interface CommandActor {
  * pool must learn about a refusal, not discover it by comparing snapshots.
  */
 export function sendCommandEvent(actor: CommandActor, event: CommandEvent, now: number): boolean {
-  const before = readContext(actor.getSnapshot()).acceptedCount;
-  actor.send(withEventTime(event, now));
-  return readContext(actor.getSnapshot()).acceptedCount > before;
+  return sendMachineEvent(actor, event, now, readContext);
 }

@@ -9,17 +9,30 @@
  * The transitions in this file are the one definition. `applySlotEvent` drives
  * the same XState machine rather than a second hand-written table, and reports
  * whether the event was accepted so a refusal is never silent.
+ *
+ * The spec's runtime table is read as incomplete in two places: `STOP_ACCEPTED`
+ * enters `stopping` (the table lists only `StopAcked`) so an accepted stop is
+ * visible before the runner acknowledges it, and `CONFIG_ADDED` /
+ * `CONFIG_REMOVED` model intent and inventory for slots the table omits.
  */
 import { assign, createActor, setup, type AnyStateMachine } from "xstate";
 
 import {
   SLOT_DEADLINES,
+  isRuntimeState,
   normaliseDeadlineScale,
   runtimeDeadlineMs,
   type RuntimeState,
   type SlotIntent,
 } from "../deadlines.ts";
 import type { SlotActionView } from "../index.ts";
+import {
+  applyMachineEvent,
+  readMachineContext,
+  sendMachineEvent,
+  type MachineActor,
+} from "./harness.ts";
+import { canAckStop, canDrain, canStart, canStop } from "./slot-policy.ts";
 
 export interface SlotState {
   intent: SlotIntent;
@@ -108,16 +121,6 @@ function intentAction(intent: SlotIntent) {
   });
 }
 
-const RUNTIME_STATES = new Set<RuntimeState>([
-  "awaiting-supervisor",
-  "building",
-  "holding",
-  "draining",
-  "stopping",
-  "stopped",
-  "lost",
-]);
-
 const slotSetup = setup({
   types: {
     context: {} as SlotContext,
@@ -126,19 +129,12 @@ const slotSetup = setup({
   guards: {
     running: ({ context }) => context.intent === "running",
     stoppedIntent: ({ context }) => context.intent === "stopped",
-    canStart: ({ context }) =>
-      context.runtime === "stopped" ||
-      context.runtime === "lost" ||
-      context.runtime === "awaiting-supervisor",
-    canAcceptStop: ({ context }) =>
-      context.runtime === "awaiting-supervisor" ||
-      context.runtime === "building" ||
-      context.runtime === "holding" ||
-      context.runtime === "lost",
-    canAckStop: ({ context }) =>
-      context.runtime === "awaiting-supervisor" ||
-      context.runtime === "building" ||
-      context.runtime === "holding",
+    // These call the shared policy so a published action and a machine guard
+    // cannot drift. External facts are layered on by `slotActions`.
+    canStart: ({ context }) => canStart(context),
+    canAcceptStop: ({ context }) => canStop(context),
+    canAckStop: ({ context }) => canAckStop(context),
+    canDrain: ({ context }) => canDrain(context),
     reportHolding: ({ context, event }) =>
       context.intent === "running" &&
       event.type === "RUNNER_REPORTED" &&
@@ -218,10 +214,12 @@ export function createSlotMachine(
                 actions: assign(runtimeAction("building", "runtime")),
               },
               START_ACCEPTED: {
+                guard: "canStart",
                 target: "awaiting-supervisor",
                 actions: assign(runtimeAction("awaiting-supervisor", "dispatch")),
               },
               STOP_ACCEPTED: {
+                guard: "canAcceptStop",
                 target: "stopped",
                 actions: assign(runtimeAction("stopped", "none")),
               },
@@ -248,7 +246,7 @@ export function createSlotMachine(
                 actions: assign(runtimeAction("holding", "none")),
               },
               DRAIN_ACKED: {
-                guard: "running",
+                guard: "canDrain",
                 target: "draining",
                 actions: assign(runtimeAction("draining", "runtime")),
               },
@@ -257,6 +255,7 @@ export function createSlotMachine(
                 actions: assign(runtimeAction("stopping", "runtime")),
               },
               STOP_ACCEPTED: {
+                guard: "canAcceptStop",
                 target: "stopping",
                 actions: assign(runtimeAction("stopping", "runtime")),
               },
@@ -284,7 +283,7 @@ export function createSlotMachine(
                 actions: assign(runtimeAction("holding", "none")),
               },
               DRAIN_ACKED: {
-                guard: "running",
+                guard: "canDrain",
                 target: "draining",
                 actions: assign(runtimeAction("draining", "runtime")),
               },
@@ -293,6 +292,7 @@ export function createSlotMachine(
                 actions: assign(runtimeAction("stopping", "runtime")),
               },
               STOP_ACCEPTED: {
+                guard: "canAcceptStop",
                 target: "stopping",
                 actions: assign(runtimeAction("stopping", "runtime")),
               },
@@ -345,6 +345,7 @@ export function createSlotMachine(
           stopped: {
             on: {
               START_ACCEPTED: {
+                guard: "canStart",
                 target: "awaiting-supervisor",
                 actions: assign(runtimeAction("awaiting-supervisor", "dispatch")),
               },
@@ -363,10 +364,12 @@ export function createSlotMachine(
                 actions: assign(runtimeAction("building", "runtime")),
               },
               START_ACCEPTED: {
+                guard: "canStart",
                 target: "awaiting-supervisor",
                 actions: assign(runtimeAction("awaiting-supervisor", "dispatch")),
               },
               STOP_ACCEPTED: {
+                guard: "canAcceptStop",
                 target: "stopped",
                 actions: assign(runtimeAction("stopped", "none")),
               },
@@ -383,43 +386,29 @@ export function createSlotMachine(
 }
 
 function readContext(snapshot: unknown): SlotContext {
-  if (typeof snapshot !== "object" || snapshot === null) {
-    throw new TypeError("a slot snapshot must be an object");
-  }
-  const candidate = snapshot as { context?: unknown };
-  const context = candidate.context ?? snapshot;
-  if (typeof context !== "object" || context === null) {
-    throw new TypeError("a slot snapshot must carry a context");
-  }
-  const slotContext = context as Partial<SlotContext>;
-  if (
-    (slotContext.intent !== "running" && slotContext.intent !== "stopped") ||
-    typeof slotContext.runtime !== "string" ||
-    !RUNTIME_STATES.has(slotContext.runtime as RuntimeState) ||
-    typeof slotContext.runtimeSince !== "number" ||
-    (slotContext.deadlineAt !== null && typeof slotContext.deadlineAt !== "number")
-  ) {
-    throw new TypeError("a slot snapshot does not carry a valid SlotState");
-  }
-  return context as SlotContext;
+  return readMachineContext<SlotContext>(snapshot, "slot", "SlotState", (context) => {
+    return (
+      (context.intent === "running" || context.intent === "stopped") &&
+      isRuntimeState(context.runtime) &&
+      typeof context.runtimeSince === "number" &&
+      (context.deadlineAt === null || typeof context.deadlineAt === "number")
+    );
+  });
 }
 
 /**
  * The one permission table for operator actions.
  *
- * The pool asks this before accepting a command, and the cockpit will render
- * the same array once ticket 06 publishes it. Do not add a second table in the
- * worker or the cockpit.
+ * The state-only decision is the shared policy the machine guards also use.
+ * This function only layers the two external facts — a live socket and the
+ * bucket's remaining allowance — on top. Rotate is the exception: it has no
+ * slot transition, so its rule lives here and only here.
  */
 export function slotActions(state: SlotState, facts: SlotActionFacts): SlotActionView[] {
   const { connected, allowance } = facts;
 
-  const canStart =
-    !connected &&
-    (state.runtime === "stopped" ||
-      state.runtime === "lost" ||
-      state.runtime === "awaiting-supervisor");
-  const startReason = canStart
+  const startEnabled = !connected && canStart(state);
+  const startReason = startEnabled
     ? null
     : connected
       ? "slot is already connected"
@@ -428,14 +417,10 @@ export function slotActions(state: SlotState, facts: SlotActionFacts): SlotActio
         : state.runtime === "stopping"
           ? "slot is stopping"
           : "slot is already running";
-  const startLabel = state.intent === "running" && canStart ? "Start now" : "Start";
+  const startLabel = state.intent === "running" && startEnabled ? "Start now" : "Start";
 
-  const canStop =
-    state.intent === "running" &&
-    state.runtime !== "draining" &&
-    state.runtime !== "stopping" &&
-    state.runtime !== "stopped";
-  const stopReason = canStop
+  const stopEnabled = canStop(state);
+  const stopReason = stopEnabled
     ? null
     : state.runtime === "draining"
       ? "slot is draining"
@@ -443,8 +428,8 @@ export function slotActions(state: SlotState, facts: SlotActionFacts): SlotActio
         ? "slot is stopping"
         : "slot is already stopped";
 
-  const canDrain = connected && (state.runtime === "building" || state.runtime === "holding");
-  const drainReason = canDrain
+  const drainEnabled = connected && canDrain(state);
+  const drainReason = drainEnabled
     ? null
     : !connected
       ? "slot is not connected"
@@ -454,8 +439,8 @@ export function slotActions(state: SlotState, facts: SlotActionFacts): SlotActio
           ? "slot is stopping"
           : "slot is not ready";
 
-  const canRotate = connected && allowance !== 0 && state.runtime !== "stopping";
-  const rotateReason = canRotate
+  const rotateEnabled = connected && allowance !== 0 && state.runtime !== "stopping";
+  const rotateReason = rotateEnabled
     ? null
     : !connected
       ? "slot is not connected"
@@ -464,10 +449,10 @@ export function slotActions(state: SlotState, facts: SlotActionFacts): SlotActio
         : "slot is stopping";
 
   return [
-    { action: "start", enabled: canStart, label: startLabel, reason: startReason },
-    { action: "stop", enabled: canStop, label: "Stop", reason: stopReason },
-    { action: "drain", enabled: canDrain, label: "Drain", reason: drainReason },
-    { action: "rotate", enabled: canRotate, label: "Rotate", reason: rotateReason },
+    { action: "start", enabled: startEnabled, label: startLabel, reason: startReason },
+    { action: "stop", enabled: stopEnabled, label: "Stop", reason: stopReason },
+    { action: "drain", enabled: drainEnabled, label: "Drain", reason: drainReason },
+    { action: "rotate", enabled: rotateEnabled, label: "Rotate", reason: rotateReason },
   ];
 }
 
@@ -482,9 +467,19 @@ export function slotState(snapshot: unknown): SlotState {
   };
 }
 
-function withEventTime(event: SlotEvent, now: number): InternalEvent {
-  const at = (event as { at?: unknown }).at;
-  return (typeof at === "number" ? event : { ...event, at: now }) as InternalEvent;
+/** The minimal actor surface the pool needs for one slot. */
+export type SlotActor = MachineActor<InternalEvent>;
+
+/**
+ * Create the live actor for one slot from its persisted state. The pool keeps
+ * one per slot so every transition is sent to the same actor rather than
+ * rebuilding a throwaway machine for each event.
+ */
+export function createSlotActor(
+  state: SlotState,
+  options: { deadlineScale?: number } = {},
+): SlotActor {
+  return createActor(createSlotMachine(state, options)).start();
 }
 
 /**
@@ -497,19 +492,13 @@ export function applySlotEvent(
   now: number,
   options: { deadlineScale?: number } = {},
 ): SlotTransitionResult {
-  const actor = createActor(createSlotMachine(state, options)).start();
-  const before = readContext(actor.getSnapshot()).acceptedCount;
-  actor.send(withEventTime(event, now));
-  const snapshot = actor.getSnapshot();
-  const accepted = readContext(snapshot).acceptedCount > before;
-  actor.stop();
-  return { state: slotState(snapshot), accepted };
-}
-
-/** The minimal actor surface `sendSlotEvent` needs. */
-export interface SlotActor {
-  send(event: InternalEvent): void;
-  getSnapshot(): unknown;
+  return applyMachineEvent(
+    () => createSlotMachine(state, options),
+    readContext,
+    slotState,
+    event,
+    now,
+  );
 }
 
 /**
@@ -517,7 +506,5 @@ export interface SlotActor {
  * pool must learn about a refusal, not discover it by comparing snapshots.
  */
 export function sendSlotEvent(actor: SlotActor, event: SlotEvent, now: number): boolean {
-  const before = readContext(actor.getSnapshot()).acceptedCount;
-  actor.send(withEventTime(event, now));
-  return readContext(actor.getSnapshot()).acceptedCount > before;
+  return sendMachineEvent(actor, event, now, readContext);
 }

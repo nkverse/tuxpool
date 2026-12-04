@@ -88,7 +88,7 @@ interface SlotTableProps {
 
 type SlotColumnKey =
   | "slot"
-  | "phase"
+  | "runtime"
   | "desired"
   | "bucket"
   | "country"
@@ -99,7 +99,7 @@ type SlotColumnKey =
 
 const DEFAULT_COLUMNS: SlotColumnKey[] = [
   "slot",
-  "phase",
+  "runtime",
   "desired",
   "bucket",
   "allowance",
@@ -112,13 +112,13 @@ const DEFAULT_COLUMNS: SlotColumnKey[] = [
  */
 const COMPACT_COLUMNS: ReadonlySet<SlotColumnKey> = new Set([
   "slot",
-  "phase",
+  "runtime",
   "desired",
 ]);
 
 const COLUMN_OPTIONS: ReadonlyArray<ColumnSettingsOption<SlotColumnKey>> = [
   { key: "slot", label: "Slot", isAlwaysVisible: true },
-  { key: "phase", label: "Runtime" },
+  { key: "runtime", label: "Runtime" },
   { key: "desired", label: "Desired" },
   { key: "bucket", label: "Bucket" },
   { key: "country", label: "Country" },
@@ -209,7 +209,7 @@ export function SlotTable({
   });
 
   const [query, setQuery] = useState("");
-  const [phaseFilter, setPhaseFilter] = useState<string | null>(null);
+  const [runtimeFilter, setRuntimeFilter] = useState<string | null>(null);
   const [density, setDensity] = useState<Density>("balanced");
   const [activeSlot, setActiveSlot] = useState<string | null>(null);
   const [activeColumns, setActiveColumns] =
@@ -225,7 +225,7 @@ export function SlotTable({
     [visible, now, repo],
   );
 
-  const phaseOptions = useMemo(() => {
+  const runtimeOptions = useMemo(() => {
     const labels = new Set<string>();
     for (const row of rows) labels.add(row.runtimeLabel);
     return [...labels].sort((a, b) => a.localeCompare(b));
@@ -234,7 +234,7 @@ export function SlotTable({
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return rows.filter(row => {
-      if (phaseFilter !== null && row.runtimeLabel !== phaseFilter) return false;
+      if (runtimeFilter !== null && row.runtimeLabel !== runtimeFilter) return false;
       if (needle === "") return true;
       return (
         row.slot.toLowerCase().includes(needle) ||
@@ -242,7 +242,7 @@ export function SlotTable({
         row.countryLabel.toLowerCase().includes(needle)
       );
     });
-  }, [rows, query, phaseFilter]);
+  }, [rows, query, runtimeFilter]);
 
   const comparators = useMemo<
     Partial<Record<SlotColumnKey, TableSortComparator<SlotRowModel>>>
@@ -345,24 +345,33 @@ export function SlotTable({
           </Text>
         ),
       },
-      phase: {
-        key: "phase",
+      runtime: {
+        key: "runtime",
         header: "Runtime",
         width: proportional(2, { minWidth: 155 }),
         sortable: true,
-        renderCell: row => (
-          <HStack gap={1.5} vAlign="center">
-            <StatusDot variant={row.runtimeTone} label={row.runtimeDescription} />
-            <VStack gap={0}>
-              <Text>{row.runtimeLabel}</Text>
-              {row.runtime === "awaiting-supervisor" ? (
-                <Text type="supporting" color="secondary">
-                  {`waited ${row.waitedLabel}`}
-                </Text>
-              ) : null}
-            </VStack>
-          </HStack>
-        ),
+        renderCell: row => {
+          // The row repeats the inspector's published deadline so an operator
+          // can judge a wait without opening details. Display only: the server
+          // owns the window.
+          const remaining =
+            row.runtime === "awaiting-supervisor" && row.deadlineLabel !== null
+              ? ` · ${row.deadlineLabel} left`
+              : "";
+          return (
+            <HStack gap={1.5} vAlign="center">
+              <StatusDot variant={row.runtimeTone} label={row.runtimeDescription} />
+              <VStack gap={0}>
+                <Text>{row.runtimeLabel}</Text>
+                {row.runtime === "awaiting-supervisor" ? (
+                  <Text type="supporting" color="secondary">
+                    {`waited ${row.waitedLabel}${remaining}`}
+                  </Text>
+                ) : null}
+              </VStack>
+            </HStack>
+          );
+        },
       },
       desired: {
         key: "desired",
@@ -704,9 +713,9 @@ export function SlotTable({
                         size="sm"
                         width={180}
                         hasClear
-                        value={phaseFilter}
-                        options={phaseOptions}
-                        onChange={setPhaseFilter}
+                        value={runtimeFilter}
+                        options={runtimeOptions}
+                        onChange={setRuntimeFilter}
                       />
                       <Text type="supporting" color="secondary">
                         {filtered.length}{" "}
@@ -760,7 +769,7 @@ export function SlotTable({
                     variant="secondary"
                     onClick={() => {
                       setQuery("");
-                      setPhaseFilter(null);
+                      setRuntimeFilter(null);
                     }}
                   />
                 }

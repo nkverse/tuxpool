@@ -27,9 +27,12 @@ import {
 import { reconcile, type ExitRecord, type RegisterResult } from "../pool/registry.ts";
 import {
   applyCommandEvent,
-  applySlotEvent,
+  createSlotActor,
+  sendSlotEvent,
   slotActions,
+  slotState,
   type CommandState,
+  type SlotActor,
   type SlotState,
 } from "@tuxpool/protocol/machines";
 
@@ -48,6 +51,7 @@ import type {
 } from "../pool/protocol.ts";
 import {
   PROTOCOL_VERSION,
+  isRuntimeState,
   normaliseDeadlineScale,
   runtimeDeadlineMs,
   runtimePresentation,
@@ -156,6 +160,12 @@ export class PoolObject implements DurableObject {
   private state: StoredState = emptyState();
   private loaded = false;
   private readonly deadlineScale: number;
+  /**
+   * One live actor per slot, created lazily from the persisted state. Every
+   * transition goes through this actor so the pool never rebuilds a throwaway
+   * machine for each event.
+   */
+  private readonly slotActors = new Map<string, SlotActor>();
   /** Sockets in their close handler are no longer live runners. */
   private readonly closingSockets = new Set<WebSocket>();
 
@@ -166,6 +176,9 @@ export class PoolObject implements DurableObject {
     this.deadlineScale = readDeadlineScale(env.POOL_DEADLINE_SCALE);
     this.ctx.blockConcurrencyWhile(async () => {
       this.state = await this.load();
+      // Storage may outlive an earlier actor; rebuild every slot actor lazily
+      // from the loaded map so no stale context can outlive a load.
+      this.slotActors.clear();
       this.reconcileSockets();
       this.loaded = true;
       await this.persist();
@@ -219,9 +232,9 @@ export class PoolObject implements DurableObject {
         view.connected = true;
         if (
           intent === "running" &&
-          (view.runtime === "lost" || view.runtime === "awaiting-supervisor")
+          canAcceptRunnerConnection(view.runtime)
         ) {
-          this.applySlotTransition(slot, { type: "RUNNER_CONNECTED", at: now }, now, false);
+          this.applySlotTransition(slot, { type: "RUNNER_CONNECTED", at: now }, now, { touch: false });
         }
         continue;
       }
@@ -229,7 +242,7 @@ export class PoolObject implements DurableObject {
       view.connected = false;
       view.ownerSocketId = null;
       if (wasAttached) {
-        this.applySlotTransition(slot, { type: "RUNNER_DISCONNECTED", at: now }, now, false);
+        this.applySlotTransition(slot, { type: "RUNNER_DISCONNECTED", at: now }, now, { touch: false });
         if (intent === "stopped") this.settleStopped(slot, now);
       }
     }
@@ -245,7 +258,7 @@ export class PoolObject implements DurableObject {
         ownerSocketId: socketId,
       });
       if (intent === "running") {
-        this.applySlotTransition(slot, { type: "RUNNER_CONNECTED", at: now }, now, false);
+        this.applySlotTransition(slot, { type: "RUNNER_CONNECTED", at: now }, now, { touch: false });
       }
     }
   }
@@ -409,12 +422,16 @@ export class PoolObject implements DurableObject {
       }
     }
     for (const [slot, view] of Object.entries(this.state.slots)) {
-      if (now - view.lastSeen > Math.max(ttl * 2, SLOT_TTL_MS)) {
-        delete this.state.slots[slot];
-        // A deleted slot view changes the snapshot even when no exit went with
-        // it, so it must be persisted and pushed like any other mutation.
-        changed = true;
-      }
+      if (now - view.lastSeen <= Math.max(ttl * 2, SLOT_TTL_MS)) continue;
+      // Intent outlives the runtime, but a running slot's runtime is the fact
+      // we must keep: pruning a `lost` view would re-derive `awaiting-supervisor`
+      // with no deadline and make a dead start look like a fresh wait.
+      if ((this.state.desired[slot]?.state ?? "running") === "running") continue;
+      delete this.state.slots[slot];
+      this.slotActors.delete(slot);
+      // A deleted slot view changes the snapshot even when no exit went with
+      // it, so it must be persisted and pushed like any other mutation.
+      changed = true;
     }
     if (changed) {
       await this.persist();
@@ -520,6 +537,9 @@ export class PoolObject implements DurableObject {
           existing.deadlineAt = null;
           existing.connected = false;
           existing.lastSeen = now;
+          // This refusal path writes the view directly, so any live actor must
+          // be discarded rather than keeping a context the view no longer has.
+          this.slotActors.delete(slot);
         }
       }
       if (sockets.length === 0) continue;
@@ -638,8 +658,7 @@ export class PoolObject implements DurableObject {
             slot,
             { type: "STOP_ACCEPTED" },
             now,
-            true,
-            this.state.slots[slot] !== undefined,
+            { materialise: this.state.slots[slot] !== undefined },
           )
         ) {
           this.failCommand(command, decision.reason ?? "stop refused");
@@ -764,33 +783,51 @@ export class PoolObject implements DurableObject {
       ...seed,
     };
     this.state.slots[slot] = view;
+    // A slot created from intent-only state must not keep an actor built from
+    // that older context; the next transition rebuilds it from this view.
+    this.slotActors.delete(slot);
     return view;
   }
 
+  /** The live actor for a slot, built lazily from its persisted state. */
+  private actorFor(slot: string, now: number): SlotActor {
+    const existing = this.slotActors.get(slot);
+    if (existing !== undefined) return existing;
+    const actor = createSlotActor(this.slotStateFor(slot, now), {
+      deadlineScale: this.deadlineScale,
+    });
+    this.slotActors.set(slot, actor);
+    return actor;
+  }
+
   /**
-   * Drive the slot machine and write its result back. `touch` is false during
-   * load reconciliation so an old view's `lastSeen` still expires normally.
+   * Drive the slot actor and write its result back. `touch` is false during
+   * load reconciliation so an old view's `lastSeen` still expires normally;
+   * `materialise` is false when acceptance must change no view (a stop with no
+   * runner leaves intent as the whole fact).
    */
   private applySlotTransition(
     slot: string,
-    event: Parameters<typeof applySlotEvent>[1],
+    event: Parameters<typeof sendSlotEvent>[1],
     now: number,
-    touch = true,
-    materialise = true,
+    options: { touch?: boolean; materialise?: boolean } = {},
   ): boolean {
+    const touch = options.touch ?? true;
+    const materialise = options.materialise ?? true;
     const before = this.slotStateFor(slot, now);
-    const result = applySlotEvent(before, event, now, { deadlineScale: this.deadlineScale });
-    if (!result.accepted) return false;
+    const actor = this.actorFor(slot, now);
+    if (!sendSlotEvent(actor, event, now)) return false;
+    const after = slotState(actor.getSnapshot());
 
-    if (result.state.intent !== before.intent) {
-      this.setDesired(slot, result.state.intent, now);
+    if (after.intent !== before.intent) {
+      this.setDesired(slot, after.intent, now);
     }
     const existing = this.state.slots[slot];
     if (existing === undefined && !materialise) return true;
     const view = existing ?? this.ensureView(slot, now);
-    view.runtime = result.state.runtime;
-    view.runtimeSince = result.state.runtimeSince;
-    view.deadlineAt = result.state.deadlineAt;
+    view.runtime = after.runtime;
+    view.runtimeSince = after.runtimeSince;
+    view.deadlineAt = after.deadlineAt;
     view.connected = this.runnerSockets(slot).length > 0;
     if (touch) view.lastSeen = now;
     return true;
@@ -801,17 +838,17 @@ export class PoolObject implements DurableObject {
     const runtime = this.slotStateFor(slot, now).runtime;
     if (runtime === "stopped") return;
     if (runtime === "stopping") {
-      this.applySlotTransition(slot, { type: "COMMAND_ACKED", at: now }, now, false);
+      this.applySlotTransition(slot, { type: "COMMAND_ACKED", at: now }, now, { touch: false });
       return;
     }
     if (runtime === "building" || runtime === "holding" || runtime === "draining") {
       // Any attached runtime retires through stopping.
-      this.applySlotTransition(slot, { type: "CONFIG_REMOVED", at: now }, now, false);
-      this.applySlotTransition(slot, { type: "COMMAND_ACKED", at: now }, now, false);
+      this.applySlotTransition(slot, { type: "CONFIG_REMOVED", at: now }, now, { touch: false });
+      this.applySlotTransition(slot, { type: "COMMAND_ACKED", at: now }, now, { touch: false });
       return;
     }
     if (runtime === "awaiting-supervisor" || runtime === "lost") {
-      this.applySlotTransition(slot, { type: "CONFIG_REMOVED", at: now }, now, false);
+      this.applySlotTransition(slot, { type: "CONFIG_REMOVED", at: now }, now, { touch: false });
     }
   }
 
@@ -985,7 +1022,7 @@ export class PoolObject implements DurableObject {
       view.connectedAt = now;
       view.lastSeen = now;
       const intent = this.state.desired[slot]?.state ?? "running";
-      if (intent === "running" && (view.runtime === "lost" || view.runtime === "awaiting-supervisor")) {
+      if (intent === "running" && canAcceptRunnerConnection(view.runtime)) {
         this.applySlotTransition(slot, { type: "RUNNER_CONNECTED", at: now }, now);
       }
       void this.persist();
@@ -1041,7 +1078,11 @@ export class PoolObject implements DurableObject {
       }
       case "ack": {
         const command = this.state.commands.find((entry) => entry.id === parsed.id);
-        if (command === undefined) return;
+        if (command === undefined) {
+          // A refusal is visible to the caller, exactly like the other guards.
+          this.send(ws, { type: "error", message: "command not found" });
+          return;
+        }
         // Terminal commands never move; only a delivered command is settled by
         // the command machine.
         if (command.status !== "delivered") {
@@ -1115,7 +1156,7 @@ export class PoolObject implements DurableObject {
             attachment.slot,
             { type: "RUNNER_DISCONNECTED", at: now },
             now,
-            false,
+            { touch: false },
           );
           // A stopped intent stays stopped even if a runner had connected after
           // the operator stopped the slot.
@@ -1179,8 +1220,8 @@ export class PoolObject implements DurableObject {
     // alone, and a non-holding report only refreshes the facts.
     const intent = this.state.desired[report.slot]?.state ?? "running";
     if (intent !== "running") return;
-    if (view.runtime === "lost" || view.runtime === "awaiting-supervisor") {
-      this.applySlotTransition(report.slot, { type: "RUNNER_CONNECTED", at: now }, now, false);
+    if (canAcceptRunnerConnection(view.runtime)) {
+      this.applySlotTransition(report.slot, { type: "RUNNER_CONNECTED", at: now }, now, { touch: false });
     }
     if (
       report.phase === "building" ||
@@ -1191,7 +1232,7 @@ export class PoolObject implements DurableObject {
         report.slot,
         { type: "RUNNER_REPORTED", phase: report.phase, at: now },
         now,
-        false,
+        { touch: false },
       );
     }
   }
@@ -1361,18 +1402,12 @@ export class PoolObject implements DurableObject {
   }
 }
 
-const RUNTIME_STATES: ReadonlySet<string> = new Set<RuntimeState>([
-  "awaiting-supervisor",
-  "building",
-  "holding",
-  "draining",
-  "stopping",
-  "stopped",
-  "lost",
-]);
-
-function isRuntimeState(value: unknown): value is RuntimeState {
-  return typeof value === "string" && RUNTIME_STATES.has(value);
+/**
+ * A runner may attach only to a runtime that is waiting for one. Building,
+ * holding, draining and stopping already have a runner.
+ */
+function canAcceptRunnerConnection(runtime: RuntimeState): boolean {
+  return runtime === "lost" || runtime === "awaiting-supervisor";
 }
 
 function readDeadlineScale(value: string | undefined): number {
