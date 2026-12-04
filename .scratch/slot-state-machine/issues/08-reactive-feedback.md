@@ -39,3 +39,21 @@ Commit: `2ba873ac338b62ccdb22a9528eeab3658451c7da`.
 - Local edge check against workerd (`POOL_DEADLINE_SCALE:0.02`, `POOL_TOKEN:dev-token`, worktree-local persist, wrangler stopped) — pass, 61 checks.
 - `npm run e2e:browser` — pass; new refusal, progress-before-response and unchanged-row assertions included, no page or console error.
 - Production bundle grep: `createBrowserInspector` / `@statelyai/inspect` absent from `web/dist/assets/*.js` and `*.css` (the source map text still contains the dev source string; runtime assets are clean).
+
+### Review fixes
+
+Commit: `2e62b9d75de0d5e83cbfe3035941df5efec3ecd8`.
+
+- Removed the last local command-tracking set from `SlotControls`; the per-slot status line and announcements now read `latestSlotCommand(commands, slot)` from the snapshot only, so a remounted inspector still shows the slot's latest command.
+- Start, stop, drain and rotate now reject immediately when the HTTP record is already `failed`, using the server's exact result. The snapshot copy still resolves every non-failed record.
+
+Re-run results:
+
+- `npm run lint` — pass (typecheck, test typecheck, knip).
+- `npm test` — pass, 422 tests.
+- `npm run web:build` — pass.
+- `npm run web:typecheck` — pass.
+- `npm run check:issues` — pass (`slot-state-machine: 8 tickets`).
+- `npm run e2e:browser` — pass, including refusal, progress-before-response and unchanged-row assertions, with no page or console error.
+- Production bundle grep — `createBrowserInspector` / `@statelyai/inspect` absent from runtime JS/CSS assets.
+
