@@ -52,6 +52,7 @@ import {
   latestSlotCommand,
 } from "./slot-controls-model.ts";
 import {
+  failureReason,
   requestErrorText,
   requestProgressText,
 } from "./request-model.ts";
@@ -369,9 +370,14 @@ export function ExitTable({
           slot: exit.slot,
           arg: exit.ip,
         });
-        return result.record === null
-          ? { ok: false, reason: result.error }
-          : { ok: true, commandId: result.record.id };
+        if (result.record === null) {
+          return { ok: false, reason: result.error };
+        }
+        if (result.record.status === "failed") {
+          // A refusal is the answer; do not wait for the snapshot copy.
+          return { ok: false, reason: failureReason(result.record) };
+        }
+        return { ok: true, commandId: result.record.id };
       },
     });
     // A refusal is the operator's answer, not something to hide behind a closed

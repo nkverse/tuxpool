@@ -22,6 +22,7 @@ import {
   latestSlotCommand,
 } from "./slot-controls-model.ts";
 import {
+  failureReason,
   requestErrorText,
   requestProgressText,
 } from "./request-model.ts";
@@ -56,7 +57,6 @@ export function SlotControls({
   const stopRequest = useRequest(commands);
   const drainRequest = useRequest(commands);
   const announce = useAnnounce();
-  const issued = useRef(new Set<string>());
   const announced = useRef(new Map<string, string>());
 
   const start = actions.find(action => action.action === "start") ?? null;
@@ -69,18 +69,7 @@ export function SlotControls({
     { action: "drain" as const, request: drainRequest },
   ] as const;
 
-  // Remember every command id this tab issued, so announcements and the status
-  // line only ever follow this tab's requests as the snapshot settles them.
-  useEffect(() => {
-    for (const entry of requests) {
-      if (entry.request.serverId !== null) issued.current.add(entry.request.serverId);
-    }
-  }, [startRequest.serverId, stopRequest.serverId, drainRequest.serverId]);
-
-  const latest = latestSlotCommand(
-    commands.filter(command => issued.current.has(command.id)),
-    slot,
-  );
+  const latest = latestSlotCommand(commands, slot);
 
   useEffect(() => {
     if (latest === null) return;
@@ -215,9 +204,14 @@ function StartControl({
           arg: country.trim(),
           params: { roots, branch, holdMinutes, maxCycles },
         });
-        return result.record === null
-          ? { ok: false, reason: result.error }
-          : { ok: true, commandId: result.record.id };
+        if (result.record === null) {
+          return { ok: false, reason: result.error };
+        }
+        if (result.record.status === "failed") {
+          // A refusal is the answer; do not wait for the snapshot copy.
+          return { ok: false, reason: failureReason(result.record) };
+        }
+        return { ok: true, commandId: result.record.id };
       },
     });
     // A refused or unanswered start keeps the popover open so the server's
@@ -364,9 +358,14 @@ function DrainControl({
       awaitsSnapshot: true,
       run: async () => {
         const result = await onSend({ action: "drain", slot });
-        return result.record === null
-          ? { ok: false, reason: result.error }
-          : { ok: true, commandId: result.record.id };
+        if (result.record === null) {
+          return { ok: false, reason: result.error };
+        }
+        if (result.record.status === "failed") {
+          // A refusal is the answer; do not wait for the snapshot copy.
+          return { ok: false, reason: failureReason(result.record) };
+        }
+        return { ok: true, commandId: result.record.id };
       },
     });
   }
@@ -407,9 +406,14 @@ function StopControl({
       awaitsSnapshot: true,
       run: async () => {
         const result = await onSend({ action: "stop", slot });
-        return result.record === null
-          ? { ok: false, reason: result.error }
-          : { ok: true, commandId: result.record.id };
+        if (result.record === null) {
+          return { ok: false, reason: result.error };
+        }
+        if (result.record.status === "failed") {
+          // A refusal is the answer; do not wait for the snapshot copy.
+          return { ok: false, reason: failureReason(result.record) };
+        }
+        return { ok: true, commandId: result.record.id };
       },
     });
     if (outcome.status === "accepted") setIsOpen(false);

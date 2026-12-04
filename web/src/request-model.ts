@@ -15,7 +15,7 @@ export const REQUEST_TIMED_OUT_REASON =
   "The pool did not answer this request; it timed out.";
 
 /** The server's own refusal wording, with a neutral fallback when it gave none. */
-function failureReason(record: CommandRecord): string {
+export function failureReason(record: CommandRecord): string {
   return record.result ?? "The pool refused this action.";
 }
 
