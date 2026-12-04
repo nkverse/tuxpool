@@ -28,6 +28,9 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
     "test": "node --import tsx --test --test-timeout=60000 'src/**/*.test.ts' 'web/src/**/*.test.ts' 'packages/**/*.test.ts'"
   },
+  "dependencies": {
+    "xstate": "^5.33.4"
+  },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261129.1",
     "@types/node": "^20.19.0",
