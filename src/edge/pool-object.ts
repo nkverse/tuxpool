@@ -88,6 +88,8 @@ interface RuntimeSlotView {
   runtime: RuntimeState;
   runtimeSince: number;
   deadlineAt: number | null;
+  /** The attachment id of the socket that owns this slot's runner connection. */
+  ownerSocketId: string | null;
 }
 
 /** A command record plus the pool's private delivery bookkeeping. */
@@ -110,6 +112,8 @@ interface StoredState {
 }
 
 interface SocketAttachment {
+  /** Stable id for this socket; absent on an attachment hibernated by older code. */
+  socketId: string;
   role: "runner" | "ui";
   slot: string | null;
   runId: string | null;
@@ -191,16 +195,22 @@ export class PoolObject implements DurableObject {
   /** Live sockets are the truth; a document written before a restart may disagree. */
   private reconcileSockets(): void {
     const now = Date.now();
-    const live = new Set<string>();
+    // Ownership is the live socket's attachment id, so a close from another
+    // socket can be told apart after hibernation.
+    const live = new Map<string, string>();
     for (const socket of this.ctx.getWebSockets()) {
       if (this.closingSockets.has(socket)) continue;
-      const attachment = socket.deserializeAttachment() as SocketAttachment | null;
-      if (attachment?.role === "runner" && attachment.slot !== null) live.add(attachment.slot);
+      const attachment = this.attachmentFor(socket);
+      if (attachment?.role === "runner" && attachment.slot !== null) {
+        live.set(attachment.slot, attachment.socketId);
+      }
     }
 
     for (const [slot, view] of Object.entries(this.state.slots)) {
       const intent = this.state.desired[slot]?.state ?? "running";
-      if (live.has(slot)) {
+      const ownerSocketId = live.get(slot);
+      if (ownerSocketId !== undefined) {
+        view.ownerSocketId = ownerSocketId;
         view.connected = true;
         if (
           intent === "running" &&
@@ -212,13 +222,14 @@ export class PoolObject implements DurableObject {
       }
       const wasAttached = view.connected;
       view.connected = false;
+      view.ownerSocketId = null;
       if (wasAttached) {
         this.applySlotTransition(slot, { type: "RUNNER_DISCONNECTED", at: now }, now, false);
         if (intent === "stopped") this.settleStopped(slot, now);
       }
     }
 
-    for (const slot of live) {
+    for (const [slot, socketId] of live) {
       if (this.state.slots[slot] !== undefined) continue;
       const intent = this.state.desired[slot]?.state ?? "running";
       this.ensureView(slot, now, {
@@ -226,11 +237,32 @@ export class PoolObject implements DurableObject {
         runtime: intent === "stopped" ? "stopped" : "awaiting-supervisor",
         runtimeSince: now,
         deadlineAt: null,
+        ownerSocketId: socketId,
       });
       if (intent === "running") {
         this.applySlotTransition(slot, { type: "RUNNER_CONNECTED", at: now }, now, false);
       }
     }
+  }
+
+  /**
+   * A socket's attachment, assigning an id on first use. Storage outlives code:
+   * an attachment hibernated before ownership existed gets an id and is
+   * reserialized instead of being rejected.
+   */
+  private attachmentFor(socket: WebSocket): SocketAttachment | null {
+    const attachment = socket.deserializeAttachment() as SocketAttachment | null;
+    if (attachment === null) return null;
+    if (typeof attachment.socketId === "string" && attachment.socketId !== "") {
+      return attachment;
+    }
+    const upgraded: SocketAttachment = { ...attachment, socketId: crypto.randomUUID() };
+    try {
+      socket.serializeAttachment(upgraded);
+    } catch {
+      /* a closed socket cannot persist; the id is still usable this run */
+    }
+    return upgraded;
   }
 
   private async persist(): Promise<void> {
@@ -723,6 +755,7 @@ export class PoolObject implements DurableObject {
       runtime: intent === "stopped" ? "stopped" : "awaiting-supervisor",
       runtimeSince: now,
       deadlineAt: null,
+      ownerSocketId: null,
       ...seed,
     };
     this.state.slots[slot] = view;
@@ -797,15 +830,22 @@ export class PoolObject implements DurableObject {
     );
   }
 
-  /** Send a command to the runner holding the slot. */
+  /** Send a command to the runner socket that owns the slot. */
   private deliver(command: StoredCommand, now: number): void {
     const slot = command.slot;
     if (slot === null) {
       this.failCommand(command, "slot required");
       return;
     }
-    const sockets = this.runnerSockets(slot);
-    if (sockets.length === 0) {
+    const entries = this.runnerSocketEntries(slot);
+    if (entries.length === 0) {
+      this.failCommand(command, "slot is not connected");
+      return;
+    }
+    const view = this.state.slots[slot];
+    const owner =
+      entries.find((entry) => entry.attachment.socketId === view?.ownerSocketId) ?? entries[0];
+    if (owner === undefined) {
       this.failCommand(command, "slot is not connected");
       return;
     }
@@ -830,18 +870,13 @@ export class PoolObject implements DurableObject {
         ? null
         : now + (transition.state.deadlineAt - now) * this.deadlineScale;
     command.landedRuntime = runtime;
-    this.sendToRunners(sockets, toWireCommand(command));
-  }
-
-  private sendToRunners(sockets: WebSocket[], command: CommandRecord): void {
-    const payload = JSON.stringify({ type: "command", command } satisfies ServerMessage);
-    for (const socket of sockets) {
-      try {
-        socket.send(payload);
-      } catch {
-        /* a broken socket is handled by its close event */
-      }
+    // Only the socket that received the command may settle it. The owner is
+    // recorded on the slot so a reconnecting close cannot steal the claim.
+    command.deliveredTo = owner.attachment.socketId;
+    if (view !== undefined && view.ownerSocketId === null) {
+      view.ownerSocketId = owner.attachment.socketId;
     }
+    this.send(owner.ws, { type: "command", command: toWireCommand(command) });
   }
 
   /** `start` goes to GitHub, because a slot with no runner has no socket. */
@@ -912,10 +947,17 @@ export class PoolObject implements DurableObject {
     const slot = request.headers.get("x-pool-slot");
     const runId = request.headers.get("x-pool-run-id");
     const attachment: SocketAttachment = {
+      socketId: crypto.randomUUID(),
       role,
       slot: role === "runner" ? slot : null,
       runId,
     };
+
+    // A slot holds one runner. Refuse the second before accepting the upgrade so
+    // the existing socket keeps ownership and the caller sees a clear 409.
+    if (role === "runner" && slot !== null && this.runnerSocketEntries(slot).length > 0) {
+      return fail("slot already has a runner", 409);
+    }
 
     const pair = new WebSocketPair();
     const client = pair[0] as unknown as WebSocket;
@@ -929,6 +971,7 @@ export class PoolObject implements DurableObject {
       view.bucket = request.headers.get("x-pool-bucket") ?? view.bucket ?? null;
       view.country = request.headers.get("x-pool-country") ?? view.country ?? null;
       view.connected = true;
+      view.ownerSocketId = attachment.socketId;
       view.runId = runId ?? view.runId ?? null;
       view.connectedAt = now;
       view.lastSeen = now;
@@ -965,7 +1008,7 @@ export class PoolObject implements DurableObject {
     } catch {
       return;
     }
-    const attachment = (ws.deserializeAttachment() as SocketAttachment | null) ?? null;
+    const attachment = this.attachmentFor(ws);
 
     switch (parsed.type) {
       case "ping":
@@ -973,20 +1016,35 @@ export class PoolObject implements DurableObject {
         return;
       case "report": {
         if (attachment?.role !== "runner" || !isReport(parsed.report)) return;
+        // A report is only about the socket's own slot; naming another one would
+        // let any runner rewrite any slot's view.
+        if (attachment.slot === null || parsed.report.slot !== attachment.slot) {
+          this.send(ws, {
+            type: "error",
+            message: "report slot does not match the socket claim",
+          });
+          return;
+        }
         this.applyReport(parsed.report);
         await this.persist();
         this.broadcast();
         return;
       }
       case "ack": {
-        // Only the runner that owns the command's slot may ack it: a UI socket
-        // or another slot's runner must not turn `delivered` into `acked`.
-        if (attachment?.role !== "runner" || attachment.slot === null) return;
         const command = this.state.commands.find((entry) => entry.id === parsed.id);
-        if (command === undefined || command.slot !== attachment.slot) return;
+        if (command === undefined) return;
         // Terminal commands never move; only a delivered command is settled by
         // the command machine.
-        if (command.status !== "delivered") return;
+        if (command.status !== "delivered") {
+          this.send(ws, { type: "error", message: "command is already settled" });
+          return;
+        }
+        // Only the socket the command was actually delivered to may settle it:
+        // a UI socket or another slot's runner must not turn it into `acked`.
+        if (attachment === null || attachment.socketId !== command.deliveredTo) {
+          this.send(ws, { type: "error", message: "ack does not belong to this socket" });
+          return;
+        }
         const before: CommandState = {
           status: "delivered",
           deadlineAt: command.ackDeadlineAt,
@@ -1005,10 +1063,11 @@ export class PoolObject implements DurableObject {
         command.ackDeadlineAt = settled.state.deadlineAt;
         if (parsed.ok) {
           const now = Date.now();
-          if (command.action === "stop") {
-            this.applySlotTransition(attachment.slot, { type: "COMMAND_ACKED", at: now }, now);
-          } else if (command.action === "drain") {
-            this.applySlotTransition(attachment.slot, { type: "DRAIN_ACKED", at: now }, now);
+          const slot = command.slot;
+          if (slot !== null && command.action === "stop") {
+            this.applySlotTransition(slot, { type: "COMMAND_ACKED", at: now }, now);
+          } else if (slot !== null && command.action === "drain") {
+            this.applySlotTransition(slot, { type: "DRAIN_ACKED", at: now }, now);
           }
           // Rotate leaves the runtime to the runner's own report.
         }
@@ -1026,12 +1085,18 @@ export class PoolObject implements DurableObject {
     // the snapshot it broadcasts already reports the slot as disconnected.
     this.closingSockets.add(ws);
     try {
-      const attachment = (ws.deserializeAttachment() as SocketAttachment | null) ?? null;
+      const attachment = this.attachmentFor(ws);
       if (attachment?.role === "runner" && attachment.slot !== null) {
         const view = this.state.slots[attachment.slot];
         if (view !== undefined) {
+          // A socket that does not own the slot must not zero it; only the owner
+          // close ends the runtime.
+          if (view.ownerSocketId !== null && view.ownerSocketId !== attachment.socketId) {
+            return;
+          }
           const now = Date.now();
           view.connected = false;
+          view.ownerSocketId = null;
           // The tree is gone with the socket, so a stale report must not keep
           // advertising exits the pool no longer has.
           view.leasable = 0;
@@ -1069,12 +1134,22 @@ export class PoolObject implements DurableObject {
     }
   }
 
+  private runnerSocketEntries(
+    slot: string,
+  ): Array<{ ws: WebSocket; attachment: SocketAttachment }> {
+    const entries: Array<{ ws: WebSocket; attachment: SocketAttachment }> = [];
+    for (const socket of this.ctx.getWebSockets()) {
+      if (this.closingSockets.has(socket)) continue;
+      const attachment = this.attachmentFor(socket);
+      if (attachment?.role === "runner" && attachment.slot === slot) {
+        entries.push({ ws: socket, attachment });
+      }
+    }
+    return entries;
+  }
+
   private runnerSockets(slot: string): WebSocket[] {
-    return this.ctx.getWebSockets().filter((socket) => {
-      if (this.closingSockets.has(socket)) return false;
-      const attachment = socket.deserializeAttachment() as SocketAttachment | null;
-      return attachment?.role === "runner" && attachment.slot === slot;
-    });
+    return this.runnerSocketEntries(slot).map((entry) => entry.ws);
   }
 
   private applyReport(report: RunnerReport): void {
@@ -1344,6 +1419,7 @@ function migrateSlot(
     runtime,
     runtimeSince: typeof record.runtimeSince === "number" ? record.runtimeSince : now,
     deadlineAt: typeof record.deadlineAt === "number" ? record.deadlineAt : null,
+    ownerSocketId: typeof record.ownerSocketId === "string" ? record.ownerSocketId : null,
   };
 }
 

@@ -5,7 +5,7 @@
  * The fake state is deliberately minimal: just storage, the alarm, and the
  * socket set the object reads. These tests pin the observable rules — a deleted
  * slot view is persisted and broadcast, a removed slot with no runner records no
- * stop command, and only the owning runner can ack a command.
+ * stop command, and only the socket a command was delivered to can ack it.
  */
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -22,6 +22,7 @@ interface FakeSocket {
   sent: string[];
   send(data: string): void;
   deserializeAttachment(): unknown;
+  serializeAttachment(value: unknown): void;
 }
 
 function fakeSocket(attachment: unknown): FakeSocket {
@@ -33,6 +34,9 @@ function fakeSocket(attachment: unknown): FakeSocket {
     },
     deserializeAttachment() {
       return this.attachment;
+    },
+    serializeAttachment(value: unknown) {
+      this.attachment = value;
     },
   };
 }
@@ -59,6 +63,7 @@ function storedView(slot: string, over: Record<string, unknown> = {}): Record<st
     runId: "run-1",
     connectedAt: NOW - MINUTE,
     lastSeen: NOW,
+    ownerSocketId: null,
     ...over,
   };
 }
@@ -212,8 +217,8 @@ test("snapshot derives connected from live sockets, not the stored flag", async 
   assert.equal(online.counts.connectedSlots, 1);
 });
 
-test("only the runner owning the command's slot can ack it", async () => {
-  const command: CommandRecord = {
+test("an ack settles only when it comes from the socket the command was delivered to", async () => {
+  const command = {
     id: "cmd-1",
     action: "stop",
     slot: "slot-a",
@@ -223,10 +228,23 @@ test("only the runner owning the command's slot can ack it", async () => {
     issuedBy: "ui",
     status: "delivered",
     result: null,
+    ackDeadlineAt: null,
+    landedRuntime: "holding",
+    deliveredTo: "socket-a",
   };
-  const ui = fakeSocket({ role: "ui", slot: null, runId: null });
-  const wrongRunner = fakeSocket({ role: "runner", slot: "slot-b", runId: null });
-  const runner = fakeSocket({ role: "runner", slot: "slot-a", runId: null });
+  const ui = fakeSocket({ role: "ui", slot: null, runId: null, socketId: "socket-ui" });
+  const wrongRunner = fakeSocket({
+    role: "runner",
+    slot: "slot-b",
+    runId: null,
+    socketId: "socket-b",
+  });
+  const runner = fakeSocket({
+    role: "runner",
+    slot: "slot-a",
+    runId: null,
+    socketId: "socket-a",
+  });
   const fake = fakeContext(
     storedState({
       commands: [command],
@@ -234,6 +252,7 @@ test("only the runner owning the command's slot can ack it", async () => {
         "slot-a": storedView("slot-a", {
           runtime: "stopping",
           deadlineAt: NOW + MINUTE,
+          ownerSocketId: "socket-a",
         }),
       },
       desired: { "slot-a": { state: "stopped", updatedAt: NOW } },
@@ -243,6 +262,11 @@ test("only the runner owning the command's slot can ack it", async () => {
   const pool = new PoolObject(fake.ctx, env as never);
   await settle();
 
+  const errorOf = (socket: FakeSocket): string | undefined =>
+    socket.sent
+      .map((raw) => JSON.parse(raw) as { type: string; message?: string })
+      .find((message) => message.type === "error")?.message;
+
   await pool.webSocketMessage(
     ui as unknown as WebSocket,
     JSON.stringify({ type: "ack", id: "cmd-1", ok: true, result: "ui ack" }),
@@ -251,6 +275,9 @@ test("only the runner owning the command's slot can ack it", async () => {
     wrongRunner as unknown as WebSocket,
     JSON.stringify({ type: "ack", id: "cmd-1", ok: true, result: "wrong slot" }),
   );
+
+  assert.equal(errorOf(ui), "ack does not belong to this socket");
+  assert.equal(errorOf(wrongRunner), "ack does not belong to this socket");
 
   let current = (fake.state().commands as CommandRecord[])[0];
   assert.equal(current?.status, "delivered");
@@ -271,6 +298,185 @@ test("only the runner owning the command's slot can ack it", async () => {
   assert.equal(
     (fake.state().slots as Record<string, { runtime: string }>)["slot-a"]?.runtime,
     "stopped",
+  );
+});
+
+test("an ack cannot move a terminal command", async () => {
+  const command = {
+    id: "cmd-settled",
+    action: "stop",
+    slot: "slot-a",
+    arg: null,
+    params: null,
+    issuedAt: NOW,
+    issuedBy: "ui",
+    status: "acked",
+    result: "stopped by runner",
+    ackDeadlineAt: null,
+    landedRuntime: "holding",
+    deliveredTo: "socket-a",
+  };
+  const runner = fakeSocket({
+    role: "runner",
+    slot: "slot-a",
+    runId: null,
+    socketId: "socket-a",
+  });
+  const fake = fakeContext(
+    storedState({
+      commands: [command],
+      slots: {
+        "slot-a": storedView("slot-a", { runtime: "stopped", ownerSocketId: "socket-a" }),
+      },
+      desired: { "slot-a": { state: "stopped", updatedAt: NOW } },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({ type: "ack", id: "cmd-settled", ok: false, result: "second ack" }),
+  );
+
+  const current = (fake.state().commands as CommandRecord[])[0];
+  assert.equal(current?.status, "acked");
+  assert.equal(current?.result, "stopped by runner");
+  const error = runner.sent
+    .map((raw) => JSON.parse(raw) as { type: string; message?: string })
+    .find((message) => message.type === "error");
+  assert.equal(error?.message, "command is already settled");
+});
+
+test("a report naming another slot is refused and changes nothing", async () => {
+  const runner = fakeSocket({
+    role: "runner",
+    slot: "slot-a",
+    runId: null,
+    socketId: "socket-a",
+  });
+  const fake = fakeContext(
+    storedState({
+      slots: {
+        "slot-a": storedView("slot-a", { ownerSocketId: "socket-a" }),
+        "slot-b": storedView("slot-b", {
+          country: "US",
+          leasable: 1,
+          ownerSocketId: null,
+          connected: false,
+        }),
+      },
+      desired: {
+        "slot-a": { state: "running", updatedAt: NOW },
+        "slot-b": { state: "running", updatedAt: NOW },
+      },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const before = structuredClone(fake.state());
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: {
+        slot: "slot-b",
+        bucket: "203.0.113.7",
+        country: "NL",
+        phase: "holding",
+        leasable: 9,
+        uniqueIps: 9,
+        changesSpent: 9,
+        allowance: 9,
+        runId: "stolen",
+      },
+    }),
+  );
+
+  assert.deepEqual(fake.state(), before, "a mismatched report changes no state");
+  const error = runner.sent
+    .map((raw) => JSON.parse(raw) as { type: string; message?: string })
+    .find((message) => message.type === "error");
+  assert.equal(error?.message, "report slot does not match the socket claim");
+});
+
+test("a close from a socket that does not own the slot changes nothing", async () => {
+  const owner = fakeSocket({
+    role: "runner",
+    slot: "slot-a",
+    runId: null,
+    socketId: "socket-a",
+  });
+  const fake = fakeContext(
+    storedState({
+      slots: {
+        "slot-a": storedView("slot-a", { runtime: "holding", ownerSocketId: "socket-a" }),
+      },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+    [owner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const intruder = fakeSocket({
+    role: "runner",
+    slot: "slot-a",
+    runId: null,
+    socketId: "socket-intruder",
+  });
+  // A closed socket is already gone from the live set when its handler runs.
+  const before = structuredClone(fake.state());
+  await pool.webSocketClose(intruder as unknown as WebSocket);
+
+  assert.deepEqual(fake.state(), before, "a non-owner close changes no state");
+
+  await pool.webSocketClose(owner as unknown as WebSocket);
+
+  const view = (fake.state().slots as Record<string, Record<string, unknown>>)["slot-a"];
+  assert.equal(view?.runtime, "lost", "the owner's close applies RUNNER_DISCONNECTED");
+  assert.equal(view?.connected, false);
+  assert.equal(view?.ownerSocketId, null, "the owner's close clears ownership");
+});
+
+test("a second runner on a held slot is refused before the upgrade", async () => {
+  const owner = fakeSocket({
+    role: "runner",
+    slot: "slot-a",
+    runId: null,
+    socketId: "socket-a",
+  });
+  const fake = fakeContext(
+    storedState({
+      slots: {
+        "slot-a": storedView("slot-a", { runtime: "holding", ownerSocketId: "socket-a" }),
+      },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+    [owner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const refused = await pool.fetch(
+    new Request("https://pool/socket", {
+      headers: {
+        upgrade: "websocket",
+        "x-pool-role": "runner",
+        "x-pool-slot": "slot-a",
+      },
+    }),
+  );
+
+  assert.equal(refused.status, 409);
+  assert.deepEqual(await refused.json(), { error: "slot already has a runner" });
+  assert.equal(fake.sockets.length, 1, "the existing runner is the only socket");
+  assert.equal(
+    (fake.state().slots as Record<string, Record<string, unknown>>)["slot-a"]?.ownerSocketId,
+    "socket-a",
   );
 });
 
