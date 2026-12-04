@@ -20,6 +20,22 @@ export function actionWord(action: CommandAction): string {
   return ACTION_WORD[action];
 }
 
+const ACTION_PROGRESS: Record<CommandAction, string> = {
+  start: "Starting…",
+  stop: "Stopping…",
+  rotate: "Rotating…",
+  drain: "Draining…",
+};
+
+/**
+ * The trigger's own wording while its request is in flight. The confirm control
+ * inside the dialog uses the same request, so the trigger must show the same
+ * waiting state instead of asking the operator to click it twice.
+ */
+export function actionProgressLabel(action: CommandAction): string {
+  return ACTION_PROGRESS[action];
+}
+
 /**
  * The one line a command result renders as. `acked` is included only when the
  * snapshot actually carries an ack; nothing here upgrades `delivered`.

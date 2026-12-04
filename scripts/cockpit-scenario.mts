@@ -880,22 +880,28 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   await fillInput(`[data-testid="start-country-${SLOT}"]`, "any");
   await ab(["find", "testid", "confirm-start", "click"]);
   if (!production) {
+    // The trigger and the dialog's confirm share one request actor: both must
+    // show the request instead of the trigger looking idle behind the dialog.
     await browserWaitFn(
       `(() => {
         const button = document.querySelector('[data-testid="confirm-start"]');
-        if (button === null) return false;
-        return button.getAttribute('aria-busy') === 'true' ||
+        const trigger = document.querySelector('[data-testid="start-${SLOT}"]');
+        if (button === null || trigger === null) return false;
+        const confirmBusy = button.getAttribute('aria-busy') === 'true' ||
           button.getAttribute('aria-disabled') === 'true';
+        return confirmBusy &&
+          trigger.getAttribute('aria-busy') === 'true' &&
+          trigger.textContent?.includes('Starting…') === true;
       })()`,
       2_000,
-      `start ${SLOT} did not show progress before the response`,
+      `start ${SLOT} did not show progress on both the trigger and the dialog before the response`,
     );
     assert.equal(
       (await browserText(`[data-testid="desired-${SLOT}"]`)).trim().toLowerCase(),
       "stopped",
       "the desired state moved before the server accepted the start",
     );
-    stamp("start button is busy before the row moves", startStart);
+    stamp("start trigger and dialog are busy before the row moves", startStart);
   }
 
   await browserWaitFn(
@@ -916,6 +922,21 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   );
   const desiredRunning = await browserText(`[data-testid="desired-${SLOT}"]`);
   assert.equal(desiredRunning.toLowerCase(), "running");
+  if (!production) {
+    // A slot the supervisor already wants running and that has no runner is
+    // waiting for that dispatch, not offering the start the operator just made.
+    await browserWaitFn(
+      `(() => {
+        const trigger = document.querySelector('[data-testid="start-${SLOT}"]');
+        if (trigger === null) return false;
+        return trigger.getAttribute('aria-busy') !== 'true' &&
+          trigger.textContent?.includes('Dispatch again') === true;
+      })()`,
+      10_000,
+      `start ${SLOT} trigger did not settle into the re-dispatch wording`,
+    );
+    stamp("start trigger settles into Dispatch again", startStart);
+  }
   const inspectorText = await browserText('[data-testid="slot-detail"]');
   for (const expected of [
     "Recent commands",

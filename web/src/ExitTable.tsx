@@ -48,6 +48,7 @@ import {
 import { sendCommand, submitCommandRequest } from "./commands.ts";
 import { formatAge } from "./format.ts";
 import {
+  actionProgressLabel,
   commandStatusText,
   latestSlotCommand,
 } from "./slot-controls-model.ts";
@@ -465,6 +466,8 @@ export function ExitTable({
       : active.live
         ? publishedRotate
         : { ...publishedRotate, enabled: false, reason: "exit is not leasable" };
+  const rotatingThisExit =
+    rotateRequest.isPending && active !== null && confirmId === active.id;
 
   const hasFilters = slotFilter !== ALL || countryFilter !== ALL;
   const clearFilters = () => {
@@ -603,10 +606,15 @@ export function ExitTable({
           {activeAction === null ? null : (
             <VStack gap={1}>
               <Button
-                label={activeAction.label}
+                label={
+                  rotatingThisExit
+                    ? actionProgressLabel("rotate")
+                    : activeAction.label
+                }
                 size="sm"
                 variant="secondary"
                 width="100%"
+                isLoading={rotatingThisExit}
                 isDisabled={!activeAction.enabled}
                 tooltip={activeAction.reason ?? undefined}
                 onClick={() => openRotate(active)}

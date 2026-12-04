@@ -417,7 +417,16 @@ export function slotActions(state: SlotState, facts: SlotActionFacts): SlotActio
         : state.runtime === "stopping"
           ? "slot is stopping"
           : "slot is already running";
-  const startLabel = state.intent === "running" && startEnabled ? "Start now" : "Start";
+  // "Start now" is the manual re-dispatch of a slot the supervisor already
+  // wants running. Once that dispatch is waiting on the supervisor, the same
+  // control is a fresh dispatch, not the start the operator just made, so it
+  // says so instead of looking unchanged.
+  const startLabel =
+    startEnabled && state.intent === "running"
+      ? state.runtime === "awaiting-supervisor"
+        ? "Dispatch again"
+        : "Start now"
+      : "Start";
 
   const stopEnabled = canStop(state);
   const stopReason = stopEnabled

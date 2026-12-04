@@ -17,6 +17,7 @@ import type {
   SlotActionView,
 } from "@tuxpool/protocol";
 import {
+  actionProgressLabel,
   actionWord,
   commandStatusText,
   latestSlotCommand,
@@ -333,9 +334,10 @@ function StartControl({
         </VStack>
       }>
       <Button
-        label={action.label}
+        label={request.isPending ? actionProgressLabel("start") : action.label}
         size="sm"
         variant="primary"
+        isLoading={request.isPending}
         isDisabled={!action.enabled}
         tooltip={action.reason ?? undefined}
         data-testid={`start-${slot}`}
@@ -372,7 +374,7 @@ function DrainControl({
 
   return (
     <Button
-      label={action.label}
+      label={request.isPending ? actionProgressLabel("drain") : action.label}
       size="sm"
       variant="secondary"
       isDisabled={!action.enabled || request.isPending}
@@ -412,9 +414,10 @@ function StopControl({
   return (
     <>
       <Button
-        label={action.label}
+        label={request.isPending ? actionProgressLabel("stop") : action.label}
         size="sm"
         variant="secondary"
+        isLoading={request.isPending}
         isDisabled={!action.enabled}
         tooltip={action.reason ?? undefined}
         onClick={() => {

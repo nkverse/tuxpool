@@ -41,7 +41,7 @@ import {
 } from "./config-editor-model.ts";
 import type { PoolConfig } from "@tuxpool/protocol";
 import { requestErrorText } from "./request-model.ts";
-import { useRequest } from "./use-request.ts";
+import { useRequest, type RequestController } from "./use-request.ts";
 import type { BoundsField } from "./validation-bounds.ts";
 import { boundsError, boundsText } from "./validation-bounds.ts";
 
@@ -97,9 +97,10 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
   const [slotName, setSlotName] = useState("");
   const [removeTarget, setRemoveTarget] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const addRequest = useRequest();
   const saveRequest = useRequest();
+  const removeRequest = useRequest();
   const dirty = useRef(false);
-  const feedback = validationError ?? requestErrorText(saveRequest.state);
 
   // A new stored config replaces the draft only when the operator has not typed
   // into it. An unchanged snapshot leaves unsaved typing alone.
@@ -132,11 +133,11 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
     setDraft(current => ({ ...current, [field]: value }));
   }
 
-  async function persist(write: ConfigWrite): Promise<boolean> {
-    if (saveRequest.isPending) return false;
+  async function persist(request: RequestController, write: ConfigWrite): Promise<boolean> {
+    if (request.isPending) return false;
     setValidationError(null);
 
-    const outcome = await saveRequest.submit({
+    const outcome = await request.submit({
       awaitsSnapshot: false,
       run: async () => {
         const result = await saveConfig(write);
@@ -166,7 +167,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
       return;
     }
 
-    const saved = await persist(configWrite(config, draft));
+    const saved = await persist(saveRequest, configWrite(config, draft));
     if (!saved) return;
 
     setExpandedRow(null);
@@ -195,7 +196,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
     }
 
     const name = slotName.trim();
-    const saved = await persist(change.write);
+    const saved = await persist(addRequest, change.write);
     if (!saved) return;
 
     setSlotName("");
@@ -208,7 +209,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
   async function handleRemove() {
     if (removeTarget === null) return;
     const slot = removeTarget;
-    const saved = await persist(removeSlot(config, draft, slot));
+    const saved = await persist(removeRequest, removeSlot(config, draft, slot));
     if (!saved) return;
 
     setRemoveTarget(null);
@@ -242,14 +243,16 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
     </VStack>
   );
 
-  const errorBanner = feedback === null ? null : (
-    <Banner
-      status="error"
-      title={feedback}
-      container="card"
-      data-testid="config-error"
-    />
-  );
+  function errorBanner(message: string | null) {
+    return message === null ? null : (
+      <Banner
+        status="error"
+        title={message}
+        container="card"
+        data-testid="config-error"
+      />
+    );
+  }
 
   const inventoryPanel = (
     <VStack gap={6}>
@@ -257,7 +260,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
       <VStack gap={4}>
         <Text type="supporting" color="secondary">
           The supervisor fills exactly these slots. Adding one spends no change;
-          it waits for the next supervisor cycle, or use Start now.
+          it waits for the next supervisor cycle, or start it now.
         </Text>
         <HStack gap={2} vAlign="end" wrap="wrap">
           <TextInput
@@ -270,14 +273,18 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
             data-testid="config-slot-input"
           />
           <Button
-            label="Add slot"
+            label={addRequest.isPending ? "Adding…" : "Add slot"}
             variant="secondary"
-            isLoading={saveRequest.isPending}
+            isLoading={addRequest.isPending}
             onClick={() => void handleAdd()}
             data-testid="config-add-slot"
           />
         </HStack>
-        {errorBanner}
+        {errorBanner(
+          validationError ??
+            requestErrorText(addRequest.state) ??
+            requestErrorText(removeRequest.state),
+        )}
       </VStack>
 
       {config.slots.length === 0 ? (
@@ -296,28 +303,35 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
               {`Current slots (${config.slots.length} of ${MAX_SLOTS})`}
             </Text>
           }>
-          {config.slots.map(slot => (
-            <ListItem
-              key={slot}
-              itemKey={slot}
-              label={
-                <Text weight="semibold" hasTabularNumbers>
-                  {slot}
-                </Text>
-              }
-              endContent={
-                <Button
-                  label="Remove"
-                  aria-label={`Remove ${slot}`}
-                  size="sm"
-                  variant="ghost"
-                  isDisabled={saveRequest.isPending}
-                  onClick={() => setRemoveTarget(slot)}
-                  data-testid={`config-remove-${slot}`}
-                />
-              }
-            />
-          ))}
+          {config.slots.map(slot => {
+            const isRemoving = removeRequest.isPending && removeTarget === slot;
+            return (
+              <ListItem
+                key={slot}
+                itemKey={slot}
+                label={
+                  <Text weight="semibold" hasTabularNumbers>
+                    {slot}
+                  </Text>
+                }
+                endContent={
+                  <Button
+                    label={isRemoving ? "Removing…" : "Remove"}
+                    aria-label={`Remove ${slot}`}
+                    size="sm"
+                    variant="ghost"
+                    isDisabled={removeRequest.isPending}
+                    isLoading={isRemoving}
+                    onClick={() => {
+                      removeRequest.reset();
+                      setRemoveTarget(slot);
+                    }}
+                    data-testid={`config-remove-${slot}`}
+                  />
+                }
+              />
+            );
+          })}
         </List>
       )}
     </VStack>
@@ -331,7 +345,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
           Every start and supervisor fill uses these values unless the start
           popover overrides them.
         </Text>
-        {errorBanner}
+        {errorBanner(validationError ?? requestErrorText(saveRequest.state))}
         <VStack gap={0}>
           <SettingsRow
             label="Country"
@@ -462,13 +476,19 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
       <AlertDialog
         isOpen
         onOpenChange={next => {
-          if (!next) setRemoveTarget(null);
+          if (!next) {
+            setRemoveTarget(null);
+            removeRequest.reset();
+          }
         }}
         title={`Remove ${removeTarget}?`}
-        description="The slot leaves the inventory and stays stopped across supervisor cycles. A connected runner is stopped now. Add it back and start it to bring it up again."
+        description={
+          requestErrorText(removeRequest.state) ??
+          "The slot leaves the inventory and stays stopped across supervisor cycles. A connected runner is stopped now. Add it back and start it to bring it up again."
+        }
         actionLabel="Remove slot"
         actionVariant="destructive"
-        isActionLoading={saveRequest.isPending}
+        isActionLoading={removeRequest.isPending}
         onAction={() => void handleRemove()}
         data-testid="confirm-remove-slot"
       />

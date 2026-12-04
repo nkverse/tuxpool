@@ -636,7 +636,7 @@ test("slotActions is the one permission table, in start/stop/drain/rotate order"
   assert.deepEqual(awaiting[0], {
     action: "start",
     enabled: true,
-    label: "Start now",
+    label: "Dispatch again",
     reason: null,
   });
   assert.deepEqual(slotActions(stopped(), facts(false))[0], {
@@ -653,6 +653,12 @@ test("slotActions is the one permission table, in start/stop/drain/rotate order"
   });
 
   assert.equal(slotActions(slot(), facts(false))[1]?.enabled, true);
+  assert.deepEqual(slotActions(lost(), facts(false))[0], {
+    action: "start",
+    enabled: true,
+    label: "Start now",
+    reason: null,
+  });
   assert.equal(slotActions(stopped(), facts(false))[1]?.reason, "slot is already stopped");
   assert.equal(slotActions(draining(), facts(true))[1]?.reason, "slot is draining");
   assert.equal(slotActions(stopping(), facts(true))[1]?.reason, "slot is stopping");

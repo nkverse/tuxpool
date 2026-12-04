@@ -286,7 +286,7 @@ test("a configured slot with no stored runtime or intent publishes a start actio
   assert.deepEqual(slot?.actions.find((action) => action.action === "start"), {
     action: "start",
     enabled: true,
-    label: "Start now",
+    label: "Dispatch again",
     reason: null,
   });
 });
