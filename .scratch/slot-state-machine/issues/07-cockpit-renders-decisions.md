@@ -28,15 +28,14 @@ The legacy phase projection from ticket 04 is removed here once nothing reads it
 ## Comments
 
 - Branch: `ticket/07-cockpit-renders-decisions`
-- Commit: `93626860383da2c879e5900174414497aea208dc` (feat(cockpit): render the server's runtime state and accepted actions).
+- Commit: `3152712a4d9055c7236eccdb9be6558e95243974` (fix(pool): publish every configured slot in the snapshot) on top of `93626860383da2c879e5900174414497aea208dc` (feat(cockpit): render the server's runtime state and accepted actions).
 - Files: `packages/protocol/src/index.ts`, `src/edge/pool-object.ts`, `src/edge/pool-object.test.ts`, `scripts/edge-check.mts`, `scripts/cockpit-scenario.mts`, `web/src/{slot-table-model.ts,slot-table-model.test.ts,slot-controls-model.ts,slot-controls-model.test.ts,SlotControls.tsx,SlotTable.tsx,ExitTable.tsx}`.
+- `snapshot()` now unions `this.config().slots` with stored runtime and intent, so a configured slot with no stored view publishes desired running, runtime awaiting-supervisor with no deadline and the full action list. A unit test covers the configured-slot case.
+- The scenario's temporary `PUT /v1/config` remove/restore workaround is gone; the default config fixture is unchanged and `slot-1` still asserts waiting for supervisor with a start control.
 - `npm run lint` — pass (typecheck, test typecheck, knip).
-- `npm test` — pass, 417 tests, 0 failures.
-- `npm run web:build` — pass.
-- `npm run web:typecheck` — pass.
+- `npm test` — pass, 418 tests, 0 failures.
+- `npm run web:build` — pass (includes the web typecheck).
 - `npm run check:issues` — pass, 8 tickets.
-- `npm --prefix web run astryx -- doctor --built dist` — pass, 25 checks passed, 0 failed.
-- Local edge check (`wrangler dev` 127.0.0.1:8797, `--persist-to .wrangler/edge07`, `--var POOL_DEADLINE_SCALE:0.02`, `--var POOL_TOKEN:dev-token`) — 61 checks passed.
-- `npm run e2e:browser` — cockpit scenario passed (local, 19.3 s), identifiers unchanged, no page/console errors.
-- Deviation: the local browser scenario now stores the default inventory through `PUT /v1/config` (removing and restoring `slot-1`) before seeding. Config defaults are a document, not intent, so `slot-1` had no server-published view; now the cockpit renders its label and actions from the snapshot instead of reconstructing them. No scenario identifier changed.
+- Local edge check (`wrangler dev` 127.0.0.1:8799, `--persist-to .wrangler/edge07-fix`, `--var POOL_DEADLINE_SCALE:0.02`, `--var POOL_TOKEN:dev-token`) — 61 checks passed.
+- `npm run e2e:browser` — cockpit scenario passed (local, 19.2 s), identifiers unchanged, no page/console errors.
 - Note: `SlotPhase` is kept only for the runner-facing `RunnerReport` and runner socket events; `SlotView.phase` and the pool's `legacyPhase` projection are deleted.
