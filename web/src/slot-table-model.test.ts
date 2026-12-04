@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { formatAge } from "./format.ts";
-import type { SlotView } from "./protocol.ts";
+import type { SlotView } from "@tuxpool/protocol";
 import { deriveSlotRows, slotRowModel } from "./slot-table-model.ts";
 
 const NOW = 1_700_000_000_000;

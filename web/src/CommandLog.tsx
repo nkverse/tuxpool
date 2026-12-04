@@ -14,7 +14,7 @@ import { Heading, Text } from "@astryxdesign/core/Text";
 
 import { CommandTimeline } from "./CommandTimeline.tsx";
 import { commandRowModels } from "./command-log-model.ts";
-import type { PoolSnapshot } from "./protocol.ts";
+import type { PoolSnapshot } from "@tuxpool/protocol";
 
 export interface CommandLogProps {
   /** The current live snapshot; every socket message replaces it. */

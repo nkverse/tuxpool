@@ -2,8 +2,12 @@
   "$schema": "./node_modules/knip/schema.json",
   "workspaces": {
     ".": {
-      "entry": ["src/tuxler/index.ts", "scripts/*.mts"],
-      "project": ["src/**/*.ts", "scripts/**/*.mts"],
+      "entry": [
+        "src/tuxler/index.ts",
+        "scripts/*.mts",
+        "packages/protocol/src/index.ts"
+      ],
+      "project": ["src/**/*.ts", "scripts/**/*.mts", "packages/**/*.ts"],
       "ignoreBinaries": ["agent-browser"]
     },
     "web": {
@@ -13,11 +17,5 @@
       // theme module and its owner files.
       "ignore": ["theme.template.ts", "src/astryx-themes.ts", "src/themes/**"]
     }
-  },
-  // `src/pool/protocol.ts` is the documented wire contract shared with clients,
-  // so its public types stay exported even when this repo does not import them
-  // yet. Everything outside this file is still reported.
-  "ignoreIssues": {
-    "src/pool/protocol.ts": ["exports", "types"]
   }
 }

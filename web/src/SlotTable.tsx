@@ -53,7 +53,7 @@ import type {
   CommandRecord,
   PoolDefaults,
   SlotView,
-} from "./protocol.ts";
+} from "@tuxpool/protocol";
 import { CommandTimeline } from "./CommandTimeline.tsx";
 import { commandRowModels } from "./command-log-model.ts";
 import { SlotControls } from "./SlotControls.tsx";

@@ -7,7 +7,7 @@
  */
 
 import { formatAge } from "./format.ts";
-import type { SlotView } from "./protocol.ts";
+import type { SlotView } from "@tuxpool/protocol";
 
 type SlotPhaseTone = "success" | "warning" | "error" | "neutral";
 

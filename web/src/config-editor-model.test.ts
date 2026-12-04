@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { PoolConfig } from "./protocol.ts";
+import type { PoolConfig } from "@tuxpool/protocol";
 import {
   MAX_SLOTS,
   addSlot,

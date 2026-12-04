@@ -4,6 +4,10 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "module": "esnext",
     "moduleResolution": "bundler",
+    "baseUrl": ".",
+    "paths": {
+      "@tuxpool/protocol": ["./packages/protocol/src/index.ts"]
+    },
     "jsx": "react-jsx",
     "strict": true,
     "noUnusedLocals": true,
@@ -16,5 +20,5 @@
     "resolveJsonModule": true,
     "types": ["node", "@cloudflare/workers-types"]
   },
-  "include": ["src/**/*.test.ts", "web/src/**/*.test.ts"]
+  "include": ["src/**/*.test.ts", "web/src/**/*.test.ts", "packages/**/*.test.ts"]
 }

@@ -9,7 +9,7 @@
  * that passes them is still validated again by `PUT /v1/config`.
  */
 
-import type { PoolConfig } from "./protocol.ts";
+import type { PoolConfig } from "@tuxpool/protocol";
 import { boundsError } from "./validation-bounds.ts";
 
 export const MAX_SLOTS = 50;

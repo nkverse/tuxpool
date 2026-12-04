@@ -3,7 +3,7 @@
 import type { ReactNode } from "react";
 
 import { SlotTable } from "./SlotTable";
-import type { PoolSnapshot } from "./protocol";
+import type { PoolSnapshot } from "@tuxpool/protocol";
 import { computeTotals } from "./totals";
 
 export interface SlotsDestinationProps {

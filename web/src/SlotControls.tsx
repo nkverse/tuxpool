@@ -11,7 +11,7 @@ import { useEffect, useRef, useState } from "react";
 
 import type { CommandRequest, CommandSendResult } from "./commands.ts";
 import { sendCommand } from "./commands.ts";
-import type { CommandRecord, PoolDefaults } from "./protocol.ts";
+import type { CommandRecord, PoolDefaults } from "@tuxpool/protocol";
 import {
   actionWord,
   commandStatusText,

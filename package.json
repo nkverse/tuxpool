@@ -26,7 +26,7 @@
     "prod:check": "node --import tsx scripts/prod-check.mts",
     "deploy": "npm run preflight && npm run web:build && npm --prefix web run astryx -- doctor --built dist && wrangler deploy",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
-    "test": "node --import tsx --test --test-timeout=60000 'src/**/*.test.ts' 'web/src/**/*.test.ts'"
+    "test": "node --import tsx --test --test-timeout=60000 'src/**/*.test.ts' 'web/src/**/*.test.ts' 'packages/**/*.test.ts'"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261129.1",
