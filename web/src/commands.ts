@@ -7,6 +7,7 @@
  */
 
 import { readJson, reportIfUnauthorized } from "./http.ts";
+import { failureReason } from "./request-model.ts";
 import type { CommandAction, CommandRecord, StartParams } from "@tuxpool/protocol";
 
 export interface CommandRequest {
@@ -60,6 +61,22 @@ export async function sendCommand(
         ? message
         : `Command failed (${response.status}).`,
   };
+}
+
+/** The request-machine body shared by start, stop, drain and rotate. */
+export async function submitCommandRequest(
+  body: CommandRequest,
+  send: (body: CommandRequest) => Promise<CommandSendResult> = sendCommand,
+): Promise<{ ok: true; commandId: string } | { ok: false; reason: string }> {
+  const result = await send(body);
+  if (result.record === null) {
+    return { ok: false, reason: result.error };
+  }
+  if (result.record.status === "failed") {
+    // A refusal is the answer; do not wait for the snapshot copy.
+    return { ok: false, reason: failureReason(result.record) };
+  }
+  return { ok: true, commandId: result.record.id };
 }
 
 function asCommandRecord(value: unknown): CommandRecord | null {

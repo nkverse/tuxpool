@@ -26,6 +26,7 @@ import {
   type SlotEvent,
   type SlotState,
 } from "./slot.ts";
+import { canDrain, canStart, canStop } from "./slot-policy.ts";
 
 const NOW = 1_000_000;
 const AT = NOW + 5_000;
@@ -671,6 +672,37 @@ test("slotActions is the one permission table, in start/stop/drain/rotate order"
   );
   assert.equal(slotActions(stopping(), facts(true, 10))[3]?.reason, "slot is stopping");
   assert.equal(slotActions(holding(), facts(true, 10))[3]?.enabled, true);
+});
+
+test("the shared policy and the published actions cannot disagree", () => {
+  // Intent already stopped while the runtime is draining: the machine's
+  // DRAIN_ACKED guard and the published drain action both refuse.
+  const stoppedWhileDraining = slot({
+    intent: "stopped",
+    runtime: "draining",
+    deadlineAt: NOW + SLOT_DEADLINES.draining,
+  });
+  assert.equal(canDrain(stoppedWhileDraining), false);
+  const drain = slotActions(stoppedWhileDraining, {
+    connected: true,
+    allowance: null,
+  }).find((entry) => entry.action === "drain");
+  assert.equal(drain?.enabled, false);
+  assert.equal(apply(stoppedWhileDraining, { type: "DRAIN_ACKED", at: AT }).accepted, false);
+
+  // Start is legal from the state alone; a live socket is the external fact
+  // that makes the published action refuse it.
+  const awaiting = slot();
+  assert.equal(canStart(awaiting), true);
+  const start = slotActions(awaiting, { connected: true, allowance: null }).find(
+    (entry) => entry.action === "start",
+  );
+  assert.equal(start?.enabled, false);
+  assert.equal(start?.reason, "slot is already connected");
+
+  // Stop also carries its intent condition in the shared predicate.
+  assert.equal(canStop(awaiting), true);
+  assert.equal(canStop({ ...awaiting, intent: "stopped" }), false);
 });
 
 test("a deadline scale shortens every computed window uniformly", () => {

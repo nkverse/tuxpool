@@ -127,7 +127,16 @@ test("prune persists and broadcasts a deleted slot view even when no exit drops"
     defaults: defaultPoolConfig(0).defaults,
     updatedAt: 1,
   };
-  const fake = fakeContext(storedState({ config, slots: { "slot-stale": stale } }), [ui]);
+  const fake = fakeContext(
+    storedState({
+      config,
+      slots: { "slot-stale": stale },
+      // Only a stopped-intent view may be pruned; a running slot's runtime is
+      // the fact we must keep.
+      desired: { "slot-stale": { state: "stopped", updatedAt: NOW } },
+    }),
+    [ui],
+  );
   const pool = new PoolObject(fake.ctx, env as never);
   await settle();
 
@@ -137,9 +146,42 @@ test("prune persists and broadcasts a deleted slot view even when no exit drops"
   assert.equal("slot-stale" in (fake.state().slots as Record<string, unknown>), false);
   assert.ok(fake.puts() > 0, "the pruned view must be persisted");
   assert.equal(ui.sent.length, 1, "the pruned view must be broadcast");
-  const message = JSON.parse(ui.sent[0] ?? "{}") as { type?: string; snapshot?: { slots?: unknown[] } };
+  const message = JSON.parse(ui.sent[0] ?? "{}") as {
+    type?: string;
+    snapshot?: { slots?: Array<{ slot?: string; runtime?: string }> };
+  };
   assert.equal(message.type, "snapshot");
-  assert.equal((message.snapshot?.slots ?? []).length, 0);
+  assert.deepEqual(
+    message.snapshot?.slots?.map((slot) => [slot.slot, slot.runtime]),
+    [["slot-stale", "stopped"]],
+    "intent survives the pruned view as a stopped slot",
+  );
+});
+
+test("an old lost view survives prune and still publishes lost with no deadline", async () => {
+  const fake = fakeContext(
+    storedState({
+      slots: {
+        "slot-a": storedView("slot-a", {
+          runtime: "lost",
+          deadlineAt: null,
+          connected: false,
+          lastSeen: NOW - 31 * MINUTE,
+        }),
+      },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.prune(10_000);
+
+  const stored = (fake.state().slots as Record<string, Record<string, unknown>>)["slot-a"];
+  assert.equal(stored?.runtime, "lost", "a running slot's view is not pruned");
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
+  assert.equal(slot?.runtime, "lost");
+  assert.equal(slot?.runtimeDeadlineAt, null);
 });
 
 test("removing an idle slot records no stop command", async () => {
@@ -333,6 +375,36 @@ test("an ack settles only when it comes from the socket the command was delivere
   );
 });
 
+test("an ack for an unknown command is refused visibly", async () => {
+  const runner = fakeSocket({
+    role: "runner",
+    slot: "slot-a",
+    runId: null,
+    socketId: "socket-a",
+  });
+  const fake = fakeContext(
+    storedState({
+      slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-a" }) },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const before = structuredClone(fake.state());
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({ type: "ack", id: "cmd-missing", ok: true }),
+  );
+
+  const error = runner.sent
+    .map((raw) => JSON.parse(raw) as { type: string; message?: string })
+    .find((message) => message.type === "error");
+  assert.equal(error?.message, "command not found");
+  assert.deepEqual(fake.state(), before, "an unknown ack changes nothing");
+});
+
 test("an ack cannot move a terminal command", async () => {
   const command = {
     id: "cmd-settled",
@@ -435,6 +507,10 @@ test("a report naming another slot is refused and changes nothing", async () => 
   assert.equal(error?.message, "report slot does not match the socket claim");
 });
 
+// The public surface cannot reach this seam any more: a second runner on the
+// same slot is refused with 409 by `openSocket`, so a non-owner close cannot be
+// produced through HTTP/WebSocket. This fake socket is the only way to pin the
+// guard itself.
 test("a close from a socket that does not own the slot changes nothing", async () => {
   const owner = fakeSocket({
     role: "runner",

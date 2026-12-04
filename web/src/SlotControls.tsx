@@ -10,7 +10,7 @@ import { useAnnounce } from "@astryxdesign/core/hooks";
 import { useEffect, useRef, useState } from "react";
 
 import type { CommandRequest, CommandSendResult } from "./commands.ts";
-import { sendCommand } from "./commands.ts";
+import { sendCommand, submitCommandRequest } from "./commands.ts";
 import type {
   CommandRecord,
   PoolDefaults,
@@ -21,11 +21,7 @@ import {
   commandStatusText,
   latestSlotCommand,
 } from "./slot-controls-model.ts";
-import {
-  failureReason,
-  requestErrorText,
-  requestProgressText,
-} from "./request-model.ts";
+import { requestErrorText, requestProgressText } from "./request-model.ts";
 import { useRequest } from "./use-request.ts";
 import type { RequestController } from "./use-request.ts";
 import { FIELD_BOUNDS, boundsText } from "./validation-bounds.ts";
@@ -70,6 +66,10 @@ export function SlotControls({
   ] as const;
 
   const latest = latestSlotCommand(commands, slot);
+  // Every rejected request gets the same visible error treatment. The start
+  // banner stays inside its popover, next to the values that caused it.
+  const stopError = requestErrorText(stopRequest.state);
+  const drainError = requestErrorText(drainRequest.state);
 
   useEffect(() => {
     if (latest === null) return;
@@ -132,6 +132,14 @@ export function SlotControls({
               request={stopRequest}
               onSend={sendCommand}
             />
+            {stopError !== null ? (
+              <Banner
+                status="error"
+                title={stopError}
+                container="card"
+                data-testid={`stop-error-${slot}`}
+              />
+            ) : null}
             {!stop.enabled && stop.reason !== null ? (
               <Text type="supporting" color="secondary">
                 {`${stop.label}: ${stop.reason}`}
@@ -148,6 +156,14 @@ export function SlotControls({
               request={drainRequest}
               onSend={sendCommand}
             />
+            {drainError !== null ? (
+              <Banner
+                status="error"
+                title={drainError}
+                container="card"
+                data-testid={`drain-error-${slot}`}
+              />
+            ) : null}
             {!drain.enabled && drain.reason !== null ? (
               <Text type="supporting" color="secondary">
                 {`${drain.label}: ${drain.reason}`}
@@ -197,22 +213,16 @@ function StartControl({
     if (request.isPending) return;
     const outcome = await request.submit({
       awaitsSnapshot: true,
-      run: async () => {
-        const result = await onSend({
-          action: "start",
-          slot,
-          arg: country.trim(),
-          params: { roots, branch, holdMinutes, maxCycles },
-        });
-        if (result.record === null) {
-          return { ok: false, reason: result.error };
-        }
-        if (result.record.status === "failed") {
-          // A refusal is the answer; do not wait for the snapshot copy.
-          return { ok: false, reason: failureReason(result.record) };
-        }
-        return { ok: true, commandId: result.record.id };
-      },
+      run: () =>
+        submitCommandRequest(
+          {
+            action: "start",
+            slot,
+            arg: country.trim(),
+            params: { roots, branch, holdMinutes, maxCycles },
+          },
+          onSend,
+        ),
     });
     // A refused or unanswered start keeps the popover open so the server's
     // exact reason sits next to the values that caused it.
@@ -356,17 +366,7 @@ function DrainControl({
     if (request.isPending) return;
     await request.submit({
       awaitsSnapshot: true,
-      run: async () => {
-        const result = await onSend({ action: "drain", slot });
-        if (result.record === null) {
-          return { ok: false, reason: result.error };
-        }
-        if (result.record.status === "failed") {
-          // A refusal is the answer; do not wait for the snapshot copy.
-          return { ok: false, reason: failureReason(result.record) };
-        }
-        return { ok: true, commandId: result.record.id };
-      },
+      run: () => submitCommandRequest({ action: "drain", slot }, onSend),
     });
   }
 
@@ -404,17 +404,7 @@ function StopControl({
     if (request.isPending) return;
     const outcome = await request.submit({
       awaitsSnapshot: true,
-      run: async () => {
-        const result = await onSend({ action: "stop", slot });
-        if (result.record === null) {
-          return { ok: false, reason: result.error };
-        }
-        if (result.record.status === "failed") {
-          // A refusal is the answer; do not wait for the snapshot copy.
-          return { ok: false, reason: failureReason(result.record) };
-        }
-        return { ok: true, commandId: result.record.id };
-      },
+      run: () => submitCommandRequest({ action: "stop", slot }, onSend),
     });
     if (outcome.status === "accepted") setIsOpen(false);
   }
