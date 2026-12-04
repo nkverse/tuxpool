@@ -785,3 +785,44 @@ test("a refused start leaves desired and runtime untouched", async () => {
   );
   assert.equal((fake.state().commands as CommandRecord[]).length, 1);
 });
+
+test("a refused dispatch names the status, the likely cause and GitHub's reason", async () => {
+  const dispatchEnv = {
+    ...env,
+    GITHUB_DISPATCH_TOKEN: "dispatch-token",
+    GITHUB_API_BASE: "https://github.test",
+  };
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-dispatch"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  await settle();
+
+  const originalFetch = globalThis.fetch;
+  const respond = (status: number, body: string): void => {
+    globalThis.fetch = (async () => new Response(body, { status })) as typeof fetch;
+  };
+
+  try {
+    respond(403, JSON.stringify({ message: "Repository access blocked" }));
+    const refused = await pool.command({ action: "start", slot: "slot-dispatch" }, "ui");
+    assert.equal(refused.status, "failed");
+    assert.match(refused.result ?? "", /dispatch failed \(403\)/);
+    assert.match(refused.result ?? "", /suspended or the token lacks repository access/);
+    assert.match(refused.result ?? "", /Repository access blocked/);
+
+    respond(404, "");
+    const missing = await pool.command({ action: "start", slot: "slot-dispatch" }, "ui");
+    assert.equal(missing.status, "failed");
+    assert.match(missing.result ?? "", /dispatch failed \(404\)/);
+    assert.match(missing.result ?? "", /repository or workflow not found/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

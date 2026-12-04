@@ -971,7 +971,10 @@ export class PoolObject implements DurableObject {
         },
       );
       if (!response.ok) {
-        this.failCommand(command, `dispatch failed (${response.status})`);
+        this.failCommand(
+          command,
+          describeDispatchFailure(response.status, await readDispatchDetail(response)),
+        );
         return;
       }
       // The dispatch is not a report: the slot stays awaiting a runner until one
@@ -1509,6 +1512,43 @@ function isReport(value: unknown): value is RunnerReport {
     typeof report.uniqueIps === "number" &&
     typeof report.changesSpent === "number"
   );
+}
+
+/** A failed dispatch is an operator-facing fact, not just a status code. */
+function describeDispatchFailure(status: number, detail: string | null): string {
+  const reason =
+    status === 401
+      ? "the dispatch token was rejected"
+      : status === 403
+        ? "GitHub refused access; the account may be suspended or the token lacks repository access"
+        : status === 404
+          ? "repository or workflow not found; check GITHUB_REPO and SLOT_WORKFLOW, and that the account is active"
+          : "GitHub rejected the dispatch";
+  const suffix = detail === null ? "" : ` — ${detail}`;
+  return `dispatch failed (${status}): ${reason}${suffix}`;
+}
+
+/** GitHub's own refusal text, bounded so a command stays a one-line status. */
+async function readDispatchDetail(response: Response): Promise<string | null> {
+  let text: string;
+  try {
+    text = (await response.text()).trim();
+  } catch {
+    return null;
+  }
+  if (text === "") return null;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const message = (parsed as { message?: unknown }).message;
+      if (typeof message === "string" && message.trim() !== "") {
+        return message.replace(/\s+/g, " ").trim().slice(0, 160);
+      }
+    }
+  } catch {
+    // Not JSON; fall through to the raw text.
+  }
+  return text.replace(/\s+/g, " ").slice(0, 160);
 }
 
 /** Storage outlives code: a config that fails today's validation reverts to defaults. */
