@@ -16,7 +16,11 @@
  * WebSocket ticket before the Durable Object ever sees it.
  */
 
+import type { RuntimeState } from "./deadlines.ts";
+
 export const PROTOCOL_VERSION = 1;
+
+export type { RuntimeState, SlotIntent } from "./deadlines.ts";
 
 /** What a slot is doing, as the cockpit should show it. */
 export type SlotPhase = "building" | "holding" | "draining" | "stopped" | "offline";
@@ -57,6 +61,12 @@ export interface SlotView {
   runId: string | null;
   connectedAt: number | null;
   lastSeen: number;
+  /** What the slot is actually doing now; independent of `desired`. */
+  runtime: RuntimeState;
+  /** Epoch ms when `runtime` last changed. */
+  runtimeSince: number;
+  /** When the runtime window closes, or `null` when it has none. */
+  runtimeDeadlineAt: number | null;
 }
 
 export interface PoolCounts {

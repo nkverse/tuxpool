@@ -48,7 +48,9 @@ function storedView(slot: string, over: Record<string, unknown> = {}): Record<st
     slot,
     bucket: "203.0.113.9",
     country: "US",
-    phase: "holding",
+    runtime: "holding",
+    runtimeSince: NOW - MINUTE,
+    deadlineAt: null,
     connected: true,
     leasable: 2,
     uniqueIps: 2,
@@ -92,7 +94,7 @@ function fakeContext(initial: unknown, sockets: FakeSocket[] = []) {
 
 function storedState(over: Record<string, unknown> = {}): Record<string, unknown> {
   return {
-    version: 1,
+    version: 2,
     exits: {},
     slots: {},
     desired: {},
@@ -186,7 +188,12 @@ test("removing a connected slot still delivers one stop command", async () => {
 test("snapshot derives connected from live sockets, not the stored flag", async () => {
   const fake = fakeContext(
     storedState({
-      slots: { "slot-a": storedView("slot-a", { connected: true, phase: "holding" }) },
+      slots: {
+        "slot-a": storedView("slot-a", {
+          connected: false,
+          runtime: "holding",
+        }),
+      },
       desired: { "slot-a": { state: "stopped", updatedAt: NOW } },
     }),
   );
@@ -223,8 +230,13 @@ test("only the runner owning the command's slot can ack it", async () => {
   const fake = fakeContext(
     storedState({
       commands: [command],
-      slots: { "slot-a": storedView("slot-a") },
-      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+      slots: {
+        "slot-a": storedView("slot-a", {
+          runtime: "stopping",
+          deadlineAt: NOW + MINUTE,
+        }),
+      },
+      desired: { "slot-a": { state: "stopped", updatedAt: NOW } },
     }),
     [ui, wrongRunner, runner],
   );
@@ -243,7 +255,10 @@ test("only the runner owning the command's slot can ack it", async () => {
   let current = (fake.state().commands as CommandRecord[])[0];
   assert.equal(current?.status, "delivered");
   assert.equal(current?.result, null);
-  assert.equal((fake.state().slots as Record<string, { phase: string }>)["slot-a"]?.phase, "holding");
+  assert.equal(
+    (fake.state().slots as Record<string, { runtime: string }>)["slot-a"]?.runtime,
+    "stopping",
+  );
 
   await pool.webSocketMessage(
     runner as unknown as WebSocket,
@@ -253,5 +268,207 @@ test("only the runner owning the command's slot can ack it", async () => {
   current = (fake.state().commands as CommandRecord[])[0];
   assert.equal(current?.status, "acked");
   assert.equal(current?.result, "stopped by runner");
-  assert.equal((fake.state().slots as Record<string, { phase: string }>)["slot-a"]?.phase, "stopped");
+  assert.equal(
+    (fake.state().slots as Record<string, { runtime: string }>)["slot-a"]?.runtime,
+    "stopped",
+  );
+});
+
+test("a version 1 document loads with runtime implied by intent and no facts lost", async () => {
+  const legacy = (slot: string): Record<string, unknown> => ({
+    slot,
+    bucket: "203.0.113.9",
+    country: "US",
+    phase: "holding",
+    connected: false,
+    leasable: 2,
+    uniqueIps: 2,
+    changesSpent: 1,
+    allowance: 50,
+    runId: "run-1",
+    connectedAt: NOW - MINUTE,
+    lastSeen: NOW,
+  });
+  const command: CommandRecord = {
+    id: "cmd-legacy",
+    action: "drain",
+    slot: "slot-run",
+    arg: null,
+    params: null,
+    issuedAt: NOW - MINUTE,
+    issuedBy: "ui",
+    status: "acked",
+    result: "draining",
+  };
+  const fake = fakeContext({
+    version: 1,
+    exits: {},
+    slots: { "slot-run": legacy("slot-run"), "slot-stop": legacy("slot-stop") },
+    desired: {
+      "slot-run": { state: "running", updatedAt: NOW },
+      "slot-stop": { state: "stopped", updatedAt: NOW },
+    },
+    config: null,
+    commands: [command],
+    duplicatesRemoved: 7,
+  });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const snapshot = pool.snapshot();
+  const running = snapshot.slots.find((slot) => slot.slot === "slot-run");
+  assert.equal(running?.runtime, "lost");
+  assert.equal(running?.desired, "running");
+  assert.equal(running?.bucket, "203.0.113.9");
+  assert.equal(running?.country, "US");
+  assert.equal(running?.leasable, 2);
+  assert.equal(running?.uniqueIps, 2);
+  assert.equal(running?.changesSpent, 1);
+  assert.equal(running?.allowance, 50);
+  assert.equal(running?.runId, "run-1");
+  assert.equal(running?.connectedAt, NOW - MINUTE);
+
+  const stopped = snapshot.slots.find((slot) => slot.slot === "slot-stop");
+  assert.equal(stopped?.runtime, "stopped");
+  assert.equal(stopped?.desired, "stopped");
+
+  const stored = fake.state();
+  assert.equal(stored.version, 2);
+  assert.equal(stored.duplicatesRemoved, 7);
+  const storedRunning = (stored.slots as Record<string, Record<string, unknown>>)["slot-run"];
+  assert.equal(storedRunning?.runtime, "lost");
+  assert.equal("phase" in (storedRunning ?? {}), false, "the legacy phase is not stored");
+  const storedCommand = (stored.commands as Array<Record<string, unknown>>)[0];
+  const { ackDeadlineAt, landedRuntime, deliveredTo, ...wire } = storedCommand ?? {};
+  assert.deepEqual(wire, command);
+  assert.equal(ackDeadlineAt, null);
+  assert.equal(landedRuntime, null);
+  assert.equal(deliveredTo, null);
+});
+
+test("a stopped slot stays stopped after its old view is pruned", async () => {
+  const fake = fakeContext(
+    storedState({
+      slots: {
+        "slot-a": storedView("slot-a", {
+          runtime: "stopped",
+          deadlineAt: null,
+          connected: false,
+          lastSeen: NOW - 31 * MINUTE,
+        }),
+      },
+      desired: { "slot-a": { state: "stopped", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.prune(10_000);
+
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
+  assert.equal(slot?.runtime, "stopped");
+  assert.equal(slot?.desired, "stopped");
+  assert.equal(slot?.phase, "offline");
+  assert.equal(slot?.runtimeDeadlineAt, null);
+});
+
+test("a slot past its awaiting deadline becomes lost on the alarm", async () => {
+  const fake = fakeContext(
+    storedState({
+      slots: {
+        "slot-a": storedView("slot-a", {
+          runtime: "awaiting-supervisor",
+          connected: false,
+          deadlineAt: NOW - 1,
+        }),
+      },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.alarm();
+
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
+  assert.equal(slot?.runtime, "lost");
+  assert.equal(slot?.runtimeDeadlineAt, null);
+  assert.ok(fake.puts() > 0, "the new runtime is persisted");
+});
+
+test("a delivered command past its acknowledgement deadline fails with the stale result", async () => {
+  const command = {
+    id: "cmd-stale",
+    action: "drain",
+    slot: "slot-a",
+    arg: null,
+    params: null,
+    issuedAt: NOW - MINUTE,
+    issuedBy: "ui",
+    status: "delivered",
+    result: null,
+    ackDeadlineAt: NOW - 1,
+    landedRuntime: "holding",
+    deliveredTo: null,
+  };
+  const fake = fakeContext(
+    storedState({
+      commands: [command],
+      slots: { "slot-a": storedView("slot-a") },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.alarm();
+
+  const current = pool.snapshot().commands.find((entry) => entry.id === "cmd-stale");
+  assert.equal(current?.status, "failed");
+  assert.equal(current?.result, "stale: no acknowledgement before the deadline");
+  assert.equal("ackDeadlineAt" in (current ?? {}), false, "internal fields stay off the wire");
+
+  const stored = (fake.state().commands as Array<Record<string, unknown>>)[0];
+  assert.equal(stored?.ackDeadlineAt, null);
+  assert.equal(stored?.status, "failed");
+});
+
+test("a refused start leaves desired and runtime untouched", async () => {
+  const runner = fakeSocket({ role: "runner", slot: "slot-a", runId: "run-1" });
+  const fake = fakeContext(
+    storedState({
+      slots: {
+        "slot-a": storedView("slot-a", {
+          runtime: "holding",
+          connected: true,
+        }),
+      },
+      desired: { "slot-a": { state: "stopped", updatedAt: NOW } },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const before = fake.state().slots as Record<string, { runtime: string; runtimeSince: number }>;
+  const beforeDesired = (fake.state().desired as Record<string, { state: string; updatedAt: number }>)[
+    "slot-a"
+  ];
+  const command = await pool.command({ action: "start", slot: "slot-a" }, "ui");
+
+  assert.equal(command.status, "failed");
+  assert.equal(command.result, "slot is already connected");
+  assert.deepEqual(
+    (fake.state().desired as Record<string, { state: string; updatedAt: number }>)["slot-a"],
+    beforeDesired,
+  );
+  assert.equal(
+    (fake.state().slots as Record<string, { runtime: string }>)["slot-a"]?.runtime,
+    "holding",
+  );
+  assert.equal(
+    (fake.state().slots as Record<string, { runtimeSince: number }>)["slot-a"]?.runtimeSince,
+    before["slot-a"]?.runtimeSince,
+  );
+  assert.equal((fake.state().commands as CommandRecord[]).length, 1);
 });

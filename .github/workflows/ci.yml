@@ -115,6 +115,7 @@ jobs:
             --inspector-port 8788 \
             --var POOL_TOKEN:dev-token \
             --var GITHUB_REPO:pilotxstudioinc/tuxpool \
+            --var POOL_DEADLINE_SCALE:0.02 \
             --show-interactive-dev-session=false \
             --log-level error &
           wrangler_pid=$!
