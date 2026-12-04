@@ -479,7 +479,7 @@ async function stopWrangler(): Promise<void> {
 }
 
 interface SeedSnapshot {
-  slots: { slot: string; phase: string; connected: boolean; desired: string }[];
+  slots: { slot: string; runtime: string; connected: boolean; desired: string }[];
   exits: { ip: string; port: number }[];
 }
 
@@ -550,7 +550,7 @@ async function seedPool(): Promise<void> {
     const exit = snapshot.exits.find(
       entry => entry.ip === EXIT.ip && entry.port === EXIT.port,
     );
-    if (slot?.connected === true && slot.phase === "holding" && exit !== undefined) {
+    if (slot?.connected === true && slot.runtime === "holding" && exit !== undefined) {
       return;
     }
     await delay(200);

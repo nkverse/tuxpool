@@ -11,20 +11,22 @@ import { useEffect, useRef, useState } from "react";
 
 import type { CommandRequest, CommandSendResult } from "./commands.ts";
 import { sendCommand } from "./commands.ts";
-import type { CommandRecord, PoolDefaults } from "@tuxpool/protocol";
+import type {
+  CommandRecord,
+  PoolDefaults,
+  SlotActionView,
+} from "@tuxpool/protocol";
 import {
   actionWord,
   commandStatusText,
   latestSlotCommand,
 } from "./slot-controls-model.ts";
-import type { ActionResult } from "./slot-controls-model.ts";
 import { FIELD_BOUNDS, boundsText } from "./validation-bounds.ts";
 
 interface SlotControlsProps {
   slot: string;
-  start: ActionResult;
-  stop: ActionResult;
-  drain: ActionResult;
+  /** The snapshot's accepted-actions list; the server owns every decision. */
+  actions: readonly SlotActionView[];
   defaults: PoolDefaults;
   /** The snapshot's authoritative command log. */
   commands: CommandRecord[];
@@ -34,12 +36,13 @@ interface SlotControlsProps {
  * Per-slot start, stop and drain. All POST over HTTP with the session cookie,
  * so a reconnecting feed never disables them; the response is shown as
  * returned and the snapshot later replaces it by command id.
+ *
+ * Labels, enablement and disabled reasons are rendered from the snapshot. An
+ * action the server did not publish gets no control at all.
  */
 export function SlotControls({
   slot,
-  start,
-  stop,
-  drain,
+  actions,
   defaults,
   commands,
 }: SlotControlsProps) {
@@ -48,6 +51,10 @@ export function SlotControls({
   const [isDraining, setIsDraining] = useState(false);
   const announce = useAnnounce();
   const announced = useRef(new Map<string, string>());
+
+  const start = actions.find(action => action.action === "start") ?? null;
+  const stop = actions.find(action => action.action === "stop") ?? null;
+  const drain = actions.find(action => action.action === "drain") ?? null;
 
   const latest = latestSlotCommand(commands, issued, slot);
 
@@ -74,7 +81,7 @@ export function SlotControls({
   }
 
   async function runDrain() {
-    if (!drain.enabled || isDraining) return;
+    if (drain === null || !drain.enabled || isDraining) return;
     setIsDraining(true);
     await send({ action: "drain", slot });
     setIsDraining(false);
@@ -83,43 +90,49 @@ export function SlotControls({
   return (
     <VStack gap={3}>
       <HStack gap={3} vAlign="start" wrap="wrap">
-        <VStack gap={1}>
-          <StartControl
-            key={slot}
-            slot={slot}
-            action={start}
-            defaults={defaults}
-            onSend={send}
-          />
-          {!start.enabled && start.reason !== null ? (
-            <Text type="supporting" color="secondary">
-              {`${start.label}: ${start.reason}`}
-            </Text>
-          ) : null}
-        </VStack>
+        {start === null ? null : (
+          <VStack gap={1}>
+            <StartControl
+              key={slot}
+              slot={slot}
+              action={start}
+              defaults={defaults}
+              onSend={send}
+            />
+            {!start.enabled && start.reason !== null ? (
+              <Text type="supporting" color="secondary">
+                {`${start.label}: ${start.reason}`}
+              </Text>
+            ) : null}
+          </VStack>
+        )}
 
-        <VStack gap={1}>
-          <StopControl slot={slot} action={stop} onSend={send} />
-          {!stop.enabled && stop.reason !== null ? (
-            <Text type="supporting" color="secondary">
-              {`${stop.label}: ${stop.reason}`}
-            </Text>
-          ) : null}
-        </VStack>
+        {stop === null ? null : (
+          <VStack gap={1}>
+            <StopControl slot={slot} action={stop} onSend={send} />
+            {!stop.enabled && stop.reason !== null ? (
+              <Text type="supporting" color="secondary">
+                {`${stop.label}: ${stop.reason}`}
+              </Text>
+            ) : null}
+          </VStack>
+        )}
 
-        <VStack gap={1}>
-          <DrainControl
-            slot={slot}
-            action={drain}
-            isDraining={isDraining}
-            onDrain={() => void runDrain()}
-          />
-          {!drain.enabled && drain.reason !== null ? (
-            <Text type="supporting" color="secondary">
-              {`${drain.label}: ${drain.reason}`}
-            </Text>
-          ) : null}
-        </VStack>
+        {drain === null ? null : (
+          <VStack gap={1}>
+            <DrainControl
+              slot={slot}
+              action={drain}
+              isDraining={isDraining}
+              onDrain={() => void runDrain()}
+            />
+            {!drain.enabled && drain.reason !== null ? (
+              <Text type="supporting" color="secondary">
+                {`${drain.label}: ${drain.reason}`}
+              </Text>
+            ) : null}
+          </VStack>
+        )}
       </HStack>
 
       {transportError !== null ? (
@@ -140,7 +153,7 @@ export function SlotControls({
 
 interface StartControlProps {
   slot: string;
-  action: ActionResult;
+  action: SlotActionView;
   defaults: PoolDefaults;
   onSend: (body: CommandRequest) => Promise<CommandSendResult>;
 }
@@ -285,7 +298,7 @@ function StartControl({ slot, action, defaults, onSend }: StartControlProps) {
 
 interface DrainControlProps {
   slot: string;
-  action: ActionResult;
+  action: SlotActionView;
   isDraining: boolean;
   onDrain: () => void;
 }
@@ -316,7 +329,7 @@ function DrainControl({
 
 interface StopControlProps {
   slot: string;
-  action: ActionResult;
+  action: SlotActionView;
   onSend: (body: CommandRequest) => Promise<CommandSendResult>;
 }
 

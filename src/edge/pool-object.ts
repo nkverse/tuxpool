@@ -1204,10 +1204,12 @@ export class PoolObject implements DurableObject {
       (a, b) => a.firstSeen - b.firstSeen || a.ip.localeCompare(b.ip),
     );
     // Intent outlives the runtime view, so a slot the operator stopped still shows
-    // up after its runner is gone and after a prune.
+    // up after its runner is gone and after a prune. Configured inventory is a
+    // slot too: a fresh pool's default config must publish its action list.
     const names = new Set([
       ...Object.keys(this.state.slots),
       ...Object.keys(this.state.desired),
+      ...this.config().slots,
     ]);
     const slots = [...names]
       .map((slot) => this.slotView(slot, now))
@@ -1249,7 +1251,6 @@ export class PoolObject implements DurableObject {
         desired,
         bucket: null,
         country: null,
-        phase: "offline",
         connected: false,
         leasable: 0,
         uniqueIps: 0,
@@ -1277,7 +1278,6 @@ export class PoolObject implements DurableObject {
       desired,
       bucket: view.bucket,
       country: view.country,
-      phase: connected ? legacyPhase(view.runtime) : desired === "stopped" ? "stopped" : "offline",
       connected,
       leasable: view.leasable,
       uniqueIps: view.uniqueIps,
@@ -1373,22 +1373,6 @@ const RUNTIME_STATES: ReadonlySet<string> = new Set<RuntimeState>([
 
 function isRuntimeState(value: unknown): value is RuntimeState {
   return typeof value === "string" && RUNTIME_STATES.has(value);
-}
-
-/** The legacy projection the cockpit and edge checks still read until ticket 07. */
-function legacyPhase(runtime: RuntimeState): SlotView["phase"] {
-  switch (runtime) {
-    case "building":
-    case "holding":
-    case "draining":
-    case "stopped":
-      return runtime;
-    case "stopping":
-      return "draining";
-    case "awaiting-supervisor":
-    case "lost":
-      return "offline";
-  }
 }
 
 function readDeadlineScale(value: string | undefined): number {

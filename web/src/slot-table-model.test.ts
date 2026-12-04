@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { formatAge } from "./format.ts";
-import type { SlotView } from "@tuxpool/protocol";
+import type { RuntimeState, SlotTone, SlotView } from "@tuxpool/protocol";
 import { deriveSlotRows, slotRowModel } from "./slot-table-model.ts";
 
 const NOW = 1_700_000_000_000;
@@ -13,7 +13,6 @@ function slot(overrides: Partial<SlotView>): SlotView {
     desired: "running",
     bucket: null,
     country: null,
-    phase: "offline",
     connected: false,
     leasable: 0,
     uniqueIps: 0,
@@ -33,20 +32,89 @@ function slot(overrides: Partial<SlotView>): SlotView {
   };
 }
 
-test("desired running with no runner reads waiting for supervisor", () => {
-  const row = slotRowModel(slot({ desired: "running", connected: false }), NOW);
+test("the row renders the server's label and tone for every runtime state", () => {
+  const states: ReadonlyArray<[RuntimeState, string, SlotTone]> = [
+    ["awaiting-supervisor", "waiting for supervisor", "warning"],
+    ["building", "building", "warning"],
+    ["holding", "holding", "success"],
+    ["draining", "draining", "warning"],
+    ["stopping", "stopping", "neutral"],
+    ["stopped", "stopped", "neutral"],
+    ["lost", "lost", "error"],
+  ];
+  const labels = new Set<string>();
 
-  assert.equal(row.phaseLabel, "waiting for supervisor");
-  assert.equal(row.phaseTone, "warning");
-  assert.equal(row.connected, false);
+  for (const [runtime, label, tone] of states) {
+    const row = slotRowModel(
+      slot({ runtime, runtimeLabel: label, runtimeTone: tone }),
+      NOW,
+    );
+    assert.equal(row.runtime, runtime);
+    assert.equal(row.runtimeLabel, label);
+    assert.equal(row.runtimeTone, tone);
+    labels.add(row.runtimeLabel);
+  }
+
+  assert.equal(labels.size, states.length, "every runtime state has its own label");
 });
 
-test("intent-only stopped slot shows offline, not connected and zeros", () => {
+test("the row copies the server's label and tone instead of deciding locally", () => {
+  const row = slotRowModel(
+    slot({ runtime: "lost", runtimeLabel: "gone", runtimeTone: "error" }),
+    NOW,
+  );
+
+  assert.equal(row.runtimeLabel, "gone");
+  assert.equal(row.runtimeTone, "error");
+});
+
+test("waited and deadline are relative to the published runtime window", () => {
+  const row = slotRowModel(
+    slot({
+      runtime: "awaiting-supervisor",
+      runtimeSince: NOW - 90_000,
+      runtimeDeadlineMs: 180_000,
+      runtimeDeadlineAt: NOW + 90_000,
+    }),
+    NOW,
+  );
+
+  assert.equal(row.waitedLabel, "1m");
+  assert.equal(row.deadlineLabel, "1m");
+});
+
+test("a slot waiting without a deadline has no deadline label", () => {
+  const row = slotRowModel(
+    slot({ runtime: "awaiting-supervisor", runtimeSince: NOW - 5_000 }),
+    NOW,
+  );
+
+  assert.equal(row.waitedLabel, "5s");
+  assert.equal(row.deadlineLabel, null);
+});
+
+test("an elapsed deadline reads as no time remaining rather than negative", () => {
+  const row = slotRowModel(
+    slot({
+      runtime: "awaiting-supervisor",
+      runtimeSince: NOW - 200_000,
+      runtimeDeadlineMs: 180_000,
+      runtimeDeadlineAt: NOW - 20_000,
+    }),
+    NOW,
+  );
+
+  assert.equal(row.deadlineLabel, "0s");
+});
+
+test("intent-only stopped slot shows the server's stopped state and zeros", () => {
   const row = slotRowModel(
     slot({
       desired: "stopped",
       connected: false,
-      phase: "offline",
+      runtime: "stopped",
+      runtimeLabel: "stopped",
+      runtimeTone: "neutral",
       changesSpent: 0,
       allowance: null,
       lastSeen: NOW - 120_000,
@@ -54,7 +122,9 @@ test("intent-only stopped slot shows offline, not connected and zeros", () => {
     NOW,
   );
 
-  assert.equal(row.phaseLabel, "offline");
+  assert.equal(row.runtime, "stopped");
+  assert.equal(row.runtimeLabel, "stopped");
+  assert.equal(row.runtimeTone, "neutral");
   assert.equal(row.connected, false);
   assert.equal(row.desired, "stopped");
   assert.equal(row.spentLabel, "0");
@@ -66,7 +136,7 @@ test("intent-only stopped slot shows offline, not connected and zeros", () => {
 
 test("allowance is unmetered when connected and null", () => {
   const row = slotRowModel(
-    slot({ connected: true, phase: "holding", allowance: null }),
+    slot({ connected: true, runtime: "holding", allowance: null }),
     NOW,
   );
 
@@ -75,7 +145,7 @@ test("allowance is unmetered when connected and null", () => {
 
 test("allowance is the number when connected and metered", () => {
   const row = slotRowModel(
-    slot({ connected: true, phase: "holding", allowance: 42 }),
+    slot({ connected: true, runtime: "holding", allowance: 42 }),
     NOW,
   );
 
@@ -95,7 +165,7 @@ test("age counts from connectedAt when connected", () => {
   const row = slotRowModel(
     slot({
       connected: true,
-      phase: "holding",
+      runtime: "holding",
       connectedAt: NOW - 90_000,
       lastSeen: NOW - 1_000,
     }),
@@ -107,7 +177,7 @@ test("age counts from connectedAt when connected", () => {
 
 test("run link points at the matching GitHub run", () => {
   const row = slotRowModel(
-    slot({ runId: "123456", connected: true, phase: "holding" }),
+    slot({ runId: "123456", connected: true, runtime: "holding" }),
     NOW,
     "pilotxstudioinc/tuxpool",
   );
@@ -123,26 +193,34 @@ test("run link is absent without a run id or repo", () => {
   assert.equal(slotRowModel(slot({ runId: "1" }), NOW, "").runHref, null);
 });
 
-test("the row carries the raw phase for control decisions", () => {
+test("the row carries the raw runtime for control decisions", () => {
   assert.equal(
-    slotRowModel(slot({ connected: true, phase: "draining" }), NOW).phase,
+    slotRowModel(slot({ connected: true, runtime: "draining" }), NOW).runtime,
     "draining",
   );
 });
 
-test("a config-only slot is desired running, offline and waiting for the supervisor", () => {
+test("a config-only slot is awaiting-supervisor from the server presentation and has no actions", () => {
   const [row] = deriveSlotRows(["slot-0"], [], NOW);
 
   assert.ok(row !== undefined);
   assert.equal(row.slot, "slot-0");
   assert.equal(row.desired, "running");
-  assert.equal(row.phase, "offline");
+  assert.equal(row.runtime, "awaiting-supervisor");
+  assert.equal(row.runtimeLabel, "waiting for supervisor");
+  assert.equal(row.runtimeTone, "warning");
+  assert.equal(row.runtimeSince, NOW);
+  assert.equal(row.runtimeDeadlineAt, null);
+  assert.deepEqual(row.actions, []);
   assert.equal(row.connected, false);
   assert.equal(row.changesSpent, 0);
   assert.equal(row.allowance, null);
 
   const model = slotRowModel(row, NOW);
-  assert.equal(model.phaseLabel, "waiting for supervisor");
+  assert.equal(model.runtimeLabel, "waiting for supervisor");
+  assert.equal(model.runtimeTone, "warning");
+  assert.equal(model.waitedLabel, "0s");
+  assert.equal(model.deadlineLabel, null);
   assert.equal(model.allowanceLabel, "—");
   assert.deepEqual(
     {
@@ -155,8 +233,18 @@ test("a config-only slot is desired running, offline and waiting for the supervi
 });
 
 test("configured slots and runtime slots are unioned without duplicates", () => {
-  const runtime = slot({ slot: "slot-1", connected: true, phase: "holding" });
-  const rows = deriveSlotRows(["slot-0", "slot-1"], [runtime, slot({ slot: "slot-9" })], NOW);
+  const runtime = slot({
+    slot: "slot-1",
+    connected: true,
+    runtime: "holding",
+    runtimeLabel: "holding",
+    runtimeTone: "success",
+  });
+  const rows = deriveSlotRows(
+    ["slot-0", "slot-1"],
+    [runtime, slot({ slot: "slot-9" })],
+    NOW,
+  );
 
   assert.deepEqual(
     rows.map((row) => row.slot),

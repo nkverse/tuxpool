@@ -122,7 +122,12 @@ const settle = (): Promise<void> =>
 test("prune persists and broadcasts a deleted slot view even when no exit drops", async () => {
   const stale = storedView("slot-stale", { lastSeen: NOW - 31 * MINUTE });
   const ui = fakeSocket({ role: "ui", slot: null, runId: null });
-  const fake = fakeContext(storedState({ slots: { "slot-stale": stale } }), [ui]);
+  const config: PoolConfig = {
+    slots: [],
+    defaults: defaultPoolConfig(0).defaults,
+    updatedAt: 1,
+  };
+  const fake = fakeContext(storedState({ config, slots: { "slot-stale": stale } }), [ui]);
   const pool = new PoolObject(fake.ctx, env as never);
   await settle();
 
@@ -205,16 +210,43 @@ test("snapshot derives connected from live sockets, not the stored flag", async 
   const pool = new PoolObject(fake.ctx, env as never);
   await settle();
 
-  const offline = pool.snapshot();
-  assert.equal(offline.slots[0]?.connected, false);
-  assert.equal(offline.slots[0]?.phase, "stopped");
-  assert.equal(offline.counts.connectedSlots, 0);
+  const offlineSnapshot = pool.snapshot();
+  const offline = offlineSnapshot.slots.find((slot) => slot.slot === "slot-a");
+  assert.equal(offline?.connected, false);
+  assert.equal(offline?.runtime, "holding");
+  assert.equal(offlineSnapshot.counts.connectedSlots, 0);
 
   fake.sockets.push(fakeSocket({ role: "runner", slot: "slot-a", runId: null }));
-  const online = pool.snapshot();
-  assert.equal(online.slots[0]?.connected, true);
-  assert.equal(online.slots[0]?.phase, "holding");
-  assert.equal(online.counts.connectedSlots, 1);
+  const onlineSnapshot = pool.snapshot();
+  const online = onlineSnapshot.slots.find((slot) => slot.slot === "slot-a");
+  assert.equal(online?.connected, true);
+  assert.equal(online?.runtime, "holding");
+  assert.equal(onlineSnapshot.counts.connectedSlots, 1);
+});
+
+test("a configured slot with no stored runtime or intent publishes a start action", async () => {
+  const config: PoolConfig = {
+    ...defaultPoolConfig(NOW),
+    slots: ["slot-configured"],
+  };
+  const fake = fakeContext(storedState({ config }));
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-configured");
+  assert.equal(slot?.desired, "running");
+  assert.equal(slot?.connected, false);
+  assert.equal(slot?.runtime, "awaiting-supervisor");
+  assert.equal(slot?.runtimeLabel, "waiting for supervisor");
+  assert.equal(slot?.runtimeTone, "warning");
+  assert.equal(slot?.runtimeDeadlineMs, null);
+  assert.equal(slot?.runtimeDeadlineAt, null);
+  assert.deepEqual(slot?.actions.find((action) => action.action === "start"), {
+    action: "start",
+    enabled: true,
+    label: "Start now",
+    reason: null,
+  });
 });
 
 test("an ack settles only when it comes from the socket the command was delivered to", async () => {
@@ -574,7 +606,6 @@ test("a stopped slot stays stopped after its old view is pruned", async () => {
   const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
   assert.equal(slot?.runtime, "stopped");
   assert.equal(slot?.desired, "stopped");
-  assert.equal(slot?.phase, "offline");
   assert.equal(slot?.runtimeDeadlineAt, null);
 });
 
