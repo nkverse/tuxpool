@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { CommandRecord, PoolSnapshot, RunnerReport, ServerMessage } from "./protocol.ts";
+import { SNAPSHOT_SCHEMA } from "./protocol.ts";
 import { SlotChannel, type SlotChannelOptions, type WebSocketLike } from "./slot-channel.ts";
 
 class FakeSocket implements WebSocketLike {
@@ -123,6 +124,7 @@ function report(over: Partial<RunnerReport> = {}): RunnerReport {
 function snapshot(): PoolSnapshot {
   return {
     version: 1,
+    schema: SNAPSHOT_SCHEMA,
     now: 2_000,
     exits: [],
     slots: [],

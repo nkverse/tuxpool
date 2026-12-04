@@ -51,6 +51,7 @@ import type {
 } from "../pool/protocol.ts";
 import {
   PROTOCOL_VERSION,
+  SNAPSHOT_SCHEMA,
   isRuntimeState,
   normaliseDeadlineScale,
   runtimeDeadlineMs,
@@ -1259,6 +1260,7 @@ export class PoolObject implements DurableObject {
 
     return {
       version: PROTOCOL_VERSION,
+      schema: SNAPSHOT_SCHEMA,
       now,
       exits,
       slots,

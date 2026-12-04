@@ -20,6 +20,14 @@ import type { RuntimeState } from "./deadlines.ts";
 
 export const PROTOCOL_VERSION = 1;
 
+/**
+ * The shape of the state the Durable Object publishes. It is separate from the
+ * socket protocol version: bump it when the pool's own contract changes so a
+ * release can prove the live object is running the code just deployed, instead
+ * of an old instance kept alive by its sockets.
+ */
+export const SNAPSHOT_SCHEMA = 2;
+
 export type { RuntimeState, SlotIntent } from "./deadlines.ts";
 export {
   isRuntimeState,
@@ -122,6 +130,8 @@ export interface PoolConfig {
 
 export interface PoolSnapshot {
   version: typeof PROTOCOL_VERSION;
+  /** The Durable Object's snapshot contract; see `SNAPSHOT_SCHEMA`. */
+  schema: typeof SNAPSHOT_SCHEMA;
   now: number;
   exits: ExitRecord[];
   slots: SlotView[];

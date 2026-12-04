@@ -80,11 +80,16 @@ A ticket is ready for an agent when all of these hold:
 - The behaviour to build is stated in user-visible terms.
 - Acceptance criteria are observable through a public surface (HTTP, WebSocket, or what a
   browser can see and click), not through internal structure or class names.
+- A criterion about a browser control names that control by its existing `data-testid`, so the
+  check that proves it selects the same element.
 - The checks that prove it are named.
 
 ## Definition of done
 
 - Every acceptance criterion is ticked.
+- Each criterion is proven by a check that exercises the same public surface and control the
+  criterion names; a check against a different control is missing evidence.
+- `npm run check:issues` rejects a `resolved` ticket with any unticked box.
 - The named checks pass locally.
 - The comment records the evidence: branch, commit, check results.
 - A check that was expected but could not run is reported as a failure to run, never as a
@@ -93,8 +98,10 @@ A ticket is ready for an agent when all of these hold:
 ## Checks
 
 - `npm run check:issues` — this contract, structurally.
-- `npm run lint` — typecheck, test typecheck, and unused-code analysis.
+- `npm run lint` — typecheck (including the web typecheck), test typecheck, and unused-code
+  analysis.
 - `npm test` — unit and model tests.
+- `npm run verify:worker` — the local workerd + `scripts/edge-check.mts` seam; CI runs it.
 - `npm run e2e:browser` — the browser acceptance seam against local workerd.
 - `npm run preflight` — the pinned Node major.
 - The Astryx doctor on built output, for any ticket that changes the web workspace.

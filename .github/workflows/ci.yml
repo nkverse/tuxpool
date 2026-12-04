@@ -90,51 +90,11 @@ jobs:
       - name: Web build
         run: npm run web:build
 
-      # One step so the trap always covers the worker we started. Assets come
-      # from web/dist, so the build above must already be in place.
+      # The script starts a local workerd on free ports, waits for /health, runs
+      # the edge check and always tears the worker down. Assets come from
+      # web/dist, so the build above must already be in place.
       - name: Edge check against local workerd
-        run: |
-          set -euo pipefail
-
-          persist="$(mktemp -d)"
-          wrangler_pid=""
-          cleanup() {
-            if [ -n "$wrangler_pid" ]; then
-              kill "$wrangler_pid" 2>/dev/null || true
-              wait "$wrangler_pid" 2>/dev/null || true
-            fi
-            rm -rf "$persist"
-          }
-          trap cleanup EXIT
-
-          npx wrangler dev \
-            --ip 127.0.0.1 \
-            --port 8787 \
-            --local \
-            --persist-to "$persist" \
-            --inspector-port 8788 \
-            --var POOL_TOKEN:dev-token \
-            --var GITHUB_REPO:pilotxstudioinc/tuxpool \
-            --var POOL_DEADLINE_SCALE:0.02 \
-            --show-interactive-dev-session=false \
-            --log-level error &
-          wrangler_pid=$!
-
-          for _ in $(seq 1 180); do
-            if curl -fsS http://127.0.0.1:8787/health >/dev/null 2>&1; then
-              break
-            fi
-            if ! kill -0 "$wrangler_pid" 2>/dev/null; then
-              echo "wrangler dev exited before becoming healthy" >&2
-              exit 1
-            fi
-            sleep 1
-          done
-
-          curl -fsS http://127.0.0.1:8787/health
-          node --import tsx scripts/edge-check.mts \
-            --url http://127.0.0.1:8787 \
-            --token dev-token
+        run: npm run verify:worker
 
   # The real cockpit scenario: a browser drives the built UI against a local
   # worker. Needs its own Chromium, so it installs agent-browser.

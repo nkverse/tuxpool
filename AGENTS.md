@@ -20,5 +20,6 @@ Single-context: `GLOSSARY.md` + `docs/adr/` at the repo root. See `docs/agents/d
   worker port and persist dir. Do not put worktrees on `/tmp` (small tmpfs).
 - Before implementing a spec with tickets, read `docs/agents/spec-contracts.md`.
 - Checks: `npm run lint`, `npm test`, `npm run check:issues`. CI also runs
-  `scripts/edge-check.mts` against local workerd and `npm run e2e:browser`.
-- Deploy: `npm run deploy`; verify the release with `npm run prod:check`.
+  `npm run verify:worker` (local workerd + `scripts/edge-check.mts`) and `npm run e2e:browser`.
+- Deploy: `npm run deploy` (immediate Durable Object update). `npm run prod:check` asserts the
+  live snapshot schema, so an object still on old code fails the release gate.

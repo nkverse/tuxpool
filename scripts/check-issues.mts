@@ -63,6 +63,7 @@ function usage(): string {
     "  - specs carry a Status from the triage vocabulary",
     "  - tickets are named NN-slug.md, numbered contiguously from 01",
     "  - tickets have a title, What to build, Blocked by, Status and a checkbox",
+    "  - a resolved ticket has every acceptance checkbox ticked",
     "  - blockers exist, are not the ticket itself, and are lower-numbered",
     "",
     "Options:",
@@ -201,6 +202,14 @@ function checkTicket(ticket: Ticket, lines: string[], numbers: Set<number>): Iss
 
   if (!lines.some((line) => /^\s*-\s+\[[ xX]\]/.test(line))) {
     issues.push(error(file, titleIndex === -1 ? 1 : titleIndex + 1, "no acceptance checkbox (`- [ ]` or `- [x]`)"));
+  }
+
+  if (status?.value === "resolved") {
+    for (const [index, line] of lines.entries()) {
+      if (/^\s*-\s+\[ \]/.test(line)) {
+        issues.push(error(file, index + 1, "resolved ticket has an unchecked acceptance criterion"));
+      }
+    }
   }
 
   const ordered: Array<{ label: string; line: number }> = [];

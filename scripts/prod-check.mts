@@ -20,6 +20,8 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { SNAPSHOT_SCHEMA } from "../packages/protocol/src/index.ts";
+
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const SESSION_COOKIE = "tuxpool_session";
 const COOKIE_FLAGS = [
@@ -269,6 +271,15 @@ async function main(): Promise<void> {
   if (snapshot.version !== 1) {
     fail("snapshot JSON", `version is ${JSON.stringify(snapshot.version)}, expected protocol 1`);
   }
+  // A deploy can leave the Durable Object on the previous class while the
+  // Worker in front of it updates. The schema is the one fact only the pool's
+  // own code publishes, so a stale object fails this gate instead of passing it.
+  if (snapshot.schema !== SNAPSHOT_SCHEMA) {
+    fail(
+      "snapshot JSON",
+      `schema is ${JSON.stringify(snapshot.schema)}, expected ${SNAPSHOT_SCHEMA}; the Durable Object is serving an older contract (redeploy with --durable-objects-code-update-mode immediate)`,
+    );
+  }
   if (
     snapshot.config === null ||
     typeof snapshot.config !== "object" ||
@@ -281,7 +292,9 @@ async function main(): Promise<void> {
   }
   const config = snapshot.config as Record<string, unknown>;
   if (!Array.isArray(config.slots)) fail("snapshot JSON", "config.slots is not an array");
-  ok("the cookie reads /v1/snapshot at protocol 1 with config and repo");
+  ok(
+    `the cookie reads /v1/snapshot at protocol 1, schema ${SNAPSHOT_SCHEMA}, with config and repo`,
+  );
 
   // 8. DELETE clears the cookie, and no cookie means no access.
   const logoutResponse = await get(`${base}/v1/session`, {
