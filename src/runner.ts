@@ -77,6 +77,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   const log = options.log ?? ((line: string) => console.log(line));
   const roots = Math.max(1, options.roots ?? 10);
   const branch = Math.max(1, options.branch ?? 5);
+  const probeInterval = options.probeIntervalMs ?? EXIT_PROBE_INTERVAL_MS;
 
   let bucket: BucketState;
   try {
@@ -306,7 +307,16 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         city: exit.city,
         slot: slotName,
         bucket: bucket.clientIp,
-        live: true,
+        live: exit.probeOk,
+        requestedCountry: options.country ?? "US",
+        registryCountry: exit.registryCountry,
+        probedCountry: exit.probedCountry,
+        probedIp: exit.probedIp,
+        probeOk: exit.probeOk,
+        lastProbeAt: exit.lastProbeAt,
+        probeExpiresAt:
+          exit.lastProbeAt === null ? null : exit.lastProbeAt + probeInterval * 2,
+        probeFailure: exit.probeFailure,
         firstSeen: Date.now(),
         lastSeen: Date.now(),
       });
@@ -423,7 +433,6 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   let lastLog = 0;
   let lastBeat = Date.now();
   let lastProbe = Date.now();
-  const probeInterval = options.probeIntervalMs ?? EXIT_PROBE_INTERVAL_MS;
   // Commands are checked every few seconds even though the registry heartbeat is
   // slower: stop should feel immediate, not wait out a 30 s tick.
   while (Date.now() < until && !stopRequested) {

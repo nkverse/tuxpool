@@ -79,6 +79,8 @@ export interface TreeNode {
   ip: string | null;
   port: number | null;
   country: string | null;
+  /** Team Cymru's registry country for the exit prefix; null when not checked. */
+  registryCountry: string | null;
   city: string | null;
   changesSpent: number;
   lastError: string | null;
@@ -251,6 +253,7 @@ export interface TreeReport {
     country: string | null;
     city: string | null;
     leasable: boolean;
+    registryCountry: string | null;
     probeOk: boolean;
     probedIp: string | null;
     probedCountry: string | null;
@@ -709,6 +712,7 @@ export class TreeBuilder {
     node.ip = null;
     node.port = null;
     node.country = null;
+    node.registryCountry = null;
     node.city = null;
   }
 
@@ -820,6 +824,7 @@ export class TreeBuilder {
             rounds += 1;
             continue;
           }
+          node.registryCountry = verdict.asn.country;
         }
 
         // A duplicate is refused only while its holder is still live. A dead
@@ -943,6 +948,7 @@ export class TreeBuilder {
       ip: null,
       port: null,
       country: null,
+      registryCountry: null,
       city: null,
       changesSpent: 0,
       lastError: null,
@@ -1076,6 +1082,7 @@ export class TreeBuilder {
           country: node.country,
           city: node.city,
           leasable: this.exits.has(node.id),
+          registryCountry: node.registryCountry,
           probeOk: node.probeOk,
           probedIp: node.probedIp,
           probedCountry: node.probedCountry,

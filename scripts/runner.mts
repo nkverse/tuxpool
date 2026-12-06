@@ -71,6 +71,8 @@ if (poolReady) {
   }
 }
 
+const probeIntervalMs = Number(process.env.EXIT_PROBE_INTERVAL_MS ?? "");
+
 const result = await runSlot({
   email,
   password,
@@ -79,6 +81,7 @@ const result = await runSlot({
   country,
   holdMinutes: Number(arg("--hold", "60")),
   pacingMs: Number(arg("--pacing", "5000")),
+  ...(Number.isFinite(probeIntervalMs) && probeIntervalMs > 0 ? { probeIntervalMs } : {}),
   ...(registry === undefined ? {} : { registry }),
   ...(channel === undefined ? {} : { report: (report) => channel.report(report) }),
   inbox,
