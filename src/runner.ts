@@ -309,6 +309,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         bucket: bucket.clientIp,
         live: exit.probeOk,
         requestedCountry: options.country ?? "US",
+        relayCountryIso: exit.countryIso,
         registryCountry: exit.registryCountry,
         probedCountry: exit.probedCountry,
         probedIp: exit.probedIp,

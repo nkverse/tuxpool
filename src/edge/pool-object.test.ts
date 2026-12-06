@@ -886,3 +886,299 @@ test("a refused dispatch names the status, the likely cause and GitHub's reason"
     globalThis.fetch = originalFetch;
   }
 });
+
+function registerRequest(record: Record<string, unknown>): Request {
+  return new Request("https://pool/register", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ record }),
+  });
+}
+
+const baseRecord = (over: Record<string, unknown>): Record<string, unknown> => ({
+  ip: "198.51.100.10",
+  port: 30_010,
+  city: "Berlin",
+  bucket: "203.0.113.9",
+  firstSeen: NOW,
+  lastSeen: NOW,
+  ...over,
+});
+
+test("a US slot refuses a DE relay claim, registry country or probe and stores nothing", async () => {
+  const cases: Array<Record<string, unknown> & { label: RegExp }> = [
+    { country: "DE", label: /relay country DE does not match requested US/ },
+    {
+      country: "Germany",
+      relayCountryIso: "DE",
+      label: /relay country DE does not match requested US/,
+    },
+    {
+      country: "US",
+      registryCountry: "DE",
+      label: /registry country DE does not match requested US/,
+    },
+    {
+      country: "US",
+      registryCountry: "US",
+      probeOk: true,
+      probedCountry: "DE",
+      probeExpiresAt: NOW + MINUTE,
+      label: /probe country DE does not match requested US/,
+    },
+  ];
+
+  for (const { label, ...evidence } of cases) {
+    const fake = fakeContext(
+      storedState({ slots: { "slot-us": storedView("slot-us", { country: "US" }) } }),
+    );
+    const pool = new PoolObject(fake.ctx, env as never);
+    await settle();
+
+    const response = await pool.fetch(
+      registerRequest(baseRecord({ slot: "slot-us", ...evidence })),
+    );
+
+    assert.equal(response.status, 400, `${label} must be refused`);
+    const body = (await response.json()) as { error?: string };
+    assert.match(body.error ?? "", label);
+    assert.deepEqual(pool.snapshot().exits, [], "a refused record is stored nowhere");
+    assert.deepEqual(await pool.list(), []);
+  }
+});
+
+test("a US record with a display country and a US relay ISO is accepted and live", async () => {
+  const fake = fakeContext(
+    storedState({ slots: { "slot-us": storedView("slot-us", { country: "US" }) } }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const response = await pool.fetch(
+    registerRequest(
+      baseRecord({
+        slot: "slot-us",
+        requestedCountry: "US",
+        country: "United States",
+        relayCountryIso: "US",
+        registryCountry: "US",
+        probedCountry: "US",
+        probedIp: "198.51.100.10",
+        probeOk: true,
+        probeExpiresAt: NOW + 2 * MINUTE,
+        live: false,
+      }),
+    ),
+  );
+
+  assert.equal(response.status, 200);
+  const [stored] = pool.snapshot().exits;
+  assert.equal(stored?.country, "United States", "the full display name is preserved");
+  assert.equal(stored?.relayCountryIso, "US");
+  assert.equal(stored?.live, true);
+});
+
+test("a full display name without an ISO is not refused for the name alone", async () => {
+  const fake = fakeContext(
+    storedState({ slots: { "slot-us": storedView("slot-us", { country: "US" }) } }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const response = await pool.fetch(
+    registerRequest(
+      baseRecord({
+        slot: "slot-us",
+        requestedCountry: "US",
+        country: "Germany",
+        probeOk: false,
+      }),
+    ),
+  );
+
+  assert.equal(response.status, 200);
+  const [stored] = pool.snapshot().exits;
+  assert.equal(stored?.country, "Germany");
+  assert.equal(stored?.relayCountryIso, null);
+  assert.equal(stored?.live, false, "an unverified exit is accepted but not live");
+});
+
+test("an any slot accepts a DE record but leaves it unverified", async () => {
+  const fake = fakeContext(
+    storedState({ slots: { "slot-any": storedView("slot-any", { country: "any" }) } }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const response = await pool.fetch(
+    registerRequest(
+      baseRecord({
+        slot: "slot-any",
+        country: "DE",
+        registryCountry: "DE",
+        live: true,
+        probeOk: false,
+      }),
+    ),
+  );
+
+  assert.equal(response.status, 200);
+  const body = (await response.json()) as { status?: string };
+  assert.equal(body.status, "kept");
+  const [stored] = pool.snapshot().exits;
+  assert.equal(stored?.country, "DE");
+  assert.equal(stored?.probeOk, false);
+  assert.equal(stored?.live, false, "a writer's live flag is not trusted");
+});
+
+test("live comes from a fresh passing probe, not the stored flag", async () => {
+  const fake = fakeContext(
+    storedState({ slots: { "slot-us": storedView("slot-us", { country: "US" }) } }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.fetch(
+    registerRequest(
+      baseRecord({
+        ip: "198.51.100.20",
+        port: 30_020,
+        slot: "slot-us",
+        country: "US",
+        registryCountry: "US",
+        probedCountry: "US",
+        probeOk: true,
+        probeExpiresAt: NOW + 2 * MINUTE,
+        live: false,
+      }),
+    ),
+  );
+  await pool.fetch(
+    registerRequest(
+      baseRecord({
+        ip: "198.51.100.21",
+        port: 30_021,
+        slot: "slot-us",
+        country: "US",
+        registryCountry: "US",
+        probedCountry: "US",
+        probeOk: true,
+        probeExpiresAt: NOW - 1,
+        live: true,
+      }),
+    ),
+  );
+
+  const exits = pool.snapshot().exits;
+  assert.equal(exits.find((record) => record.ip === "198.51.100.20")?.live, true);
+  assert.equal(
+    exits.find((record) => record.ip === "198.51.100.21")?.live,
+    false,
+    "an expired probe is not live even when the writer said it was",
+  );
+});
+
+test("an expired probe cannot win a duplicate", async () => {
+  const fake = fakeContext(undefined);
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const expired = await pool.register({
+    ip: "198.51.100.22",
+    port: 30_022,
+    country: "US",
+    city: null,
+    slot: "slot-old",
+    bucket: "203.0.113.9",
+    live: true,
+    probeOk: true,
+    probeExpiresAt: NOW - 1,
+    firstSeen: 1_000,
+    lastSeen: NOW,
+  });
+  assert.equal(expired.status, "kept");
+
+  const fresh = await pool.register({
+    ip: "198.51.100.22",
+    port: 30_023,
+    country: "US",
+    city: null,
+    slot: "slot-new",
+    bucket: "203.0.113.9",
+    live: false,
+    probeOk: true,
+    probeExpiresAt: NOW + 2 * MINUTE,
+    firstSeen: 2_000,
+    lastSeen: NOW,
+  });
+
+  assert.equal(fresh.status, "kept", "the fresh probe outranks the older expired one");
+  assert.deepEqual(
+    pool.snapshot().exits.map((record) => record.slot),
+    ["slot-new"],
+  );
+});
+
+test("a heartbeat refreshes lastSeen but never an expired probe", async () => {
+  const expiredRecord = {
+    ...baseRecord({
+      ip: "198.51.100.30",
+      port: 30_030,
+      slot: "slot-hb",
+      country: "US",
+      lastSeen: NOW - MINUTE,
+    }),
+    live: true,
+    probeOk: true,
+    probeExpiresAt: NOW - 1,
+  };
+  const fake = fakeContext(
+    storedState({
+      exits: { "198.51.100.30:30030": expiredRecord },
+      slots: { "slot-hb": storedView("slot-hb", { country: "US" }) },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.heartbeat("slot-hb");
+
+  const stored = (fake.state().exits as Record<string, Record<string, unknown>>)[
+    "198.51.100.30:30030"
+  ];
+  assert.equal(stored?.live, false);
+  assert.equal(pool.snapshot().exits[0]?.live, false);
+  assert.ok(
+    typeof stored?.lastSeen === "number" && (stored.lastSeen as number) >= NOW,
+    "the heartbeat still refreshes lastSeen",
+  );
+});
+
+test("an old record with no probe fields loads unverified", async () => {
+  const fake = fakeContext(
+    storedState({
+      exits: {
+        "198.51.100.40:30040": {
+          ip: "198.51.100.40",
+          port: 30_040,
+          country: "US",
+          city: "Springfield",
+          slot: "slot-old",
+          bucket: "203.0.113.9",
+          live: true,
+          firstSeen: NOW - MINUTE,
+          lastSeen: NOW,
+        },
+      },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const [stored] = pool.snapshot().exits;
+  assert.equal(stored?.live, false);
+  assert.equal(stored?.probeOk, false);
+  assert.equal(stored?.requestedCountry, null);
+  assert.equal(stored?.relayCountryIso, null);
+  assert.equal((await pool.list())[0]?.live, false);
+});

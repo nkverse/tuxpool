@@ -79,6 +79,8 @@ export interface TreeNode {
   ip: string | null;
   port: number | null;
   country: string | null;
+  /** The relay's two-letter country claim; `country` is the display name. */
+  countryIso: string | null;
   /** Team Cymru's registry country for the exit prefix; null when not checked. */
   registryCountry: string | null;
   city: string | null;
@@ -251,6 +253,7 @@ export interface TreeReport {
     ip: string;
     port: number;
     country: string | null;
+    countryIso: string | null;
     city: string | null;
     leasable: boolean;
     registryCountry: string | null;
@@ -712,6 +715,7 @@ export class TreeBuilder {
     node.ip = null;
     node.port = null;
     node.country = null;
+    node.countryIso = null;
     node.registryCountry = null;
     node.city = null;
   }
@@ -849,6 +853,7 @@ export class TreeBuilder {
         node.ip = outcome.ip;
         node.port = outcome.port;
         node.country = outcome.location.country;
+        node.countryIso = outcome.location.countryIso;
         node.city = outcome.location.city;
         // The exit port lives on the relay host this session was redirected to,
         // not on the entry host we dialled. Dialling server1 for it gets ECONNREFUSED.
@@ -948,6 +953,7 @@ export class TreeBuilder {
       ip: null,
       port: null,
       country: null,
+      countryIso: null,
       registryCountry: null,
       city: null,
       changesSpent: 0,
@@ -1080,6 +1086,7 @@ export class TreeBuilder {
           ip: node.ip!,
           port: node.port!,
           country: node.country,
+          countryIso: node.countryIso,
           city: node.city,
           leasable: this.exits.has(node.id),
           registryCountry: node.registryCountry,
