@@ -72,7 +72,8 @@ egress IP)` bucket.
    the same slot, so a new VM with a new address takes over.
 4. `.github/workflows/supervisor.yml` fills any slot that died without recycling.
 
-Concurrency is grouped **per slot**, so ten slots run in parallel. The demo's
+Concurrency is grouped **per slot**, so every slot the pool config declares (one
+by default) runs in parallel. The demo's
 `group: tuxler-pool-${os}` allowed exactly one run per OS; that is the line this
 model fixes.
 

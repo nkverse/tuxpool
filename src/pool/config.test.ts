@@ -4,7 +4,7 @@
  * The important behaviour is the boundary: a document that reaches storage must
  * be usable by the supervisor, so every range and slot name is checked here and
  * an invalid write is refused with one stable message rather than a surprise
- * later. The default pool is ten slots with the documented start defaults.
+ * later. The default pool is a single slot with the documented start defaults.
  */
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -34,20 +34,9 @@ function config(over: ConfigOverrides = {}): PoolConfig {
   };
 }
 
-test("the default pool is ten slots with the documented start defaults", () => {
+test("the default pool is one slot with the documented start defaults", () => {
   const defaults = defaultPoolConfig(0);
-  assert.deepEqual(defaults.slots, [
-    "slot-0",
-    "slot-1",
-    "slot-2",
-    "slot-3",
-    "slot-4",
-    "slot-5",
-    "slot-6",
-    "slot-7",
-    "slot-8",
-    "slot-9",
-  ]);
+  assert.deepEqual(defaults.slots, ["slot-0"]);
   assert.deepEqual(defaults.defaults, {
     country: "US",
     roots: 10,

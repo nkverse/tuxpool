@@ -2,9 +2,10 @@ name: tuxpool slot
 
 # One slot = one runner = one egress IP = one bucket.
 #
-# The serialisation is per SLOT, not per OS: ten slots run at once, each in its own
-# concurrency group. That is the fix for `group: tuxler-pool-${os}` in the demo,
-# which allowed exactly one run per OS.
+# The serialisation is per SLOT, not per OS: however many slots the pool config
+# declares (one by default) run at once, each in its own concurrency group. That
+# is the fix for `group: tuxler-pool-${os}` in the demo, which allowed exactly one
+# run per OS.
 #
 # The runner does not resurrect itself. When it ends (hold complete, bucket spent,
 # or its egress IP was already used today) the final step re-dispatches the SAME

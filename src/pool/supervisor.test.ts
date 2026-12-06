@@ -104,7 +104,7 @@ test("a slot whose desired state is stopped is skipped and never dispatched", ()
 test("a config slot with no runtime or intent view defaults to running", () => {
   const plan = planSupervisor(snapshot([]), noRuns);
 
-  assert.equal(plan.dispatches.length, 10);
+  assert.equal(plan.dispatches.length, 1);
   assert.equal(plan.dispatches[0]?.slot, "slot-0");
 });
 

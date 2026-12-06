@@ -14,7 +14,7 @@ export type { PoolConfig, PoolDefaults };
 const SLOT_NAME_PATTERN = /^slot-[a-z0-9-]{1,24}$/;
 export const MAX_SLOTS = 50;
 
-const DEFAULT_SLOTS = 10;
+const DEFAULT_SLOTS = 1;
 
 /** The pool every fresh Durable Object reports until the operator writes a config. */
 export function defaultPoolConfig(updatedAt = 0): PoolConfig {
