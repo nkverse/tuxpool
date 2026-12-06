@@ -433,7 +433,7 @@ async function startWrangler(stubBase: string): Promise<void> {
       "--var",
       `POOL_TOKEN:${token}`,
       "--var",
-      "GITHUB_REPO:pilotxstudioinc/tuxpool",
+      "GITHUB_REPO:nkverse/tuxpool",
       "--var",
       "GITHUB_DISPATCH_TOKEN:scenario-dispatch-token",
       "--var",

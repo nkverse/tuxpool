@@ -17,6 +17,6 @@
   "observability": { "enabled": true },
   "durable_objects": { "bindings": [{ "name": "POOL", "class_name": "PoolObject" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["PoolObject"] }],
-  "vars": { "GITHUB_REPO": "pilotxstudioinc/tuxpool" },
+  "vars": { "GITHUB_REPO": "nkverse/tuxpool" },
   "workers_dev": true
 }

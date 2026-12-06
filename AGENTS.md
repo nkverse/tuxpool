@@ -23,6 +23,6 @@ Single-context: `GLOSSARY.md` + `docs/adr/` at the repo root. See `docs/agents/d
   `npm run verify:worker` (local workerd + `scripts/edge-check.mts`) and `npm run e2e:browser`.
 - Deploy: `npm run deploy` (immediate Durable Object update). `npm run prod:check` asserts the
   live snapshot schema, so an object still on old code fails the release gate.
-- GitHub identity: `pilotxstudioinc`. Commits use that author, and the repo-local
-  `core.sshCommand` selects `~/.ssh/pilotxstudioinc`; the `cipherlogs` PAT/MCP token belongs to
-  a different account and cannot see this repository.
+- GitHub identity: `nkverse`. Commits use that author, and the repo-local
+  `core.sshCommand` selects `~/.ssh/nkverse`; the GitHub MCP and `GITHUB_PAT_TOKEN` need an
+  account that can see this repository.

@@ -112,7 +112,7 @@ async function startWorker(): Promise<string> {
       "--var",
       `POOL_TOKEN:${token}`,
       "--var",
-      "GITHUB_REPO:pilotxstudioinc/tuxpool",
+      "GITHUB_REPO:nkverse/tuxpool",
       "--var",
       "POOL_DEADLINE_SCALE:0.02",
       "--show-interactive-dev-session=false",

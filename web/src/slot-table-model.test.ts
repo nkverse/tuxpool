@@ -179,12 +179,12 @@ test("run link points at the matching GitHub run", () => {
   const row = slotRowModel(
     slot({ runId: "123456", connected: true, runtime: "holding" }),
     NOW,
-    "pilotxstudioinc/tuxpool",
+    "nkverse/tuxpool",
   );
 
   assert.equal(
     row.runHref,
-    "https://github.com/pilotxstudioinc/tuxpool/actions/runs/123456",
+    "https://github.com/nkverse/tuxpool/actions/runs/123456",
   );
 });
 
