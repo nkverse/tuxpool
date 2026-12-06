@@ -3,12 +3,18 @@
  *
  *   npm run probe:lifetime
  *
- * Buys one root and one child, then asks each exit four things:
+ * Buys one root and one child, then asks each exit:
  *   - does it carry traffic while its creator is alive?
  *   - do two concurrent connections both work, or does the relay say busy?
  *   - can the root serve probe traffic while it also carries a child's tunnel?
  *   - does the root still work after its session stops?
- *   - does the child still work after the root it was dialled through stops?
+ *   - does the child still work through its parent chain, and directly?
+ *
+ * A live run showed a child's exit port is not standalone: dialling it on its own
+ * was refused while the root was alive, and only `root -> child` reached it. So a
+ * child is measured the way a consumer reaches it — `dialThrough([root, child])` —
+ * and the direct dial is kept as its own scenario to record that finding instead of
+ * hiding it.
  *
  * Costs at most `PROBE_LIFETIME_MAX_CHANGES` changes (default 4, two are spent in
  * the happy path) and prints the spend. A refusal stops that branch; nothing is
@@ -93,6 +99,20 @@ function stop(session: TuxlerSession | null): void {
 }
 
 /**
+ * Classify one probe result and keep only the evidence the line printer needs.
+ */
+function observation(
+  result: Awaited<ReturnType<typeof defaultProbe>>,
+  expectedIp: string | null,
+): Observation {
+  return {
+    verdict: classifyLifetime(result, expectedIp),
+    seenIp: result.ip ?? null,
+    detail: result.detail ?? null,
+  };
+}
+
+/**
  * Fetch the probe endpoint through one relay host and port, using the existing
  * HTTP-through-exit probe, and classify what came back. The IP passed to the probe
  * is the address the relay named for this exit, so `works` means the endpoint saw
@@ -118,13 +138,34 @@ async function observe(
       timeoutMs: PROBE_TIMEOUT_MS,
       dial,
     });
-    return {
-      verdict: classifyLifetime(result, expectedIp),
-      seenIp: result.ip ?? null,
-      detail: result.detail ?? null,
-    };
+    return observation(result, expectedIp);
   } catch (error) {
     // A probe that throws is the machinery failing, not a verdict about the exit.
+    return { verdict: "not-measured", seenIp: null, detail: `probe threw: ${describe(error)}` };
+  }
+}
+
+/**
+ * Fetch through a chain of exits, the way a consumer reaches a nested child:
+ * `dialThrough([root, child], target)`. A live run found a child's port refused on
+ * its own while the root was alive, so this is the honest path, not a convenience.
+ */
+async function observeChain(
+  label: string,
+  hops: ExitRef[],
+  expectedIp: string | null,
+): Promise<Observation> {
+  try {
+    const result = await defaultProbe({
+      node: label,
+      ip: expectedIp ?? "",
+      country: "any",
+      endpoint,
+      timeoutMs: PROBE_TIMEOUT_MS,
+      dial: (target) => dialThrough(hops, target),
+    });
+    return observation(result, expectedIp);
+  } catch (error) {
     return { verdict: "not-measured", seenIp: null, detail: `probe threw: ${describe(error)}` };
   }
 }
@@ -201,9 +242,11 @@ async function measure(run: Run): Promise<number> {
 
   if (childExit !== null && childIp !== null) {
     const childHosts = [childExit.host, entryHost];
-    console.log(
-      scenario("child-alive", await observe("child", childHosts, childExit.port, childIp)),
-    );
+    const chain = [rootExit, childExit];
+
+    // The child is reached the way a consumer reaches it: through the root that
+    // created its bucket, not by dialling the child's port on its own.
+    console.log(scenario("child-alive", await observeChain("child", chain, childIp)));
 
     // The root is carrying the child's control tunnel right now. Probe the root's
     // own exit port to see whether it serves traffic while it also serves a child.
@@ -214,10 +257,19 @@ async function measure(run: Run): Promise<number> {
       ),
     );
 
-    // Two independent connections to the child's port while its creator is alive.
+    // Standalone check: the child's port alone, while the root is alive. A refusal
+    // here is the finding that a child exit is not a lease by itself.
+    console.log(
+      scenario(
+        "child-direct",
+        await observe("child-direct", childHosts, childExit.port, childIp),
+      ),
+    );
+
+    // Two independent chain connections while the root is alive.
     const [childFirst, childSecond] = await Promise.all([
-      observe("child-a", childHosts, childExit.port, childIp),
-      observe("child-b", childHosts, childExit.port, childIp),
+      observeChain("child-a", chain, childIp),
+      observeChain("child-b", chain, childIp),
     ]);
     console.log(
       `child-concurrent: ${summariseConcurrent(childFirst.verdict, childSecond.verdict)} ` +
@@ -226,12 +278,13 @@ async function measure(run: Run): Promise<number> {
   } else {
     console.log("child-alive: not-measured ip=(none) detail=no child exit was bought");
     console.log("root-with-child: not-measured ip=(none) detail=no child exit was bought");
+    console.log("child-direct: not-measured ip=(none) detail=no child exit was bought");
     console.log("child-concurrent: not-measured a=not-measured b=not-measured");
   }
 
   // The child was dialled through the root, so stopping the root ends both sessions.
-  // Then dial the two old exit ports from the script itself: a port that still
-  // answers is an exit that outlived its creator.
+  // Then dial the old exit ports from the script itself: a chain that still answers
+  // is a child that outlived the root it was dialled through.
   root.stop();
   await new Promise((resolve) => setTimeout(resolve, SETTLE_MS));
 
@@ -243,8 +296,14 @@ async function measure(run: Run): Promise<number> {
     console.log(
       scenario(
         "child-after-parent-stop",
+        await observeChain("child-after-parent-stop", [rootExit, childExit], childIp),
+      ),
+    );
+    console.log(
+      scenario(
+        "child-direct-after-stop",
         await observe(
-          "child-after-parent-stop",
+          "child-direct-after-stop",
           [childExit.host, entryHost],
           childExit.port,
           childIp,
@@ -254,6 +313,9 @@ async function measure(run: Run): Promise<number> {
   } else {
     console.log(
       "child-after-parent-stop: not-measured ip=(none) detail=no child exit was bought",
+    );
+    console.log(
+      "child-direct-after-stop: not-measured ip=(none) detail=no child exit was bought",
     );
   }
 
