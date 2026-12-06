@@ -33,11 +33,13 @@ type NodeStatus = "pending" | "ready" | "dead";
 /**
  * What the probe endpoint saw when the exit dialled it.
  *
- * Only `mismatch` and `tunnel` are proof that the exit itself is wrong. `endpoint`
- * is the probe machinery failing (a timeout, a non-200, bad JSON), and an endpoint
- * outage must never be mistaken for every exit dying at once.
+ * `endpoint` is the probe machinery failing (a non-200, bad JSON), and an endpoint
+ * outage must never be mistaken for every exit dying at once. A `timeout` after
+ * the tunnel opened is different: one build probe cannot tell an endpoint outage
+ * from a blackholed exit, but during hold a timeout outside an all-outage round is
+ * the exit failing.
  */
-type ProbeKind = "ok" | "mismatch" | "tunnel" | "endpoint";
+type ProbeKind = "ok" | "mismatch" | "tunnel" | "timeout" | "endpoint";
 
 export interface ProbeEndpoint {
   host: string;
@@ -275,8 +277,9 @@ export interface ProbeRound {
   ok: number;
   mismatch: number;
   tunnel: number;
+  timeout: number;
   endpoint: number;
-  /** True when every probe in the round failed to reach the endpoint. */
+  /** True when every probe in the round timed out or never reached the endpoint. */
   outage: boolean;
   /** Exits this round removed, so the runner can unregister them at once. */
   removed: RemovedExit[];
@@ -373,7 +376,9 @@ async function defaultProbe(input: ProbeInput): Promise<ProbeResult> {
     };
 
     // This timer settles the promise the caller awaits, so it must not be unref'd.
-    const timer = setTimeout(() => finish({ kind: "endpoint", detail: "timeout" }), input.timeoutMs);
+    // The exit tunnel opened, so a timeout is about this exit; hold still treats an
+    // all-timeout round as an endpoint outage rather than retiring the forest.
+    const timer = setTimeout(() => finish({ kind: "timeout", detail: "timeout" }), input.timeoutMs);
 
     const parse = (): void => {
       const headerEnd = buffer.indexOf("\r\n\r\n");
@@ -669,8 +674,15 @@ export class TreeBuilder {
     }
   }
 
-  /** Fold one probe result into the node's verification state. */
-  private applyProbe(node: TreeNode, result: ProbeResult): void {
+  /**
+   * Fold one probe result into the node's verification state.
+   *
+   * `countFailure` is decided by the caller, because whether a timeout is definitive
+   * depends on the whole round: an all-outage round must not advance any streak.
+   * Any non-passing result clears `probeOk`, so an outage never leaves a stale
+   * verified state behind.
+   */
+  private applyProbe(node: TreeNode, result: ProbeResult, countFailure: boolean): void {
     node.lastProbeAt = Date.now();
     if (result.kind === "ok") {
       node.probeOk = true;
@@ -680,17 +692,14 @@ export class TreeBuilder {
       node.probeFailures = 0;
       return;
     }
-    if (result.kind === "endpoint") {
-      // Inconclusive: keep the last verdict, count nothing, and retry next round.
-      node.probeFailure = result.detail ?? "probe endpoint failed";
-      return;
-    }
-    // Wrong IP, wrong country, or a broken exit tunnel: definitive.
+
     node.probeOk = false;
-    node.probedIp = result.ip ?? null;
-    node.probedCountry = result.country ?? null;
     node.probeFailure = result.detail ?? `probe ${result.kind}`;
-    node.probeFailures += 1;
+    if (result.kind === "mismatch" || result.kind === "tunnel") {
+      node.probedIp = result.ip ?? null;
+      node.probedCountry = result.country ?? null;
+    }
+    if (countFailure) node.probeFailures += 1;
   }
 
   /** Give back an acquired exit whose probe failed, before buying the next one. */
@@ -845,8 +854,9 @@ export class TreeBuilder {
         // the endpoint sees this exit's address and requested country. A definitive
         // failure is a rejected change: retry within the same budget, then die.
         const probe = await this.runProbe(node);
-        this.applyProbe(node, probe);
-        if (probe.kind === "mismatch" || probe.kind === "tunnel") {
+        const definitive = probe.kind === "mismatch" || probe.kind === "tunnel";
+        this.applyProbe(node, probe, definitive);
+        if (definitive) {
           this.fail(`probe:${probe.kind}`);
           this.emit(node.id, "refused", `probe ${probe.kind}: ${node.probeFailure ?? "?"}`);
           this.discardExit(node);
@@ -1173,25 +1183,35 @@ export class TreeBuilder {
    * Probe every ready exit through its own tunnel, at most four at once.
    *
    * A successful probe resets the failure streak. Two consecutive definitive
-   * failures retire the node. When every probe in the round could not reach the
-   * endpoint, the endpoint is the problem, not the forest: report an outage, count
-   * nothing, and retry next round.
+   * failures retire the node. An outage is decided from the whole round first: when
+   * every probe timed out or never reached the endpoint, the probe path is the
+   * problem, not the forest. Such a round counts nothing and retires nobody, but it
+   * still clears `probeOk` so no stale verified state survives.
    */
   async probeHeld(): Promise<ProbeRound> {
     const ready = [...this.nodes.values()].filter((node) => node.status === "ready");
     const results = await mapLimit(ready, 4, (node) => this.runProbe(node));
 
-    const counts = { ok: 0, mismatch: 0, tunnel: 0, endpoint: 0 };
+    const counts = { ok: 0, mismatch: 0, tunnel: 0, timeout: 0, endpoint: 0 };
     for (const result of results) counts[result.kind] += 1;
-    const outage = results.length > 0 && results.every((result) => result.kind === "endpoint");
+    const outage =
+      results.length > 0 &&
+      results.every((result) => result.kind === "endpoint" || result.kind === "timeout");
 
     const removed: RemovedExit[] = [];
     for (let index = 0; index < ready.length; index += 1) {
       const node = ready[index]!;
       const result = results[index]!;
-      this.applyProbe(node, result);
-      if (outage) continue;
-      if (result.kind !== "mismatch" && result.kind !== "tunnel") continue;
+      // In an outage, nothing is evidence about the exit: clear the verdict but
+      // never advance a failure streak.
+      if (outage) {
+        this.applyProbe(node, result, false);
+        continue;
+      }
+      const definitive =
+        result.kind === "mismatch" || result.kind === "tunnel" || result.kind === "timeout";
+      this.applyProbe(node, result, definitive);
+      if (!definitive) continue;
       if (node.probeFailures < 2) continue;
       removed.push(...(await this.retire(node)));
     }

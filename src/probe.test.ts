@@ -275,6 +275,120 @@ test("a failing parent drops its whole subtree and reports every exit", async ()
   }
 });
 
+test("a build-time timeout leaves the node ready and unverified without a retry", async () => {
+  const relay = await FakeRelay.start({ changes: distinctChanges(12), tunnelHosts: TUNNELS });
+  const builder = makeBuilder(relay, async () => ({ kind: "timeout", detail: "timeout" }));
+  try {
+    const report = await builder.build();
+
+    assert.equal(report.ready, 2, "a timeout is not treated as a rejected change");
+    assert.equal(relay.stats().changeRequests, 2, "one root and one child, no retries");
+    for (const node of builder.tree) {
+      assert.equal(node.status, "ready");
+      assert.equal(node.probeOk, false);
+      assert.equal(node.probeFailures, 0);
+      assert.equal(node.probeFailure, "timeout");
+    }
+  } finally {
+    builder.stop();
+    await relay.close();
+  }
+});
+
+test("a timeout outside an outage round counts and retires on the second round", async () => {
+  const relay = await FakeRelay.start({ changes: distinctChanges(12), tunnelHosts: TUNNELS });
+  const timingOut = new Set<string>();
+  const builder = makeBuilder(relay, async (input) => {
+    if (timingOut.has(input.ip)) return { kind: "timeout", detail: "timeout" };
+    return { kind: "ok", ip: input.ip, country: "US" };
+  });
+  try {
+    const report = await builder.build();
+    const leaf = report.exits.find((exit) => exit.depth === 1)!;
+    timingOut.add(leaf.ip);
+
+    const first = await builder.probeHeld();
+    assert.equal(first.outage, false, "the root still answered");
+    assert.equal(first.timeout, 1);
+    assert.equal(first.removed.length, 0);
+    const once = builder.tree.find((node) => node.id === leaf.id)!;
+    assert.equal(once.probeFailures, 1);
+    assert.equal(once.probeOk, false);
+
+    const second = await builder.probeHeld();
+    assert.equal(second.removed.length, 1);
+    assert.deepEqual(second.removed[0], { ip: leaf.ip, port: leaf.port });
+    assert.equal(builder.tree.find((node) => node.id === leaf.id)!.status, "dead");
+  } finally {
+    builder.stop();
+    await relay.close();
+  }
+});
+
+test("an all-timeout round retires nothing and clears every verified state", async () => {
+  const relay = await FakeRelay.start({ changes: distinctChanges(12), tunnelHosts: TUNNELS });
+  let allTimeout = false;
+  const builder = makeBuilder(
+    relay,
+    async (input) => {
+      if (allTimeout) return { kind: "timeout", detail: "timeout" };
+      return { kind: "ok", ip: input.ip, country: "US" };
+    },
+    { branch: 2 },
+  );
+  try {
+    const report = await builder.build();
+    assert.equal(report.ready, 3);
+    for (const node of builder.tree) assert.equal(node.probeOk, true);
+
+    allTimeout = true;
+    const round = await builder.probeHeld();
+
+    assert.equal(round.outage, true);
+    assert.equal(round.timeout, 3);
+    assert.equal(round.removed.length, 0);
+    assert.equal(builder.snapshot().ready, 3);
+    for (const node of builder.tree) {
+      assert.equal(node.probeOk, false);
+      assert.equal(node.probeFailures, 0);
+    }
+  } finally {
+    builder.stop();
+    await relay.close();
+  }
+});
+
+test("an endpoint failure clears verification without counting or retiring", async () => {
+  const relay = await FakeRelay.start({ changes: distinctChanges(12), tunnelHosts: TUNNELS });
+  const endpointIps = new Set<string>();
+  const builder = makeBuilder(relay, async (input) => {
+    if (endpointIps.has(input.ip)) {
+      return { kind: "endpoint", detail: "endpoint answered HTTP 503" };
+    }
+    return { kind: "ok", ip: input.ip, country: "US" };
+  });
+  try {
+    const report = await builder.build();
+    const leaf = report.exits.find((exit) => exit.depth === 1)!;
+    assert.equal(leaf.probeOk, true);
+    endpointIps.add(leaf.ip);
+
+    const round = await builder.probeHeld();
+    assert.equal(round.outage, false, "the root's probe still passed");
+    assert.equal(round.endpoint, 1);
+    assert.equal(round.removed.length, 0);
+
+    const node = builder.tree.find((entry) => entry.id === leaf.id)!;
+    assert.equal(node.probeOk, false);
+    assert.equal(node.probeFailures, 0);
+    assert.equal(node.probeFailure, "endpoint answered HTTP 503");
+    assert.equal(builder.tree.find((entry) => entry.id === "root")!.probeOk, true);
+  } finally {
+    builder.stop();
+    await relay.close();
+  }
+});
+
 test("an all-endpoint round is an outage and retires nothing", async () => {
   const relay = await FakeRelay.start({ changes: distinctChanges(12), tunnelHosts: TUNNELS });
   const builder = makeBuilder(relay, async () => ({ kind: "endpoint", detail: "timeout" }), {

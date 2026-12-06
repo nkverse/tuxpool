@@ -357,6 +357,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     let probed = 0;
     let ok = 0;
     let definitive = 0;
+    let timeout = 0;
     let endpoint = 0;
     let removed = 0;
     let outage = false;
@@ -364,7 +365,9 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       const round = await builder.probeHeld();
       probed += round.probed;
       ok += round.ok;
-      definitive += round.mismatch + round.tunnel;
+      // A timeout is definitive only outside an all-outage round.
+      definitive += round.mismatch + round.tunnel + (round.outage ? 0 : round.timeout);
+      timeout += round.timeout;
       endpoint += round.endpoint;
       outage = outage || round.outage;
       for (const exit of round.removed) {
@@ -382,7 +385,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     const removedNote = removed > 0 ? ` · ${removed} retired` : "";
     log(
       `probe: ${probed} probed, ${ok} ok, ${definitive} definitive, ` +
-        `${endpoint} endpoint${outageNote}${removedNote}`,
+        `${timeout} timeout, ${endpoint} endpoint${outageNote}${removedNote}`,
     );
   };
 
