@@ -422,16 +422,36 @@ export class PoolObject implements DurableObject {
         changed = true;
       }
     }
+    const configured = new Set(this.config().slots);
+    const retention = Math.max(ttl * 2, SLOT_TTL_MS);
     for (const [slot, view] of Object.entries(this.state.slots)) {
-      if (now - view.lastSeen <= Math.max(ttl * 2, SLOT_TTL_MS)) continue;
-      // Intent outlives the runtime, but a running slot's runtime is the fact
-      // we must keep: pruning a `lost` view would re-derive `awaiting-supervisor`
-      // with no deadline and make a dead start look like a fresh wait.
-      if ((this.state.desired[slot]?.state ?? "running") === "running") continue;
+      if (now - view.lastSeen <= retention) continue;
+      const intent = this.state.desired[slot]?.state ?? "running";
+      const orphanRunning = intent === "running" && !configured.has(slot);
+      // Intent outlives the runtime, but a configured running slot's runtime is
+      // the fact we must keep: pruning a `lost` view would re-derive
+      // `awaiting-supervisor` with no deadline and make a dead start look like a
+      // fresh wait. A running intent the config does not own is a leftover from
+      // an older inventory, not a start to protect.
+      if (intent === "running" && !orphanRunning) continue;
+      if (view.connected) continue;
       delete this.state.slots[slot];
       this.slotActors.delete(slot);
+      if (orphanRunning) delete this.state.desired[slot];
       // A deleted slot view changes the snapshot even when no exit went with
       // it, so it must be persisted and pushed like any other mutation.
+      changed = true;
+    }
+
+    // An orphaned running intent can outlive its view. It would otherwise keep
+    // showing as `awaiting-supervisor` forever, so drop it past the same window.
+    for (const [slot, entry] of Object.entries(this.state.desired)) {
+      if (configured.has(slot)) continue;
+      if (this.state.slots[slot] !== undefined) continue;
+      if (entry.state !== "running") continue;
+      if (now - entry.updatedAt <= retention) continue;
+      delete this.state.desired[slot];
+      this.slotActors.delete(slot);
       changed = true;
     }
     if (changed) {

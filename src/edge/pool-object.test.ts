@@ -159,8 +159,14 @@ test("prune persists and broadcasts a deleted slot view even when no exit drops"
 });
 
 test("an old lost view survives prune and still publishes lost with no deadline", async () => {
+  const config: PoolConfig = {
+    slots: ["slot-a"],
+    defaults: defaultPoolConfig(0).defaults,
+    updatedAt: 1,
+  };
   const fake = fakeContext(
     storedState({
+      config,
       slots: {
         "slot-a": storedView("slot-a", {
           runtime: "lost",
@@ -182,6 +188,60 @@ test("an old lost view survives prune and still publishes lost with no deadline"
   const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
   assert.equal(slot?.runtime, "lost");
   assert.equal(slot?.runtimeDeadlineAt, null);
+});
+
+test("a stale running slot the config does not own is pruned with its intent", async () => {
+  const config: PoolConfig = {
+    slots: ["slot-0"],
+    defaults: defaultPoolConfig(0).defaults,
+    updatedAt: 1,
+  };
+  const fake = fakeContext(
+    storedState({
+      config,
+      slots: {
+        "slot-orphan": storedView("slot-orphan", {
+          runtime: "lost",
+          deadlineAt: null,
+          connected: false,
+          lastSeen: NOW - 31 * MINUTE,
+        }),
+      },
+      desired: { "slot-orphan": { state: "running", updatedAt: NOW - 31 * MINUTE } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.prune(10_000);
+
+  const stored = fake.state();
+  assert.equal("slot-orphan" in (stored.slots as Record<string, unknown>), false);
+  assert.equal("slot-orphan" in (stored.desired as Record<string, unknown>), false);
+  assert.equal(
+    pool.snapshot().slots.some((entry) => entry.slot === "slot-orphan"),
+    false,
+  );
+});
+
+test("a stale orphaned running intent with no view is pruned", async () => {
+  const fake = fakeContext(
+    storedState({
+      slots: {},
+      desired: { "slot-orphan": { state: "running", updatedAt: NOW - 31 * MINUTE } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.prune(10_000);
+
+  const stored = fake.state();
+  assert.equal("slot-orphan" in (stored.desired as Record<string, unknown>), false);
+  assert.equal(
+    pool.snapshot().slots.some((entry) => entry.slot === "slot-orphan"),
+    false,
+  );
 });
 
 test("removing an idle slot records no stop command", async () => {
