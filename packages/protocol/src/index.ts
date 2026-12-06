@@ -69,6 +69,8 @@ export interface ExitRecord {
   live: boolean;
   /** The country the slot asked for: ISO-2, `any`, or null when a writer did not say. */
   requestedCountry?: string | null;
+  /** The relay's two-letter country claim; `country` stays the display name. */
+  relayCountryIso?: string | null;
   /** Team Cymru's registry country for the prefix; evidence, not a geolocation. */
   registryCountry?: string | null;
   /** The geo endpoint's country for the exit on its last probe. */

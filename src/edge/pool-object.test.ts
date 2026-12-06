@@ -909,6 +909,11 @@ test("a US slot refuses a DE relay claim, registry country or probe and stores n
   const cases: Array<Record<string, unknown> & { label: RegExp }> = [
     { country: "DE", label: /relay country DE does not match requested US/ },
     {
+      country: "Germany",
+      relayCountryIso: "DE",
+      label: /relay country DE does not match requested US/,
+    },
+    {
       country: "US",
       registryCountry: "DE",
       label: /registry country DE does not match requested US/,
@@ -940,6 +945,62 @@ test("a US slot refuses a DE relay claim, registry country or probe and stores n
     assert.deepEqual(pool.snapshot().exits, [], "a refused record is stored nowhere");
     assert.deepEqual(await pool.list(), []);
   }
+});
+
+test("a US record with a display country and a US relay ISO is accepted and live", async () => {
+  const fake = fakeContext(
+    storedState({ slots: { "slot-us": storedView("slot-us", { country: "US" }) } }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const response = await pool.fetch(
+    registerRequest(
+      baseRecord({
+        slot: "slot-us",
+        requestedCountry: "US",
+        country: "United States",
+        relayCountryIso: "US",
+        registryCountry: "US",
+        probedCountry: "US",
+        probedIp: "198.51.100.10",
+        probeOk: true,
+        probeExpiresAt: NOW + 2 * MINUTE,
+        live: false,
+      }),
+    ),
+  );
+
+  assert.equal(response.status, 200);
+  const [stored] = pool.snapshot().exits;
+  assert.equal(stored?.country, "United States", "the full display name is preserved");
+  assert.equal(stored?.relayCountryIso, "US");
+  assert.equal(stored?.live, true);
+});
+
+test("a full display name without an ISO is not refused for the name alone", async () => {
+  const fake = fakeContext(
+    storedState({ slots: { "slot-us": storedView("slot-us", { country: "US" }) } }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const response = await pool.fetch(
+    registerRequest(
+      baseRecord({
+        slot: "slot-us",
+        requestedCountry: "US",
+        country: "Germany",
+        probeOk: false,
+      }),
+    ),
+  );
+
+  assert.equal(response.status, 200);
+  const [stored] = pool.snapshot().exits;
+  assert.equal(stored?.country, "Germany");
+  assert.equal(stored?.relayCountryIso, null);
+  assert.equal(stored?.live, false, "an unverified exit is accepted but not live");
 });
 
 test("an any slot accepts a DE record but leaves it unverified", async () => {
@@ -1118,5 +1179,6 @@ test("an old record with no probe fields loads unverified", async () => {
   assert.equal(stored?.live, false);
   assert.equal(stored?.probeOk, false);
   assert.equal(stored?.requestedCountry, null);
+  assert.equal(stored?.relayCountryIso, null);
   assert.equal((await pool.list())[0]?.live, false);
 });

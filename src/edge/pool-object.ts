@@ -1626,6 +1626,8 @@ function parseRecord(value: unknown): ExitRecord | Response {
     live: record.live === true,
     requestedCountry:
       typeof record.requestedCountry === "string" ? record.requestedCountry : null,
+    relayCountryIso:
+      typeof record.relayCountryIso === "string" ? record.relayCountryIso : null,
     registryCountry:
       typeof record.registryCountry === "string" ? record.registryCountry : null,
     probedCountry: typeof record.probedCountry === "string" ? record.probedCountry : null,
@@ -1651,6 +1653,7 @@ function normaliseStoredRecord(record: Partial<ExitRecord>): ExitRecord {
     bucket: record.bucket ?? null,
     live: record.live === true,
     requestedCountry: record.requestedCountry ?? null,
+    relayCountryIso: record.relayCountryIso ?? null,
     registryCountry: record.registryCountry ?? null,
     probedCountry: record.probedCountry ?? null,
     probedIp: record.probedIp ?? null,
@@ -1700,7 +1703,12 @@ function countryRefusal(record: ExitRecord, slotCountry: string | null): string 
   if (requested === null || !/^[A-Z]{2}$/.test(requested) || requested === "ANY") {
     return null;
   }
-  const relay = countryCode(record.country);
+  const relayIso = countryCode(record.relayCountryIso);
+  // An old writer has no ISO, so a two-letter `country` is its only claim. A
+  // full display name (e.g. "United States") is never a refusal by itself.
+  const relayName = countryCode(record.country);
+  const relay =
+    relayIso ?? (relayName !== null && /^[A-Z]{2}$/.test(relayName) ? relayName : null);
   if (relay !== null && relay !== requested) {
     return `relay country ${relay} does not match requested ${requested} for ${record.slot}`;
   }
