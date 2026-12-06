@@ -198,9 +198,15 @@ export class PoolObject implements DurableObject {
     for (const [slot, value] of Object.entries(stored.slots ?? {})) {
       slots[slot] = migrateSlot(slot, value, desired[slot]?.state ?? "running", now);
     }
+    // A record written before probe evidence existed has no country or probe
+    // fields; it loads unverified rather than inheriting a writer's `live`.
+    const exits: Record<string, ExitRecord> = {};
+    for (const [key, value] of Object.entries(stored.exits ?? {})) {
+      exits[key] = normaliseStoredRecord(value as Partial<ExitRecord>);
+    }
     return {
       version: 2,
-      exits: stored.exits ?? {},
+      exits,
       slots,
       // A document written before intent existed simply has none; `running` is the
       // effective default, so no entry is the same as a running intent.
@@ -354,22 +360,33 @@ export class PoolObject implements DurableObject {
   private async handleRegister(body: unknown): Promise<Response> {
     const record = parseRecord((body as { record?: unknown } | null)?.record);
     if (record instanceof Response) return record;
+    // The boundary refuses before anything is stored: a country mismatch is a
+    // fact about the slot's request, not a refresh of an existing exit.
+    const refusal = countryRefusal(record, this.state.slots[record.slot]?.country ?? null);
+    if (refusal !== null) return fail(`register refused: ${refusal}`);
     const result = await this.register(record);
     return json(result);
   }
 
   async register(record: ExitRecord): Promise<RegisterResult> {
+    const now = Date.now();
     const key = recordKey(record);
     const existing = this.state.exits[key];
     // A refresh must not make an old exit look new: `firstSeen` is what lets it
     // outrank a fresher copy of the same address.
-    const stored: ExitRecord = {
-      ...record,
-      firstSeen: existing?.firstSeen ?? record.firstSeen,
-      lastSeen: Date.now(),
-    };
+    const stored: ExitRecord = applyLiveness(
+      {
+        ...record,
+        firstSeen: existing?.firstSeen ?? record.firstSeen,
+        lastSeen: now,
+      },
+      now,
+    );
     this.state.exits[key] = stored;
 
+    // A probe that has expired since the last write is no longer live, and an
+    // expired exit must not win a duplicate just because its stored flag says so.
+    for (const other of Object.values(this.state.exits)) applyLiveness(other, now);
     const { keep, evicted } = reconcile(Object.values(this.state.exits));
     for (const loser of evicted) {
       delete this.state.exits[recordKey(loser)];
@@ -393,6 +410,8 @@ export class PoolObject implements DurableObject {
     const now = Date.now();
     for (const record of Object.values(this.state.exits)) {
       if (record.slot === slot) record.lastSeen = now;
+      // A heartbeat says the runner is alive, not that its probe still passes.
+      applyLiveness(record, now);
     }
     const view = this.state.slots[slot];
     if (view !== undefined) {
@@ -462,7 +481,11 @@ export class PoolObject implements DurableObject {
   }
 
   async list(): Promise<ExitRecord[]> {
-    return Object.values(this.state.exits).map((record) => ({ ...record }));
+    const now = Date.now();
+    return Object.values(this.state.exits).map((record) => ({
+      ...record,
+      live: isEffectivelyLive(record, now),
+    }));
   }
 
   // --- config -------------------------------------------------------------
@@ -1265,9 +1288,9 @@ export class PoolObject implements DurableObject {
 
   snapshot(): PoolSnapshot {
     const now = Date.now();
-    const exits = Object.values(this.state.exits).sort(
-      (a, b) => a.firstSeen - b.firstSeen || a.ip.localeCompare(b.ip),
-    );
+    const exits = Object.values(this.state.exits)
+      .map((record) => ({ ...record, live: isEffectivelyLive(record, now) }))
+      .sort((a, b) => a.firstSeen - b.firstSeen || a.ip.localeCompare(b.ip));
     // Intent outlives the runtime view, so a slot the operator stopped still shows
     // up after its runner is gone and after a prune. Configured inventory is a
     // slot too: a fresh pool's default config must publish its action list.
@@ -1601,7 +1624,98 @@ function parseRecord(value: unknown): ExitRecord | Response {
     slot,
     bucket: typeof record.bucket === "string" ? record.bucket : null,
     live: record.live === true,
+    requestedCountry:
+      typeof record.requestedCountry === "string" ? record.requestedCountry : null,
+    registryCountry:
+      typeof record.registryCountry === "string" ? record.registryCountry : null,
+    probedCountry: typeof record.probedCountry === "string" ? record.probedCountry : null,
+    probedIp: typeof record.probedIp === "string" ? record.probedIp : null,
+    probeOk: record.probeOk === true,
+    lastProbeAt: typeof record.lastProbeAt === "number" ? record.lastProbeAt : null,
+    probeExpiresAt:
+      typeof record.probeExpiresAt === "number" ? record.probeExpiresAt : null,
+    probeFailure: typeof record.probeFailure === "string" ? record.probeFailure : null,
     firstSeen,
     lastSeen: typeof record.lastSeen === "number" ? record.lastSeen : firstSeen,
   };
+}
+
+/** Fill the probe fields an older stored record never had; it loads unverified. */
+function normaliseStoredRecord(record: Partial<ExitRecord>): ExitRecord {
+  return {
+    ip: record.ip ?? "",
+    port: record.port ?? 0,
+    country: record.country ?? null,
+    city: record.city ?? null,
+    slot: record.slot ?? "",
+    bucket: record.bucket ?? null,
+    live: record.live === true,
+    requestedCountry: record.requestedCountry ?? null,
+    registryCountry: record.registryCountry ?? null,
+    probedCountry: record.probedCountry ?? null,
+    probedIp: record.probedIp ?? null,
+    probeOk: record.probeOk === true,
+    lastProbeAt: typeof record.lastProbeAt === "number" ? record.lastProbeAt : null,
+    probeExpiresAt:
+      typeof record.probeExpiresAt === "number" ? record.probeExpiresAt : null,
+    probeFailure: record.probeFailure ?? null,
+    firstSeen: record.firstSeen ?? 0,
+    lastSeen: record.lastSeen ?? 0,
+  };
+}
+
+/**
+ * The pool's single liveness rule. A writer's `live` flag is never trusted: an
+ * exit is live only while its last probe passed and has not expired.
+ */
+function isEffectivelyLive(
+  record: Pick<ExitRecord, "probeOk" | "probeExpiresAt">,
+  now: number,
+): boolean {
+  return (
+    record.probeOk === true &&
+    typeof record.probeExpiresAt === "number" &&
+    record.probeExpiresAt > now
+  );
+}
+
+/** Write the computed liveness back onto a record in place. */
+function applyLiveness(record: ExitRecord, now: number): ExitRecord {
+  record.live = isEffectivelyLive(record, now);
+  return record;
+}
+
+/** Upper-case a country claim; absent or blank is no claim at all. */
+function countryCode(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const upper = value.trim().toUpperCase();
+  return upper === "" ? null : upper;
+}
+
+/** Why a record may not enter the pool for its slot, or `null` when it may. */
+function countryRefusal(record: ExitRecord, slotCountry: string | null): string | null {
+  // The record wins; a slot view is the fallback for an older writer.
+  const requested = countryCode(record.requestedCountry ?? slotCountry ?? null);
+  // `any` and anything unknown (not a two-letter code) accepts every country.
+  if (requested === null || !/^[A-Z]{2}$/.test(requested) || requested === "ANY") {
+    return null;
+  }
+  const relay = countryCode(record.country);
+  if (relay !== null && relay !== requested) {
+    return `relay country ${relay} does not match requested ${requested} for ${record.slot}`;
+  }
+  const registry = countryCode(record.registryCountry);
+  if (registry !== null && registry !== requested) {
+    return `registry country ${registry} does not match requested ${requested} for ${record.slot}`;
+  }
+  if (record.probeOk === true) {
+    const probed = countryCode(record.probedCountry);
+    if (probed === null) {
+      return `probe country is missing for a passing probe, requested ${requested} for ${record.slot}`;
+    }
+    if (probed !== requested) {
+      return `probe country ${probed} does not match requested ${requested} for ${record.slot}`;
+    }
+  }
+  return null;
 }

@@ -299,12 +299,29 @@ async function main(): Promise<void> {
   );
   ok("unregister removes the exit only for the slot that holds it");
 
-  // Liveness outranks age: a dead older copy loses to a live newer one.
+  // Liveness outranks age: an expired probe loses to a fresh passing one. The
+  // writer's own live flag is not trusted either way.
   await api<RegisterResult>("/v1/register", {
-    record: exit({ ip: ip(2), port: 30_003, slot: "edge-slot-0", live: false, firstSeen: 500 }),
+    record: exit({
+      ip: ip(2),
+      port: 30_003,
+      slot: "edge-slot-0",
+      live: true,
+      probeOk: true,
+      probeExpiresAt: Date.now() - 1,
+      firstSeen: 500,
+    }),
   });
   const live = await api<RegisterResult>("/v1/register", {
-    record: exit({ ip: ip(2), port: 30_004, slot: "edge-slot-1", live: true, firstSeen: 900 }),
+    record: exit({
+      ip: ip(2),
+      port: 30_004,
+      slot: "edge-slot-1",
+      live: false,
+      probeOk: true,
+      probeExpiresAt: Date.now() + 60_000,
+      firstSeen: 900,
+    }),
   });
   assert.equal(live.status, "kept");
   const liveness = (await api<ExitRecord[]>("/v1/list")).filter((r) => r.ip === ip(2));
@@ -312,7 +329,7 @@ async function main(): Promise<void> {
     liveness.map((r) => r.slot),
     ["edge-slot-1"],
   );
-  ok("a live exit beats a dead one even when the dead one is older");
+  ok("a fresh probe beats an expired one even when the expired exit is older");
 
   // A runner socket, then a command that must reach it and come back acked.
   const runner = await socket({ role: "runner", slot: "edge-slot-1", runId: "run-edge-check" });
@@ -482,6 +499,84 @@ async function main(): Promise<void> {
     await api("/v1/unregister", { ip: recordIp, port, slot });
   }
   ok("the checks clean up after themselves");
+
+  // --- country boundary -----------------------------------------------------
+  // A two-letter request must match every claim the record carries. `any` and
+  // unknown requests accept any country, but a probe still decides `live`.
+  const refusedRecord = exit({
+    ip: ip(5),
+    port: 30_005,
+    slot: "edge-country-us",
+    requestedCountry: "US",
+    country: "DE",
+  });
+  const refusedCountry = await fetch(`${url}/v1/register`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ record: refusedRecord }),
+  });
+  assert.equal(refusedCountry.status, 400, "a US slot must refuse a DE relay claim");
+  const refusal = (await refusedCountry.json()) as { error?: string };
+  assert.match(refusal.error ?? "", /relay country DE does not match requested US/);
+  const afterRefusal = await api<PoolSnapshot>("/v1/snapshot");
+  assert.equal(
+    afterRefusal.exits.some((record) => record.ip === ip(5)),
+    false,
+    "a refused record must not appear in the snapshot",
+  );
+  ok("a US slot refuses a DE relay claim at /v1/register and stores nothing");
+
+  await api<RegisterResult>("/v1/register", {
+    record: exit({
+      ip: ip(6),
+      port: 30_006,
+      slot: "edge-country-verify",
+      requestedCountry: "US",
+      country: "US",
+      registryCountry: "US",
+      probedCountry: "US",
+      probedIp: ip(6),
+      probeOk: true,
+      lastProbeAt: Date.now(),
+      probeExpiresAt: Date.now() + 2 * 60_000,
+      // A writer's own live flag is never trusted; the probe decides.
+      live: false,
+    }),
+  });
+  const verified = (await api<ExitRecord[]>("/v1/list")).find((record) => record.ip === ip(6));
+  assert.equal(verified?.live, true, "a fresh passing probe makes the exit live");
+
+  await api<RegisterResult>("/v1/register", {
+    record: exit({
+      ip: ip(7),
+      port: 30_007,
+      slot: "edge-country-expired",
+      requestedCountry: "US",
+      country: "US",
+      registryCountry: "US",
+      probedCountry: "US",
+      probedIp: ip(7),
+      probeOk: true,
+      lastProbeAt: Date.now() - 10 * 60_000,
+      probeExpiresAt: Date.now() - 1,
+      live: true,
+    }),
+  });
+  const expired = (await api<ExitRecord[]>("/v1/list")).find((record) => record.ip === ip(7));
+  assert.equal(
+    expired?.live,
+    false,
+    "an expired probe is not live even when the writer said it was",
+  );
+  ok("a fresh probe is live over HTTP while an expired probe is not");
+
+  for (const [recordIp, port, slot] of [
+    [ip(6), 30_006, "edge-country-verify"],
+    [ip(7), 30_007, "edge-country-expired"],
+  ] as const) {
+    await api("/v1/unregister", { ip: recordIp, port, slot });
+  }
+  ok("the country checks clean up after themselves");
 
   // --- browser session authentication ---------------------------------------
   // Node's fetch has no cookie jar, so the Set-Cookie header is parsed and sent
