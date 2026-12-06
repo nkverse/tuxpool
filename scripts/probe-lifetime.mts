@@ -6,6 +6,7 @@
  * Buys one root and one child, then asks each exit four things:
  *   - does it carry traffic while its creator is alive?
  *   - do two concurrent connections both work, or does the relay say busy?
+ *   - can the root serve probe traffic while it also carries a child's tunnel?
  *   - does the root still work after its session stops?
  *   - does the child still work after the root it was dialled through stops?
  *
@@ -203,8 +204,29 @@ async function measure(run: Run): Promise<number> {
     console.log(
       scenario("child-alive", await observe("child", childHosts, childExit.port, childIp)),
     );
+
+    // The root is carrying the child's control tunnel right now. Probe the root's
+    // own exit port to see whether it serves traffic while it also serves a child.
+    console.log(
+      scenario(
+        "root-with-child",
+        await observe("root-with-child", rootHosts, rootExit.port, rootIp),
+      ),
+    );
+
+    // Two independent connections to the child's port while its creator is alive.
+    const [childFirst, childSecond] = await Promise.all([
+      observe("child-a", childHosts, childExit.port, childIp),
+      observe("child-b", childHosts, childExit.port, childIp),
+    ]);
+    console.log(
+      `child-concurrent: ${summariseConcurrent(childFirst.verdict, childSecond.verdict)} ` +
+        `a=${childFirst.verdict} b=${childSecond.verdict}`,
+    );
   } else {
     console.log("child-alive: not-measured ip=(none) detail=no child exit was bought");
+    console.log("root-with-child: not-measured ip=(none) detail=no child exit was bought");
+    console.log("child-concurrent: not-measured a=not-measured b=not-measured");
   }
 
   // The child was dialled through the root, so stopping the root ends both sessions.
