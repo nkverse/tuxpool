@@ -10,7 +10,7 @@
 
 - [ ] Registering a US slot with a `DE` relay claim, registry country or probe country returns a clear refusal and stores nothing.
 - [ ] An `any` slot accepts a non-US record, but `live` stays false until its probe passes.
-- [ ] `live` is false when `probeOk` is false or the last probe is older than two probe intervals; a runner heartbeat does not make it live.
+- [ ] `live` is false when `probeOk` is false or `probeExpiresAt` has passed; a runner heartbeat does not make it live.
 - [ ] The Exits table shows a verified/unverified state, and the inspector shows relay, registry and probed country plus the failure reason.
 - [ ] `SNAPSHOT_SCHEMA` is 3 and `npm run prod:check` names it.
 - [ ] `npm run verify:worker`, `npm run e2e:browser`, `npm test` and `npm run lint` pass.

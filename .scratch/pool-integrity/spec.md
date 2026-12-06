@@ -99,12 +99,14 @@ Three changes, in dependency order.
 ### Country boundary
 
 - `ExitRecord` gains `requestedCountry`, `registryCountry`, `probedCountry`, `probedIp`,
-  `probeOk`, `lastProbeAt` and `probeFailure`. Existing stored records load with `null`/`false`.
+  `probeOk`, `lastProbeAt`, `probeExpiresAt` and `probeFailure`. Existing stored records load
+  with `null`/`false`. The runner computes `probeExpiresAt` as two probe intervals after the last
+  attempt, so the Durable Object does not have to guess the runner's cadence.
 - `/v1/register` derives the requested country from the record, falling back to the slot view's
   `country`. A two-letter request requires the relay claim, registry country and (when present)
   probed country to match; otherwise it refuses with a clear reason and stores nothing.
-- `live` is true only while `probeOk` and `lastProbeAt` is fresh (two probe intervals). Runner
-  heartbeats still refresh `lastSeen`; they do not make an unprobed exit live.
+- `live` is true only while `probeOk` and `probeExpiresAt` is in the future. Runner heartbeats
+  still refresh `lastSeen`; they do not make an unprobed or expired exit live.
 - `SNAPSHOT_SCHEMA` becomes 3.
 
 ### Cockpit
