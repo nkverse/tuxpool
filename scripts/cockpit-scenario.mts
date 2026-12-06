@@ -357,9 +357,13 @@ function assertScreenshotHasPixels(file: string): void {
 
 /* --- HTTP helpers -------------------------------------------------------- */
 
-async function api<T>(route: string, body?: unknown): Promise<T> {
+async function api<T>(
+  route: string,
+  body?: unknown,
+  method = body === undefined ? "GET" : "POST",
+): Promise<T> {
   const response = await fetch(`${base}${route}`, {
-    method: body === undefined ? "GET" : "POST",
+    method,
     headers: {
       authorization: `Bearer ${token}`,
       ...(body === undefined ? {} : { "content-type": "application/json" }),
@@ -490,6 +494,17 @@ interface SeedSnapshot {
 }
 
 async function seedPool(): Promise<void> {
+  // The local scenario needs a second, config-only slot: the default inventory
+  // is one slot, and the inspector checks use the waiting slot-1.
+  await api(
+    "/v1/config",
+    {
+      slots: Array.from(new Set([SLOT, "slot-1"])),
+      defaults: { country: "US", roots: 10, branch: 5, holdMinutes: 60, maxCycles: 50 },
+    },
+    "PUT",
+  );
+
   const ticket = await api<{ ticket: string }>("/v1/ticket", {
     role: "runner",
     slot: SLOT,
@@ -1037,27 +1052,31 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   stamp("rotate link focuses this slot on Exits", rotateStart);
 
   // A row click opens the inspector, where Start opens its prefilled popover.
-  const rowActionStart = Date.now();
-  await ab(["find", "testid", "destination-slots", "click"]);
-  await browserWait(
-    '[data-testid="slot-row-slot-1"]',
-    "the Slots destination did not return",
-    20_000,
-  );
-  await ab(["find", "testid", "slot-row-slot-1", "click"]);
-  await browserWait(
-    '[data-testid="slot-detail"]',
-    "the row click did not open the inspector",
-    20_000,
-  );
-  await ab(["find", "testid", "start-slot-1", "click"]);
-  await browserWait(
-    '[data-testid="confirm-start"]',
-    "the inspector's Start button did not open its popover",
-    20_000,
-  );
-  await ab(["find", "role", "button", "click", "--name", "Cancel"]);
-  stamp("row opens the inspector", rowActionStart);
+  // The local seed adds slot-1 as a waiting slot; a production pool may only
+  // have the chosen slot, so this check stays local.
+  if (!production) {
+    const rowActionStart = Date.now();
+    await ab(["find", "testid", "destination-slots", "click"]);
+    await browserWait(
+      '[data-testid="slot-row-slot-1"]',
+      "the Slots destination did not return",
+      20_000,
+    );
+    await ab(["find", "testid", "slot-row-slot-1", "click"]);
+    await browserWait(
+      '[data-testid="slot-detail"]',
+      "the row click did not open the inspector",
+      20_000,
+    );
+    await ab(["find", "testid", "start-slot-1", "click"]);
+    await browserWait(
+      '[data-testid="confirm-start"]',
+      "the inspector's Start button did not open its popover",
+      20_000,
+    );
+    await ab(["find", "role", "button", "click", "--name", "Cancel"]);
+    stamp("row opens the inspector", rowActionStart);
+  }
 
   // Commands is the operator's audit trail: both commands issued above must be
   // there with the server's status, the runner's result and who issued them.
@@ -1396,7 +1415,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   await delay(400);
   await ab(["find", "testid", "destination-slots", "click"]);
   await browserWait(
-    '[data-testid="slot-row-slot-0"]',
+    `[data-testid="slot-row-${SLOT}"]`,
     "the final desktop Slots view did not render",
     20_000,
   );

@@ -1109,7 +1109,8 @@ async function main(): Promise<void> {
         body: JSON.stringify(body),
       });
 
-    const baseSlots = Array.from({ length: 10 }, (_, index) => `slot-${index}`);
+    // The fresh-pool document is one slot; keep the checks on that document.
+    const baseSlots = ["slot-0"];
     const defaultDoc: PoolConfig = {
       slots: baseSlots,
       defaults: { country: "US", roots: 10, branch: 5, holdMinutes: 60, maxCycles: 50 },
