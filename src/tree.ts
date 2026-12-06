@@ -320,7 +320,7 @@ const PROBE_MAX_HEADER_BYTES = 16 * 1024;
  * Parse `EXIT_PROBE_URL`. Only plain `http:` is supported: the tunnel is raw TCP,
  * so `https:` would need a TLS client layered over it, which the probe does not do.
  */
-function parseProbeEndpoint(raw: string): ProbeEndpoint | null {
+export function parseProbeEndpoint(raw: string): ProbeEndpoint | null {
   let url: URL;
   try {
     url = new URL(raw);
@@ -346,7 +346,7 @@ function errorDetail(error: unknown): string {
  * endpoint exactly as a lease would. `Connection: close` and `Content-Length`
  * make the response self-delimiting without an HTTP client library.
  */
-async function defaultProbe(input: ProbeInput): Promise<ProbeResult> {
+export async function defaultProbe(input: ProbeInput): Promise<ProbeResult> {
   const endpoint = input.endpoint;
   if (endpoint === null) {
     return {

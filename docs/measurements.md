@@ -242,3 +242,63 @@ dispatch overhead. It is the honest number to put behind a spinner.
 relay sent no account frames within the 15 s read budget. The run still succeeded and
 recycled; only `maxCycles: 1` stopped the next cycle. Worth a wider read timeout or
 one retry, separately from the pool work.
+
+## 12. Exit lifetime (`probe:lifetime`, 2 changes)
+
+Free tier, fresh bucket (`currentIPLocationChanges: 0`), `2026-12-06`.
+
+```
+entry: server1.ipsharkk.com
+probe: http://ipwho.is:80/
+budget: 4 changes
+root: 41.155.27.202 -> server53.ipsharkk.com:30368
+changes spent: 1
+root-alive: works ip=41.155.27.202 detail=(none)
+root-concurrent: both-work a=works b=works
+child: 143.105.209.178 -> server53.ipsharkk.com:30496
+changes spent: 2
+child-alive: works ip=143.105.209.178 detail=(none)
+root-with-child: works ip=41.155.27.202 detail=(none)
+child-direct: refused ip=(none) detail=tunnel read: read ECONNRESET
+child-concurrent: both-work a=works b=works
+root-after-stop: refused ip=(none) detail=tunnel read: read ECONNRESET
+child-after-parent-stop: refused ip=(none) detail=tunnel read: read ECONNRESET
+child-direct-after-stop: refused ip=(none) detail=tunnel closed before the probe answered
+changes spent: 2
+```
+
+**Verdicts:**
+
+- **A root is a standalone exit while its session is alive.** Two independent
+  connections to the same `serverN:port` both reached the endpoint as the root's own
+  IP, and the root also served probe traffic while carrying a child's control session
+  (`root-with-child: works`). The port did not require the creating session to dial it.
+- **A root does not outlive its session.** After `session.stop()` the same port reset
+  every probe (`root-after-stop: refused`). The exit is bound to the session's lifetime,
+  not to the dialer's identity.
+- **A child is not a standalone exit.** Dialling its own `serverN:port` reset even while
+  the root was alive (`child-direct: refused`), and the same child worked when dialled
+  through `[root, child]` (`child-alive: works`). A child is reachable only through its
+  parent chain, which is what the tree already does.
+- **A child dies with its root.** Both the chain and the direct dial were refused after
+  the root stopped (`child-after-parent-stop`, `child-direct-after-stop`).
+- **No exit required credentials once its `serverN:port` was known.** The probe dial
+  spoke the relay framing and nothing else. While an exit is alive, its port is a bearer
+  credential.
+- Concurrent connections are not exclusive: both probe pairs reported `both-work`. The
+  relay never named an exit `busy` in this run.
+
+**Measured on:** root `41.155.27.202` on `server53`, child `143.105.209.178` on
+`server53`. A first attempt used root `197.251.240.4` on `server79` and child
+`143.105.209.178` on `server129`; it dialled the child directly and read
+`ECONNREFUSED`, which is the same finding as `child-direct`, not evidence that the child
+was dead. A different public source address was not tested; the dial carried no account
+credentials, so the source address is unlikely to matter, but it was not proved.
+
+**Consequence:** the pool may lease a **root** while the runner still holds its session,
+because a root is standalone and can share its port with its children's control sessions.
+It may not lease any exit after the creating session ends, and a dead root still kills
+its children. Because the port is anonymous while alive, a lease must be authenticated
+by the pool, never by knowing the port. This is the combined reading of the three
+policies in `exit-lifetime`: **roots leasable while held, exits session-bound for
+lifetime, ports anonymous while alive.**

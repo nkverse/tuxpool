@@ -1,9 +1,14 @@
 # Exit lifetime and root reuse
 
-Status: ready-for-agent
+Status: ready-for-human
 
-Related: ADR-0001 §2–§4, `docs/measurements.md` §2, §4 and §8, `README.md` "Non-negotiables",
-`GLOSSARY.md` (Bucket, Exit, Change, Allowance).
+Related: ADR-0001 §2–§4, `docs/measurements.md` §2, §4, §8 and §12, `README.md`
+"Non-negotiables", `GLOSSARY.md` (Bucket, Exit, Change, Allowance).
+
+Measured on 2026-12-06 (`docs/measurements.md` §12). The verdict is a combined reading: a root is
+leasable **while the runner holds the session**, every exit is **session-bound for lifetime**, and
+the port is **anonymous while alive**. Ticket 01 is resolved; ticket 02 applies the root-lease
+slice and ends at a deployable commit. The schema bump and `npm run prod:check` are the human gate.
 
 ## Problem Statement
 
