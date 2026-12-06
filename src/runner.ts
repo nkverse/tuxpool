@@ -16,7 +16,7 @@ import { IpLedger } from "./ip-ledger.ts";
 import type { CommandInbox } from "./pool/command-inbox.ts";
 import type { RunnerReport } from "./pool/protocol.ts";
 import type { PoolRegistry } from "./pool/registry.ts";
-import { TreeBuilder, type ChangeBudget, type TreeReport } from "./tree.ts";
+import { ChangeLedger, TreeBuilder, type TreeReport } from "./tree.ts";
 
 type RecycleReason =
   | "egress-ip-reused"
@@ -138,13 +138,15 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   // without a shared one they can each hand out the same live address.
   const ledger = new IpLedger();
 
-  // One bucket funds every root, so the allowance is shared too. A null limit is
-  // the relay's "unmetered"; anything else caps what this runner may spend.
+  // The home bucket pays for roots only. Every root exit meters its own children
+  // on its own address (docs/measurements.md §2), which is what makes
+  // `roots × branch` leasable exits cost `roots` home changes, not `roots × branch`.
+  // A null limit is the relay's "unmetered"; anything else caps the home spend.
   const remaining =
     bucket.changesLimit !== null && bucket.changesLimit >= 0
       ? Math.max(0, bucket.changesLimit - (bucket.changesUsed ?? 0))
       : null;
-  const budget: ChangeBudget = { remaining };
+  const changes = new ChangeLedger(remaining);
   log(`bucket allowance: ${remaining === null ? "unmetered" : `${remaining} change(s)`}`);
 
   let stopRequested = false;
@@ -169,9 +171,10 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         country: options.country ?? "US",
         phase: stopRequested ? "stopped" : draining ? "draining" : holding ? "holding" : "building",
         ...totals(),
-        // The live remainder, not the bucket's opening allowance: the cockpit shows
-        // this next to `changesSpent`, so the two must add up.
-        allowance: budget.remaining,
+        // The live remainder across home and every exit bucket, not the home
+        // bucket's opening allowance: the cockpit shows this next to
+        // `changesSpent`, so the two must add up.
+        allowance: changes.remaining,
         runId: options.runId ?? null,
       });
     } catch (error) {
@@ -185,8 +188,10 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       const exits = builder.snapshot().exits;
       const target = ip === null ? exits[0] : exits.find((exit) => exit.ip === ip);
       if (target === undefined) continue;
-      // Rotating buys a change. Saying so is better than a bare "could not".
-      if (budget.remaining !== null && budget.remaining <= 0) {
+      // Rotating buys a change from the bucket that pays for this exit: its
+      // parent's, or home when it is a root. Its siblings' bucket, not home.
+      const allowance = builder.changeAllowance(target.id);
+      if (allowance !== null && allowance <= 0) {
         return "no change allowance left on this bucket";
       }
       const replacement = await builder.replace(target.id);
@@ -249,7 +254,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       pacingMs: options.pacingMs ?? 5_000,
       concurrency: 3,
       ledger,
-      budget,
+      changes,
       onEvent: (event) => {
         if (event.kind === "ready" || event.kind === "dead") {
           log(`${event.kind} [${event.node}] ${event.detail}`);

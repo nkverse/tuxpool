@@ -21,6 +21,7 @@ import type { Duplex } from "node:stream";
 import { startSession, type TuxlerSession } from "./tuxler/control.ts";
 import { XorSocket, tunneledTransport, type EndpointResolver } from "./tuxler/transport.ts";
 import { cymruLookup, validateExit } from "./tuxler/validate.ts";
+import { changesRemaining } from "./tuxler/account.ts";
 import type { ChangeRequest } from "./tuxler/change.ts";
 import { IpLedger } from "./ip-ledger.ts";
 
@@ -77,12 +78,12 @@ export interface TreeOptions {
    */
   ledger?: IpLedger;
   /**
-   * The changes this runner may still spend, shared across every builder it
-   * starts — one egress bucket funds every root. Once `remaining` hits zero no
-   * change is sent, and a `LIMITS` reply with allowance left is a throttle to
-   * retry, not an empty bucket.
+   * The change ledger shared across every builder a runner starts. Its home
+   * bucket buys roots; every exit's own bucket buys the children dialled through
+   * it (see `ChangeLedger`). A `LIMITS` reply with allowance left is a throttle
+   * to retry, not an empty bucket.
    */
-  budget?: ChangeBudget;
+  changes?: ChangeLedger;
   onEvent?: (event: TreeEvent) => void;
 }
 
@@ -94,10 +95,77 @@ export function limitIsThrottle(remaining: number | null): boolean {
   return remaining === null || remaining > 0;
 }
 
-/** Changes a runner may still spend, shared across every builder it starts. */
-export interface ChangeBudget {
-  /** Changes still allowed; `null` when the relay reports no meter. */
-  remaining: number | null;
+/**
+ * Changes the runner may still spend, split the way the relay meters them.
+ *
+ * A bucket is `(account, egress IP)`, so the children dialled through a root exit
+ * spend that exit's bucket, not the home bucket the root was bought from
+ * (docs/measurements.md §2). The home bucket therefore pays for depth-0 exits
+ * only; every ready node's exit is a bucket for its own children. A bucket stays
+ * `null` until a session through the exit reports a meter — and forever on an
+ * unmetered account — because the relay's own `LIMITS` reply is then the only gate.
+ */
+export class ChangeLedger {
+  /** The runner's own egress bucket: the only one that buys roots. */
+  private home: number | null;
+  /** Per-exit buckets, keyed by an instance-qualified node id; absent until reported. */
+  private readonly buckets = new Map<string, number | null>();
+  /** Changes spent since the slot started, across home and every exit bucket. */
+  spent = 0;
+
+  constructor(home: number | null) {
+    this.home = home;
+  }
+
+  /** The home bucket's live remainder; `null` when the account is unmetered. */
+  get homeRemaining(): number | null {
+    return this.home;
+  }
+
+  /**
+   * Allowance left in the bucket that pays for a child of `parentKey`; the home
+   * bucket when `parentKey` is null. `null` means unmetered or not yet reported.
+   */
+  remainingFor(parentKey: string | null): number | null {
+    if (parentKey === null) return this.home;
+    return this.buckets.get(parentKey) ?? null;
+  }
+
+  /**
+   * Record the bucket an exit hands to its children. Only the first child session
+   * through an exit sees that bucket's opening state; later sessions report their
+   * own spend, so overwriting would lose what the earlier children already spent.
+   * An unmetered or not-yet-reported figure is not recorded, so a later session
+   * can still supply it.
+   */
+  seed(parentKey: string, remaining: number | null): void {
+    if (remaining === null || this.buckets.has(parentKey)) return;
+    this.buckets.set(parentKey, remaining);
+  }
+
+  /** Spend one change from the bucket that pays for a child of `parentKey`. */
+  spend(parentKey: string | null): void {
+    const remaining = this.remainingFor(parentKey);
+    if (remaining !== null) {
+      if (parentKey === null) this.home = Math.max(0, remaining - 1);
+      else this.buckets.set(parentKey, Math.max(0, remaining - 1));
+    }
+    this.spent += 1;
+  }
+
+  /**
+   * Total allowance left across the home bucket and every known exit bucket.
+   * `null` only when the account itself is unmetered: an unknown exit bucket says
+   * nothing about the ones already reported.
+   */
+  get remaining(): number | null {
+    if (this.home === null) return null;
+    let total = this.home;
+    for (const remaining of this.buckets.values()) {
+      if (remaining !== null) total += remaining;
+    }
+    return total;
+  }
 }
 
 export interface TreeEvent {
@@ -156,6 +224,9 @@ const DEFAULTS = {
 
 const noop = () => {};
 
+/** How long to wait for the account frames that size a freshly opened exit's bucket. */
+const SEED_BUCKET_WAIT_MS = 2_000;
+
 /** Open a TCP stream to `target`, tunneled through `exits` in order (root first). */
 export async function dialThrough(
   exits: ExitRef[],
@@ -208,11 +279,11 @@ async function mapLimit<T, R>(
 
 export class TreeBuilder {
   private readonly options: Required<
-    Omit<TreeOptions, "onEvent" | "ledger" | "silenceMs" | "budget" | "resolveEndpoint">
+    Omit<TreeOptions, "onEvent" | "ledger" | "silenceMs" | "changes" | "resolveEndpoint">
   > & {
     onEvent: (e: TreeEvent) => void;
     silenceMs?: number;
-    budget?: ChangeBudget;
+    changes?: ChangeLedger;
     resolveEndpoint?: EndpointResolver;
   };
   private readonly nodes = new Map<string, TreeNode>();
@@ -247,6 +318,29 @@ export class TreeBuilder {
 
   private fail(kind: string) {
     this.failures[kind] = (this.failures[kind] ?? 0) + 1;
+  }
+
+  /**
+   * A ledger key unique across every builder a runner starts: node ids restart at
+   * `root` in each builder, so a bare id would make two roots share one bucket.
+   */
+  private bucketKey(nodeId: string): string {
+    return `${this.instanceId}:${nodeId}`;
+  }
+
+  /** The bucket that pays for this node's changes: its parent's, or home for a root. */
+  private payingBucket(node: TreeNode): string | null {
+    return node.parent === null ? null : this.bucketKey(node.parent);
+  }
+
+  /**
+   * The bucket that would pay to replace `nodeId`, or `null` when the ledger has
+   * no figure for it. Used by the runner's `rotate` gate.
+   */
+  changeAllowance(nodeId: string): number | null {
+    const node = this.nodes.get(nodeId);
+    if (node === undefined) return null;
+    return this.options.changes?.remainingFor(this.payingBucket(node)) ?? null;
   }
 
   /** Exits from the root down to `id`, inclusive. */
@@ -319,13 +413,16 @@ export class TreeBuilder {
 
   private async acquire(node: TreeNode): Promise<boolean> {
     const retries = this.options.retries;
+    const changes = this.options.changes;
+    const paying = this.payingBucket(node);
     let rounds = 0;
 
     for (;;) {
-      const budget = this.options.budget;
-      if (budget !== undefined && budget.remaining !== null && budget.remaining <= 0) {
-        // The runner's share of the bucket is gone: sending another change would
-        // be spending without a ledger.
+      // Each change comes out of the bucket that meters it: home pays for a root,
+      // an exit's own bucket pays for its children. A zero here is that bucket
+      // being spent, not the runner's whole allowance.
+      const remaining = changes?.remainingFor(paying) ?? null;
+      if (changes !== undefined && remaining !== null && remaining <= 0) {
         node.status = "dead";
         node.lastError = "budget-exhausted";
         return false;
@@ -333,7 +430,7 @@ export class TreeBuilder {
       await this.pace(node.id);
       this.lastChangeAt.set(node.id, Date.now());
       node.changesSpent += 1;
-      if (budget !== undefined && budget.remaining !== null) budget.remaining -= 1;
+      changes?.spend(paying);
 
       const session = this.sessions.get(node.id);
       if (session === undefined) {
@@ -430,7 +527,7 @@ export class TreeBuilder {
       // still has allowance; stop only once the allowance is truly spent.
       if (
         outcome.kind === "limit" &&
-        limitIsThrottle(budget?.remaining ?? null) &&
+        limitIsThrottle(changes?.remainingFor(paying) ?? null) &&
         rounds < retries
       ) {
         this.fail("limit-throttle");
@@ -450,6 +547,29 @@ export class TreeBuilder {
       // no budget, and retrying in place only spends more.
       node.status = "dead";
       return false;
+    }
+  }
+
+  /**
+   * Learn the bucket an exit hands to its children from the first session dialled
+   * through it. `LOGIN_FINISHED` lands before the account frames, so a bare read
+   * races them; the wait is short next to a login that already took ~1.7 s.
+   */
+  private async seedBucket(parent: TreeNode, session: TuxlerSession): Promise<void> {
+    const changes = this.options.changes;
+    // An unmetered account has no per-exit figure worth reading.
+    if (changes === undefined || changes.homeRemaining === null) return;
+    const deadline = Date.now() + SEED_BUCKET_WAIT_MS;
+    for (;;) {
+      const remaining = changesRemaining(session.snapshot().account);
+      if (remaining !== null) {
+        changes.seed(this.bucketKey(parent.id), remaining);
+        return;
+      }
+      // A relay that never reports leaves the bucket unknown, and then only its
+      // own `LIMITS` reply gates the spend.
+      if (session.snapshot().state !== "connected" || Date.now() >= deadline) return;
+      await new Promise((resolve) => setTimeout(resolve, 20));
     }
   }
 
@@ -478,6 +598,16 @@ export class TreeBuilder {
       return null;
     }
 
+    // Checked before a login: a spent bucket should not open a session or spend a
+    // change it can never send. Other roots continue while home still has allowance.
+    const paying = this.options.changes?.remainingFor(this.payingBucket(node)) ?? null;
+    if (this.options.changes !== undefined && paying !== null && paying <= 0) {
+      node.status = "dead";
+      node.lastError = "budget-exhausted";
+      this.emit(id, "dead", node.lastError);
+      return null;
+    }
+
     this.emit(
       id,
       "spawn",
@@ -485,7 +615,11 @@ export class TreeBuilder {
     );
 
     try {
-      this.sessions.set(id, await this.openSession(node));
+      const session = await this.openSession(node);
+      this.sessions.set(id, session);
+      // A session dialled through an exit is metered on that exit's address, so it
+      // is the first honest reading of the bucket its siblings and children spend.
+      if (parent !== null) await this.seedBucket(parent, session);
     } catch (error) {
       node.status = "dead";
       node.lastError = `login:${(error as Error).message}`;

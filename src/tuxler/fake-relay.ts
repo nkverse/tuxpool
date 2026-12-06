@@ -51,6 +51,8 @@ export interface FakeRelayOptions {
   changesUsed?: number;
   /** `ipLocationChangesLimit`. Never assume ten here — the test sets it. */
   changesLimit?: number;
+  /** Changes already spent in the bucket dialled through an exit; the home bucket keeps `changesUsed`. */
+  viaExitChangesUsed?: number;
   resetAt?: string;
   /** Reply size the client must produce for the echo (`<SEND>n</SEND>`). */
   sendBytes?: number;
@@ -120,6 +122,7 @@ const DEFAULTS: Normalized = {
   premium: false,
   changesUsed: 3,
   changesLimit: 10,
+  viaExitChangesUsed: 0,
   resetAt: "2026-11-26T08:26:00-05:00",
   sendBytes: 50_000,
   loginRejection: "close",
@@ -578,10 +581,11 @@ export class FakeRelay {
     onAccepted();
     this.loggedIn.add(socket);
     // A session dialled through an exit is metered separately by the relay, and
-    // sees that exit's address as its client: a fresh bucket, keyed by that address.
+    // sees that exit's address as its client: its own bucket, keyed by that address.
     const viaExit = this.forwardedFrom.get(socket.remotePort ?? -1);
     const clientIp = viaExit ?? this.options.clientIp;
-    const changesUsed = viaExit === undefined ? this.options.changesUsed : 0;
+    const changesUsed =
+      viaExit === undefined ? this.options.changesUsed : this.options.viaExitChangesUsed;
     socket.write(encodeServerFrame("LOGIN_FINISHED", ""));
     if (this.options.silentAfterLogin) return;
     socket.write(encodeServerFrame("TIMEVAL", String(this.options.timevalSeconds)));
