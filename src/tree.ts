@@ -30,6 +30,46 @@ let treeSequence = 0;
 
 type NodeStatus = "pending" | "ready" | "dead";
 
+/**
+ * What the probe endpoint saw when the exit dialled it.
+ *
+ * `endpoint` is the probe machinery failing (a non-200, bad JSON), and an endpoint
+ * outage must never be mistaken for every exit dying at once. A `timeout` after
+ * the tunnel opened is different: one build probe cannot tell an endpoint outage
+ * from a blackholed exit, but during hold a timeout outside an all-outage round is
+ * the exit failing.
+ */
+type ProbeKind = "ok" | "mismatch" | "tunnel" | "timeout" | "endpoint";
+
+export interface ProbeEndpoint {
+  host: string;
+  port: number;
+  path: string;
+}
+
+export interface ProbeInput {
+  /** The node whose exit is being proved, for logging and test fakes. */
+  node: string;
+  /** The exit address the endpoint must report back. */
+  ip: string;
+  /** The requested ISO-2 country, or `any`. */
+  country: string;
+  /** Parsed probe endpoint; `null` when `EXIT_PROBE_URL` is not a usable `http:` URL. */
+  endpoint: ProbeEndpoint | null;
+  timeoutMs: number;
+  /** Open a stream through the exit's own lineage to the probe endpoint. */
+  dial: (target: { host: string; port: number }) => Promise<Duplex>;
+}
+
+export interface ProbeResult {
+  kind: ProbeKind;
+  /** The IP the endpoint reported, when it answered with one. */
+  ip?: string | null;
+  /** The country the endpoint reported, when it answered with one. */
+  country?: string | null;
+  detail?: string | null;
+}
+
 export interface TreeNode {
   id: string;
   depth: number;
@@ -42,6 +82,14 @@ export interface TreeNode {
   city: string | null;
   changesSpent: number;
   lastError: string | null;
+  /** True only while a probe has seen this exit's IP and requested country. */
+  probeOk: boolean;
+  probedIp: string | null;
+  probedCountry: string | null;
+  lastProbeAt: number | null;
+  probeFailure: string | null;
+  /** Consecutive definitive probe failures; reset by any successful probe. */
+  probeFailures: number;
 }
 
 export interface TreeOptions {
@@ -84,6 +132,11 @@ export interface TreeOptions {
    * to retry, not an empty bucket.
    */
   changes?: ChangeLedger;
+  /**
+   * The live exit probe. It is injected so tests never touch the network; the
+   * default dials the probe endpoint through the exit's own tunnel.
+   */
+  probe?: (input: ProbeInput) => Promise<ProbeResult>;
   onEvent?: (event: TreeEvent) => void;
 }
 
@@ -198,12 +251,38 @@ export interface TreeReport {
     country: string | null;
     city: string | null;
     leasable: boolean;
+    probeOk: boolean;
+    probedIp: string | null;
+    probedCountry: string | null;
+    lastProbeAt: number | null;
+    probeFailure: string | null;
+    probeFailures: number;
   }>;
 }
 
 interface ExitRef {
   host: string;
   port: number;
+}
+
+/** A held exit that left the pool, in the shape the registry unregisters. */
+export interface RemovedExit {
+  ip: string;
+  port: number;
+}
+
+/** One hold-time probe sweep across every ready exit. */
+export interface ProbeRound {
+  probed: number;
+  ok: number;
+  mismatch: number;
+  tunnel: number;
+  timeout: number;
+  endpoint: number;
+  /** True when every probe in the round timed out or never reached the endpoint. */
+  outage: boolean;
+  /** Exits this round removed, so the runner can unregister them at once. */
+  removed: RemovedExit[];
 }
 
 const DEFAULTS = {
@@ -223,6 +302,193 @@ const DEFAULTS = {
 };
 
 const noop = () => {};
+
+const DEFAULT_EXIT_PROBE_URL = "http://ipwho.is/";
+const PROBE_TIMEOUT_MS = 5_000;
+/** The probe body is far smaller than this; a bigger one is a broken endpoint. */
+const PROBE_MAX_BODY_BYTES = 64 * 1024;
+/** Slack for response headers in front of the capped body. */
+const PROBE_MAX_HEADER_BYTES = 16 * 1024;
+
+/**
+ * Parse `EXIT_PROBE_URL`. Only plain `http:` is supported: the tunnel is raw TCP,
+ * so `https:` would need a TLS client layered over it, which the probe does not do.
+ */
+function parseProbeEndpoint(raw: string): ProbeEndpoint | null {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" || url.hostname === "") return null;
+  return {
+    host: url.hostname,
+    port: url.port === "" ? 80 : Number(url.port),
+    path: `${url.pathname === "" ? "/" : url.pathname}${url.search}`,
+  };
+}
+
+function errorDetail(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * The default probe: a plain HTTP/1.1 GET through the exit's own tunnel.
+ *
+ * The dial is supplied by the builder, so this opens root -> … -> this exit ->
+ * endpoint exactly as a lease would. `Connection: close` and `Content-Length`
+ * make the response self-delimiting without an HTTP client library.
+ */
+async function defaultProbe(input: ProbeInput): Promise<ProbeResult> {
+  const endpoint = input.endpoint;
+  if (endpoint === null) {
+    return {
+      kind: "endpoint",
+      detail: "EXIT_PROBE_URL must be an http:// URL; https:// needs a TLS client",
+    };
+  }
+
+  let stream: Duplex;
+  try {
+    stream = await input.dial({ host: endpoint.host, port: endpoint.port });
+  } catch (error) {
+    // The exit path could not open at all: that is the exit failing, not the endpoint.
+    return { kind: "tunnel", detail: `dial: ${errorDetail(error)}` };
+  }
+
+  const request =
+    `GET ${endpoint.path} HTTP/1.1\r\n` +
+    `Host: ${endpoint.host}\r\n` +
+    `Connection: close\r\n` +
+    `User-Agent: tuxpool-exit-probe\r\n\r\n`;
+
+  return new Promise<ProbeResult>((resolve) => {
+    let settled = false;
+    let buffer = Buffer.alloc(0);
+
+    const finish = (result: ProbeResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      stream.destroy();
+      resolve(result);
+    };
+
+    // This timer settles the promise the caller awaits, so it must not be unref'd.
+    // The exit tunnel opened, so a timeout is about this exit; hold still treats an
+    // all-timeout round as an endpoint outage rather than retiring the forest.
+    const timer = setTimeout(() => finish({ kind: "timeout", detail: "timeout" }), input.timeoutMs);
+
+    const parse = (): void => {
+      const headerEnd = buffer.indexOf("\r\n\r\n");
+      if (headerEnd === -1) {
+        if (buffer.length > PROBE_MAX_HEADER_BYTES) {
+          finish({ kind: "endpoint", detail: "response headers too large" });
+        }
+        return;
+      }
+
+      const header = buffer.subarray(0, headerEnd).toString("latin1");
+      const lines = header.split("\r\n");
+      const status = /^HTTP\/\d\.\d\s+(\d{3})/.exec(lines[0] ?? "");
+      if (status === null) {
+        finish({ kind: "endpoint", detail: "bad HTTP status line" });
+        return;
+      }
+      const code = Number(status[1]);
+      const lengthLine = lines
+        .slice(1)
+        .find((line: string) => line.toLowerCase().startsWith("content-length:"));
+      if (lengthLine === undefined) {
+        finish({ kind: "endpoint", detail: "response had no Content-Length" });
+        return;
+      }
+      const length = Number(lengthLine.slice(lengthLine.indexOf(":") + 1).trim());
+      if (!Number.isInteger(length) || length < 0) {
+        finish({ kind: "endpoint", detail: "response had a bad Content-Length" });
+        return;
+      }
+      if (length > PROBE_MAX_BODY_BYTES) {
+        finish({ kind: "endpoint", detail: "response body exceeded the 64 KiB cap" });
+        return;
+      }
+      const bodyStart = headerEnd + 4;
+      if (buffer.length < bodyStart + length) return;
+
+      if (code !== 200) {
+        finish({ kind: "endpoint", detail: `endpoint answered HTTP ${code}` });
+        return;
+      }
+
+      let body: unknown;
+      try {
+        body = JSON.parse(buffer.subarray(bodyStart, bodyStart + length).toString("utf8"));
+      } catch {
+        finish({ kind: "endpoint", detail: "endpoint body was not JSON" });
+        return;
+      }
+      if (body === null || typeof body !== "object" || Array.isArray(body)) {
+        finish({ kind: "endpoint", detail: "endpoint JSON was not an object" });
+        return;
+      }
+
+      const record = body as Record<string, unknown>;
+      const seenIp = typeof record.ip === "string" ? record.ip : null;
+      const seenCountry =
+        typeof record.country_code === "string" ? record.country_code.toUpperCase() : null;
+
+      if (record.success !== true) {
+        finish({
+          kind: "mismatch",
+          ip: seenIp,
+          country: seenCountry,
+          detail: "endpoint did not confirm success",
+        });
+        return;
+      }
+      if (seenIp !== input.ip) {
+        finish({
+          kind: "mismatch",
+          ip: seenIp,
+          country: seenCountry,
+          detail: `endpoint saw ip ${seenIp ?? "?"}, expected ${input.ip}`,
+        });
+        return;
+      }
+      if (input.country !== "any" && seenCountry !== input.country.toUpperCase()) {
+        finish({
+          kind: "mismatch",
+          ip: seenIp,
+          country: seenCountry,
+          detail: `endpoint saw ${seenCountry ?? "?"}, expected ${input.country}`,
+        });
+        return;
+      }
+      finish({ kind: "ok", ip: seenIp, country: seenCountry });
+    };
+
+    stream.on("data", (chunk: Buffer) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      parse();
+    });
+    // A stream that closes before the endpoint answers is the tunnel dying, not a
+    // wrong exit result the endpoint produced.
+    const closed = (): void =>
+      finish({ kind: "tunnel", detail: "tunnel closed before the probe answered" });
+    stream.on("end", closed);
+    stream.on("close", closed);
+    stream.on("error", (error: Error) =>
+      finish({ kind: "tunnel", detail: `tunnel read: ${errorDetail(error)}` }),
+    );
+
+    try {
+      stream.write(request);
+    } catch (error) {
+      finish({ kind: "tunnel", detail: `tunnel write: ${errorDetail(error)}` });
+    }
+  });
+}
 
 /** How long to wait for the account frames that size a freshly opened exit's bucket. */
 const SEED_BUCKET_WAIT_MS = 2_000;
@@ -279,12 +545,16 @@ async function mapLimit<T, R>(
 
 export class TreeBuilder {
   private readonly options: Required<
-    Omit<TreeOptions, "onEvent" | "ledger" | "silenceMs" | "changes" | "resolveEndpoint">
+    Omit<
+      TreeOptions,
+      "onEvent" | "ledger" | "silenceMs" | "changes" | "resolveEndpoint" | "probe"
+    >
   > & {
     onEvent: (e: TreeEvent) => void;
     silenceMs?: number;
     changes?: ChangeLedger;
     resolveEndpoint?: EndpointResolver;
+    probe?: (input: ProbeInput) => Promise<ProbeResult>;
   };
   private readonly nodes = new Map<string, TreeNode>();
   private readonly sessions = new Map<string, TuxlerSession>();
@@ -296,6 +566,7 @@ export class TreeBuilder {
   private readonly tunnelFailures = new Map<string, number>();
   private readonly lookup = cymruLookup();
   private readonly startedAt = Date.now();
+  private readonly probeEndpoint: ProbeEndpoint | null;
   private sequence = 0;
 
   constructor(options: TreeOptions) {
@@ -306,6 +577,9 @@ export class TreeBuilder {
     };
     this.ledger = options.ledger ?? new IpLedger();
     this.instanceId = treeSequence++;
+    this.probeEndpoint = parseProbeEndpoint(
+      process.env.EXIT_PROBE_URL ?? DEFAULT_EXIT_PROBE_URL,
+    );
   }
 
   get tree(): TreeNode[] {
@@ -374,6 +648,68 @@ export class TreeBuilder {
     if (last === undefined) return;
     const wait = last + this.options.pacingMs - Date.now();
     if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+  }
+
+  /**
+   * Prove one exit through its own lineage. The dial runs root -> … -> this exit
+   * -> probe endpoint, which is the path a lease takes, not a registry lookup.
+   */
+  private async runProbe(node: TreeNode): Promise<ProbeResult> {
+    if (node.ip === null) return { kind: "endpoint", detail: "node has no exit IP" };
+    const probe = this.options.probe ?? defaultProbe;
+    const input: ProbeInput = {
+      node: node.id,
+      ip: node.ip,
+      country: this.options.country,
+      endpoint: this.probeEndpoint,
+      timeoutMs: PROBE_TIMEOUT_MS,
+      dial: (target) => dialThrough(this.lineage(node.id), target),
+    };
+    try {
+      return await probe(input);
+    } catch (error) {
+      // A probe that throws is the probe machinery failing, not evidence about the
+      // exit, so it is inconclusive like an endpoint failure.
+      return { kind: "endpoint", detail: errorDetail(error) };
+    }
+  }
+
+  /**
+   * Fold one probe result into the node's verification state.
+   *
+   * `countFailure` is decided by the caller, because whether a timeout is definitive
+   * depends on the whole round: an all-outage round must not advance any streak.
+   * Any non-passing result clears `probeOk`, so an outage never leaves a stale
+   * verified state behind.
+   */
+  private applyProbe(node: TreeNode, result: ProbeResult, countFailure: boolean): void {
+    node.lastProbeAt = Date.now();
+    if (result.kind === "ok") {
+      node.probeOk = true;
+      node.probedIp = result.ip ?? node.ip;
+      node.probedCountry = result.country ?? null;
+      node.probeFailure = null;
+      node.probeFailures = 0;
+      return;
+    }
+
+    node.probeOk = false;
+    node.probeFailure = result.detail ?? `probe ${result.kind}`;
+    if (result.kind === "mismatch" || result.kind === "tunnel") {
+      node.probedIp = result.ip ?? null;
+      node.probedCountry = result.country ?? null;
+    }
+    if (countFailure) node.probeFailures += 1;
+  }
+
+  /** Give back an acquired exit whose probe failed, before buying the next one. */
+  private discardExit(node: TreeNode): void {
+    this.exits.delete(node.id);
+    if (node.ip !== null) this.ledger.release(node.ip, `${this.instanceId}:${node.id}`);
+    node.ip = null;
+    node.port = null;
+    node.country = null;
+    node.city = null;
   }
 
   private async openSession(node: TreeNode): Promise<TuxlerSession> {
@@ -509,11 +845,34 @@ export class TreeBuilder {
         node.port = outcome.port;
         node.country = outcome.location.country;
         node.city = outcome.location.city;
-        node.status = "ready";
-        node.lastError = null;
         // The exit port lives on the relay host this session was redirected to,
         // not on the entry host we dialled. Dialling server1 for it gets ECONNREFUSED.
+        // It is set before the probe because the probe's own lineage ends here.
         this.exits.set(node.id, { host: session.snapshot().host, port: outcome.port });
+
+        // The exit is only real if traffic through it reaches the probe endpoint and
+        // the endpoint sees this exit's address and requested country. A definitive
+        // failure is a rejected change: retry within the same budget, then die.
+        const probe = await this.runProbe(node);
+        const definitive = probe.kind === "mismatch" || probe.kind === "tunnel";
+        this.applyProbe(node, probe, definitive);
+        if (definitive) {
+          this.fail(`probe:${probe.kind}`);
+          this.emit(node.id, "refused", `probe ${probe.kind}: ${node.probeFailure ?? "?"}`);
+          this.discardExit(node);
+          if (rounds >= retries) {
+            node.status = "dead";
+            node.lastError = `probe:${probe.kind}`;
+            return false;
+          }
+          rounds += 1;
+          continue;
+        }
+
+        // `ok` is verified; an `endpoint` failure is unverified but alive, so an
+        // outage does not kill the forest.
+        node.status = "ready";
+        node.lastError = null;
         this.emit(
           node.id,
           "ready",
@@ -587,6 +946,12 @@ export class TreeBuilder {
       city: null,
       changesSpent: 0,
       lastError: null,
+      probeOk: false,
+      probedIp: null,
+      probedCountry: null,
+      lastProbeAt: null,
+      probeFailure: null,
+      probeFailures: 0,
     };
     this.nodes.set(id, node);
 
@@ -711,6 +1076,12 @@ export class TreeBuilder {
           country: node.country,
           city: node.city,
           leasable: this.exits.has(node.id),
+          probeOk: node.probeOk,
+          probedIp: node.probedIp,
+          probedCountry: node.probedCountry,
+          lastProbeAt: node.lastProbeAt,
+          probeFailure: node.probeFailure,
+          probeFailures: node.probeFailures,
         })),
     };
   }
@@ -735,6 +1106,117 @@ export class TreeBuilder {
     this.sessions.delete(nodeId);
     this.exits.delete(nodeId);
     if (node.ip !== null) this.ledger.release(node.ip, `${this.instanceId}:${node.id}`);
+  }
+
+  /**
+   * Drop a node and everything under it: a failed tunnel cannot serve the children
+   * dialled through it, so keeping them would only strand their sessions.
+   *
+   * Returns every `{ ip, port }` that left the pool so the runner can unregister
+   * them now rather than let a heartbeat keep a dead address alive.
+   */
+  dropSubtree(nodeId: string): RemovedExit[] {
+    const root = this.nodes.get(nodeId);
+    if (root === undefined) return [];
+
+    const ids: string[] = [];
+    const collect = (id: string): void => {
+      const node = this.nodes.get(id);
+      if (node === undefined) return;
+      ids.push(id);
+      for (const child of node.children) collect(child);
+    };
+    collect(nodeId);
+
+    const removed: RemovedExit[] = [];
+    for (const id of ids) {
+      const node = this.nodes.get(id)!;
+      if (node.ip !== null && node.port !== null) {
+        removed.push({ ip: node.ip, port: node.port });
+      }
+      node.status = "dead";
+      node.lastError = node.lastError ?? "probe:retired";
+      this.sessions.get(id)?.stop();
+      this.sessions.delete(id);
+      this.exits.delete(id);
+      if (node.ip !== null) this.ledger.release(node.ip, `${this.instanceId}:${node.id}`);
+    }
+
+    // A dropped child must not remain in its parent's list, or the tree would keep
+    // dialling through an address that is gone.
+    if (root.parent !== null) {
+      const parent = this.nodes.get(root.parent);
+      if (parent !== undefined) {
+        const index = parent.children.indexOf(nodeId);
+        if (index !== -1) parent.children.splice(index, 1);
+      }
+    }
+    return removed;
+  }
+
+  /**
+   * Retire a node after two consecutive definitive probe failures.
+   *
+   * A leaf can be bought again under the same parent when that parent's bucket
+   * still has allowance; otherwise it is dropped. A parent (a root, or any node
+   * with children) is never replaced, because replacing a tunnel strands the
+   * children dialled through it, so its whole subtree goes.
+   */
+  private async retire(node: TreeNode): Promise<RemovedExit[]> {
+    const old = node.ip !== null && node.port !== null ? { ip: node.ip, port: node.port } : null;
+
+    if (node.children.length === 0 && node.parent !== null) {
+      const allowance = this.options.changes?.remainingFor(this.payingBucket(node)) ?? null;
+      // `null` is unmetered or unknown; only a reported zero forbids a replacement.
+      if (allowance === null || allowance > 0) {
+        // `replace` drops the old leaf before it buys; a null result means the buy
+        // failed and the leaf is already gone, so it is a drop either way.
+        await this.replace(node.id);
+        return old === null ? [] : [old];
+      }
+    }
+
+    return this.dropSubtree(node.id);
+  }
+
+  /**
+   * Probe every ready exit through its own tunnel, at most four at once.
+   *
+   * A successful probe resets the failure streak. Two consecutive definitive
+   * failures retire the node. An outage is decided from the whole round first: when
+   * every probe timed out or never reached the endpoint, the probe path is the
+   * problem, not the forest. Such a round counts nothing and retires nobody, but it
+   * still clears `probeOk` so no stale verified state survives.
+   */
+  async probeHeld(): Promise<ProbeRound> {
+    const ready = [...this.nodes.values()].filter((node) => node.status === "ready");
+    const results = await mapLimit(ready, 4, (node) => this.runProbe(node));
+
+    const counts = { ok: 0, mismatch: 0, tunnel: 0, timeout: 0, endpoint: 0 };
+    for (const result of results) counts[result.kind] += 1;
+    const outage =
+      results.length > 0 &&
+      results.every((result) => result.kind === "endpoint" || result.kind === "timeout");
+
+    const removed: RemovedExit[] = [];
+    for (let index = 0; index < ready.length; index += 1) {
+      const node = ready[index]!;
+      const result = results[index]!;
+      // In an outage, nothing is evidence about the exit: clear the verdict but
+      // never advance a failure streak.
+      if (outage) {
+        this.applyProbe(node, result, false);
+        continue;
+      }
+      const definitive =
+        result.kind === "mismatch" || result.kind === "tunnel" || result.kind === "timeout";
+      this.applyProbe(node, result, definitive);
+      if (!definitive) continue;
+      if (node.probeFailures < 2) continue;
+      removed.push(...(await this.retire(node)));
+    }
+
+    return { probed: ready.length, ...counts, outage, removed };
   }
 
   /**

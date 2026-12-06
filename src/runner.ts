@@ -41,6 +41,8 @@ export interface SlotOptions {
   country?: string;
   holdMinutes?: number;
   pacingMs?: number;
+  /** How often held exits are probed; defaults to 60 s. */
+  probeIntervalMs?: number;
   /** The shared registry that settles duplicate exits across runners. */
   registry?: PoolRegistry;
   /** This runner's identity in the registry; defaults to `local`. */
@@ -67,6 +69,9 @@ export interface SlotResult {
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Default cadence for the hold-time live probe. */
+const EXIT_PROBE_INTERVAL_MS = 60_000;
 
 export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   const log = options.log ?? ((line: string) => console.log(line));
@@ -344,6 +349,46 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     }
   };
 
+  /**
+   * Probe every held exit and settle the result. A retired exit must leave the
+   * registry now: waiting for the heartbeat would leave a dead address listed.
+   */
+  const probeHeldExits = async (): Promise<void> => {
+    let probed = 0;
+    let ok = 0;
+    let definitive = 0;
+    let timeout = 0;
+    let endpoint = 0;
+    let removed = 0;
+    let outage = false;
+    for (const builder of builders) {
+      const round = await builder.probeHeld();
+      probed += round.probed;
+      ok += round.ok;
+      // A timeout is definitive only outside an all-outage round.
+      definitive += round.mismatch + round.tunnel + (round.outage ? 0 : round.timeout);
+      timeout += round.timeout;
+      endpoint += round.endpoint;
+      outage = outage || round.outage;
+      for (const exit of round.removed) {
+        removed += 1;
+        if (options.registry === undefined) continue;
+        try {
+          await options.registry.unregister(exit.ip, exit.port, slotName);
+        } catch (error) {
+          log(`registry: unregister ${exit.ip} failed (${(error as Error).message})`);
+        }
+      }
+    }
+    if (probed === 0) return;
+    const outageNote = outage ? " · endpoint outage, nothing retired" : "";
+    const removedNote = removed > 0 ? ` · ${removed} retired` : "";
+    log(
+      `probe: ${probed} probed, ${ok} ok, ${definitive} definitive, ` +
+        `${timeout} timeout, ${endpoint} endpoint${outageNote}${removedNote}`,
+    );
+  };
+
   await settle();
 
   const snapshots = builders.map((builder) => builder.snapshot());
@@ -377,12 +422,19 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   await applyCommands();
   let lastLog = 0;
   let lastBeat = Date.now();
+  let lastProbe = Date.now();
+  const probeInterval = options.probeIntervalMs ?? EXIT_PROBE_INTERVAL_MS;
   // Commands are checked every few seconds even though the registry heartbeat is
   // slower: stop should feel immediate, not wait out a 30 s tick.
   while (Date.now() < until && !stopRequested) {
     await sleep(5_000);
     await applyCommands();
     if (stopRequested) break;
+
+    if (Date.now() - lastProbe >= probeInterval) {
+      await probeHeldExits();
+      lastProbe = Date.now();
+    }
 
     if (Date.now() - lastBeat >= 30_000) {
       await settle();

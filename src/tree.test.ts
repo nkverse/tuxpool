@@ -8,8 +8,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { limitIsThrottle, TreeBuilder, type TreeReport } from "./tree.ts";
+import { limitIsThrottle, TreeBuilder, type ProbeResult, type TreeReport } from "./tree.ts";
 import { FakeRelay, type FakeChange } from "./tuxler/fake-relay.ts";
+
+/** These tests are about tree shape, so every exit is pre-verified without a network probe. */
+const probeOk = async (input: { ip: string }): Promise<ProbeResult> => ({
+  kind: "ok",
+  ip: input.ip,
+  country: "US",
+});
 
 test("a limit reply is a throttle while allowance remains", () => {
   assert.equal(limitIsThrottle(5), true);
@@ -57,6 +64,7 @@ async function withTree(
     country: "any",
     pacingMs: 0,
     changeTimeoutMs: 2_000,
+    probe: probeOk,
     resolveEndpoint: relay.resolve,
   });
   try {
