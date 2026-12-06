@@ -1,8 +1,10 @@
 # Pool capacity and exit integrity
 
-Status: ready-for-agent
+Status: ready-for-human
 
 Related: ADR-0001 §3–§4, `docs/measurements.md` §2 and §9, `README.md` "Runner model", `GLOSSARY.md`.
+
+Code complete; the remaining human gate is the deploy and the live `npm run prod:check` against schema 3.
 
 ## Problem Statement
 
