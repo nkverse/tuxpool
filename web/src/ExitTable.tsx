@@ -28,6 +28,7 @@ import { Section } from "@astryxdesign/core/Section";
 import { Selector } from "@astryxdesign/core/Selector";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
+import { Timestamp } from "@astryxdesign/core/Timestamp";
 import {
   Table,
   pixel,
@@ -74,6 +75,7 @@ type ExitRow = {
   ip: string;
   address: string;
   city: string;
+  /** The relay's claimed country; the Country column and its filter. */
   country: string;
   rawCountry: string | null;
   slot: string;
@@ -81,9 +83,30 @@ type ExitRow = {
   /** Numeric age for sorting; the visible value is formatted. */
   ageMs: number;
   live: boolean;
+  /** The country the slot asked for: ISO-2, `any`, or null when unsaid. */
+  requestedCountry: string | null;
+  registryCountry: string | null;
+  /** The geo endpoint's country on the last probe. */
+  probedCountry: string;
+  rawProbedCountry: string | null;
+  lastProbeAt: number | null;
+  probeFailure: string | null;
+  probeOk: boolean;
+  /** `live` alone is not evidence: the state needs a passing probe too. */
+  verified: boolean;
+  /** Hover text for the verification state; carries the probe evidence. */
+  probeTooltip: string;
 };
 
-type ExitColumnKey = "address" | "city" | "country" | "slot" | "age" | "live";
+type ExitColumnKey =
+  | "address"
+  | "city"
+  | "country"
+  | "probe"
+  | "verified"
+  | "slot"
+  | "age"
+  | "live";
 
 const EXIT_COLUMNS: ReadonlyArray<{
   key: ExitColumnKey;
@@ -92,6 +115,8 @@ const EXIT_COLUMNS: ReadonlyArray<{
   { key: "address", label: "Exit" },
   { key: "city", label: "City" },
   { key: "country", label: "Country" },
+  { key: "probe", label: "Probe" },
+  { key: "verified", label: "Verified" },
   { key: "slot", label: "Slot" },
   { key: "age", label: "First seen" },
   { key: "live", label: "Status" },
@@ -103,6 +128,8 @@ const DEFAULT_COLUMNS: ExitColumnKey[] = [
   "address",
   "city",
   "country",
+  "probe",
+  "verified",
   "live",
   "slot",
   "age",
@@ -142,6 +169,30 @@ const styles = stylex.create({
 function rowFrom(exit: ExitRecord, now: number): ExitRow {
   const country = exit.country === "" ? null : exit.country;
   const city = exit.city === "" ? null : exit.city;
+  const probedCountry =
+    exit.probedCountry === undefined || exit.probedCountry === ""
+      ? null
+      : exit.probedCountry;
+  const lastProbeAt = exit.lastProbeAt ?? null;
+  const probeFailure = exit.probeFailure ?? null;
+  const probeOk = exit.probeOk === true;
+  const verified = exit.live && probeOk;
+  const probeAge = lastProbeAt === null ? null : formatAge(now - lastProbeAt);
+  const probeAgeLabel =
+    lastProbeAt === null
+      ? "No probe recorded"
+      : probeAge === DASH
+        ? "Last probe recorded"
+        : `Last probe ${probeAge} ago`;
+  const unverifiedReason =
+    probeFailure ??
+    (probeOk ? "probe evidence is stale" : "no passing probe on record");
+  const probeTooltip = [
+    probeAgeLabel,
+    verified ? null : unverifiedReason,
+  ]
+    .filter((part): part is string => part !== null)
+    .join(" · ");
   const ageMs = now - exit.firstSeen;
   return {
     id: `${exit.ip}:${exit.port}`,
@@ -154,6 +205,15 @@ function rowFrom(exit: ExitRecord, now: number): ExitRow {
     age: formatAge(ageMs),
     ageMs,
     live: exit.live,
+    requestedCountry: exit.requestedCountry ?? null,
+    registryCountry: exit.registryCountry ?? null,
+    probedCountry: probedCountry ?? DASH,
+    rawProbedCountry: probedCountry,
+    lastProbeAt,
+    probeFailure,
+    probeOk,
+    verified,
+    probeTooltip,
   };
 }
 
@@ -184,6 +244,40 @@ function columnsFor(): Record<ExitColumnKey, TableColumn<ExitRow>> {
         <Text color={row.country === DASH ? "secondary" : undefined}>
           {row.country}
         </Text>
+      ),
+    },
+    probe: {
+      key: "probe",
+      header: "Probe",
+      width: pixel(88),
+      sortable: true,
+      renderCell: row => (
+        <Text
+          color={row.rawProbedCountry === null ? "secondary" : undefined}
+          data-testid={`exit-probe-${row.address}`}>
+          {row.probedCountry}
+        </Text>
+      ),
+    },
+    verified: {
+      key: "verified",
+      header: "Verified",
+      width: pixel(120),
+      sortable: true,
+      renderCell: row => (
+        <HStack
+          gap={2}
+          vAlign="center"
+          data-testid={`exit-verified-${row.address}`}>
+          <StatusDot
+            variant={row.verified ? "success" : "warning"}
+            label={row.verified ? "verified" : "unverified"}
+            tooltip={row.probeTooltip}
+          />
+          <Text weight="medium" color={row.verified ? undefined : "secondary"}>
+            {row.verified ? "Verified" : "Unverified"}
+          </Text>
+        </HStack>
       ),
     },
     slot: {
@@ -652,13 +746,68 @@ export function ExitTable({
               {active.city}
             </Text>
           </MetadataListItem>
-          <MetadataListItem label="Country">
+          <MetadataListItem label="Relay">
             <Text
               type="body"
-              color={active.country === DASH ? "secondary" : undefined}>
+              color={active.rawCountry === null ? "secondary" : undefined}>
               {active.country}
             </Text>
           </MetadataListItem>
+          <MetadataListItem label="Requested">
+            <Text
+              type="body"
+              color={active.requestedCountry === null ? "secondary" : undefined}>
+              {active.requestedCountry ?? DASH}
+            </Text>
+          </MetadataListItem>
+          <MetadataListItem label="Registry">
+            <Text
+              type="body"
+              color={active.registryCountry === null ? "secondary" : undefined}>
+              {active.registryCountry ?? DASH}
+            </Text>
+          </MetadataListItem>
+          <MetadataListItem label="Probed">
+            <Text
+              type="body"
+              color={active.rawProbedCountry === null ? "secondary" : undefined}>
+              {active.probedCountry}
+            </Text>
+          </MetadataListItem>
+          <MetadataListItem label="Last probe">
+            {active.lastProbeAt === null ? (
+              <Text type="body" color="secondary">
+                Never
+              </Text>
+            ) : (
+              <Timestamp
+                value={Math.floor(active.lastProbeAt / 1_000)}
+                format="date_time"
+              />
+            )}
+          </MetadataListItem>
+          <MetadataListItem label="Verified">
+            <HStack gap={2} vAlign="center">
+              <StatusDot
+                variant={active.verified ? "success" : "warning"}
+                label={active.verified ? "verified" : "unverified"}
+                tooltip={active.probeTooltip}
+              />
+              <Text type="body">
+                {active.verified ? "Verified" : "Unverified"}
+              </Text>
+            </HStack>
+          </MetadataListItem>
+          {active.verified ? null : (
+            <MetadataListItem label="Probe failure">
+              <Text type="body" color="secondary">
+                {active.probeFailure ??
+                  (active.probeOk === true
+                    ? "probe evidence is stale"
+                    : "no passing probe on record")}
+              </Text>
+            </MetadataListItem>
+          )}
           <MetadataListItem label="Age">
             <Text type="body" hasTabularNumbers>
               {active.age}
