@@ -77,6 +77,12 @@ const EXIT = {
   city: "Ashburn",
   bucket: "203.0.113.7",
   live: true,
+  requestedCountry: "US",
+  registryCountry: "US",
+  probedCountry: "US",
+  probeOk: true,
+  lastProbeAt: Date.now(),
+  probeExpiresAt: Date.now() + 2 * 60_000,
 };
 const ACK_RESULT = "stopped by scenario";
 const ACK_DELAY_MS = 1_500;
@@ -558,8 +564,18 @@ async function seedPool(): Promise<void> {
     }),
   );
 
+  // The fixture's probe stamps are taken at import, before the cockpit build;
+  // stamp fresh evidence at register time so the exit starts live and verified.
+  const seededAt = Date.now();
   await api("/v1/register", {
-    record: { ...EXIT, slot: SLOT, firstSeen: Date.now(), lastSeen: Date.now() },
+    record: {
+      ...EXIT,
+      slot: SLOT,
+      firstSeen: seededAt,
+      lastSeen: seededAt,
+      lastProbeAt: seededAt,
+      probeExpiresAt: seededAt + 2 * 60_000,
+    },
   });
 
   // The socket report and the HTTP register reach the same Durable Object; wait
@@ -689,12 +705,36 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     const exitRow = await browserText(
       `[data-testid="exit-row-${EXIT.ip}:${EXIT.port}"]`,
     );
-    for (const expected of [`${EXIT.ip}:${EXIT.port}`, EXIT.city, EXIT.country, "leasable"]) {
+    for (const expected of [
+      `${EXIT.ip}:${EXIT.port}`,
+      EXIT.city,
+      EXIT.country,
+      "leasable",
+      "Verified",
+    ]) {
       assert.ok(
         exitRow.includes(expected),
         `exit row does not show live data ${JSON.stringify(expected)}: ${exitRow.replace(/\s+/g, " ")}`,
       );
     }
+    // Country is the relay claim; Probe is the probe evidence. Read each cell so
+    // the run proves both columns, not just that "US" appears somewhere.
+    const probeCell = (
+      await browserText(`[data-testid="exit-probe-${EXIT.ip}:${EXIT.port}"]`)
+    ).trim();
+    assert.equal(
+      probeCell,
+      EXIT.probedCountry,
+      `the exit row's Probe cell is ${JSON.stringify(probeCell)}, not the probed country`,
+    );
+    const verifiedCell = (
+      await browserText(`[data-testid="exit-verified-${EXIT.ip}:${EXIT.port}"]`)
+    ).trim();
+    assert.equal(
+      verifiedCell,
+      "Verified",
+      `the exit row's verification state is ${JSON.stringify(verifiedCell)}, not Verified`,
+    );
   }
   await ab(["screenshot", EXITS_DESKTOP_SCREENSHOT]);
   assertScreenshotHasPixels(EXITS_DESKTOP_SCREENSHOT);
