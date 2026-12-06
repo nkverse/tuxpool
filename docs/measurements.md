@@ -243,9 +243,11 @@ relay sent no account frames within the 15 s read budget. The run still succeede
 recycled; only `maxCycles: 1` stopped the next cycle. Worth a wider read timeout or
 one retry, separately from the pool work.
 
-## 12. Exit lifetime (`probe:lifetime`, 2 changes)
+## 12. Exit lifetime (`npm run probe:lifetime`, 2–3 changes)
 
-Free tier, fresh bucket (`currentIPLocationChanges: 0`), `2026-12-06`.
+Free tier, `2026-12-06`.
+
+**Run A — distinct root and child, the evidence for the verdict:**
 
 ```
 entry: server1.ipsharkk.com
@@ -267,6 +269,39 @@ child-direct-after-stop: refused ip=(none) detail=tunnel closed before the probe
 changes spent: 2
 ```
 
+Run A predates two additions to the script: the `root-bucket-resume` line and the
+`ip=`/`detail=` fields on the concurrent lines. The verdicts below come from Run A;
+Run B exercises the additions.
+
+**Run B — the account over its change limit:**
+
+```
+root: 154.164.180.234 -> server114.ipsharkk.com:30036
+changes spent: 1 (requested: 1)
+root-alive: works ip=154.164.180.234 detail=(none)
+root-concurrent: both-work ip=154.164.180.234 a=works b=works detail=(none)
+child: duplicate 154.164.180.234 -> server114.ipsharkk.com:30036 — retrying
+child: duplicate 154.164.180.234 -> server114.ipsharkk.com:30036 — retrying
+child: duplicate twice — no distinct child bought
+child-alive: not-measured ip=(none) detail=no child exit was bought
+root-with-child: not-measured ip=(none) detail=no child exit was bought
+child-direct: not-measured ip=(none) detail=no child exit was bought
+child-concurrent: not-measured ip=(none) a=not-measured b=not-measured detail=(none)
+root-bucket-resume: changesUsed=23 limit=10
+root-after-stop: refused ip=(none) detail=tunnel read: read ECONNRESET
+child-after-parent-stop: not-measured ip=(none) detail=no child exit was bought
+child-direct-after-stop: not-measured ip=(none) detail=no child exit was bought
+changes spent: 3 (requested: 3)
+```
+
+Run B bought no distinct child, so it is **not** evidence about child lifetime. It
+does show two things: a `changed` reply can return the root's own `ip:port` (the
+duplicate already recorded in §4), and a fresh login through the root can read the
+change counter (`changesUsed=23 limit=10`). The absolute 23 did not reconcile with
+the nine changes these runs requested, so this run does **not** settle whether that
+counter is account-wide or per bucket; §2 measured it per bucket, and Run B is not a
+clean test of it. Treat it as an open question.
+
 **Verdicts:**
 
 - **A root is a standalone exit while its session is alive.** Two independent
@@ -286,14 +321,14 @@ changes spent: 2
   spoke the relay framing and nothing else. While an exit is alive, its port is a bearer
   credential.
 - Concurrent connections are not exclusive: both probe pairs reported `both-work`. The
-  relay never named an exit `busy` in this run.
+  relay never named an exit `busy` in these runs.
 
-**Measured on:** root `41.155.27.202` on `server53`, child `143.105.209.178` on
-`server53`. A first attempt used root `197.251.240.4` on `server79` and child
-`143.105.209.178` on `server129`; it dialled the child directly and read
-`ECONNREFUSED`, which is the same finding as `child-direct`, not evidence that the child
-was dead. A different public source address was not tested; the dial carried no account
-credentials, so the source address is unlikely to matter, but it was not proved.
+**Measured on:** Run A root `41.155.27.202` on `server53`, child `143.105.209.178` on
+`server53`. Run B root `154.164.180.234` on `server114`. A first attempt dialled the
+child directly and read `ECONNREFUSED`; that is the same finding as `child-direct`, not
+evidence that the child was dead, and it is not used as a verdict. A different public
+source address was not tested; the dial carried no account credentials, so the source
+address is unlikely to matter, but it was not proved.
 
 **Consequence:** the pool may lease a **root** while the runner still holds its session,
 because a root is standalone and can share its port with its children's control sessions.

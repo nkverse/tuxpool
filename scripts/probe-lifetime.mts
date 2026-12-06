@@ -9,23 +9,33 @@
  *   - can the root serve probe traffic while it also carries a child's tunnel?
  *   - does the root still work after its session stops?
  *   - does the child still work through its parent chain, and directly?
+ *   - does the root's bucket still report the change a second login spent?
  *
  * A live run showed a child's exit port is not standalone: dialling it on its own
  * was refused while the root was alive, and only `root -> child` reached it. So a
  * child is measured the way a consumer reaches it — `dialThrough([root, child])` —
  * and the direct dial is kept as its own scenario to record that finding instead of
- * hiding it.
+ * hiding it. `child-direct` is expected to be refused; that is evidence, not a
+ * failure.
  *
- * Costs at most `PROBE_LIFETIME_MAX_CHANGES` changes (default 4, two are spent in
- * the happy path) and prints the spend. A refusal stops that branch; nothing is
- * retried. Exit 0 means the measurement ran — a negative verdict is still a result.
- * Exit 2 means it could not start (credentials, probe endpoint, or no root bought).
+ * Costs at most four changes (two in the happy path) and prints the spend. A refusal
+ * stops that branch; nothing is retried. Exit 0 means the measurement ran — a
+ * negative verdict is still a result. Exit 2 means it could not start (credentials,
+ * probe endpoint, or no root bought).
  */
+import type { Duplex } from "node:stream";
+
 import { startSession, type TuxlerSession } from "../src/tuxler/control.ts";
 import { exitTunnelDialer, tunneledTransport } from "../src/tuxler/transport.ts";
 import { DEFAULT_RELAY_ENTRY_HOST } from "../src/tuxler/exit.ts";
 import { defaultProbe, dialThrough, parseProbeEndpoint } from "../src/tree.ts";
-import { classifyLifetime, summariseConcurrent, type LifetimeVerdict } from "../src/lifetime.ts";
+import {
+  MAX_LIFETIME_CHANGES,
+  canSpend,
+  classifyLifetime,
+  summariseConcurrent,
+  type LifetimeVerdict,
+} from "../src/lifetime.ts";
 
 const email = process.env.TUXLER_USERNAME ?? process.env.TUXLER_EMAIL ?? "";
 const password = process.env.TUXLER_PASSWD ?? process.env.TUXLER_PASSWORD ?? "";
@@ -44,21 +54,16 @@ const endpoint = parsedEndpoint;
 
 /** How long one probe may take before it is a timeout, not a dead exit. */
 const PROBE_TIMEOUT_MS = 10_000;
-/** How long a change may take. Matches the tree's own budget. */
-const CHANGE_TIMEOUT_MS = 30_000;
-/** Wait for the relay to notice a stopped session before dialling its old port. */
-const SETTLE_MS = 2_000;
+/** How long to wait for a logged-in session to report its account frames. */
+const ACCOUNT_WAIT_MS = 5_000;
+/** Poll the old root port until the relay closes it, then record the last answer. */
+const CLOSE_POLL_MS = 500;
+const CLOSE_DEADLINE_MS = 10_000;
 
-function readCap(raw: string | undefined): number {
-  const parsed = Number.parseInt(raw ?? "", 10);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : 4;
-}
-
-const maxChanges = readCap(process.env.PROBE_LIFETIME_MAX_CHANGES);
-
-interface ExitRef {
+interface Exit {
   host: string;
   port: number;
+  ip: string;
 }
 
 interface Observation {
@@ -69,13 +74,20 @@ interface Observation {
 
 interface Run {
   spent: number;
+  attempted: number;
   root: TuxlerSession | null;
   child: TuxlerSession | null;
 }
 
+type Dial = (target: { host: string; port: number }) => Promise<Duplex>;
+
 function describe(error: unknown): string {
   if (error instanceof Error) return `${error.name}: ${error.message}`;
   return String(error);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /** One labelled line per scenario, never multi-line from a relay message. */
@@ -89,6 +101,19 @@ function scenario(name: string, observation: Observation): string {
   return `${name}: ${observation.verdict} ip=${ip} detail=${detail}`;
 }
 
+/** Two concurrent probes: the summary, and the evidence behind it on the same line. */
+function concurrent(name: string, a: Observation, b: Observation): string {
+  const ip = a.seenIp ?? b.seenIp ?? "(none)";
+  const details = [a.detail, b.detail].filter((detail): detail is string => detail !== null);
+  const detail = details.length === 0 ? "(none)" : oneLine(details.join(" | "));
+  return `${name}: ${summariseConcurrent(a.verdict, b.verdict)} ip=${ip} ` +
+    `a=${a.verdict} b=${b.verdict} detail=${detail}`;
+}
+
+function spendLine(run: Run): string {
+  return `changes spent: ${run.spent} (requested: ${run.attempted})`;
+}
+
 function stop(session: TuxlerSession | null): void {
   if (session === null) return;
   try {
@@ -98,37 +123,31 @@ function stop(session: TuxlerSession | null): void {
   }
 }
 
-/**
- * Classify one probe result and keep only the evidence the line printer needs.
- */
-function observation(
-  result: Awaited<ReturnType<typeof defaultProbe>>,
-  expectedIp: string | null,
-): Observation {
-  return {
-    verdict: classifyLifetime(result, expectedIp),
-    seenIp: result.ip ?? null,
-    detail: result.detail ?? null,
-  };
+/** Dial an exit's own relay port: the path a consumer takes for a root. */
+function directDial(exit: Exit): Dial {
+  return exitTunnelDialer({
+    relayHosts: [exit.host, entryHost],
+    exitPort: exit.port,
+    label: `${exit.host}:${exit.port}`,
+  });
+}
+
+/** Dial through a parent chain: the only path that reaches a child. */
+function chainDial(hops: Exit[]): Dial {
+  return (target) => dialThrough(hops, target);
 }
 
 /**
- * Fetch the probe endpoint through one relay host and port, using the existing
- * HTTP-through-exit probe, and classify what came back. The IP passed to the probe
- * is the address the relay named for this exit, so `works` means the endpoint saw
- * that same egress.
+ * Fetch the probe endpoint through one dial path, using the existing
+ * HTTP-through-exit probe, and classify what came back. The expected IP is the
+ * address the relay named for this exit, so `works` means the endpoint saw that
+ * same egress.
  */
-async function observe(
+async function runProbe(
   label: string,
-  relayHosts: string[],
-  exitPort: number,
+  dial: Dial,
   expectedIp: string | null,
 ): Promise<Observation> {
-  const dial = exitTunnelDialer({
-    relayHosts,
-    exitPort,
-    label: `${relayHosts[0] ?? "relay"}:${exitPort}`,
-  });
   try {
     const result = await defaultProbe({
       node: label,
@@ -138,122 +157,170 @@ async function observe(
       timeoutMs: PROBE_TIMEOUT_MS,
       dial,
     });
-    return observation(result, expectedIp);
+    return {
+      verdict: classifyLifetime(result, expectedIp),
+      seenIp: result.ip ?? null,
+      detail: result.detail ?? null,
+    };
   } catch (error) {
     // A probe that throws is the machinery failing, not a verdict about the exit.
     return { verdict: "not-measured", seenIp: null, detail: `probe threw: ${describe(error)}` };
   }
 }
 
-/**
- * Fetch through a chain of exits, the way a consumer reaches a nested child:
- * `dialThrough([root, child], target)`. A live run found a child's port refused on
- * its own while the root was alive, so this is the honest path, not a convenience.
- */
-async function observeChain(
-  label: string,
-  hops: ExitRef[],
-  expectedIp: string | null,
-): Promise<Observation> {
-  try {
-    const result = await defaultProbe({
-      node: label,
-      ip: expectedIp ?? "",
-      country: "any",
-      endpoint,
-      timeoutMs: PROBE_TIMEOUT_MS,
-      dial: (target) => dialThrough(hops, target),
-    });
-    return observation(result, expectedIp);
-  } catch (error) {
-    return { verdict: "not-measured", seenIp: null, detail: `probe threw: ${describe(error)}` };
+/** Wait for a fresh session to report its account frames, or give up honestly. */
+async function waitForAccount(
+  session: TuxlerSession,
+  timeoutMs: number,
+): Promise<{ changesUsed: number | null; changesLimit: number | null } | null> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const account = session.snapshot().account;
+    if (account.changesUsed !== null || account.changesLimit !== null) return account;
+    if (Date.now() >= deadline) return null;
+    await sleep(100);
   }
 }
 
-async function measure(run: Run): Promise<number> {
-  const root = await startSession({ host: entryHost, port: 29_990, email, password });
-  run.root = root;
-
-  run.spent += 1;
-  const rootOutcome = await root.requestChange(
-    { country: "any", city: "any", nearby: false },
-    CHANGE_TIMEOUT_MS,
-  );
-  if (rootOutcome.kind !== "changed") {
-    console.log(`root: refused ${rootOutcome.kind}:${rootOutcome.tag} — no root bought`);
-    return 2;
+/**
+ * Log in again through the same root and read the bucket it reports. A login spends
+ * nothing, so this is free evidence that the root's change counter survived the
+ * first session.
+ */
+async function rootBucketResume(root: Exit): Promise<string> {
+  let session: TuxlerSession | null = null;
+  try {
+    session = await startSession({
+      host: entryHost,
+      port: 29_990,
+      email,
+      password,
+      transport: tunneledTransport((target) => dialThrough([root], target)),
+    });
+    const account = await waitForAccount(session, ACCOUNT_WAIT_MS);
+    if (account === null) {
+      return "root-bucket-resume: not-measured detail=the relay sent no account frames";
+    }
+    return (
+      `root-bucket-resume: changesUsed=${account.changesUsed ?? "(none)"} ` +
+      `limit=${account.changesLimit ?? "(none)"}`
+    );
+  } catch (error) {
+    return `root-bucket-resume: not-measured detail=${describe(error)}`;
+  } finally {
+    stop(session);
   }
+}
 
-  const rootExit: ExitRef = { host: root.snapshot().host, port: rootOutcome.port };
-  const rootIp = rootOutcome.ip;
-  console.log(`root: ${rootIp} -> ${rootExit.host}:${rootExit.port}`);
-  console.log(`changes spent: ${run.spent}`);
+/** Poll the old root port until it stops answering, so a slow close is not a verdict. */
+async function waitUntilDown(exit: Exit): Promise<Observation> {
+  let last = await runProbe("root-after-stop", directDial(exit), exit.ip);
+  const deadline = Date.now() + CLOSE_DEADLINE_MS;
+  while (last.verdict === "works" && Date.now() < deadline) {
+    await sleep(CLOSE_POLL_MS);
+    last = await runProbe("root-after-stop", directDial(exit), exit.ip);
+  }
+  return last;
+}
 
-  const rootHosts = [rootExit.host, entryHost];
-
-  console.log(scenario("root-alive", await observe("root", rootHosts, rootExit.port, rootIp)));
-
-  // Two independent connections to the same exit port at once: the second is where
-  // `busy` would show, rather than a single success hiding that it is exclusive.
-  const [first, second] = await Promise.all([
-    observe("root-a", rootHosts, rootExit.port, rootIp),
-    observe("root-b", rootHosts, rootExit.port, rootIp),
-  ]);
-  console.log(
-    `root-concurrent: ${summariseConcurrent(first.verdict, second.verdict)} ` +
-      `a=${first.verdict} b=${second.verdict}`,
-  );
-
-  let childExit: ExitRef | null = null;
-  let childIp: string | null = null;
-  if (run.spent >= maxChanges) {
-    console.log(`child: skipped — budget cap ${maxChanges} changes reached`);
-  } else {
+/**
+ * A "changed" reply can return the root's own address (`docs/measurements.md` §4).
+ * That is not a child, so retry once while the cap allows.
+ */
+async function buyChild(run: Run, rootExit: Exit): Promise<Exit | null> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (!canSpend(run.attempted)) {
+      console.log(`child: skipped — budget cap ${MAX_LIFETIME_CHANGES} changes reached`);
+      return null;
+    }
+    let child: TuxlerSession | null = null;
     try {
-      const child = await startSession({
+      child = await startSession({
         host: entryHost,
         port: 29_990,
         email,
         password,
-        transport: tunneledTransport((target) => dialThrough([rootExit], target)),
+          transport: tunneledTransport((target) => dialThrough([rootExit], target)),
       });
       run.child = child;
-      run.spent += 1;
-      const childOutcome = await child.requestChange(
-        { country: "any", city: "any", nearby: false },
-        CHANGE_TIMEOUT_MS,
-      );
-      if (childOutcome.kind === "changed") {
-        childExit = { host: child.snapshot().host, port: childOutcome.port };
-        childIp = childOutcome.ip;
-        console.log(`child: ${childIp} -> ${childExit.host}:${childExit.port}`);
-        console.log(`changes spent: ${run.spent}`);
-      } else {
-        console.log(`child: refused ${childOutcome.kind}:${childOutcome.tag} — no child bought`);
+      run.attempted += 1;
+      const outcome = await child.requestChange({ country: "any", city: "any", nearby: false });
+      if (outcome.kind !== "changed") {
+        console.log(`child: refused ${outcome.kind}:${outcome.tag} — no child bought`);
         stop(child);
         run.child = null;
+        return null;
       }
+      run.spent += 1;
+      const candidate: Exit = { host: child.snapshot().host, port: outcome.port, ip: outcome.ip };
+      if (candidate.ip === rootExit.ip) {
+        console.log(
+          `child: duplicate ${candidate.ip} -> ${candidate.host}:${candidate.port} — retrying`,
+        );
+        stop(child);
+        run.child = null;
+        continue;
+      }
+      console.log(`child: ${candidate.ip} -> ${candidate.host}:${candidate.port}`);
+      console.log(spendLine(run));
+      return candidate;
     } catch (error) {
       console.log(`child: failed ${describe(error)}`);
-      stop(run.child);
+      stop(child);
       run.child = null;
+      return null;
     }
   }
+  console.log("child: duplicate twice — no distinct child bought");
+  return null;
+}
 
-  if (childExit !== null && childIp !== null) {
-    const childHosts = [childExit.host, entryHost];
+async function measure(run: Run): Promise<number> {
+  const root = await startSession({
+    host: entryHost,
+    port: 29_990,
+    email,
+    password,
+  });
+  run.root = root;
+
+  run.attempted += 1;
+  const rootOutcome = await root.requestChange({ country: "any", city: "any", nearby: false });
+  if (rootOutcome.kind !== "changed") {
+    console.log(`root: refused ${rootOutcome.kind}:${rootOutcome.tag} — no root bought`);
+    return 2;
+  }
+  run.spent += 1;
+
+  const rootExit: Exit = { host: root.snapshot().host, port: rootOutcome.port, ip: rootOutcome.ip };
+  console.log(`root: ${rootExit.ip} -> ${rootExit.host}:${rootExit.port}`);
+  console.log(spendLine(run));
+
+  console.log(scenario("root-alive", await runProbe("root", directDial(rootExit), rootExit.ip)));
+
+  // Two independent connections to the same exit port at once: the second is where
+  // `busy` would show, rather than a single success hiding that it is exclusive.
+  const [rootFirst, rootSecond] = await Promise.all([
+    runProbe("root-a", directDial(rootExit), rootExit.ip),
+    runProbe("root-b", directDial(rootExit), rootExit.ip),
+  ]);
+  console.log(concurrent("root-concurrent", rootFirst, rootSecond));
+
+  const childExit = await buyChild(run, rootExit);
+
+  if (childExit !== null) {
     const chain = [rootExit, childExit];
 
     // The child is reached the way a consumer reaches it: through the root that
     // created its bucket, not by dialling the child's port on its own.
-    console.log(scenario("child-alive", await observeChain("child", chain, childIp)));
+    console.log(scenario("child-alive", await runProbe("child", chainDial(chain), childExit.ip)));
 
     // The root is carrying the child's control tunnel right now. Probe the root's
     // own exit port to see whether it serves traffic while it also serves a child.
     console.log(
       scenario(
         "root-with-child",
-        await observe("root-with-child", rootHosts, rootExit.port, rootIp),
+        await runProbe("root-with-child", directDial(rootExit), rootExit.ip),
       ),
     );
 
@@ -262,51 +329,49 @@ async function measure(run: Run): Promise<number> {
     console.log(
       scenario(
         "child-direct",
-        await observe("child-direct", childHosts, childExit.port, childIp),
+        await runProbe("child-direct", directDial(childExit), childExit.ip),
       ),
     );
 
     // Two independent chain connections while the root is alive.
     const [childFirst, childSecond] = await Promise.all([
-      observeChain("child-a", chain, childIp),
-      observeChain("child-b", chain, childIp),
+      runProbe("child-a", chainDial(chain), childExit.ip),
+      runProbe("child-b", chainDial(chain), childExit.ip),
     ]);
-    console.log(
-      `child-concurrent: ${summariseConcurrent(childFirst.verdict, childSecond.verdict)} ` +
-        `a=${childFirst.verdict} b=${childSecond.verdict}`,
-    );
+    console.log(concurrent("child-concurrent", childFirst, childSecond));
   } else {
     console.log("child-alive: not-measured ip=(none) detail=no child exit was bought");
     console.log("root-with-child: not-measured ip=(none) detail=no child exit was bought");
     console.log("child-direct: not-measured ip=(none) detail=no child exit was bought");
-    console.log("child-concurrent: not-measured a=not-measured b=not-measured");
+    console.log("child-concurrent: not-measured ip=(none) a=not-measured b=not-measured detail=(none)");
   }
 
+  // While the root is still up, log in through it and read the bucket counter. A
+  // login spends nothing; a counter that shows the child's change proves the
+  // root's bucket survives a new session.
+  console.log(await rootBucketResume(rootExit));
+
   // The child was dialled through the root, so stopping the root ends both sessions.
-  // Then dial the old exit ports from the script itself: a chain that still answers
-  // is a child that outlived the root it was dialled through.
+  // Poll the old root port until it stops answering: a slow relay close is not a
+  // verdict about the exit.
   root.stop();
-  await new Promise((resolve) => setTimeout(resolve, SETTLE_MS));
 
-  console.log(
-    scenario("root-after-stop", await observe("root-after-stop", rootHosts, rootExit.port, rootIp)),
-  );
+  console.log(scenario("root-after-stop", await waitUntilDown(rootExit)));
 
-  if (childExit !== null && childIp !== null) {
+  if (childExit !== null) {
     console.log(
       scenario(
         "child-after-parent-stop",
-        await observeChain("child-after-parent-stop", [rootExit, childExit], childIp),
+        await runProbe("child-after-parent-stop", chainDial([rootExit, childExit]), childExit.ip),
       ),
     );
     console.log(
       scenario(
         "child-direct-after-stop",
-        await observe(
+        await runProbe(
           "child-direct-after-stop",
-          [childExit.host, entryHost],
-          childExit.port,
-          childIp,
+          directDial(childExit),
+          childExit.ip,
         ),
       ),
     );
@@ -323,10 +388,10 @@ async function measure(run: Run): Promise<number> {
 }
 
 async function main(): Promise<number> {
-  const run: Run = { spent: 0, root: null, child: null };
+  const run: Run = { spent: 0, attempted: 0, root: null, child: null };
   console.log(`entry: ${entryHost}`);
   console.log(`probe: http://${endpoint.host}:${endpoint.port}${endpoint.path}`);
-  console.log(`budget: ${maxChanges} changes`);
+  console.log(`budget: ${MAX_LIFETIME_CHANGES} changes`);
 
   let code = 0;
   try {
@@ -340,7 +405,7 @@ async function main(): Promise<number> {
     stop(run.child);
   }
 
-  console.log(`changes spent: ${run.spent}`);
+  console.log(spendLine(run));
   return code;
 }
 

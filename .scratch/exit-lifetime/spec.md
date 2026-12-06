@@ -1,6 +1,6 @@
 # Exit lifetime and root reuse
 
-Status: ready-for-human
+Status: ready-for-agent
 
 Related: ADR-0001 §2–§4, `docs/measurements.md` §2, §4, §8 and §12, `README.md`
 "Non-negotiables", `GLOSSARY.md` (Bucket, Exit, Change, Allowance).
@@ -178,7 +178,9 @@ does not assert private maps or call order.
 - Changing the runner's start parameters (`country`, `roots`, `branch`, `holdMinutes`,
   `maxCycles`).
 - Depth above one, premium plans, or the `ext_api` path.
-- Any deploy, or any change to the live Durable Object's schema.
+- Deploying the root-lease change, running `npm run prod:check`, or building the edge lease relay.
+  Ticket 02 ends at a deployable commit; the schema bump belongs to it, and the deploy is the
+  human gate.
 - Re-measuring the per-bucket change accounting in `docs/measurements.md` §2.
 
 ## Further Notes

@@ -9,8 +9,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  MAX_LIFETIME_CHANGES,
+  canSpend,
   classifyLifetime,
   summariseConcurrent,
+  type ConcurrentSummary,
   type LifetimeVerdict,
   type LifetimeObservation,
 } from "./lifetime.ts";
@@ -107,12 +110,6 @@ const ROWS: Row[] = [
     expectedIp: null,
     verdict: "not-measured",
   },
-  {
-    name: "an unrecognised probe kind measures nothing",
-    observed: { kind: "something-new", ip: "198.51.100.7" },
-    expectedIp: "198.51.100.7",
-    verdict: "not-measured",
-  },
 ];
 
 for (const row of ROWS) {
@@ -124,7 +121,7 @@ for (const row of ROWS) {
 interface SummaryRow {
   a: LifetimeVerdict;
   b: LifetimeVerdict;
-  summary: ReturnType<typeof summariseConcurrent>;
+  summary: ConcurrentSummary;
 }
 
 const SUMMARY_ROWS: SummaryRow[] = [
@@ -146,3 +143,13 @@ for (const row of SUMMARY_ROWS) {
     assert.equal(summariseConcurrent(row.b, row.a), row.summary, "order must not matter");
   });
 }
+
+test("the experiment is capped at four changes", () => {
+  assert.equal(MAX_LIFETIME_CHANGES, 4);
+  assert.equal(canSpend(0, MAX_LIFETIME_CHANGES), true);
+  assert.equal(canSpend(3, MAX_LIFETIME_CHANGES), true);
+  assert.equal(canSpend(4, MAX_LIFETIME_CHANGES), false);
+  assert.equal(canSpend(5, MAX_LIFETIME_CHANGES), false);
+  assert.equal(canSpend(0, 1), true);
+  assert.equal(canSpend(1, 1), false);
+});

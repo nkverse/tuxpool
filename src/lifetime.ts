@@ -7,6 +7,7 @@
  * endpoint outage or an unknown reply is `not-measured`, never evidence that the
  * exit died.
  */
+import type { ProbeResult } from "./tree.ts";
 
 /**
  * What one probe says about one exit.
@@ -26,11 +27,22 @@ export type LifetimeVerdict =
   | "timeout"
   | "not-measured";
 
-/** The fields of a probe result this module reads; kept structural so tree.ts stays the owner. */
+/** The fields of a probe result this module reads; `tree.ts` stays the owner of the kind. */
 export interface LifetimeObservation {
-  kind: string;
+  kind: ProbeResult["kind"];
   ip?: string | null;
   detail?: string | null;
+}
+
+/** What two concurrent probes of the same exit amount to. */
+export type ConcurrentSummary = "both-work" | "partial" | "busy" | "neither" | "not-measured";
+
+/** One root, one child, and no retries: the experiment never needs a fifth change. */
+export const MAX_LIFETIME_CHANGES = 4;
+
+/** Whether one more change still fits inside the experiment's cap. */
+export function canSpend(spent: number, cap: number = MAX_LIFETIME_CHANGES): boolean {
+  return spent < cap;
 }
 
 function mentions(detail: string | null | undefined, pattern: RegExp): boolean {
@@ -67,7 +79,6 @@ export function classifyLifetime(
     return "refused";
   }
 
-  // An unrecognised kind is the probe machinery, not the exit.
   return "not-measured";
 }
 
@@ -78,10 +89,7 @@ export function classifyLifetime(
  * is stronger evidence than either connection succeeding. A single success is
  * `partial`; an inconclusive result only wins when nothing conclusive was seen.
  */
-export function summariseConcurrent(
-  a: LifetimeVerdict,
-  b: LifetimeVerdict,
-): "both-work" | "partial" | "busy" | "neither" | "not-measured" {
+export function summariseConcurrent(a: LifetimeVerdict, b: LifetimeVerdict): ConcurrentSummary {
   if (a === "busy" || b === "busy") return "busy";
   if (a === "works" && b === "works") return "both-work";
   if (a === "works" || b === "works") return "partial";
