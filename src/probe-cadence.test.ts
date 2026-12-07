@@ -89,8 +89,9 @@ test("an explicit probe interval is honoured during the hold", async () => {
 
     assert.equal(result.reason, "hold-complete");
     // At 25 ms with a 1.2 s hold, each of the two exits is probed dozens of times.
-    // Five sweeps is a floor no reasonable CI machine can miss, and it is far more
-    // than the zero a 60-second default would produce.
+    // Ten held-exit probes is a floor no reasonable CI machine can miss — five
+    // sweeps of the two exits — and it is far more than the zero a 60-second
+    // default would produce.
     assert.ok(
       heldProbes >= 10,
       `expected hold-time probes at the injected 25 ms cadence, saw ${heldProbes}`,

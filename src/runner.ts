@@ -861,6 +861,11 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   ).size;
   const finalLeasable = finalSnapshots.reduce((total, snap) => total + snap.leasable, 0);
   const finalChangesSpent = finalSnapshots.reduce((total, snap) => total + snap.changesSpent, 0);
+  // The cockpit's last word: every path out of the loop above (hold-complete,
+  // rotation, drain, stop) ends without another heartbeat, so publish the forest
+  // the Slot actually held before the builders are stopped. Without this the
+  // report would be the last tick's, not the end of the Cycle.
+  publish();
   for (const builder of builders) builder.stop();
   await releaseRegistry();
 

@@ -71,20 +71,25 @@ if (poolReady) {
   }
 }
 
-const probeIntervalMs = Number(process.env.EXIT_PROBE_INTERVAL_MS ?? "");
+/**
+ * An environment override, parsed once. Unset, blank and malformed values are
+ * `NaN`, so the caller's finite check skips them and the library default applies.
+ * A real `0` stays `0`, because `TUXPOOL_ROTATE_BELOW=0` disables rotation.
+ */
+function envNumber(name: string): number {
+  const raw = process.env[name];
+  return raw === undefined || raw.trim() === "" ? Number.NaN : Number(raw);
+}
+
+const probeIntervalMs = envNumber("EXIT_PROBE_INTERVAL_MS");
 // Saturation tuning: K metered-empty purchases and the cooldown. The defaults
 // live in `src/supply.ts`; these two overrides let a measured duplicate rate tune
 // them without a protocol change.
-const saturationStrikes = Number(process.env.TUXPOOL_SATURATION_STRIKES ?? "");
-const saturationCooldownMs = Number(process.env.TUXPOOL_SATURATION_COOLDOWN_MS ?? "");
+const saturationStrikes = envNumber("TUXPOOL_SATURATION_STRIKES");
+const saturationCooldownMs = envNumber("TUXPOOL_SATURATION_COOLDOWN_MS");
 // Early rotation: the leasable pool size below which a dry own Bucket ends the
-// Cycle. `0` is meaningful (disabled), so blank or unset must be `NaN` (fall back
-// to the configured roots), not `Number("") === 0`.
-const rotateBelowRaw = process.env.TUXPOOL_ROTATE_BELOW;
-const rotateBelow =
-  rotateBelowRaw === undefined || rotateBelowRaw.trim() === ""
-    ? Number.NaN
-    : Number(rotateBelowRaw);
+// Cycle.
+const rotateBelow = envNumber("TUXPOOL_ROTATE_BELOW");
 
 const result = await runSlot({
   email,

@@ -12,3 +12,9 @@ export const MAX_ROOTS = 20;
 
 /** The most Children one Root may carry. */
 export const MAX_BRANCH = 10;
+
+/**
+ * The widest explicit early-rotation threshold accepted: above the maximum forest
+ * it means "rotate whenever the runner's own Bucket is dry".
+ */
+export const MAX_ROTATE_BELOW = 1000;

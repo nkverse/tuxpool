@@ -51,3 +51,10 @@ is the only case where a first cooldown rotates.
 - Watch item: the cooldown count is deliberately cumulative for the Slot, so a productive recovery
   does not reset it. A later cooldown after a healthy stretch still counts as the second and makes
   the Bucket dry, which is the spec's "two cooldowns used" reading rather than "two consecutive".
+- Review note (`.scratch/supply-rotation` review pass, `e4cc8d81`): the cumulative counter above was
+  wrong against the spec table — "Filling, or productive | healthy | not dry" (spec:167) and story 8.
+  `SupplyTracker.noteProductive` now resets `cooldownsUsed` to zero, so a productive purchase ends the
+  episode, and `decideRotation` requires the Bucket to be currently `saturated` for re-saturation to
+  be dry. A Bucket that recovers productively therefore holds on a later dip, and a first saturation
+  after a productive stretch gets its cooldown rather than rotating. The watch item above is
+  superseded.

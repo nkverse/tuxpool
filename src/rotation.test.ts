@@ -3,17 +3,19 @@
  *
  * Early rotation is a supply decision: the runner's own Bucket is dry (nothing
  * can buy another Root) and the pool is smaller than the shape the operator asked
- * for. Dry is `exhausted`, a Bucket that re-saturated after a used cooldown, or a
- * first cooldown that cannot finish before the hold ends. The module is pure so
- * time is passed in and every combination has one obvious answer, and so the hold
- * loop only has to decide *when* to ask.
+ * for. Dry is `exhausted`, a Bucket that is saturated again after using more than
+ * one cooldown since its last productive purchase, or a first cooldown that cannot
+ * finish before the hold ends. A productive purchase ends the episode, so a Bucket
+ * that recovered is healthy and a later dip is a first cooldown again. The module
+ * is pure so time is passed in and every combination has one obvious answer, and
+ * so the hold loop only has to decide *when* to ask.
  */
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { MAX_ROOTS } from "./limits.ts";
+import { MAX_ROTATE_BELOW, MAX_ROOTS } from "./limits.ts";
 import { decideRotation, rotateBelowFor, type RotationInput } from "./rotation.ts";
-import type { SupplyState } from "./supply.ts";
+import { SupplyTracker, type SupplyState } from "./supply.ts";
 
 const STATES: SupplyState[] = ["filling", "saturated", "exhausted"];
 
@@ -65,12 +67,50 @@ test("an expired first cooldown alone rotates nothing", () => {
   assert.equal(decision.rotate, false, "a timer is not a re-saturation");
 });
 
-test("a re-saturated Bucket stays dry after its second cooldown elapses", () => {
-  // The second cooldown is over, but the post-cooldown metered-empty purchase that
-  // started it is what made the Bucket dry; the timer did not undo it.
-  const decision = decide({ supply: "filling", cooldownsUsed: 2, cooldownEndsAt: 0 });
-  assert.equal(decision.rotate, true);
+test("a re-saturated Bucket stays dry while its second cooldown runs", () => {
+  const decision = decide({ supply: "saturated", cooldownsUsed: 2, cooldownEndsAt: NOW + 500 });
+  assert.equal(decision.rotate, true, "a Bucket saturated again after a cooldown is dry");
   assert.equal(decision.detail, "own Bucket re-saturated, 1 leasable under 3");
+});
+
+test("an expired second cooldown is not dry: the Bucket is filling again", () => {
+  // Re-saturation is saturation, not a count. Once the second cooldown has
+  // elapsed the Bucket is filling and the Slot retries; a retry that comes back
+  // metered-empty saturates it again and rotates then.
+  const decision = decide({ supply: "filling", cooldownsUsed: 2, cooldownEndsAt: 0 });
+  assert.equal(decision.rotate, false, "the timer is not the re-saturation");
+  assert.equal(decision.detail, "own Bucket filling, 1 leasable under 3");
+});
+
+test("a productive purchase between cooldowns keeps a later dip from being a re-saturation", () => {
+  const supply = new SupplyTracker({ strikes: 1, cooldownMs: 100 });
+  const decisionAt = (now: number) =>
+    decideRotation({
+      supply: supply.state("home", now),
+      cooldownsUsed: supply.cooldownsUsed("home"),
+      cooldownEndsAt: supply.cooldownEnd("home", now),
+      leasable: 1,
+      rotateBelow: 3,
+      holdEndsAt: HOLD_END,
+      now,
+      draining: false,
+    });
+
+  supply.noteMeteredEmpty("home", NOW);
+  supply.noteMeteredEmpty("home", NOW + 150);
+  assert.equal(supply.cooldownsUsed("home"), 2, "the post-cooldown empty re-saturated it");
+  assert.equal(decisionAt(NOW + 180).rotate, true, "a stuck Bucket is dry");
+
+  // The retry after that cooldown produced an exit: the episode is over.
+  supply.noteProductive("home", NOW + 200);
+  assert.equal(supply.cooldownsUsed("home"), 0, "a productive purchase resets the figure");
+
+  // A later dip is a first cooldown again, so the Slot holds rather than rotating.
+  supply.noteMeteredEmpty("home", NOW + 260);
+  const later = decisionAt(NOW + 280);
+  assert.equal(supply.cooldownsUsed("home"), 1, "the new episode has used one cooldown");
+  assert.equal(later.rotate, false, "a healthy stretch earns the Bucket a fresh cooldown");
+  assert.equal(later.detail, "own Bucket saturated, 1 leasable under 3");
 });
 
 test("a first cooldown that outlasts the hold rotates immediately", () => {
@@ -207,12 +247,16 @@ test("the threshold defaults to the configured roots, clamped like the floor", (
   assert.equal(rotateBelowFor(undefined, 99), MAX_ROOTS, "the default shares the Root maximum");
 });
 
-test("an explicit threshold is clamped to 0..1000", () => {
+test("an explicit threshold is clamped to 0..MAX_ROTATE_BELOW", () => {
   assert.equal(rotateBelowFor(0, 10), 0, "zero is meaningful: rotation disabled");
   assert.equal(rotateBelowFor(1, 10), 1);
-  assert.equal(rotateBelowFor(5000, 10), 1000, "a huge value cannot make the Slot rotate on a count");
+  assert.equal(
+    rotateBelowFor(5000, 10),
+    MAX_ROTATE_BELOW,
+    "a huge value cannot make the Slot rotate on a count",
+  );
   assert.equal(rotateBelowFor(-5, 10), 0, "a negative value disables rather than rotates");
-  assert.equal(rotateBelowFor(1000, 10), 1000);
+  assert.equal(rotateBelowFor(MAX_ROTATE_BELOW, 10), MAX_ROTATE_BELOW);
 });
 
 test("a non-finite threshold falls back to the default instead of rotating every tick", () => {

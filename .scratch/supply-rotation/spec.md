@@ -307,6 +307,12 @@ internal flags or the order of unrelated branches.
 - **A reset before the hold ends is always better than rotating.** The relay's announced reset is
   read from the runner's own Bucket, so the Slot keeps its Exits and resumes buying without paying a
   build.
+- **The reset honoured is the instant in the opening Bucket reading, not a mid-hold push.** The
+  tracker learns `RESET_INFO` from the runner's first `bucket` snapshot (`noteResetAt`) and marks the
+  Bucket exhausted against that instant; nothing re-reads or re-applies a reset announced later in
+  the hold. A reset that the relay only pushes into the session mid-hold therefore does not reopen
+  the Slot until the next Cycle's reading. That is a known limitation rather than a decision to
+  build: it should be tested if the relay ever pushes `RESET_INFO` during a hold.
 - **The exception for a cooldown longer than the remaining hold** is deliberate: waiting for a
   cooldown that cannot finish inside the hold protects nothing. If it proves noisy in practice, the
   fix is to lower the cooldown, not to remove the exception.
