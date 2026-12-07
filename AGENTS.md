@@ -19,6 +19,8 @@ Single-context: `GLOSSARY.md` + `docs/adr/` at the repo root. See `docs/agents/d
   under `.worktrees/`, reuses `node_modules` without a reinstall, and prints a free
   worker port and persist dir. Do not put worktrees on `/tmp` (small tmpfs).
 - Before implementing a spec with tickets, read `docs/agents/spec-contracts.md`.
+- Live evidence is dispatched through `.github/workflows/live-slot.yml`; see
+  `docs/agents/live-runs.md`. Never copy it to a temporary workflow or push it to `main`.
 - Checks: `npm run lint`, `npm test`, `npm run check:issues`. CI also runs
   `npm run verify:worker` (local workerd + `scripts/edge-check.mts`) and `npm run e2e:browser`.
 - Deploy: `npm run deploy` (immediate Durable Object update). `npm run prod:check` asserts the

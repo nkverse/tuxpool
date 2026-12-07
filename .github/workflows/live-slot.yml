@@ -1,0 +1,117 @@
+name: live slot check
+
+# Live evidence on demand: one real Slot on this run's fresh egress, with NO pool
+# connection, so production state is untouched. Manual dispatch only.
+#
+# Cost: each Cycle spends up to a fresh Bucket's 10 Changes. A dispatch recycles
+# itself up to `maxCycles` Cycles, so the default chain can spend 20.
+#
+# Never copy this workflow to a temporary file or push it to main to get a run.
+# Dispatch it on the branch that needs the evidence; see docs/agents/live-runs.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      roots:
+        description: Root exits to buy from this egress bucket
+        required: false
+        default: "3"
+      branch:
+        description: Children per root
+        required: false
+        default: "2"
+      country:
+        description: Exit country
+        required: false
+        default: "US"
+      holdMinutes:
+        description: Minutes to hold the forest in one Cycle
+        required: false
+        default: "10"
+      probeIntervalMs:
+        description: Probe held exits every N ms
+        required: false
+        default: "30000"
+      rotateBelow:
+        description: End the Cycle when the own Bucket is dry and leasable is below N
+        required: false
+        default: "250"
+      cycle:
+        description: Cycle number in this chain (the recycle step increments it)
+        required: false
+        default: "1"
+      maxCycles:
+        description: Last Cycle in this chain
+        required: false
+        default: "2"
+
+run-name: "live slot check c${{ inputs.cycle }}"
+
+permissions:
+  # `actions: write` lets the recycle step re-dispatch this workflow on the same
+  # branch. Live evidence never writes to the pool.
+  contents: read
+  actions: write
+
+concurrency:
+  group: live-slot-check
+  cancel-in-progress: false
+
+jobs:
+  slot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+
+      - id: run
+        name: Run one live slot
+        env:
+          TUXLER_USERNAME: ${{ secrets.TUXLER_USERNAME }}
+          TUXLER_PASSWD: ${{ secrets.TUXLER_PASSWD }}
+          EXIT_PROBE_INTERVAL_MS: ${{ inputs.probeIntervalMs }}
+          TUXPOOL_ROTATE_BELOW: ${{ inputs.rotateBelow }}
+        run: |
+          node --import tsx scripts/runner.mts \
+            --roots "${{ inputs.roots }}" \
+            --branch "${{ inputs.branch }}" \
+            --country "${{ inputs.country }}" \
+            --hold "${{ inputs.holdMinutes }}"
+
+      - name: Run outputs
+        if: always()
+        env:
+          RECYCLE: ${{ steps.run.outputs.recycle }}
+          REASON: ${{ steps.run.outputs.reason }}
+          EGRESS_IP: ${{ steps.run.outputs.egress_ip }}
+          UNIQUE_IPS: ${{ steps.run.outputs.unique_ips }}
+          LEASABLE: ${{ steps.run.outputs.leasable }}
+          CHANGES_SPENT: ${{ steps.run.outputs.changes_spent }}
+        run: |
+          echo "recycle=${RECYCLE:-unknown}"
+          echo "reason=${REASON:-unknown}"
+          echo "egress_ip=${EGRESS_IP:-unknown}"
+          echo "unique_ips=${UNIQUE_IPS:-unknown}"
+          echo "leasable=${LEASABLE:-unknown}"
+          echo "changes_spent=${CHANGES_SPENT:-unknown}"
+
+      - name: Recycle this slot
+        if: always() && steps.run.outputs.recycle == 'yes' && inputs.cycle < inputs.maxCycles
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run live-slot.yml --ref "${{ github.ref_name }}" \
+            -f roots="${{ inputs.roots }}" \
+            -f branch="${{ inputs.branch }}" \
+            -f country="${{ inputs.country }}" \
+            -f holdMinutes="${{ inputs.holdMinutes }}" \
+            -f probeIntervalMs="${{ inputs.probeIntervalMs }}" \
+            -f rotateBelow="${{ inputs.rotateBelow }}" \
+            -f cycle="$(( ${{ inputs.cycle }} + 1 ))" \
+            -f maxCycles="${{ inputs.maxCycles }}"
+          echo "re-dispatched live slot check as cycle $(( ${{ inputs.cycle }} + 1 ))"
