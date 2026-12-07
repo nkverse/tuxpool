@@ -1,0 +1,39 @@
+name: supply live check
+
+# Temporary verification for the supply-refill branch: one real Slot on this
+# runner's fresh egress bucket, with no pool connection so production state is
+# untouched. Remove this file before merging the branch.
+on:
+  push:
+    branches: [feat/supply-refill]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: supply-live-check
+  cancel-in-progress: false
+
+jobs:
+  slot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: Run a real slot with growth enabled
+        env:
+          TUXLER_USERNAME: ${{ secrets.TUXLER_USERNAME }}
+          TUXLER_PASSWD: ${{ secrets.TUXLER_PASSWD }}
+          EXIT_PROBE_INTERVAL_MS: "20000"
+        run: |
+          node --import tsx scripts/runner.mts \
+            --roots 3 \
+            --branch 2 \
+            --country US \
+            --hold 5
