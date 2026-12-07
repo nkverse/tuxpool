@@ -29,6 +29,13 @@ import { SupplyTracker } from "./supply.ts";
 /** Distinguishes builder instances in the ledger's owner ids. */
 let treeSequence = 0;
 
+/**
+ * The most Children one Root may carry. `branch` is a starting floor and shape,
+ * so a productive Root Bucket keeps buying Children until this cap, its Allowance
+ * runs out, or the Bucket is saturated.
+ */
+export const MAX_BRANCH = 10;
+
 type NodeStatus = "pending" | "ready" | "dead";
 
 /**
@@ -1489,6 +1496,26 @@ export class TreeBuilder {
     }
 
     return { probed: ready.length, ...counts, outage, removed };
+  }
+
+  /**
+   * Buy one more Child for a ready Root, up to `MAX_BRANCH`.
+   *
+   * This is growth, not restoration: it goes through `spawn(parent)` exactly like
+   * the initial fan-out, so pacing on the Root's Bucket, the Change reservation,
+   * the supply strikes, the ledger claim and the probe all apply. Only a live
+   * depth-0 node can carry a Child; a missing, dead or deeper node is refused with
+   * no purchase.
+   */
+  async addChild(parentId: string): Promise<TreeNode | null> {
+    const parent = this.nodes.get(parentId);
+    if (parent === undefined || parent.status !== "ready" || parent.depth !== 0) return null;
+    if (parent.children.length >= MAX_BRANCH) return null;
+
+    const child = await this.spawn(parent);
+    if (child === null) return null;
+    parent.children.push(child.id);
+    return child;
   }
 
   /**
