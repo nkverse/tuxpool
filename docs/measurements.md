@@ -545,3 +545,151 @@ that exposed the mismatch — 88 Changes, each Bucket being a fresh egress with 
 Changes/day. The chain is one sample on one pair of addresses; it is evidence that
 rotation, re-dispatch and the fresh-Bucket reading operate against the real relay,
 not a rate measurement.
+
+## 16. Dialling a runner-held exit from the operator's machine (2026-12-07)
+
+The gate for the Gateway feature: can an exit a live runner is holding be dialled
+from this laptop, and does traffic through it egress from the exit's own address?
+`npm run probe:exit-dial` reads `GET /v1/snapshot` with the pool token, selects one
+live exit carrying `relayHost`, `port` and a `via` chain, dials that lineage
+root-first with `dialThrough`, and asks `http://ipwho.is/` for the caller's address
+through the tunnel. It spends no Changes.
+
+The pool was live throughout. Cycle 1 of the slot
+([run 47930105785](https://github.com/nkverse/tuxpool/actions/runs/47930105785))
+held 13–23 leasable exits; after its rotation at 22:14 UTC, cycle 2
+([run 47931803649](https://github.com/nkverse/tuxpool/actions/runs/47931803649))
+took over the same `slot-0`.
+
+Snapshot fields at 22:12 UTC, filtered to `live=true` (`lastProbeAgo` and `expiresIn`
+are relative to the snapshot's own `now`):
+
+```
+98.34.213.41 server132.ipsharkk.com:32512 live=true probeOk=true lastProbeAgo=26s expiresIn=34s via=0 seenAgo=18s
+172.58.255.21 server146.ipsharkk.com:30456 live=true probeOk=true lastProbeAgo=26s expiresIn=34s via=0 seenAgo=18s
+140.177.209.140 server97.ipsharkk.com:32452 live=true probeOk=true lastProbeAgo=26s expiresIn=34s via=0 seenAgo=18s
+98.196.170.143 server75.ipsharkk.com:30612 live=true probeOk=true lastProbeAgo=25s expiresIn=35s via=0 seenAgo=18s
+174.101.230.253 server78.ipsharkk.com:32476 live=true probeOk=true lastProbeAgo=23s expiresIn=37s via=0 seenAgo=18s
+35.146.139.158 server37.ipsharkk.com:30856 live=true probeOk=true lastProbeAgo=25s expiresIn=35s via=1 seenAgo=18s
+70.236.174.91 server37.ipsharkk.com:31112 live=true probeOk=true lastProbeAgo=23s expiresIn=37s via=1 seenAgo=18s
+96.239.25.227 server33.ipsharkk.com:32788 live=true probeOk=true lastProbeAgo=23s expiresIn=37s via=1 seenAgo=18s
+```
+
+The runner's own sweep in the same window dialled through those exits successfully:
+
+```
+2026-12-07T22:12:33.0366613Z probe: 23 probed, 10 ok, 13 definitive, 0 timeout, 0 endpoint · 11 retired
+2026-12-07T22:13:12.3375267Z probe: 15 probed, 8 ok, 7 definitive, 0 timeout, 0 endpoint · 2 retired
+```
+
+The probe from this laptop, at 22:13 UTC:
+
+```
+exit: 35.146.139.158 (relay server37.ipsharkk.com:30856)
+lineage: server75.ipsharkk.com:30612 -> server37.ipsharkk.com:30856
+probe: http://ipwho.is:80/
+own address: 160.179.231.254
+echoed ip: (none)
+elapsed: 268 ms
+probe-tunnel: tunnel closed before the probe answered
+exit=4
+```
+
+A second sample on a fresh cycle, at 22:16 UTC:
+
+```
+snapshot now 2026-12-07T22:16:36.582Z leasable 5 exits 5
+73.245.200.212 server42.ipsharkk.com:31716 live=true probeOk=true lastProbeAgo=57s via=1
+```
+
+```
+exit: 73.245.200.212 (relay server42.ipsharkk.com:31716)
+lineage: server42.ipsharkk.com:31972 -> server42.ipsharkk.com:31716
+probe: http://ipwho.is:80/
+own address: 160.179.231.254
+echoed ip: (none)
+elapsed: 271 ms
+probe-tunnel: tunnel closed before the probe answered
+exit=4
+```
+
+Every live exit in the first window, root or child, answered the same way:
+
+```
+-- 98.34.213.41 server132.ipsharkk.com:32512 via []
+direct  => tunnel  tunnel closed before the probe answered 282ms
+-- 172.58.255.21 server146.ipsharkk.com:30456 via []
+direct  => tunnel  tunnel read: read ECONNRESET 269ms
+-- 140.177.209.140 server97.ipsharkk.com:32452 via []
+direct  => tunnel  tunnel closed before the probe answered 275ms
+-- 98.196.170.143 server75.ipsharkk.com:30612 via []
+direct  => tunnel  tunnel read: read ECONNRESET 278ms
+-- 174.101.230.253 server78.ipsharkk.com:32476 via []
+direct  => tunnel  tunnel read: read ECONNRESET 282ms
+-- 35.146.139.158 server37.ipsharkk.com:30856 via [{"host":"server75.ipsharkk.com","port":30612}]
+direct  => tunnel  tunnel read: read ECONNRESET 270ms
+parent  => tunnel  tunnel read: read ECONNRESET 283ms
+chain   => tunnel  tunnel read: read ECONNRESET 273ms
+-- 70.236.174.91 server37.ipsharkk.com:31112 via [{"host":"server78.ipsharkk.com","port":32476}]
+direct  => tunnel  tunnel read: read ECONNRESET 273ms
+parent  => tunnel  tunnel read: read ECONNRESET 280ms
+chain   => tunnel  tunnel read: read ECONNRESET 266ms
+-- 96.239.25.227 server33.ipsharkk.com:32788 via [{"host":"server78.ipsharkk.com","port":32476}]
+direct  => tunnel  tunnel read: read ECONNRESET 271ms
+parent  => tunnel  tunnel read: read ECONNRESET 263ms
+chain   => tunnel  tunnel read: read ECONNRESET 281ms
+```
+
+The refusal is not about the header: a raw TCP connection to an exit port is
+closed after the same ~280 ms whether or not anything is sent.
+
+```
+connect server75.ipsharkk.com:30612; send header for example.com:80 after 999999ms
+159ms connected
+279ms closed
+```
+
+Control: an exit this laptop opened itself, from its own account, dialled with the
+same `dialThrough` and the same probe endpoint, works on the first try.
+
+```
+change: changed
+own-exit: 154.162.58.217 -> server113.ipsharkk.com:30132
+own-exit probe: ok ip=154.162.58.217 detail= 1125ms
+```
+
+The no-live path, at 22:14 UTC between the two cycles when the pool held nothing:
+
+```
+no-live-exit: the snapshot holds no exits
+exit=3
+```
+
+**What it shows:**
+
+- **FAIL: an exit a runner holds is not dialable from this machine.** Eight live
+  exits across two snapshots — five roots dialled directly and three children
+  dialled through their `via` chain — accepted TCP and were closed 263–283 ms
+  later. No echo came back, so none egressed from the exit's address.
+- **The protocol, the framing and the code are not the failure.** The runner's own
+  sweep dialled the same exits successfully in the same window, and an exit this
+  laptop opened itself echoed its own address in 1125 ms using the same dial and
+  probe. The variable that changed is which machine opened the session.
+- **The shape of the refusal points at source-address binding.** The relay
+  accepted the TCP connection and closed it after a fixed ~280 ms, with or
+  without a header. A port that only closed on a bad target would have stayed open
+  for the no-data case. This is consistent with an exit port being usable only by
+  the client address that opened the session, not with an exhausted exit.
+- **Zero exits is a named refusal, not a hang.** With the pool empty the script
+  printed `no-live-exit: the snapshot holds no exits` and exited 3, and the unit
+  test drives that path against a local snapshot.
+
+**Consequence:** the Gateway's premise — a local process dialling runner-held exits
+on the operator's behalf — does not hold. The spec's own rule applies: the gate
+failed, so the spec is rewritten rather than patched. The viable shapes are the
+ones where the machine that serves a consumer is also the machine that opened the
+session, or where a runner sells the exit from inside its own session.
+
+**Cost:** at most 2 home Changes: the control exit spent one, and the second login
+of the same bucket returned the same address `154.162.58.217`, which the relay does
+not meter as a new Change. The probe itself spends none.
