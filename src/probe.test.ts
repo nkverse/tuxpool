@@ -187,8 +187,8 @@ test("two definitive hold failures replace a leaf when its parent bucket has all
 
     const after = builder.snapshot();
     assert.equal(after.exits.some((exit) => exit.ip === leaf.ip), false);
-    assert.equal(after.exits.length, 1, "a fresh leaf is held under the same root");
-    assert.equal(after.exits[0]!.probeOk, true);
+    assert.equal(after.exits.length, 2, "the root and a fresh leaf are held under it");
+    assert.equal(after.exits.find((exit) => exit.depth === 1)!.probeOk, true);
     assert.equal(builder.tree.find((node) => node.id === leaf.id)!.status, "dead");
   } finally {
     builder.stop();
@@ -255,7 +255,7 @@ test("a failing parent drops its whole subtree and reports every exit", async ()
     const root = builder.tree.find((node) => node.id === "root")!;
     const children = builder.tree.filter((node) => node.parent === root.id);
     assert.equal(children.length, 2);
-    assert.equal(report.exits.length, 2);
+    assert.equal(report.exits.length, 3, "the root and both children are exits");
     failing.add(root.ip!);
 
     await builder.probeHeld();

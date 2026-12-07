@@ -77,7 +77,7 @@ async function withTree(
 
 test("replacing a ready leaf buys a fresh child under the same parent", async () => {
   await withTree({ depth: 1, branch: 1 }, async (builder, report) => {
-    const leaf = report.exits[0]!;
+    const leaf = report.exits.find((exit) => exit.depth === 1)!;
     const before = builder.snapshot();
 
     const replacement = await builder.replace(leaf.id);
@@ -90,6 +90,29 @@ test("replacing a ready leaf buys a fresh child under the same parent", async ()
       replacement!.id,
     ]);
     assert.equal(builder.snapshot().leasable, before.leasable);
+  });
+});
+
+test("a productive root is reported as a leasable exit beside its children", async () => {
+  await withTree({ depth: 1, branch: 2 }, async (_builder, report) => {
+    assert.equal(report.ready, 3, "one root and two children");
+    assert.equal(report.leaves, 2, "only the childless nodes are leaves");
+    assert.equal(report.leasable, 3, "the root is leased while its session is held");
+    assert.equal(report.uniqueIps, 3);
+    assert.equal(report.exits.length, 3);
+
+    const root = report.exits.find((exit) => exit.id === "root")!;
+    assert.equal(root.depth, 0);
+    assert.equal(root.leasable, true);
+    assert.equal(root.children, 2);
+    assert.equal(root.relayHost, "server1.ipsharkk.com");
+
+    const children = report.exits.filter((exit) => exit.depth === 1);
+    assert.equal(children.length, 2);
+    for (const child of children) {
+      assert.equal(child.leasable, true);
+      assert.equal(child.children, 0);
+    }
   });
 });
 
@@ -119,7 +142,7 @@ test("a parent cannot be replaced", async () => {
 
 test("a dead or unknown node cannot be replaced", async () => {
   await withTree({ depth: 1, branch: 1 }, async (builder, report) => {
-    const leaf = report.exits[0]!;
+    const leaf = report.exits.find((exit) => exit.depth === 1)!;
     builder.dropNode(leaf.id);
     const nodes = builder.tree.length;
 

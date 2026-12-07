@@ -2,10 +2,10 @@
  * The tree pool.
  *
  * One Tuxler session per node. A node's exit is the tunnel its children dial
- * through, so a tree of depth D yields `branch^D` leasable leaves and consumes
- * every non-leaf as a tunnel. Depth multiplies rotation budget from level 2 down,
- * because children of the same parent share that parent's egress IP and therefore
- * that parent's bucket.
+ * through, so a tree of depth D yields `branch^D` leaves, and every ready exit
+ * (the root included) is leasable while its session is held. Depth multiplies
+ * rotation budget from level 2 down, because children of the same parent share
+ * that parent's egress IP and therefore that parent's bucket.
  *
  * Measured constraints this encodes:
  *   - the relay ignores a second change inside a few seconds -> `pacingMs`
@@ -78,6 +78,8 @@ export interface TreeNode {
   status: NodeStatus;
   ip: string | null;
   port: number | null;
+  /** The relay server that serves `port`; the address a consumer must dial. */
+  relayHost: string | null;
   country: string | null;
   /** The relay's two-letter country claim; `country` is the display name. */
   countryIso: string | null;
@@ -252,10 +254,15 @@ export interface TreeReport {
     depth: number;
     ip: string;
     port: number;
+    /** The relay host that serves `port`; `ip` is the residential egress identity. */
+    relayHost: string | null;
     country: string | null;
     countryIso: string | null;
     city: string | null;
+    /** Every held exit is leasable, including a root that carries children. */
     leasable: boolean;
+    /** This exit's direct children, all of which die with it. */
+    children: number;
     registryCountry: string | null;
     probeOk: boolean;
     probedIp: string | null;
@@ -714,6 +721,7 @@ export class TreeBuilder {
     if (node.ip !== null) this.ledger.release(node.ip, `${this.instanceId}:${node.id}`);
     node.ip = null;
     node.port = null;
+    node.relayHost = null;
     node.country = null;
     node.countryIso = null;
     node.registryCountry = null;
@@ -852,6 +860,7 @@ export class TreeBuilder {
         }
         node.ip = outcome.ip;
         node.port = outcome.port;
+        node.relayHost = session.snapshot().host;
         node.country = outcome.location.country;
         node.countryIso = outcome.location.countryIso;
         node.city = outcome.location.city;
@@ -952,6 +961,7 @@ export class TreeBuilder {
       status: "pending",
       ip: null,
       port: null,
+      relayHost: null,
       country: null,
       countryIso: null,
       registryCountry: null,
@@ -1053,6 +1063,9 @@ export class TreeBuilder {
     const nodes = [...this.nodes.values()];
     const ready = nodes.filter((node) => node.status === "ready");
     const leaves = ready.filter((node) => node.children.length === 0);
+    // A root is a standalone exit while its session is held, so every ready exit
+    // is leasable, not just the childless ones.
+    const exits = ready.filter((node) => node.ip !== null && node.port !== null);
     const byDepth = [...new Set(nodes.map((node) => node.depth))]
       .sort((a, b) => a - b)
       .map((depth) => ({
@@ -1071,32 +1084,32 @@ export class TreeBuilder {
       nodes: nodes.length,
       ready: ready.length,
       leaves: leaves.length,
-      leasable: leaves.filter((node) => this.exits.has(node.id)).length,
+      leasable: ready.filter((node) => this.exits.has(node.id)).length,
       uniqueIps: new Set(
         ready.filter((node) => node.ip !== null).map((node) => node.ip),
       ).size,
       changesSpent: nodes.reduce((total, node) => total + node.changesSpent, 0),
       failures: { ...this.failures },
       byDepth,
-      exits: leaves
-        .filter((node) => node.ip !== null && node.port !== null)
-        .map((node) => ({
-          id: node.id,
-          depth: node.depth,
-          ip: node.ip!,
-          port: node.port!,
-          country: node.country,
-          countryIso: node.countryIso,
-          city: node.city,
-          leasable: this.exits.has(node.id),
-          registryCountry: node.registryCountry,
-          probeOk: node.probeOk,
-          probedIp: node.probedIp,
-          probedCountry: node.probedCountry,
-          lastProbeAt: node.lastProbeAt,
-          probeFailure: node.probeFailure,
-          probeFailures: node.probeFailures,
-        })),
+      exits: exits.map((node) => ({
+        id: node.id,
+        depth: node.depth,
+        ip: node.ip!,
+        port: node.port!,
+        relayHost: node.relayHost,
+        country: node.country,
+        countryIso: node.countryIso,
+        city: node.city,
+        leasable: this.exits.has(node.id),
+        children: node.children.length,
+        registryCountry: node.registryCountry,
+        probeOk: node.probeOk,
+        probedIp: node.probedIp,
+        probedCountry: node.probedCountry,
+        lastProbeAt: node.lastProbeAt,
+        probeFailure: node.probeFailure,
+        probeFailures: node.probeFailures,
+      })),
     };
   }
 
@@ -1107,9 +1120,10 @@ export class TreeBuilder {
   /**
    * Remove a ready exit the shared registry shadowed.
    *
-   * Leaf only: a parent is a tunnel, so dropping one would strand its children.
-   * The leaf's session and tunnel are released, and its IP is handed back to the
-   * ledger, so it stops being leasable or held.
+   * Leaf only: dropping a parent would strand the children dialled through it, so
+   * the runner drops a productive root with `dropSubtree` instead. The leaf's
+   * session and tunnel are released, and its IP is handed back to the ledger, so it
+   * stops being leasable or held.
    */
   dropNode(nodeId: string): void {
     const node = this.nodes.get(nodeId);
