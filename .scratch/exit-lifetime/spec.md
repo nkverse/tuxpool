@@ -1,14 +1,14 @@
 # Exit lifetime and root reuse
 
-Status: ready-for-agent
+Status: ready-for-human
 
 Related: ADR-0001 §2–§4, `docs/measurements.md` §2, §4, §8 and §12, `README.md`
 "Non-negotiables", `GLOSSARY.md` (Bucket, Exit, Change, Allowance).
 
 Measured on 2026-12-06 (`docs/measurements.md` §12). The verdict is a combined reading: a root is
 leasable **while the runner holds the session**, every exit is **session-bound for lifetime**, and
-the port is **anonymous while alive**. Ticket 01 is resolved; ticket 02 applies the root-lease
-slice and ends at a deployable commit. The schema bump and `npm run prod:check` are the human gate.
+the port is **anonymous while alive**. Both tickets are code complete; the remaining gate is the
+deploy and the live `npm run prod:check` against schema 4.
 
 ## Problem Statement
 
@@ -147,10 +147,13 @@ implements only that policy.
 Policy consequences, stated now so the implementer does not invent them later:
 
 - **Roots leasable.** A root may appear in `TreeReport.exits` as a leasable exit and be
-  registered. The exit record needs the relay host in addition to `ip` and `port`, and a role or
-  parent marker so the cockpit can distinguish a tunnel that is also a lease from a leaf.
+  registered. The exit record needs the relay host in addition to `ip` and `port`, a role marker
+  so the cockpit can distinguish a tunnel that is also a lease from a leaf, and — for a child —
+  the parent chain (`via`), because a child is never reachable on its own port.
 - **Children survive.** A parent failure retires the tunnel, keeps the children that still pass
-  a probe, and stops treating ancestry as liveness. The probe becomes the only liveness input.
+  a probe, and stops treating ancestry as liveness. Liveness requires a passing probe **and** a
+  complete dial path; a record that cannot be dialled is never live, and ancestry alone never
+  keeps an exit live.
 - **Exits anonymous.** The lease layer must authenticate; a record's `ip:port` is treated as
   public. This is a constraint on the future edge relay, not a change to the registry today.
 - **Exits session-bound.** No code change. The rationale is recorded and the question closes.
@@ -166,6 +169,8 @@ does not assert private maps or call order.
   Prior art: `src/tree.test.ts` probe cases and `src/probe.test.ts`.
 - **Fake relay:** if the verdict makes roots leasable or children survivable, the policy test uses
   the existing fake relay and fake dialer to prove the reported exits and the unregister calls.
+  The runner names three injection seams for this: `bucketReader` (never log in to the real
+  relay), `probe` (never touch the network), and `resolveEndpoint` (map relay hosts to loopback).
   Prior art: `src/tuxler/fake-relay.ts`, `src/runner.test.ts` per-bucket accounting.
 - **Live:** `npm run probe:lifetime` is manual and is the only check that touches the real relay.
   Its result is the evidence recorded in `docs/measurements.md`, not a CI gate.

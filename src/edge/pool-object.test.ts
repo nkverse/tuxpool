@@ -12,7 +12,6 @@ import test from "node:test";
 
 import { defaultPoolConfig, type PoolConfig } from "../pool/config.ts";
 import type { CommandRecord } from "../pool/protocol.ts";
-import { SNAPSHOT_SCHEMA } from "../pool/protocol.ts";
 import { PoolObject } from "./pool-object.ts";
 
 const NOW = Date.now();
@@ -1191,7 +1190,9 @@ test("an old record with no probe fields loads unverified", async () => {
 });
 
 test("the snapshot reports schema 4", () => {
-  assert.equal(SNAPSHOT_SCHEMA, 4);
+  const fake = fakeContext(undefined);
+  const pool = new PoolObject(fake.ctx, env as never);
+  assert.equal(pool.snapshot().schema, 4);
 });
 
 test("register refuses a record without a relay host and stores nothing", async () => {
@@ -1246,17 +1247,19 @@ test("register refuses a missing, negative or non-integer depth and stores nothi
   }
 });
 
-test("an accepted record stores its relay host and depth unchanged", async () => {
+test("an accepted record stores its relay host, depth and via chain unchanged", async () => {
   const fake = fakeContext(undefined);
   const pool = new PoolObject(fake.ctx, env as never);
   await settle();
 
+  const via = [{ relayHost: "server53.ipsharkk.com", port: 30_000, ip: "198.51.100.9" }];
   const response = await pool.fetch(
     registerRequest(
       baseRecord({
         slot: "slot-a",
         relayHost: "server53.ipsharkk.com",
         depth: 1,
+        via,
         probeOk: false,
       }),
     ),
@@ -1266,9 +1269,53 @@ test("an accepted record stores its relay host and depth unchanged", async () =>
   const [stored] = pool.snapshot().exits;
   assert.equal(stored?.relayHost, "server53.ipsharkk.com");
   assert.equal(stored?.depth, 1);
+  assert.deepEqual(stored?.via, via);
   const [listed] = await pool.list();
   assert.equal(listed?.relayHost, "server53.ipsharkk.com");
   assert.equal(listed?.depth, 1);
+  assert.deepEqual(listed?.via, via);
+});
+
+test("register refuses a child without a via chain and stores nothing", async () => {
+  for (const via of [undefined, [], [{ relayHost: "", port: 1, ip: "198.51.100.9" }]]) {
+    const fake = fakeContext(undefined);
+    const pool = new PoolObject(fake.ctx, env as never);
+    await settle();
+
+    const response = await pool.fetch(
+      registerRequest(baseRecord({ slot: "slot-a", depth: 1, ...(via === undefined ? {} : { via }) })),
+    );
+
+    assert.equal(response.status, 400);
+    const body = (await response.json()) as { error?: string };
+    assert.match(body.error ?? "", /^record\.via required for a child exit$/);
+    assert.deepEqual(pool.snapshot().exits, [], "a refused record is stored nowhere");
+  }
+});
+
+test("a child with a via chain is dialable and live on a fresh probe", async () => {
+  const fake = fakeContext(undefined);
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const response = await pool.fetch(
+    registerRequest(
+      baseRecord({
+        slot: "slot-a",
+        ip: "198.51.100.11",
+        port: 30_011,
+        depth: 1,
+        via: [{ relayHost: "server53.ipsharkk.com", port: 30_010, ip: "198.51.100.10" }],
+        probeOk: true,
+        lastProbeAt: NOW,
+        probeExpiresAt: NOW + MINUTE,
+        live: false,
+      }),
+    ),
+  );
+
+  assert.equal(response.status, 200);
+  assert.equal(pool.snapshot().exits[0]?.live, true);
 });
 
 test("a stored record with no relay host or depth loads with nulls and is not live", async () => {

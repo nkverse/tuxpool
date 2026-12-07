@@ -26,8 +26,7 @@ import type { EndpointResolver } from "./tuxler/transport.ts";
 import {
   ChangeLedger,
   TreeBuilder,
-  type ProbeInput,
-  type ProbeResult,
+  type ProbeFn,
   type TreeReport,
 } from "./tree.ts";
 
@@ -71,7 +70,7 @@ export interface SlotOptions {
   /** Where `serverN.ipsharkk.com` resolves; identity in production, loopback in tests. */
   resolveEndpoint?: EndpointResolver;
   /** The live exit probe, injected so tests never touch the network. */
-  probe?: (input: ProbeInput) => Promise<ProbeResult>;
+  probe?: ProbeFn;
   /** Read this slot's bucket; injected so tests never log in to the real relay. */
   bucketReader?: (options: BucketOptions) => Promise<BucketState>;
   log?: (line: string) => void;
@@ -222,7 +221,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       // Replacing a parent would either strand its children or silently drop the
       // whole subtree behind a live root, so a productive root is refused by name.
       if (target.children > 0) {
-        return `cannot rotate a root that carries ${target.children} child(ren); rotate a child or drain`;
+        return `cannot rotate an exit that carries ${target.children} child(ren); rotate a child or drain`;
       }
       // Rotating buys a change from the bucket that pays for this exit: its
       // parent's, or home when it is a root. Its siblings' bucket, not home.
@@ -339,6 +338,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         relayHost: exit.relayHost,
         port: exit.port,
         depth: exit.depth,
+        via: exit.via,
         country: exit.country,
         city: exit.city,
         slot: slotName,
@@ -387,12 +387,14 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   const settle = async (): Promise<void> => {
     if (options.registry === undefined) return;
     for (const builder of builders) {
-      // Re-read by id: shadowing a productive root drops its children too, and a
-      // stale snapshot entry must not put them back in the registry.
-      for (const id of builder.snapshot().exits.map((exit) => exit.id)) {
-        const exit = builder.snapshot().exits.find((entry) => entry.id === id);
-        if (exit === undefined) continue;
-        await settleOne(builder, exit);
+      // One snapshot per exit, and an id that a shadowed parent dropped is simply
+      // absent from the next read, so its children are never put back.
+      const seen = new Set<string>();
+      for (;;) {
+        const next = builder.snapshot().exits.find((exit) => !seen.has(exit.id));
+        if (next === undefined) break;
+        seen.add(next.id);
+        await settleOne(builder, next);
       }
     }
   };

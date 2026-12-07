@@ -70,6 +70,9 @@ export interface ProbeResult {
   detail?: string | null;
 }
 
+/** The live probe, injected so tests never touch the network. */
+export type ProbeFn = (input: ProbeInput) => Promise<ProbeResult>;
+
 export interface TreeNode {
   id: string;
   depth: number;
@@ -142,7 +145,7 @@ export interface TreeOptions {
    * The live exit probe. It is injected so tests never touch the network; the
    * default dials the probe endpoint through the exit's own tunnel.
    */
-  probe?: (input: ProbeInput) => Promise<ProbeResult>;
+  probe?: ProbeFn;
   onEvent?: (event: TreeEvent) => void;
 }
 
@@ -263,6 +266,8 @@ export interface TreeReport {
     leasable: boolean;
     /** This exit's direct children, all of which die with it. */
     children: number;
+    /** The parent chain to dial first: empty for a root, `[root]` for a child. */
+    via: Array<{ relayHost: string; port: number; ip: string }>;
     registryCountry: string | null;
     probeOk: boolean;
     probedIp: string | null;
@@ -567,7 +572,7 @@ export class TreeBuilder {
     silenceMs?: number;
     changes?: ChangeLedger;
     resolveEndpoint?: EndpointResolver;
-    probe?: (input: ProbeInput) => Promise<ProbeResult>;
+    probe?: ProbeFn;
   };
   private readonly nodes = new Map<string, TreeNode>();
   private readonly sessions = new Map<string, TuxlerSession>();
@@ -1059,13 +1064,37 @@ export class TreeBuilder {
     return this.report(reached);
   }
 
+  /**
+   * The parent chain a consumer must dial before this exit's own port, root first.
+   * A root has no via; a child is only reachable through its parent, so its record
+   * carries the chain rather than pretending the port is standalone.
+   */
+  private viaFor(node: TreeNode): Array<{ relayHost: string; port: number; ip: string }> {
+    const hops: Array<{ relayHost: string; port: number; ip: string }> = [];
+    let parentId = node.parent;
+    while (parentId !== null) {
+      const parent = this.nodes.get(parentId);
+      if (
+        parent === undefined ||
+        parent.relayHost === null ||
+        parent.port === null ||
+        parent.ip === null
+      ) {
+        break;
+      }
+      hops.unshift({ relayHost: parent.relayHost, port: parent.port, ip: parent.ip });
+      parentId = parent.parent;
+    }
+    return hops;
+  }
+
   private report(depthReached: number): TreeReport {
     const nodes = [...this.nodes.values()];
     const ready = nodes.filter((node) => node.status === "ready");
     const leaves = ready.filter((node) => node.children.length === 0);
     // A root is a standalone exit while its session is held, so every ready exit
     // is leasable, not just the childless ones.
-    const exits = ready.filter((node) => node.ip !== null && node.port !== null);
+    const readyExits = ready.filter((node) => node.ip !== null && node.port !== null);
     const byDepth = [...new Set(nodes.map((node) => node.depth))]
       .sort((a, b) => a - b)
       .map((depth) => ({
@@ -1091,7 +1120,7 @@ export class TreeBuilder {
       changesSpent: nodes.reduce((total, node) => total + node.changesSpent, 0),
       failures: { ...this.failures },
       byDepth,
-      exits: exits.map((node) => ({
+      exits: readyExits.map((node) => ({
         id: node.id,
         depth: node.depth,
         ip: node.ip!,
@@ -1102,6 +1131,7 @@ export class TreeBuilder {
         city: node.city,
         leasable: this.exits.has(node.id),
         children: node.children.length,
+        via: this.viaFor(node),
         registryCountry: node.registryCountry,
         probeOk: node.probeOk,
         probedIp: node.probedIp,

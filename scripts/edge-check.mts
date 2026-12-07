@@ -635,9 +635,54 @@ async function main(): Promise<void> {
   assert.equal(rootRecord?.depth, 0);
   ok("a depth-0 root with probe evidence is live and carries its relay host and depth");
 
+  // A child is only reachable through its parent, so its record must carry the
+  // chain. Without it the address is not dialable and must be refused.
+  const childNoVia = exit({
+    ip: ip(11),
+    port: 30_011,
+    slot: "edge-child-novia",
+    depth: 1,
+  });
+  const noVia = await fetch(`${url}/v1/register`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ record: childNoVia }),
+  });
+  assert.equal(noVia.status, 400, "a child with no via chain must be refused");
+  const noViaBody = (await noVia.json()) as { error?: string };
+  assert.match(noViaBody.error ?? "", /^record\.via required for a child exit$/);
+
+  const via = [{ relayHost: "server53.ipsharkk.com", port: 30_010, ip: ip(10) }];
+  await api<RegisterResult>("/v1/register", {
+    record: exit({
+      ip: ip(11),
+      port: 30_011,
+      slot: "edge-child-lease",
+      relayHost: "server53.ipsharkk.com",
+      depth: 1,
+      via,
+      requestedCountry: "US",
+      country: "United States",
+      relayCountryIso: "US",
+      registryCountry: "US",
+      probedCountry: "US",
+      probedIp: ip(11),
+      probeOk: true,
+      lastProbeAt: Date.now(),
+      probeExpiresAt: Date.now() + 2 * 60_000,
+      live: false,
+    }),
+  });
+  const childRecord = (await api<PoolSnapshot>("/v1/snapshot")).exits.find(
+    (record) => record.ip === ip(11),
+  );
+  assert.equal(childRecord?.live, true, "a fresh probe makes a depth-1 child live");
+  assert.deepEqual(childRecord?.via, via, "the child carries the chain a consumer dials");
+  ok("a child without a via chain is refused; with one it is live and addressable");
+
+  await api("/v1/unregister", { ip: ip(11), port: 30_011, slot: "edge-child-lease" });
   await api("/v1/unregister", { ip: ip(10), port: 30_010, slot: "edge-root-lease" });
   ok("the exit addressing checks clean up after themselves");
-
   // --- browser session authentication ---------------------------------------
   // Node's fetch has no cookie jar, so the Set-Cookie header is parsed and sent
   // back by hand, exactly as a browser would.

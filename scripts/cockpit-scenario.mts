@@ -94,6 +94,7 @@ const CHILD_EXIT = {
   relayHost: "server1.ipsharkk.com",
   port: 31_002,
   depth: 1,
+  via: [{ relayHost: "server1.ipsharkk.com", port: 31_001, ip: "198.51.100.10" }],
   country: "US",
   city: "Ashburn",
   bucket: "203.0.113.7",

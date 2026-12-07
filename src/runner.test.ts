@@ -323,7 +323,7 @@ test("rotating a productive root is refused by name and changes nothing", async 
 
     assert.equal(
       ack,
-      "cannot rotate a root that carries 2 child(ren); rotate a child or drain",
+      "cannot rotate an exit that carries 2 child(ren); rotate a child or drain",
     );
     assert.equal(result.leasable, 3, "the root and both children are still held");
     assert.equal(relay.stats().changeRequests, 3, "no replacement change was bought");
@@ -372,6 +372,10 @@ test("rotating a child replaces only that child, and the root registers its prob
     assert.equal(local[0]!.ip, "198.51.100.10");
     assert.equal(local[0]!.depth, 0, "the root is registered as a depth-0 exit");
     assert.equal(typeof local[0]!.relayHost, "string");
+    assert.deepEqual(local[0]!.via, [], "a root carries no parent chain");
+    const childRecord = local.find((record) => record.depth === 1)!;
+    assert.equal(childRecord.via?.length, 1, "a child carries its parent chain");
+    assert.equal(childRecord.via?.[0]?.ip, local[0]!.ip);
     assert.equal(local[0]!.probeOk, true, "the root's probe evidence reaches the registry");
     assert.notEqual(local[0]!.lastProbeAt, null);
     assert.equal(local[0]!.probedIp, "198.51.100.10");

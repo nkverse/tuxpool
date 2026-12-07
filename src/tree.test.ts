@@ -106,12 +106,18 @@ test("a productive root is reported as a leasable exit beside its children", asy
     assert.equal(root.leasable, true);
     assert.equal(root.children, 2);
     assert.equal(root.relayHost, "server1.ipsharkk.com");
+    assert.deepEqual(root.via, [], "a root is dialled directly, with no chain");
 
     const children = report.exits.filter((exit) => exit.depth === 1);
     assert.equal(children.length, 2);
     for (const child of children) {
       assert.equal(child.leasable, true);
       assert.equal(child.children, 0);
+      assert.deepEqual(
+        child.via,
+        [{ relayHost: root.relayHost, port: root.port, ip: root.ip }],
+        "a child carries the parent chain a consumer must dial",
+      );
     }
   });
 });

@@ -25,6 +25,26 @@ _Avoid_: quota key, identity
 One held `ip:port` relay tunnel, supplied by a **slot**.
 _Avoid_: proxy, node, tunnel
 
+**Root**:
+The depth-0 **exit** a **runner** buys from its own **bucket**. It is a tunnel for its children
+and, while the runner holds the session, also a **lease**.
+_Avoid_: parent, gateway
+
+**Child**:
+An **exit** bought from a **root**'s bucket. It is reachable only through its root and dies with
+it.
+_Avoid_: leaf, node
+
+**Lease**:
+A usable **exit** handed to a consumer while its **runner** still holds the session. A lease never
+outlives its session.
+_Avoid_: rental, assignment
+
+**Relay host**:
+The `serverN` relay server that serves an **exit**'s port. `(relay host, port)` is the address a
+consumer dials; the **exit**'s IP is only its egress identity.
+_Avoid_: server, endpoint
+
 **Allowance**:
 How many changes a **bucket** may still spend. An unmetered **bucket** has no allowance.
 _Avoid_: budget, quota, credits

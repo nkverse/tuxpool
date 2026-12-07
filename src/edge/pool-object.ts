@@ -24,6 +24,7 @@ import {
   validateStartParams,
   type PoolConfig,
 } from "../pool/config.ts";
+import type { RelayHop } from "@tuxpool/protocol";
 import { reconcile, type ExitRecord, type RegisterResult } from "../pool/registry.ts";
 import {
   applyCommandEvent,
@@ -1625,12 +1626,17 @@ function parseRecord(value: unknown): ExitRecord | Response {
   if (typeof depth !== "number" || !Number.isInteger(depth) || depth < 0) {
     return fail("record.depth must be a non-negative integer");
   }
+  // A root is dialled directly; a child is only reachable through its parent, so
+  // its record must carry the chain. Without it the address is not dialable.
+  const via = depth === 0 ? [] : readVia(record.via);
+  if (via === null) return fail("record.via required for a child exit");
   const firstSeen = typeof record.firstSeen === "number" ? record.firstSeen : Date.now();
   return {
     ip,
     relayHost,
     port,
     depth,
+    via,
     country: typeof record.country === "string" ? record.country : null,
     city: typeof record.city === "string" ? record.city : null,
     slot,
@@ -1658,11 +1664,13 @@ function parseRecord(value: unknown): ExitRecord | Response {
 function normaliseStoredRecord(record: Partial<ExitRecord>): ExitRecord {
   const relayHost = storedRelayHost(record.relayHost);
   const depth = storedDepth(record.depth);
+  const via = storedVia(record.via);
   return {
     ip: record.ip ?? "",
     relayHost,
     port: record.port ?? 0,
     depth,
+    via,
     country: record.country ?? null,
     city: record.city ?? null,
     slot: record.slot ?? "",
@@ -1676,7 +1684,7 @@ function normaliseStoredRecord(record: Partial<ExitRecord>): ExitRecord {
     // A record written before the relay host existed cannot be dialled, so its
     // probe evidence is stale by construction: it loads unverified and stays
     // out of the live list until it is registered again with addressing.
-    probeOk: isDialable({ relayHost, depth }) && record.probeOk === true,
+    probeOk: isDialable({ relayHost, depth, via }) && record.probeOk === true,
     lastProbeAt: typeof record.lastProbeAt === "number" ? record.lastProbeAt : null,
     probeExpiresAt:
       typeof record.probeExpiresAt === "number" ? record.probeExpiresAt : null,
@@ -1696,13 +1704,38 @@ function storedDepth(value: number | null | undefined): number | null {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
 }
 
+/** One hop of a child's parent chain, or null when any hop is not dialable. */
+function readVia(value: unknown): RelayHop[] | null {
+  if (!Array.isArray(value) || value.length === 0) return null;
+  const hops: RelayHop[] = [];
+  for (const raw of value) {
+    if (raw === null || typeof raw !== "object") return null;
+    const hop = raw as Record<string, unknown>;
+    if (typeof hop.relayHost !== "string" || hop.relayHost.trim() === "") return null;
+    if (typeof hop.port !== "number" || !Number.isInteger(hop.port) || hop.port <= 0) return null;
+    if (typeof hop.ip !== "string" || hop.ip === "") return null;
+    hops.push({ relayHost: hop.relayHost, port: hop.port, ip: hop.ip });
+  }
+  return hops;
+}
+
+/** A stored chain is evidence only when every hop is still dialable. */
+function storedVia(value: RelayHop[] | null | undefined): RelayHop[] | null {
+  if (!Array.isArray(value) || value.length === 0) return null;
+  return readVia(value);
+}
+
 /**
  * Whether a consumer could dial this record from the record alone. `ip` is the
- * residential egress identity; `(relayHost, port)` is the address, and `depth`
- * says whether it is a root or a child.
+ * residential egress identity; `(relayHost, port)` is the address, `depth` says
+ * whether it is a root or a child, and a child also needs its parent chain.
  */
-function isDialable(record: Pick<ExitRecord, "relayHost" | "depth">): boolean {
-  return storedRelayHost(record.relayHost) !== null && storedDepth(record.depth) !== null;
+function isDialable(record: Pick<ExitRecord, "relayHost" | "depth" | "via">): boolean {
+  const host = storedRelayHost(record.relayHost);
+  const depth = storedDepth(record.depth);
+  if (host === null || depth === null) return false;
+  if (depth === 0) return true;
+  return storedVia(record.via) !== null;
 }
 
 /**
@@ -1711,7 +1744,7 @@ function isDialable(record: Pick<ExitRecord, "relayHost" | "depth">): boolean {
  * has not expired.
  */
 function isEffectivelyLive(
-  record: Pick<ExitRecord, "probeOk" | "probeExpiresAt" | "relayHost" | "depth">,
+  record: Pick<ExitRecord, "probeOk" | "probeExpiresAt" | "relayHost" | "depth" | "via">,
   now: number,
 ): boolean {
   return (

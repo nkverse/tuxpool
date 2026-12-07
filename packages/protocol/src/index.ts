@@ -51,6 +51,15 @@ export interface SlotActionView {
   reason: string | null;
 }
 
+/** One hop in the chain a child exit is dialled through, root first. */
+export interface RelayHop {
+  /** The relay server serving this hop's port. */
+  relayHost: string;
+  port: number;
+  /** The hop's residential egress identity, for evidence and duplicate checks. */
+  ip: string;
+}
+
 export interface ExitRecord {
   /** The exit address the relay gave us. Two records with the same IP are duplicates. */
   ip: string;
@@ -66,6 +75,12 @@ export interface ExitRecord {
    * before the field existed. A root is a tunnel and, since schema 4, also a lease.
    */
   depth?: number | null;
+  /**
+   * The parent chain to dial before `(relayHost, port)`, root first. Empty for a
+   * root; non-empty for a child, which is never reachable on its own port. Null
+   * only for a record written before the field existed.
+   */
+  via?: RelayHop[] | null;
   country: string | null;
   city: string | null;
   /** The slot (or runner) that holds it, e.g. `slot-3`. */
