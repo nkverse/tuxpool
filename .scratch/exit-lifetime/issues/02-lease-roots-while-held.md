@@ -9,7 +9,7 @@ authenticated by the pool, never by knowing the port.
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 ## Acceptance
 
