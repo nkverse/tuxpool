@@ -24,11 +24,13 @@
     "prepare": "git config core.hooksPath .githooks || true",
     "preflight": "node --import tsx scripts/preflight.mts",
     "worktree:new": "node --import tsx scripts/worktree.mts",
+    "prelint": "npm run preflight",
     "lint": "npm run typecheck && npm run web:typecheck && tsc -p tsconfig.test.json --noEmit && knip",
     "check:issues": "node --import tsx scripts/check-issues.mts",
     "prod:check": "node --import tsx scripts/prod-check.mts",
-    "deploy": "npm run preflight && npm run web:build && npm --prefix web run astryx -- doctor --built dist && wrangler deploy --durable-objects-code-update-mode immediate",
+    "deploy": "node --env-file-if-exists=.env --import tsx scripts/deploy.mts",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
+    "pretest": "npm run preflight",
     "test": "node --import tsx --test --test-timeout=60000 'src/**/*.test.ts' 'web/src/**/*.test.ts' 'packages/**/*.test.ts'"
   },
   "dependencies": {
