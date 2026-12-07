@@ -81,6 +81,8 @@ interface Bucket {
   meteredEmpty: number;
   emptyChanges: number;
   saturatedUntil: number;
+  /** How many cooldowns this Bucket has entered; cumulative for the Slot. */
+  cooldownsUsed: number;
   /** Epoch ms at which the relay's reset clears exhaustion; `0` when not exhausted. */
   exhaustedUntil: number;
   lastIssuedIp: string | null;
@@ -93,6 +95,7 @@ function freshBucket(): Bucket {
     meteredEmpty: 0,
     emptyChanges: 0,
     saturatedUntil: 0,
+    cooldownsUsed: 0,
     exhaustedUntil: 0,
     lastIssuedIp: null,
     lastChangeAt: null,
@@ -170,14 +173,36 @@ export class SupplyTracker {
    * A Change was metered and produced no usable Exit: a duplicate held by a live
    * owner, a registry-shadowed exit, an exit that was dead on probe, or an
    * `incomplete` reply.
+   *
+   * Crossing `strikes` starts a cooldown, and the cooldown count moves once. A
+   * note while a cooldown is already running does not restart or recount it, so
+   * the figure answers "how many cooldowns has this Bucket entered", not "how many
+   * metered empties did it have".
    */
   noteMeteredEmpty(key: string, now = Date.now()): void {
     const bucket = this.bucket(key);
     bucket.meteredEmpty += 1;
     bucket.emptyChanges += 1;
-    if (bucket.meteredEmpty >= this.strikes) {
+    if (bucket.meteredEmpty >= this.strikes && bucket.saturatedUntil <= now) {
       bucket.saturatedUntil = now + this.cooldownMs;
+      bucket.cooldownsUsed += 1;
     }
+  }
+
+  /**
+   * How many cooldowns `key` has entered. Cumulative for the Slot: a productive
+   * purchase clears the current cooldown but does not erase the count, because a
+   * Bucket that re-saturates after using one is dry.
+   */
+  cooldownsUsed(key: string): number {
+    return this.buckets.get(key)?.cooldownsUsed ?? 0;
+  }
+
+  /** Epoch ms at which `key`'s cooldown ends, or `0` when no cooldown is running. */
+  cooldownEnd(key: string, now = Date.now()): number {
+    const bucket = this.buckets.get(key);
+    if (bucket === undefined || bucket.saturatedUntil <= now) return 0;
+    return bucket.saturatedUntil;
   }
 
   /** A Change produced a unique live Exit: the streak and the cooldown clear. */

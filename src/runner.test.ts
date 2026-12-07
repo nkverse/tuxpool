@@ -2720,6 +2720,333 @@ test("stop during a below-threshold hold wins with stop-requested and no recycle
   }
 });
 
+// ---------------------------------------------------------------------------
+// Re-saturation (supply-rotation ticket 02).
+//
+// A Bucket that saturates once gets its cooldown and a fair second chance; the
+// Slot holds through it and resumes buying. A Bucket that comes back metered-empty
+// after that cooldown is dry. The exception is a first cooldown that would outlast
+// the hold: waiting for it protects nothing. These cases drive `runSlot` so the
+// decision is proven where every other hold behaviour is proven.
+// ---------------------------------------------------------------------------
+
+test("a first cooldown with a below-threshold pool holds and resumes buying", async () => {
+  const lines: string[] = [];
+  const relay = await FakeRelay.start({
+    // Build .10; the first refill Root .12 is shadowed; after the cooldown the
+    // retry buys .14, and the pass then spends the last Change on .16.
+    changes: [
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.12" },
+      { kind: "changed", ip: "198.51.100.14" },
+      { kind: "changed", ip: "198.51.100.16" },
+    ],
+    changesUsed: 0,
+    changesLimit: 10,
+    // The Root Bucket has no Allowance, so nothing but home can be bought.
+    viaExitChangesUsed: 10,
+    tunnelHosts: TUNNELS,
+  });
+  const registry = new RefillRegistry();
+  const state = { holding: false };
+  const started = Date.now();
+  try {
+    await registerOther(registry, ["198.51.100.12"]);
+
+    const result = await runSlot({
+      // Four home Changes: the build, the shadowed first attempt, and two Roots
+      // after the cooldown. The pool stays below the requested shape of 3
+      // throughout the first cooldown, so only the cooldown rule can keep it
+      // holding.
+      ...refillOptions(relay, {
+        roots: 1,
+        branch: 0,
+        rotateBelow: 3,
+        holdMinutes: 0.02,
+        tickMs: 5,
+        probeIntervalMs: 0,
+        saturationStrikes: 1,
+        saturationCooldownMs: 200,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 4 }),
+        log: (line) => lines.push(line),
+      }),
+      registry,
+      slot: "local",
+      probe: holdingProbe(new Set(), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+
+    assert.equal(result.reason, "hold-complete", "a first cooldown is not dryness");
+    assert.equal(result.recycle, true);
+    assert.equal(result.leasable, 3, "the build Root and both resumed Roots are held");
+    assert.equal(relay.stats().changeRequests, 4, "the cooldown spent nothing, then retried");
+    const times = relay.stats().changeRequestTimes;
+    assert.ok(
+      (times[2] ?? 0) - (times[1] ?? 0) >= 150,
+      "the retry came after the cooldown, not during it",
+    );
+    assert.ok(
+      registry.registered.some(
+        (record) => record.slot === "local" && record.ip === "198.51.100.14" && record.depth === 0,
+      ),
+      "the resumed Bucket bought a new Root",
+    );
+    assert.ok(
+      !lines.some((line) => line.startsWith("rotate:")),
+      `a first cooldown that fits the hold rotates nothing; got ${JSON.stringify(lines)}`,
+    );
+    assert.ok(
+      heldFor(started, result.reports) >= 700,
+      "the Slot held to holdMinutes, it did not end early",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a post-cooldown metered empty with a below-threshold pool recycles", async () => {
+  const lines: string[] = [];
+  const relay = await FakeRelay.start({
+    // Build .10; .12 is the first cooldown; .14 comes back metered-empty after it.
+    changes: [
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.12" },
+      { kind: "changed", ip: "198.51.100.14" },
+    ],
+    changesUsed: 0,
+    changesLimit: 10,
+    viaExitChangesUsed: 10,
+    tunnelHosts: TUNNELS,
+  });
+  const registry = new RefillRegistry();
+  const state = { holding: false };
+  const started = Date.now();
+  try {
+    await registerOther(registry, ["198.51.100.12", "198.51.100.14"]);
+
+    const result = await runSlot({
+      ...refillOptions(relay, {
+        roots: 1,
+        branch: 0,
+        rotateBelow: 3,
+        holdMinutes: 0.02,
+        tickMs: 5,
+        probeIntervalMs: 0,
+        saturationStrikes: 1,
+        saturationCooldownMs: 200,
+        // Allowance remains after the retry: the rotation is the cooldown rule,
+        // not a spent ledger.
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 10 }),
+        log: (line) => lines.push(line),
+      }),
+      registry,
+      slot: "local",
+      probe: holdingProbe(new Set(), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+
+    assert.equal(result.reason, "budget-exhausted");
+    assert.equal(result.recycle, true, "a stuck Bucket sends a fresh runner");
+    assert.equal(result.leasable, 1, "only the build Root is still held");
+    assert.equal(relay.stats().changeRequests, 3, "one retry after the cooldown, then rotation");
+    assert.ok(
+      heldFor(started, result.reports) < 900,
+      "the Cycle ended after the retry, not at holdMinutes",
+    );
+    assert.ok(
+      lines.includes(
+        "rotate: own Bucket re-saturated, 1 leasable under 3, recycling for a fresh egress IP",
+      ),
+      `the rotation line names the re-saturation; got ${JSON.stringify(lines)}`,
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("the same post-cooldown metered empty at the threshold keeps holding", async () => {
+  const lines: string[] = [];
+  const relay = await FakeRelay.start({
+    // Build .10; .12 and .14 are both metered-empty home Roots. .16 is the
+    // productive Root the third cooldown could buy, but the hold ends first.
+    changes: [
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.12" },
+      { kind: "changed", ip: "198.51.100.14" },
+      { kind: "changed", ip: "198.51.100.16" },
+    ],
+    changesUsed: 0,
+    changesLimit: 10,
+    viaExitChangesUsed: 10,
+    tunnelHosts: TUNNELS,
+  });
+  const registry = new RefillRegistry();
+  const state = { holding: false };
+  const started = Date.now();
+  try {
+    await registerOther(registry, ["198.51.100.12", "198.51.100.14"]);
+
+    const result = await runSlot({
+      // The build holds 1 leasable Exit, exactly the requested shape, so the same
+      // re-saturation that rotates the test above must not throw the pool away.
+      ...refillOptions(relay, {
+        roots: 1,
+        branch: 0,
+        rotateBelow: 1,
+        holdMinutes: 0.02,
+        tickMs: 5,
+        probeIntervalMs: 0,
+        saturationStrikes: 1,
+        saturationCooldownMs: 200,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 4 }),
+        log: (line) => lines.push(line),
+      }),
+      registry,
+      slot: "local",
+      probe: holdingProbe(new Set(), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+
+    assert.equal(result.reason, "hold-complete", "the pool is at the shape asked for");
+    assert.equal(result.recycle, true);
+    assert.equal(result.leasable, 2, "the build Root and the Root bought after the cooldown");
+    assert.equal(relay.stats().changeRequests, 4);
+    assert.ok(
+      heldFor(started, result.reports) >= 700,
+      "at the threshold the Slot held to holdMinutes",
+    );
+    assert.ok(
+      !lines.some((line) => line.startsWith("rotate:")),
+      `a dry Bucket with a full pool rotates nothing; got ${JSON.stringify(lines)}`,
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("an expired cooldown alone rotates nothing", async () => {
+  const lines: string[] = [];
+  const relay = await FakeRelay.start({
+    // Build .10/.11; the build Child .11 is already held by another live Slot, so
+    // its drop forces the pre-hold refill. That refill buys .12, also shadowed,
+    // which saturates home before the hold begins. No probe sweep runs during the
+    // hold, so the cooldown simply expires without a retry.
+    changes: [
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.11" },
+      { kind: "changed", ip: "198.51.100.12" },
+    ],
+    changesUsed: 0,
+    changesLimit: 10,
+    // One Change for the build Child, none for growth.
+    viaExitChangesUsed: 9,
+    tunnelHosts: TUNNELS,
+  });
+  const registry = new RefillRegistry();
+  const state = { holding: false };
+  const started = Date.now();
+  try {
+    await registerOther(registry, ["198.51.100.11", "198.51.100.12"]);
+
+    const result = await runSlot({
+      // `probeIntervalMs` is longer than the whole hold: the Shadowed home buy
+      // happened before the hold, and nothing asks home for another Change after
+      // the cooldown elapses. The Bucket is `filling` with one cooldown used.
+      ...refillOptions(relay, {
+        roots: 1,
+        branch: 1,
+        rotateBelow: 3,
+        holdMinutes: 0.02,
+        tickMs: 5,
+        probeIntervalMs: 60_000,
+        saturationStrikes: 1,
+        saturationCooldownMs: 100,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 10 }),
+        log: (line) => lines.push(line),
+      }),
+      registry,
+      slot: "local",
+      probe: holdingProbe(new Set(), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+
+    assert.equal(result.reason, "hold-complete", "time alone is not a re-saturation");
+    assert.equal(result.recycle, true);
+    assert.equal(result.leasable, 1, "the build Root is still held");
+    assert.ok(
+      !lines.some((line) => line.startsWith("rotate:")),
+      `an expired cooldown rotates nothing; got ${JSON.stringify(lines)}`,
+    );
+    assert.ok(heldFor(started, result.reports) >= 700, "the Slot held its full time");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a first cooldown that outlasts the hold rotates immediately", async () => {
+  const lines: string[] = [];
+  const relay = await FakeRelay.start({
+    changes: [
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.12" },
+    ],
+    changesUsed: 0,
+    changesLimit: 10,
+    viaExitChangesUsed: 10,
+    tunnelHosts: TUNNELS,
+  });
+  const registry = new RefillRegistry();
+  const started = Date.now();
+  try {
+    await registerOther(registry, ["198.51.100.12"]);
+
+    const result = await runSlot({
+      // A ten-second cooldown against a 1.2-second hold: waiting for it protects
+      // nothing, so the first saturation is the one case that rotates at once.
+      ...refillOptions(relay, {
+        roots: 1,
+        branch: 0,
+        rotateBelow: 3,
+        holdMinutes: 0.02,
+        tickMs: 5,
+        probeIntervalMs: 0,
+        saturationStrikes: 1,
+        saturationCooldownMs: 10_000,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 10 }),
+        log: (line) => lines.push(line),
+      }),
+      registry,
+      slot: "local",
+    });
+
+    assert.equal(result.reason, "budget-exhausted");
+    assert.equal(result.recycle, true);
+    assert.equal(result.leasable, 1, "the build Root is still held");
+    assert.equal(relay.stats().changeRequests, 2, "nothing is bought for a cooldown that cannot finish");
+    assert.ok(
+      heldFor(started, result.reports) < 700,
+      "the Cycle ended at the first cooldown, not at holdMinutes",
+    );
+    assert.ok(
+      lines.includes(
+        "rotate: own Bucket cooldown outlasts hold, 1 leasable under 3, " +
+          "recycling for a fresh egress IP",
+      ),
+      `the rotation line names the exception; got ${JSON.stringify(lines)}`,
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
 test("a refill that spends the last Change rotates in the same tick and reports the spend", async () => {
   const relay = await refillRelay(10);
   const registry = new RefillRegistry();

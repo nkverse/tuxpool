@@ -832,11 +832,17 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     // refill that spent the last Change rotates in the same tick, and no purchase
     // is abandoned between its reservation and its reply. Only the runner's own
     // Bucket is consulted; Root Buckets decide whether Children can still be
-    // bought, not whether a fresh Cycle is worth starting.
+    // bought, not whether a fresh Cycle is worth starting. The cooldown figures
+    // come from the same tracker that records the strike, not a second counter.
+    const now = Date.now();
     const decision = decideRotation({
-      supply: supply.state(HOME_SUPPLY_KEY, Date.now()),
+      supply: supply.state(HOME_SUPPLY_KEY, now),
+      cooldownsUsed: supply.cooldownsUsed(HOME_SUPPLY_KEY),
+      cooldownEndsAt: supply.cooldownEnd(HOME_SUPPLY_KEY, now),
       leasable: totals().leasable,
       rotateBelow,
+      holdEndsAt: until,
+      now,
       draining,
     });
     if (decision.rotate) {
