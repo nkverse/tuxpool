@@ -77,6 +77,9 @@ jobs:
           TUXPOOL_POOL_URL: ${{ vars.TUXPOOL_POOL_URL }}
           TUXPOOL_POOL_TOKEN: ${{ secrets.TUXPOOL_POOL_TOKEN }}
           TUXPOOL_SLOT: slot-${{ inputs.slot }}
+          # Probe held exits every 30 s (ADR-0001 §6); the code default stays 60 s
+          # for library callers and the test suite.
+          EXIT_PROBE_INTERVAL_MS: "30000"
         run: |
           node --import tsx scripts/runner.mts \
             --roots "${{ inputs.roots }}" \

@@ -181,6 +181,52 @@ test("the pacing clock is the Bucket's, and pacing is per key", () => {
   );
 });
 
+test("a cooldown is counted once when it starts, not per metered-empty purchase", () => {
+  const supply = new SupplyTracker({ strikes: 2, cooldownMs: 1_000 });
+  assert.equal(supply.cooldownsUsed("home"), 0, "a fresh Bucket has used no cooldown");
+  assert.equal(supply.cooldownEnd("home", T0), 0, "and has no cooldown end");
+
+  supply.noteMeteredEmpty("home", T0);
+  assert.equal(supply.cooldownsUsed("home"), 0, "a strike below K is not a cooldown");
+
+  supply.noteMeteredEmpty("home", T0 + 1);
+  assert.equal(supply.cooldownsUsed("home"), 1, "crossing K starts the first cooldown");
+  assert.equal(supply.cooldownEnd("home", T0 + 2), T0 + 1_001, "the cooldown end is exposed");
+
+  // The tracker never asks a saturated Bucket to spend again, but even a direct
+  // note must not count the same cooldown twice.
+  supply.noteMeteredEmpty("home", T0 + 500);
+  supply.noteMeteredEmpty("home", T0 + 900);
+  assert.equal(supply.cooldownsUsed("home"), 1, "a running cooldown is not a new cooldown");
+  assert.equal(supply.cooldownEnd("home", T0 + 900), T0 + 1_001);
+});
+
+test("the cooldown figure is per Bucket key, and a productive purchase ends the episode", () => {
+  const supply = new SupplyTracker({ strikes: 1, cooldownMs: 1_000 });
+
+  supply.noteMeteredEmpty("home", T0);
+  supply.noteMeteredEmpty("root-a", T0 + 1);
+  assert.equal(supply.cooldownsUsed("home"), 1);
+  assert.equal(supply.cooldownsUsed("root-a"), 1, "root-a has its own figure");
+  assert.equal(supply.cooldownsUsed("root-b"), 0, "an untouched Bucket has used none");
+
+  // A productive purchase ends the episode and resets the figure, so a Bucket
+  // that recovered is healthy again: the next saturation is a first one.
+  supply.noteProductive("home", T0 + 2);
+  assert.equal(supply.cooldownsUsed("home"), 0, "a productive buy ends the episode");
+  assert.equal(supply.cooldownEnd("home", T0 + 2), 0, "the cooldown is over");
+
+  // Time alone starts no cooldown; the next metered empty after the cooldown does.
+  assert.equal(supply.state("home", T0 + 1_002), "filling");
+  assert.equal(supply.cooldownsUsed("home"), 0);
+  assert.equal(supply.cooldownEnd("home", T0 + 1_002), 0);
+
+  supply.noteMeteredEmpty("home", T0 + 1_003);
+  assert.equal(supply.cooldownsUsed("home"), 1, "the next saturation is a first one again");
+  assert.equal(supply.cooldownEnd("home", T0 + 1_003), T0 + 2_003);
+  assert.equal(supply.cooldownsUsed("root-a"), 1, "the keys never share a count");
+});
+
 test("the defaults live in the tracker: K = 3 and a five-minute cooldown", () => {
   const supply = new SupplyTracker();
   assert.equal(DEFAULT_SATURATION_STRIKES, 3);

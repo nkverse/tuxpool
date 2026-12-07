@@ -31,6 +31,7 @@ import {
 } from "./tree.ts";
 import { HOME_SUPPLY_KEY, SupplyTracker } from "./supply.ts";
 import { MAX_BRANCH, MAX_ROOTS } from "./limits.ts";
+import { decideRotation, rotateBelowFor } from "./rotation.ts";
 
 type RecycleReason =
   | "egress-ip-reused"
@@ -95,6 +96,14 @@ export interface SlotOptions {
   saturationCooldownMs?: number;
   /** Read this slot's bucket; injected so tests never log in to the real relay. */
   bucketReader?: (options: BucketOptions) => Promise<BucketState>;
+  /**
+   * The leasable pool size below which a dry own Bucket ends the Cycle. Defaults
+   * to the configured `roots` (the starting shape), clamped like the floor; an
+   * explicit value is clamped to `0..1000`. `0` disables early rotation, `1`
+   * rotates only on an empty pool, and `TUXPOOL_ROTATE_BELOW` overrides it in the
+   * script. See `src/rotation.ts`.
+   */
+  rotateBelow?: number;
   log?: (line: string) => void;
 }
 
@@ -131,6 +140,9 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   // maximum growth enforces means an oversized config cannot outgrow the cap.
   const branch = Math.max(1, Math.min(options.branch ?? 5, MAX_BRANCH));
   const probeInterval = options.probeIntervalMs ?? EXIT_PROBE_INTERVAL_MS;
+  // Early rotation ends the Cycle when the runner's own Bucket can no longer buy
+  // a Root and the pool is under the shape the operator asked for.
+  const rotateBelow = rotateBelowFor(options.rotateBelow, roots);
 
   let bucket: BucketState;
   try {
@@ -774,6 +786,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   let lastLog = 0;
   let lastBeat = Date.now();
   let lastProbe = Date.now();
+  let rotated = false;
   // Commands are checked every few seconds even though the registry heartbeat is
   // slower: stop should feel immediate, not wait out a 30 s tick.
   while (Date.now() < until && !stopRequested) {
@@ -814,6 +827,29 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       log(`hold: ${live} ready`);
       lastLog = Date.now();
     }
+
+    // After commands, the probe/refill block and the heartbeat have settled: a
+    // refill that spent the last Change rotates in the same tick, and no purchase
+    // is abandoned between its reservation and its reply. Only the runner's own
+    // Bucket is consulted; Root Buckets decide whether Children can still be
+    // bought, not whether a fresh Cycle is worth starting. The cooldown figures
+    // come from the same tracker that records the strike, not a second counter.
+    const now = Date.now();
+    const decision = decideRotation({
+      supply: supply.state(HOME_SUPPLY_KEY, now),
+      cooldownsUsed: supply.cooldownsUsed(HOME_SUPPLY_KEY),
+      cooldownEndsAt: supply.cooldownEnd(HOME_SUPPLY_KEY, now),
+      leasable: totals().leasable,
+      rotateBelow,
+      holdEndsAt: until,
+      now,
+      draining,
+    });
+    if (decision.rotate) {
+      log(`rotate: ${decision.detail}, recycling for a fresh egress IP`);
+      rotated = true;
+      break;
+    }
   }
 
   options.inbox?.failAll("slot ended before the command was applied");
@@ -825,18 +861,25 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   ).size;
   const finalLeasable = finalSnapshots.reduce((total, snap) => total + snap.leasable, 0);
   const finalChangesSpent = finalSnapshots.reduce((total, snap) => total + snap.changesSpent, 0);
+  // The cockpit's last word: every path out of the loop above (hold-complete,
+  // rotation, drain, stop) ends without another heartbeat, so publish the forest
+  // the Slot actually held before the builders are stopped. Without this the
+  // report would be the last tick's, not the end of the Cycle.
+  publish();
   for (const builder of builders) builder.stop();
   await releaseRegistry();
 
   // Stop is the only outcome a new runner would defeat: the cockpit asked for this
-  // slot to end. Drain and budget exhaustion still want a fresh egress IP.
+  // slot to end. Rotation, drain and budget exhaustion all want a fresh egress IP,
+  // and rotation reuses the existing `budget-exhausted` reason so the workflow,
+  // the Supervisor and the protocol need no change.
   return {
     recycle: !stopRequested,
     reason: stopRequested
       ? "stop-requested"
       : draining
         ? "drained"
-        : budgetHit || builtRoots < roots
+        : rotated || budgetHit || builtRoots < roots
           ? "budget-exhausted"
           : "hold-complete",
     bucket,

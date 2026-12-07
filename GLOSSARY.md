@@ -57,6 +57,13 @@ _Avoid_: spend, hit, request
 One generation of a **slot**: the workflow run, its build and its hold.
 _Avoid_: iteration, attempt
 
+**Rotation**:
+A **cycle** ending early because the **runner**'s own **bucket** is dry and the **slot** holds fewer
+leasable **exits** than its starting shape, so the workflow dispatches a fresh egress IP. Not an
+operator action: the `rotate` **command** replaces one held **exit** in place, without ending the
+**cycle**.
+_Avoid_: recycle (the workflow step), restart, failover
+
 **Supervisor**:
 The external scheduler that starts **runners** the **pool** is missing. It never stops anything.
 _Avoid_: reconciler, controller, autoscaler

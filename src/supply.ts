@@ -81,6 +81,8 @@ interface Bucket {
   meteredEmpty: number;
   emptyChanges: number;
   saturatedUntil: number;
+  /** Cooldowns this Bucket has entered since its last productive purchase. */
+  cooldownsUsed: number;
   /** Epoch ms at which the relay's reset clears exhaustion; `0` when not exhausted. */
   exhaustedUntil: number;
   lastIssuedIp: string | null;
@@ -93,6 +95,7 @@ function freshBucket(): Bucket {
     meteredEmpty: 0,
     emptyChanges: 0,
     saturatedUntil: 0,
+    cooldownsUsed: 0,
     exhaustedUntil: 0,
     lastIssuedIp: null,
     lastChangeAt: null,
@@ -114,13 +117,18 @@ function toState(key: string, bucket: Bucket, now: number): SupplyBucketState {
   };
 }
 
+/** Whether this Bucket is inside a cooldown at `now`: the one spelling of the predicate. */
+function coolingDown(bucket: Bucket, now: number): boolean {
+  return bucket.saturatedUntil > now;
+}
+
 /**
  * `exhausted` outranks `saturated`; a cooldown or an announced reset that elapsed
  * is `filling` again.
  */
 function bucketState(bucket: Bucket, now: number): SupplyState {
   if (bucket.exhaustedUntil > now) return "exhausted";
-  if (bucket.saturatedUntil > now) return "saturated";
+  if (coolingDown(bucket, now)) return "saturated";
   return "filling";
 }
 
@@ -170,21 +178,49 @@ export class SupplyTracker {
    * A Change was metered and produced no usable Exit: a duplicate held by a live
    * owner, a registry-shadowed exit, an exit that was dead on probe, or an
    * `incomplete` reply.
+   *
+   * Crossing `strikes` starts a cooldown, and the cooldown count moves once. A
+   * note while a cooldown is already running does not restart or recount it, so
+   * the figure answers "how many cooldowns has this Bucket entered", not "how many
+   * metered empties did it have".
    */
   noteMeteredEmpty(key: string, now = Date.now()): void {
     const bucket = this.bucket(key);
     bucket.meteredEmpty += 1;
     bucket.emptyChanges += 1;
-    if (bucket.meteredEmpty >= this.strikes) {
+    if (bucket.meteredEmpty >= this.strikes && !coolingDown(bucket, now)) {
       bucket.saturatedUntil = now + this.cooldownMs;
+      bucket.cooldownsUsed += 1;
     }
   }
 
-  /** A Change produced a unique live Exit: the streak and the cooldown clear. */
+  /**
+   * How many cooldowns `key` has entered since its last productive purchase. A
+   * productive purchase ends the episode and resets the figure, so a Bucket that
+   * recovered is healthy again; only a saturation that follows without one is a
+   * re-saturation.
+   */
+  cooldownsUsed(key: string): number {
+    return this.buckets.get(key)?.cooldownsUsed ?? 0;
+  }
+
+  /** Epoch ms at which `key`'s cooldown ends, or `0` when no cooldown is running. */
+  cooldownEnd(key: string, now = Date.now()): number {
+    const bucket = this.buckets.get(key);
+    if (bucket === undefined || !coolingDown(bucket, now)) return 0;
+    return bucket.saturatedUntil;
+  }
+
+  /**
+   * A Change produced a unique live Exit: the streak and the cooldown clear, and
+   * the cooldown figure resets because the episode is over. A later saturation is
+   * therefore a first one again, not a re-saturation.
+   */
   noteProductive(key: string, now = Date.now()): void {
     const bucket = this.bucket(key);
     bucket.meteredEmpty = 0;
     bucket.saturatedUntil = 0;
+    bucket.cooldownsUsed = 0;
     bucket.lastProductiveAt = now;
   }
 
