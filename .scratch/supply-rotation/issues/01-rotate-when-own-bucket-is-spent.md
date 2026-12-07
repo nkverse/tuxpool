@@ -18,7 +18,7 @@ the leasable count and the threshold, so a live run explains itself.
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] `npm test`: a Slot whose own Bucket ledger reads zero, holding one leasable Exit with `roots: 3`, ends its hold within a tick with reason `budget-exhausted` and `recycle: true`, and the relay receives no further Change request.
 - [ ] `npm test`: the same spent Bucket with a leasable count at the threshold holds until `holdMinutes`; the assertion is elapsed hold time, because the final reason is `budget-exhausted` in this case too.
