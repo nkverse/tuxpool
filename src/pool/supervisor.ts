@@ -1,10 +1,11 @@
 /**
- * The scheduled supervisor's decision logic.
+ * The supervisor's decision logic, shared by the pool's alarm and the manual script.
  *
  * The supervisor fills the configured inventory and nothing else. It is the only
  * actor that could resurrect a slot the operator stopped on purpose, so intent is
  * checked before liveness and the snapshot is validated before any decision is
- * made. Everything here is pure: the workflow script does the HTTP and `gh` I/O.
+ * made. Everything here is pure: the Durable Object and the workflow script do
+ * the HTTP and `gh` I/O.
  */
 import { validatePoolConfig, type PoolConfig } from "./config.ts";
 
@@ -97,6 +98,15 @@ export function parseSupervisorSnapshot(value: unknown): SupervisorSnapshot {
 export function isSlotRunAlive(run: LiveRun, workflowSlot: string): boolean {
   if (!LIVE_STATUSES.has(run.status)) return false;
   return run.displayTitle.startsWith(`tuxpool slot ${workflowSlot} `);
+}
+
+/**
+ * The run-shaped fact for a slot the pool can already see is alive: an attached
+ * runner, or a dispatch still inside its window. The alarm and the script must
+ * agree on this shape, so the title `isSlotRunAlive` matches lives only here.
+ */
+export function aliveRun(slot: string, status = "in_progress"): LiveRun {
+  return { displayTitle: `tuxpool slot ${workflowSlotName(slot)} c1`, status };
 }
 
 /** Strip the `slot-` prefix so `slot-a` becomes the workflow input `a`. */
