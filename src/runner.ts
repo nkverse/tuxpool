@@ -25,6 +25,7 @@ import type { PoolRegistry } from "./pool/registry.ts";
 import type { EndpointResolver } from "./tuxler/transport.ts";
 import {
   ChangeLedger,
+  MAX_BRANCH,
   TreeBuilder,
   type ProbeFn,
   type TreeReport,
@@ -125,12 +126,21 @@ const REFILL_PASS_BUDGET = 5;
  */
 export const MAX_ROOTS = 20;
 
+/**
+ * The most Children one Root may carry. `branch` is a starting floor and shape,
+ * so a productive Root Bucket keeps buying Children until this cap, its
+ * Allowance runs out, or the Bucket is saturated.
+ */
+export { MAX_BRANCH };
+
 export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   const log = options.log ?? ((line: string) => console.log(line));
   // `roots` is the starting floor and initial shape. Clamping it to the same
   // maximum growth enforces means an oversized config cannot outgrow the cap.
   const roots = Math.max(1, Math.min(options.roots ?? 10, MAX_ROOTS));
-  const branch = Math.max(1, options.branch ?? 5);
+  // `branch` is the starting floor and initial fan-out. Clamping it to the same
+  // maximum growth enforces means an oversized config cannot outgrow the cap.
+  const branch = Math.max(1, Math.min(options.branch ?? 5, MAX_BRANCH));
   const probeInterval = options.probeIntervalMs ?? EXIT_PROBE_INTERVAL_MS;
 
   let bucket: BucketState;
@@ -558,20 +568,58 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   };
 
   /**
-   * Build the configured shape: one live Root tree per configured Root, then keep
-   * buying whole Root trees while the home Bucket is productive.
+   * Grow Children under live Roots toward `MAX_BRANCH`.
    *
-   * `roots` is a floor, not a ceiling: with Allowance and supply left, a pass grows
-   * the forest past it until `MAX_ROOTS` or the home Bucket's Allowance runs out.
-   * A dead Root cannot be revived (every Child was dialled through its tunnel), so
-   * either way the purchase is a new depth-1 tree from the home Bucket. Commands
-   * are applied before the pass and between purchases, so `stop` and `drain`
-   * interrupt it. A pass with nothing to buy returns at once: the next attempt is
-   * the next probe sweep or command, never a spin.
+   * A Child is metered on its Root's own Bucket, so this spends that Bucket and
+   * never home. A Root whose Bucket is saturated, exhausted or spent is skipped and
+   * the next Root is still tried, so partial supply is used. The pass budget is
+   * shared with Root purchases: `budget` is what the Root loop left. A failed buy
+   * ends that Root's growth for the pass instead of retrying the same refusal.
+   * Commands and publish run between purchases, exactly as for a Root purchase.
+   */
+  const growChildren = async (budget: number): Promise<number> => {
+    let purchases = 0;
+    for (const builder of builders) {
+      for (;;) {
+        if (purchases >= budget || stopRequested || draining) return purchases;
+        // A builder holds one depth-0 tree; a dead Root has no subtree to grow.
+        const root = builder.snapshot().exits.find((exit) => exit.depth === 0);
+        if (root === undefined || root.children >= MAX_BRANCH) break;
+        const own = builder.ownSupplyKey(root.id);
+        if (own === null) break;
+        // Only a reported zero forbids the buy; `null` is unmetered or unknown.
+        const left = changes.remainingFor(own);
+        if (left !== null && left <= 0) break;
+        if (!supply.canSpend(own, Date.now())) break;
+
+        const child = await builder.addChild(root.id);
+        if (child === null) break;
+        purchases += 1;
+        await settleBuilder(builder);
+        publish();
+        await applyCommands();
+      }
+    }
+    return purchases;
+  };
+
+  /**
+   * Build the configured shape, keep buying whole Root trees while the home Bucket
+   * is productive, then grow Children under productive Roots.
+   *
+   * `roots` and `branch` are floors, not ceilings: with Allowance and supply left, a
+   * pass grows the forest past them until `MAX_ROOTS`/`MAX_BRANCH` or the paying
+   * Bucket's Allowance runs out. A dead Root cannot be revived (every Child was
+   * dialled through its tunnel), so either way the purchase is a new depth-1 tree
+   * from the home Bucket. Commands are applied before the pass and between
+   * purchases, so `stop` and `drain` interrupt it. A pass with nothing to buy
+   * returns at once: the next attempt is the next probe sweep or command, never a
+   * spin.
    *
    * The first check is the home Bucket's supply: once it is saturated or exhausted
-   * the pass buys nothing, so a Slot whose whole supply came from home keeps
-   * holding instead of burning Changes on an address that yields nothing.
+   * the pass buys no Root, so a Slot whose whole supply came from home keeps
+   * holding instead of burning Changes on an address that yields nothing. Child
+   * growth then spends only each Root's own Bucket, inside one shared pass budget.
    *
    * Each purchase publishes, so the moment a purchase is counted empty the report
    * carries that supply state, instead of waiting for the slow heartbeat.
@@ -594,6 +642,8 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       publish();
       await applyCommands();
     }
+    if (stopRequested || draining) return;
+    await growChildren(REFILL_PASS_BUDGET - purchases);
   };
 
   /**
