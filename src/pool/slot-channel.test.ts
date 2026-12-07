@@ -132,7 +132,7 @@ function snapshot(): PoolSnapshot {
     commands: [],
     config: {
       slots: [],
-      defaults: { country: "US", roots: 10, branch: 5, holdMinutes: 60, maxCycles: 50 },
+      defaults: { country: "US", roots: 10, branch: 10, holdMinutes: 30, maxCycles: 500 },
       updatedAt: 0,
     },
     repo: "owner/repo",

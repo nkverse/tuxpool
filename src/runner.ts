@@ -98,10 +98,10 @@ export interface SlotOptions {
   bucketReader?: (options: BucketOptions) => Promise<BucketState>;
   /**
    * The leasable pool size below which a dry own Bucket ends the Cycle. Defaults
-   * to the configured `roots` (the starting shape), clamped like the floor; an
-   * explicit value is clamped to `0..1000`. `0` disables early rotation, `1`
-   * rotates only on an empty pool, and `TUXPOOL_ROTATE_BELOW` overrides it in the
-   * script. See `src/rotation.ts`.
+   * to seven Roots, capped by the configured `roots` when the operator asked for
+   * fewer than seven; an explicit value is clamped to `0..1000`. `0` disables
+   * early rotation, `1` rotates only on an empty pool, and `TUXPOOL_ROTATE_BELOW`
+   * overrides it in the script. See `src/rotation.ts`.
    */
   rotateBelow?: number;
   log?: (line: string) => void;
@@ -138,7 +138,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   const roots = Math.max(1, Math.min(options.roots ?? 10, MAX_ROOTS));
   // `branch` is the starting floor and initial fan-out. Clamping it to the same
   // maximum growth enforces means an oversized config cannot outgrow the cap.
-  const branch = Math.max(1, Math.min(options.branch ?? 5, MAX_BRANCH));
+  const branch = Math.max(1, Math.min(options.branch ?? 10, MAX_BRANCH));
   const probeInterval = options.probeIntervalMs ?? EXIT_PROBE_INTERVAL_MS;
   // Early rotation ends the Cycle when the runner's own Bucket can no longer buy
   // a Root and the pool is under the shape the operator asked for.
@@ -778,7 +778,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     };
   }
 
-  const until = Date.now() + (options.holdMinutes ?? 60) * 60_000;
+  const until = Date.now() + (options.holdMinutes ?? 30) * 60_000;
   holding = true;
   publish();
   await applyCommands();
