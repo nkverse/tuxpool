@@ -524,7 +524,7 @@ async function seedPool(): Promise<void> {
     "/v1/config",
     {
       slots: Array.from(new Set([SLOT, "slot-1"])),
-      defaults: { country: "US", roots: 10, branch: 5, holdMinutes: 60, maxCycles: 50 },
+      defaults: { country: "US", roots: 10, branch: 10, holdMinutes: 30, maxCycles: 500 },
     },
     "PUT",
   );

@@ -14,14 +14,15 @@ import {
   FIELD_ORDER,
   boundsMessage,
   boundsText,
+  rootsAllowanceMessage,
 } from "./validation-bounds.ts";
 
 const DEFAULTS = {
   country: "US",
   roots: 10,
-  branch: 5,
-  holdMinutes: 60,
-  maxCycles: 50,
+  branch: 10,
+  holdMinutes: 30,
+  maxCycles: 500,
 };
 
 function config(overrides: Partial<PoolConfig> = {}): PoolConfig {
@@ -34,9 +35,9 @@ function config(overrides: Partial<PoolConfig> = {}): PoolConfig {
 }
 
 test("a complete write keeps the slot order and carries the defaults", () => {
-  assert.deepEqual(configWrite(config(), { ...DEFAULTS, roots: 12 }), {
+  assert.deepEqual(configWrite(config(), { ...DEFAULTS, roots: 8 }), {
     slots: ["slot-0", "slot-1"],
-    defaults: { ...DEFAULTS, roots: 12 },
+    defaults: { ...DEFAULTS, roots: 8 },
   });
 });
 
@@ -121,9 +122,19 @@ test("one step outside a bound is refused with the server's exact words", () => 
     );
     assert.equal(
       defaultsError({ ...DEFAULTS, [field]: max + 1 }),
-      boundsMessage("defaults", field),
+      field === "roots" ? rootsAllowanceMessage("defaults") : boundsMessage("defaults", field),
     );
   }
+});
+
+test("roots above the daily change allowance are refused by name", () => {
+  assert.equal(
+    defaultsError({ ...DEFAULTS, roots: 11 }),
+    "defaults.roots must not exceed the 10 changes a bucket has per day",
+    "the editor mirrors the server's allowance refusal",
+  );
+  assert.equal(defaultsError({ ...DEFAULTS, roots: 10 }), null);
+  assert.equal(boundsText("roots"), "1–10");
 });
 
 test("a missing or fractional default is refused before it reaches the server", () => {

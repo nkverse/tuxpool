@@ -13,19 +13,26 @@ export interface FieldBounds {
   readonly max: number;
 }
 
+/**
+ * The metered changes a fresh Bucket has in a day. Mirrors
+ * `DAILY_ROOT_CHANGES` in `src/limits.ts`: a Slot's Roots cost one change each,
+ * so the allowance — not the forest's growth ceiling — caps `roots`.
+ */
+const DAILY_ROOT_CHANGES = 10;
+
 /** Validation order, matching `validatePoolConfig` in `src/pool/config.ts`. */
 export const FIELD_ORDER = ["roots", "branch", "holdMinutes", "maxCycles"] as const;
 
 export type BoundsField = (typeof FIELD_ORDER)[number];
 
 export const FIELD_BOUNDS: Readonly<Record<BoundsField, FieldBounds>> = {
-  roots: { min: 1, max: 20 },
+  roots: { min: 1, max: DAILY_ROOT_CHANGES },
   branch: { min: 1, max: 10 },
   holdMinutes: { min: 1, max: 180 },
   maxCycles: { min: 1, max: 500 },
 };
 
-/** The operator-facing description, for example `1–20`. */
+/** The operator-facing description, for example `1–10`. */
 export function boundsText(field: BoundsField): string {
   const { min, max } = FIELD_BOUNDS[field];
   return `${min}–${max}`;
@@ -38,6 +45,11 @@ export type BoundsScope = "defaults" | "params";
 export function boundsMessage(scope: BoundsScope, field: BoundsField): string {
   const { min, max } = FIELD_BOUNDS[field];
   return `${scope}.${field} must be an integer between ${min} and ${max}`;
+}
+
+/** The server's exact refusal for a roots value above the daily change allowance. */
+export function rootsAllowanceMessage(scope: BoundsScope): string {
+  return `${scope}.roots must not exceed the ${DAILY_ROOT_CHANGES} changes a bucket has per day`;
 }
 
 /**
@@ -53,6 +65,14 @@ export function boundsError(
     const value = values[field];
     if (value === undefined) continue;
     const { min, max } = FIELD_BOUNDS[field];
+    if (
+      typeof value === "number" &&
+      Number.isInteger(value) &&
+      value > max &&
+      field === "roots"
+    ) {
+      return rootsAllowanceMessage(scope);
+    }
     if (
       typeof value !== "number" ||
       !Number.isInteger(value) ||

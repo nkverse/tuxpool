@@ -40,9 +40,9 @@ test("the default pool is one slot with the documented start defaults", () => {
   assert.deepEqual(defaults.defaults, {
     country: "US",
     roots: 10,
-    branch: 5,
-    holdMinutes: 60,
-    maxCycles: 50,
+    branch: 10,
+    holdMinutes: 30,
+    maxCycles: 500,
   });
   assert.equal(defaults.updatedAt, 0);
 });
@@ -62,11 +62,39 @@ test("valid documents pass validation, including an empty slot list", () => {
   assert.equal(
     validatePoolConfig(
       config({
-        defaults: { country: "DE", roots: 20, branch: 1, holdMinutes: 1, maxCycles: 1 },
+        defaults: { country: "DE", roots: 10, branch: 1, holdMinutes: 1, maxCycles: 1 },
       }),
     ),
     null,
   );
+});
+
+test("roots above the daily change allowance are refused by name", () => {
+  const allowance =
+    "defaults.roots must not exceed the 10 changes a bucket has per day";
+
+  assert.equal(
+    validatePoolConfig(config({ defaults: { roots: 11 } })),
+    allowance,
+    "eleven roots would need eleven changes from a ten-change bucket",
+  );
+  assert.equal(
+    validatePoolConfig(config({ defaults: { roots: 20 } })),
+    allowance,
+    "the growth ceiling does not raise what a fresh bucket can pay for",
+  );
+  assert.equal(
+    validatePoolConfig(config({ defaults: { roots: 10 } })),
+    null,
+    "the allowance itself is storable",
+  );
+
+  assert.equal(
+    validateStartParams({ roots: 11 }),
+    "params.roots must not exceed the 10 changes a bucket has per day",
+    "a start may not ask for more than a bucket can pay either",
+  );
+  assert.equal(validateStartParams({ roots: 10 }), null);
 });
 
 test("a document must be an object with slots and defaults", () => {
@@ -109,9 +137,9 @@ test("duplicate slot names are refused", () => {
 
 test("every numeric start default has a documented range", () => {
   const cases: [keyof PoolConfig["defaults"], number, string][] = [
-    ["roots", 0, "defaults.roots must be an integer between 1 and 20"],
-    ["roots", 21, "defaults.roots must be an integer between 1 and 20"],
-    ["roots", 1.5, "defaults.roots must be an integer between 1 and 20"],
+    ["roots", 0, "defaults.roots must be an integer between 1 and 10"],
+    ["roots", 1.5, "defaults.roots must be an integer between 1 and 10"],
+    ["roots", 21, "defaults.roots must not exceed the 10 changes a bucket has per day"],
     ["branch", 0, "defaults.branch must be an integer between 1 and 10"],
     ["branch", 11, "defaults.branch must be an integer between 1 and 10"],
     ["holdMinutes", 0, "defaults.holdMinutes must be an integer between 1 and 180"],
@@ -141,7 +169,7 @@ test("start params are optional but present values use the same ranges", () => {
   assert.equal(validateStartParams(null), null);
   assert.equal(validateStartParams({}), null);
   const widest = { roots: 1, branch: 10, holdMinutes: 180, maxCycles: 500 };
-  const narrowest = { roots: 20, branch: 1, holdMinutes: 1, maxCycles: 1 };
+  const narrowest = { roots: 10, branch: 1, holdMinutes: 1, maxCycles: 1 };
   assert.equal(validateStartParams(widest), null);
   assert.equal(validateStartParams(narrowest), null);
   assert.equal(validateStartParams({ country: "any" }), "params.country is not a start parameter; send country in arg");
@@ -151,11 +179,12 @@ test("start params are optional but present values use the same ranges", () => {
   assert.equal(validateStartParams([]), "params must be an object");
   assert.equal(
     validateStartParams({ roots: 0 }),
-    "params.roots must be an integer between 1 and 20",
+    "params.roots must be an integer between 1 and 10",
   );
   assert.equal(
     validateStartParams({ roots: 21 }),
-    "params.roots must be an integer between 1 and 20",
+    "params.roots must not exceed the 10 changes a bucket has per day",
+    "the allowance, not the growth ceiling, is what a start is capped by",
   );
   assert.equal(
     validateStartParams({ branch: 0 }),
@@ -240,8 +269,20 @@ test("dispatch inputs prefer command values over the config defaults", () => {
       country: "FR",
       roots: "10",
       branch: "2",
-      holdMinutes: "60",
-      maxCycles: "50",
+      holdMinutes: "30",
+      maxCycles: "500",
     },
+  );
+  assert.deepEqual(
+    buildDispatchInputs("slot-4", null, null, defaultPoolConfig(0).defaults),
+    {
+      slot: "4",
+      country: "US",
+      roots: "10",
+      branch: "10",
+      holdMinutes: "30",
+      maxCycles: "500",
+    },
+    "a start with no arguments sends exactly the documented defaults",
   );
 });

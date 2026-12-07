@@ -8,7 +8,9 @@
  *
  *   - the runner's own Bucket — the one named by its egress IP, and the only
  *     source of new Roots — is dry (the relay or its ledger says it is spent), and
- *   - the pool of leasable Exits is smaller than the shape the operator asked for.
+ *   - the pool of leasable Exits has fallen below the rotation floor: seven Roots
+ *     for the default shape, or the shape itself when the operator asked for
+ *     fewer than seven.
  *
  * This module is the whole policy as a pure function: no I/O, no clock, no relay
  * knowledge. The supply tracker owns the cooldown figures; time is passed in, so
@@ -28,8 +30,16 @@
  * nothing, and retries when it elapses. An unmetered Bucket has a null ledger, so
  * its ledger can never mark it exhausted, and it holds.
  */
-import { MAX_ROTATE_BELOW, MAX_ROOTS } from "./limits.ts";
+import { MAX_ROTATE_BELOW } from "./limits.ts";
 import type { SupplyState } from "./supply.ts";
+
+/**
+ * The rotation floor for the documented start shape: a cycle ends early once
+ * fewer than seven Roots are leasable. Higher than a bare "empty pool" (which
+ * squats on capacity until nothing is left) and lower than the ten the slot
+ * started with (which would rotate on the first lost Child).
+ */
+const DEFAULT_ROTATE_BELOW = 7;
 
 export interface RotationInput {
   /** The runner's own Bucket: `filling`, `saturated` or `exhausted`. */
@@ -86,15 +96,16 @@ export function decideRotation(input: RotationInput): RotationDecision {
 /**
  * The threshold a Slot actually uses.
  *
- * The default is the configured `roots` — the shape the operator asked for, not
- * the size the forest has since grown to — clamped like the floor itself. An
- * explicit value is clamped to `0..MAX_ROTATE_BELOW`: `0` disables rotation, `1`
- * rotates only on an empty pool, and a value above the maximum forest rotates
- * whenever the Bucket is dry. A non-finite value (an unset or malformed override)
- * falls back to the default rather than behaving like `0`.
+ * The default is seven Roots — the point at which enough of the starting shape
+ * is gone that a fresh cycle buys more than it costs — capped by the shape the
+ * operator asked for, so a slot configured for four roots rotates below four
+ * rather than immediately. An explicit value is clamped to `0..MAX_ROTATE_BELOW`:
+ * `0` disables rotation, `1` rotates only on an empty pool, and a value above the
+ * maximum forest rotates whenever the Bucket is dry. A non-finite value (an unset
+ * or malformed override) falls back to the default rather than behaving like `0`.
  */
 export function rotateBelowFor(configured: number | undefined, roots: number): number {
-  const fallback = Math.max(1, Math.min(roots, MAX_ROOTS));
+  const fallback = Math.max(1, Math.min(roots, DEFAULT_ROTATE_BELOW));
   if (configured === undefined || !Number.isFinite(configured)) return fallback;
   return Math.max(0, Math.min(configured, MAX_ROTATE_BELOW));
 }

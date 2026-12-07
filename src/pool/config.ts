@@ -8,7 +8,7 @@
  */
 
 import type { PoolConfig, PoolDefaults } from "@tuxpool/protocol";
-import { MAX_BRANCH, MAX_ROOTS } from "../limits.ts";
+import { DAILY_ROOT_CHANGES, MAX_BRANCH } from "../limits.ts";
 
 export type { PoolConfig, PoolDefaults };
 
@@ -24,9 +24,9 @@ export function defaultPoolConfig(updatedAt = 0): PoolConfig {
     defaults: {
       country: "US",
       roots: 10,
-      branch: 5,
-      holdMinutes: 60,
-      maxCycles: 50,
+      branch: 10,
+      holdMinutes: 30,
+      maxCycles: 500,
     },
     updatedAt,
   };
@@ -62,7 +62,8 @@ export function validatePoolConfig(value: unknown): string | null {
   if (countryError !== null) return countryError;
 
   return (
-    rangeError("defaults.roots", fields.roots, 1, MAX_ROOTS) ??
+    rootsAllowanceError("defaults.roots", fields.roots) ??
+    rangeError("defaults.roots", fields.roots, 1, DAILY_ROOT_CHANGES) ??
     rangeError("defaults.branch", fields.branch, 1, MAX_BRANCH) ??
     rangeError("defaults.holdMinutes", fields.holdMinutes, 1, 180) ??
     rangeError("defaults.maxCycles", fields.maxCycles, 1, 500)
@@ -92,7 +93,8 @@ export function validateStartParams(value: unknown): string | null {
   }
 
   return (
-    rangeError("params.roots", params.roots, 1, MAX_ROOTS, true) ??
+    rootsAllowanceError("params.roots", params.roots, true) ??
+    rangeError("params.roots", params.roots, 1, DAILY_ROOT_CHANGES, true) ??
     rangeError("params.branch", params.branch, 1, MAX_BRANCH, true) ??
     rangeError("params.holdMinutes", params.holdMinutes, 1, 180, true) ??
     rangeError("params.maxCycles", params.maxCycles, 1, 500, true)
@@ -114,6 +116,24 @@ export function buildDispatchInputs(
     holdMinutes: String(params?.holdMinutes ?? defaults.holdMinutes),
     maxCycles: String(params?.maxCycles ?? defaults.maxCycles),
   };
+}
+
+/**
+ * The refusal for a roots value above the daily change allowance: a Bucket has
+ * ten metered changes, an oversized start would spend the day and then report
+ * "budget exhausted" hours later. Naming the allowance keeps the reason at the
+ * boundary where the operator can fix it.
+ */
+function rootsAllowanceError(
+  label: string,
+  value: unknown,
+  isOptional = false,
+): string | null {
+  if (isOptional && value === undefined) return null;
+  if (typeof value === "number" && Number.isInteger(value) && value > DAILY_ROOT_CHANGES) {
+    return `${label} must not exceed the ${DAILY_ROOT_CHANGES} changes a bucket has per day`;
+  }
+  return null;
 }
 
 /** The single range message both the config and start-parameter validators use. */
