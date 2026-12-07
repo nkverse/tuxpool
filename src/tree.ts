@@ -24,17 +24,11 @@ import { cymruLookup, validateExit } from "./tuxler/validate.ts";
 import { changesRemaining } from "./tuxler/account.ts";
 import type { ChangeRequest } from "./tuxler/change.ts";
 import { IpLedger } from "./ip-ledger.ts";
-import { SupplyTracker } from "./supply.ts";
+import { HOME_SUPPLY_KEY, SupplyTracker } from "./supply.ts";
+import { MAX_BRANCH } from "./limits.ts";
 
 /** Distinguishes builder instances in the ledger's owner ids. */
 let treeSequence = 0;
-
-/**
- * The most Children one Root may carry. `branch` is a starting floor and shape,
- * so a productive Root Bucket keeps buying Children until this cap, its Allowance
- * runs out, or the Bucket is saturated.
- */
-export const MAX_BRANCH = 10;
 
 type NodeStatus = "pending" | "ready" | "dead";
 
@@ -178,9 +172,6 @@ export function limitIsThrottle(remaining: number | null): boolean {
   return remaining === null || remaining > 0;
 }
 
-/** The ledger key of the home bucket (roots); exit buckets use their node key. */
-const HOME_KEY = "home";
-
 /**
  * Changes the runner may still spend, split the way the relay meters them.
  *
@@ -231,21 +222,11 @@ export class ChangeLedger {
     this.buckets.set(parentKey, remaining);
   }
 
-  /** Spend one change from the bucket that pays for a child of `parentKey`. */
-  spend(parentKey: string | null): void {
-    const remaining = this.remainingFor(parentKey);
-    if (remaining !== null) {
-      if (parentKey === null) this.home = Math.max(0, remaining - 1);
-      else this.buckets.set(parentKey, Math.max(0, remaining - 1));
-    }
-    this.spent += 1;
-  }
-
   /**
    * Reserve one change before asking the relay, so two concurrent children of one
    * Root cannot both pass the allowance gate and overspend the Bucket while their
    * replies are in flight. A metered reply commits the reservation (`commit`); an
-   * unmetered, silent or refused request gives it back (`release`).
+   * unmetered or refused request gives it back (`release`).
    *
    * An unknown or unmetered bucket reserves nothing: there is no number to hold.
    */
@@ -255,7 +236,7 @@ export class ChangeLedger {
     if (remaining !== null) {
       if (parentKey === null) this.home = remaining - 1;
       else this.buckets.set(parentKey, remaining - 1);
-      const key = parentKey ?? HOME_KEY;
+      const key = parentKey ?? HOME_SUPPLY_KEY;
       this.reserved.set(key, (this.reserved.get(key) ?? 0) + 1);
     }
     return true;
@@ -263,7 +244,7 @@ export class ChangeLedger {
 
   /** The relay did not meter the request: put the reserved change back. */
   release(parentKey: string | null): void {
-    const key = parentKey ?? HOME_KEY;
+    const key = parentKey ?? HOME_SUPPLY_KEY;
     const count = this.reserved.get(key) ?? 0;
     if (count === 0) return;
     if (count === 1) this.reserved.delete(key);
@@ -276,7 +257,7 @@ export class ChangeLedger {
 
   /** The relay metered the request: the reservation becomes a spent change. */
   commit(parentKey: string | null): void {
-    const key = parentKey ?? HOME_KEY;
+    const key = parentKey ?? HOME_SUPPLY_KEY;
     const count = this.reserved.get(key) ?? 0;
     if (count === 1) this.reserved.delete(key);
     else if (count > 1) this.reserved.set(key, count - 1);
@@ -713,7 +694,7 @@ export class TreeBuilder {
   payingSupplyKey(nodeId: string): string | null {
     const node = this.nodes.get(nodeId);
     if (node === undefined) return null;
-    return this.payingBucket(node) ?? "home";
+    return this.payingBucket(node) ?? HOME_SUPPLY_KEY;
   }
 
   /**
@@ -778,11 +759,18 @@ export class TreeBuilder {
     if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
   }
 
-  /** Charge a metered Change to the ledger and to the Bucket's issued-IP memory. */
+  /**
+   * Charge a metered Change to the ledger and to the Bucket's issued-IP memory.
+   *
+   * A Bucket whose ledger reaches zero is spent, so it is marked exhausted here:
+   * "spent is spent" is not the same question as the measured empty streak, and a
+   * spent Bucket must report `exhausted`, not `filling`.
+   */
   private charge(node: TreeNode, key: string, paying: string | null, ip: string | null): void {
     this.options.changes?.commit(paying);
     node.changesSpent += 1;
     if (ip !== null) this.supply.noteIssued(key, ip);
+    if (this.options.changes?.remainingFor(paying) === 0) this.supply.noteExhausted(key);
   }
 
   /**
@@ -890,7 +878,7 @@ export class TreeBuilder {
     const changes = this.options.changes;
     const paying = this.payingBucket(node);
     // home pays for a Root; an exit's own instance-qualified Bucket pays its Children.
-    const key = paying ?? "home";
+    const key = paying ?? HOME_SUPPLY_KEY;
     let rounds = 0;
     // Unmoved requests are bounded separately: they spend no Change, so they must
     // not eat the budget meant for metered failures, but they must still be finite.
@@ -909,9 +897,11 @@ export class TreeBuilder {
 
       // Each change comes out of the bucket that meters it: home pays for a root,
       // an exit's own bucket pays for its children. A zero here is that bucket
-      // being spent, not the runner's whole allowance.
+      // being spent, not the runner's whole allowance — and a spent Bucket is
+      // exhausted, so the report says so instead of "filling".
       const remaining = changes?.remainingFor(paying) ?? null;
       if (changes !== undefined && remaining !== null && remaining <= 0) {
+        this.supply.noteExhausted(key);
         node.status = "dead";
         node.lastError = "budget-exhausted";
         return false;
@@ -933,6 +923,7 @@ export class TreeBuilder {
       // they would all pass the allowance gate and overspend while their replies
       // are in flight. Only a metered reply commits it.
       if (changes !== undefined && !changes.reserve(paying)) {
+        this.supply.noteExhausted(key);
         node.status = "dead";
         node.lastError = "budget-exhausted";
         return false;
@@ -948,9 +939,11 @@ export class TreeBuilder {
       try {
         outcome = await session.requestChange(request, this.options.changeTimeoutMs);
       } catch (error) {
-        // Silence is not a refusal, and it cannot prove a Change was metered, so
-        // nothing is charged. Re-dial through the same parent and try again.
-        changes?.release(paying);
+        // Silence is not a refusal, and cannot be proved unmetered, so the probe
+        // family's own measurement applies: each attempt costs one Change. Charge
+        // it here — never silently — but record no strike: silence says nothing
+        // about the Bucket's supply. Re-dial through the same parent and retry.
+        this.charge(node, key, paying, null);
         this.fail("silent");
         this.emit(node.id, "dead", `silent: ${(error as Error).message}`);
         if (rounds >= retries) {
