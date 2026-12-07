@@ -24,6 +24,7 @@ import { cymruLookup, validateExit } from "./tuxler/validate.ts";
 import { changesRemaining } from "./tuxler/account.ts";
 import type { ChangeRequest } from "./tuxler/change.ts";
 import { IpLedger } from "./ip-ledger.ts";
+import { SupplyTracker } from "./supply.ts";
 
 /** Distinguishes builder instances in the ledger's owner ids. */
 let treeSequence = 0;
@@ -146,6 +147,19 @@ export interface TreeOptions {
    * default dials the probe endpoint through the exit's own tunnel.
    */
   probe?: ProbeFn;
+  /**
+   * The per-Bucket supply tracker. One instance is shared by every builder a slot
+   * starts: siblings spend one Bucket, so their strikes and their quiet clock are
+   * one number. When omitted the builder keeps its own, like the IP ledger.
+   */
+  supply?: SupplyTracker;
+  /**
+   * When true, a builder treats an accepted exit as *acquired* only: the report's
+   * owner (the runner, with its shared registry) confirms it as productive once
+   * the registry keeps it. That is what makes a registry-shadowed purchase count
+   * as an empty purchase instead of resetting the streak.
+   */
+  supplyConfirmedBySettlement?: boolean;
   onEvent?: (event: TreeEvent) => void;
 }
 
@@ -156,6 +170,9 @@ export interface TreeOptions {
 export function limitIsThrottle(remaining: number | null): boolean {
   return remaining === null || remaining > 0;
 }
+
+/** The ledger key of the home bucket (roots); exit buckets use their node key. */
+const HOME_KEY = "home";
 
 /**
  * Changes the runner may still spend, split the way the relay meters them.
@@ -174,6 +191,8 @@ export class ChangeLedger {
   private readonly buckets = new Map<string, number | null>();
   /** Changes spent since the slot started, across home and every exit bucket. */
   spent = 0;
+  /** In-flight Changes reserved against a Bucket, keyed like the ledger's buckets. */
+  private readonly reserved = new Map<string, number>();
 
   constructor(home: number | null) {
     this.home = home;
@@ -212,6 +231,48 @@ export class ChangeLedger {
       if (parentKey === null) this.home = Math.max(0, remaining - 1);
       else this.buckets.set(parentKey, Math.max(0, remaining - 1));
     }
+    this.spent += 1;
+  }
+
+  /**
+   * Reserve one change before asking the relay, so two concurrent children of one
+   * Root cannot both pass the allowance gate and overspend the Bucket while their
+   * replies are in flight. A metered reply commits the reservation (`commit`); an
+   * unmetered, silent or refused request gives it back (`release`).
+   *
+   * An unknown or unmetered bucket reserves nothing: there is no number to hold.
+   */
+  reserve(parentKey: string | null): boolean {
+    const remaining = this.remainingFor(parentKey);
+    if (remaining !== null && remaining <= 0) return false;
+    if (remaining !== null) {
+      if (parentKey === null) this.home = remaining - 1;
+      else this.buckets.set(parentKey, remaining - 1);
+      const key = parentKey ?? HOME_KEY;
+      this.reserved.set(key, (this.reserved.get(key) ?? 0) + 1);
+    }
+    return true;
+  }
+
+  /** The relay did not meter the request: put the reserved change back. */
+  release(parentKey: string | null): void {
+    const key = parentKey ?? HOME_KEY;
+    const count = this.reserved.get(key) ?? 0;
+    if (count === 0) return;
+    if (count === 1) this.reserved.delete(key);
+    else this.reserved.set(key, count - 1);
+    const remaining = this.remainingFor(parentKey);
+    if (remaining === null) return;
+    if (parentKey === null) this.home = remaining + 1;
+    else this.buckets.set(parentKey, remaining + 1);
+  }
+
+  /** The relay metered the request: the reservation becomes a spent change. */
+  commit(parentKey: string | null): void {
+    const key = parentKey ?? HOME_KEY;
+    const count = this.reserved.get(key) ?? 0;
+    if (count === 1) this.reserved.delete(key);
+    else if (count > 1) this.reserved.set(key, count - 1);
     this.spent += 1;
   }
 
@@ -320,6 +381,15 @@ const DEFAULTS = {
 };
 
 const noop = () => {};
+
+/**
+ * How many times one acquisition may be answered with an unmoved request (the
+ * relay repeating the exit it just delivered, or `no-change`) before the node is
+ * given up. This is deliberately separate from `retries`: an unmoved request
+ * spends no Change, so it must not consume the budget meant for a metered failure,
+ * but it must still be finite or a relay stuck on one answer would loop forever.
+ */
+const UNMETERED_RETRIES = 5;
 
 const DEFAULT_EXIT_PROBE_URL = "http://ipwho.is/";
 const PROBE_TIMEOUT_MS = 5_000;
@@ -565,7 +635,7 @@ export class TreeBuilder {
   private readonly options: Required<
     Omit<
       TreeOptions,
-      "onEvent" | "ledger" | "silenceMs" | "changes" | "resolveEndpoint" | "probe"
+      "onEvent" | "ledger" | "silenceMs" | "changes" | "resolveEndpoint" | "probe" | "supply" | "supplyConfirmedBySettlement"
     >
   > & {
     onEvent: (e: TreeEvent) => void;
@@ -573,14 +643,16 @@ export class TreeBuilder {
     changes?: ChangeLedger;
     resolveEndpoint?: EndpointResolver;
     probe?: ProbeFn;
+    supply?: SupplyTracker;
+    supplyConfirmedBySettlement?: boolean;
   };
   private readonly nodes = new Map<string, TreeNode>();
   private readonly sessions = new Map<string, TuxlerSession>();
   private readonly exits = new Map<string, ExitRef>();
   private readonly ledger: IpLedger;
+  private readonly supply: SupplyTracker;
   private readonly instanceId: number;
   private readonly failures: Record<string, number> = {};
-  private readonly lastChangeAt = new Map<string, number>();
   private readonly tunnelFailures = new Map<string, number>();
   private readonly lookup = cymruLookup();
   private readonly startedAt = Date.now();
@@ -594,6 +666,7 @@ export class TreeBuilder {
       onEvent: options.onEvent ?? noop,
     };
     this.ledger = options.ledger ?? new IpLedger();
+    this.supply = options.supply ?? new SupplyTracker();
     this.instanceId = treeSequence++;
     this.probeEndpoint = parseProbeEndpoint(
       process.env.EXIT_PROBE_URL ?? DEFAULT_EXIT_PROBE_URL,
@@ -623,6 +696,27 @@ export class TreeBuilder {
   /** The bucket that pays for this node's changes: its parent's, or home for a root. */
   private payingBucket(node: TreeNode): string | null {
     return node.parent === null ? null : this.bucketKey(node.parent);
+  }
+
+  /**
+   * The supply key that pays for this node's Changes: `home` for a Root, the
+   * parent's instance-qualified Bucket for a Child. The runner needs it to charge
+   * a registry-shadowed exit to the Bucket that bought it.
+   */
+  payingSupplyKey(nodeId: string): string | null {
+    const node = this.nodes.get(nodeId);
+    if (node === undefined) return null;
+    return this.payingBucket(node) ?? "home";
+  }
+
+  /**
+   * The supply key of the Bucket this exit hands to its Children. A live Root's
+   * key is a Bucket the slot can still reach, which is what the report's supply
+   * summary is taken over.
+   */
+  ownSupplyKey(nodeId: string): string | null {
+    if (!this.nodes.has(nodeId)) return null;
+    return this.bucketKey(nodeId);
   }
 
   /**
@@ -661,11 +755,27 @@ export class TreeBuilder {
     return session === undefined || session.snapshot().state === "connected";
   }
 
-  private async pace(id: string) {
-    const last = this.lastChangeAt.get(id);
-    if (last === undefined) return;
-    const wait = last + this.options.pacingMs - Date.now();
+  /**
+   * Wait out the Bucket's quiet window and reserve the next slot in it.
+   *
+   * The clock belongs to the paying Bucket, not the node: two Children under one
+   * Root share it, so they are issued one quiet window apart. The reservation is
+   * written synchronously before the wait, so concurrent siblings queue instead of
+   * all reading the same old timestamp and colliding.
+   */
+  private async pace(key: string): Promise<void> {
+    const now = Date.now();
+    const at = Math.max(now, (this.supply.lastChangeAt(key) ?? 0) + this.options.pacingMs);
+    this.supply.noteChange(key, at);
+    const wait = at - now;
     if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+  }
+
+  /** Charge a metered Change to the ledger and to the Bucket's issued-IP memory. */
+  private charge(node: TreeNode, key: string, paying: string | null, ip: string | null): void {
+    this.options.changes?.commit(paying);
+    node.changesSpent += 1;
+    if (ip !== null) this.supply.noteIssued(key, ip);
   }
 
   /**
@@ -772,9 +882,24 @@ export class TreeBuilder {
     const retries = this.options.retries;
     const changes = this.options.changes;
     const paying = this.payingBucket(node);
+    // home pays for a Root; an exit's own instance-qualified Bucket pays its Children.
+    const key = paying ?? "home";
     let rounds = 0;
+    // Unmoved requests are bounded separately: they spend no Change, so they must
+    // not eat the budget meant for metered failures, but they must still be finite.
+    let unmoved = 0;
 
     for (;;) {
+      const now = Date.now();
+      // A saturated or exhausted Bucket never spends another Change. Exhaustion
+      // says the relay itself refused; saturation is the measured empty streak.
+      const state = this.supply.state(key, now);
+      if (state !== "filling") {
+        node.status = "dead";
+        node.lastError = `supply-${state}`;
+        return false;
+      }
+
       // Each change comes out of the bucket that meters it: home pays for a root,
       // an exit's own bucket pays for its children. A zero here is that bucket
       // being spent, not the runner's whole allowance.
@@ -784,14 +909,20 @@ export class TreeBuilder {
         node.lastError = "budget-exhausted";
         return false;
       }
-      await this.pace(node.id);
-      this.lastChangeAt.set(node.id, Date.now());
-      node.changesSpent += 1;
-      changes?.spend(paying);
+      await this.pace(key);
 
       const session = this.sessions.get(node.id);
       if (session === undefined) {
         node.status = "dead";
+        return false;
+      }
+
+      // Reserve before asking: siblings share this Bucket, so without a reservation
+      // they would all pass the allowance gate and overspend while their replies
+      // are in flight. Only a metered reply commits it.
+      if (changes !== undefined && !changes.reserve(paying)) {
+        node.status = "dead";
+        node.lastError = "budget-exhausted";
         return false;
       }
 
@@ -805,8 +936,9 @@ export class TreeBuilder {
       try {
         outcome = await session.requestChange(request, this.options.changeTimeoutMs);
       } catch (error) {
-        // Silence is not a refusal. Re-dial through the same parent and try again
-        // before giving up the node.
+        // Silence is not a refusal, and it cannot prove a Change was metered, so
+        // nothing is charged. Re-dial through the same parent and try again.
+        changes?.release(paying);
         this.fail("silent");
         this.emit(node.id, "dead", `silent: ${(error as Error).message}`);
         if (rounds >= retries) {
@@ -823,6 +955,28 @@ export class TreeBuilder {
       }
 
       if (outcome.kind === "changed" && outcome.port > 0) {
+        // The CHANGE reply carries no counter, so metering is inferred from the
+        // repeat itself (docs/measurements.md §13): the exit the Bucket last
+        // issued, returned again, was not charged by the relay. It is an unmoved
+        // request, not an empty purchase: retry after the quiet window, charge
+        // nothing, advance no streak.
+        if (this.supply.lastIssued(key) === outcome.ip) {
+          changes?.release(paying);
+          this.fail("unmetered");
+          this.emit(node.id, "duplicate", `${outcome.ip} returned unmetered`);
+          if (unmoved >= UNMETERED_RETRIES) {
+            node.status = "dead";
+            node.lastError = "unmetered";
+            return false;
+          }
+          unmoved += 1;
+          continue;
+        }
+
+        // A new IP is a metered Change. Charge it and remember it before any
+        // validation or claim, because the Bucket has spent it either way.
+        this.charge(node, key, paying, outcome.ip);
+
         if (this.options.country !== "any") {
           const verdict = await validateExit({
             ip: outcome.ip,
@@ -855,6 +1009,7 @@ export class TreeBuilder {
         if (claim.kind === "duplicate") {
           this.fail("duplicate");
           this.emit(node.id, "duplicate", `${outcome.ip} held by ${claim.heldBy}`);
+          this.supply.noteMeteredEmpty(key, Date.now());
           if (rounds >= retries) {
             node.status = "dead";
             node.lastError = "duplicate";
@@ -884,6 +1039,8 @@ export class TreeBuilder {
           this.fail(`probe:${probe.kind}`);
           this.emit(node.id, "refused", `probe ${probe.kind}: ${node.probeFailure ?? "?"}`);
           this.discardExit(node);
+          // Metered, and immediately dead on probe: an empty purchase.
+          this.supply.noteMeteredEmpty(key, Date.now());
           if (rounds >= retries) {
             node.status = "dead";
             node.lastError = `probe:${probe.kind}`;
@@ -897,6 +1054,12 @@ export class TreeBuilder {
         // outage does not kill the forest.
         node.status = "ready";
         node.lastError = null;
+        // A unique live Exit resets the Bucket's streak and clears its cooldown —
+        // but only once the registry has kept it. A slot without a shared registry
+        // has no shadowing to wait for, so its builder confirms immediately.
+        if (this.options.supplyConfirmedBySettlement !== true) {
+          this.supply.noteProductive(key, Date.now());
+        }
         this.emit(
           node.id,
           "ready",
@@ -905,14 +1068,48 @@ export class TreeBuilder {
         return true;
       }
 
+      if (outcome.kind === "no-change") {
+        // The relay says we are already on that exit: no move, no charge, no
+        // strike. Retry after the quiet window under the unmoved counter.
+        changes?.release(paying);
+        this.fail("no-change");
+        this.emit(node.id, "refused", `${outcome.tag} — no move, retrying`);
+        if (unmoved >= UNMETERED_RETRIES) {
+          node.status = "dead";
+          node.lastError = "no-change";
+          return false;
+        }
+        unmoved += 1;
+        continue;
+      }
+
+      if (outcome.kind === "incomplete") {
+        // The relay named a success without a port. It cannot be proved unmetered,
+        // so it is charged and counted as a metered empty purchase.
+        this.charge(node, key, paying, null);
+        this.fail("incomplete");
+        this.emit(node.id, "refused", `${outcome.tag}: ${outcome.reason}`);
+        this.supply.noteMeteredEmpty(key, Date.now());
+        if (rounds >= retries) {
+          node.status = "dead";
+          node.lastError = `incomplete:${outcome.reason}`;
+          return false;
+        }
+        rounds += 1;
+        continue;
+      }
+
+      // Read the allowance while this request's reservation is still held: a
+      // `limit` on the last reserved Change is a spent Bucket, not a throttle.
+      const remainingNow = changes?.remainingFor(paying) ?? null;
+      // Every remaining outcome (limit, refusal, overload) answered without
+      // metering: the reservation goes back.
+      changes?.release(paying);
+
       // A `LIMITS` reply is not always an empty bucket: the relay returns it on
-      // 0/10 buckets as a throttle and charges nothing. Retry it while the runner
-      // still has allowance; stop only once the allowance is truly spent.
-      if (
-        outcome.kind === "limit" &&
-        limitIsThrottle(changes?.remainingFor(paying) ?? null) &&
-        rounds < retries
-      ) {
+      // 0/10 buckets as a throttle and charges nothing. Retry it while the ledger
+      // still shows allowance; only a truly spent Bucket is exhausted.
+      if (outcome.kind === "limit" && limitIsThrottle(remainingNow) && rounds < retries) {
         this.fail("limit-throttle");
         this.emit(node.id, "refused", `${outcome.tag} — throttled, retrying`);
         rounds += 1;
@@ -926,6 +1123,12 @@ export class TreeBuilder {
       node.lastError = `${outcome.kind}:${outcome.tag}`;
       this.fail(outcome.kind);
       this.emit(node.id, "refused", node.lastError);
+      // The relay refused the Bucket itself with no allowance left: exhausted, so
+      // no retry until a reset. Saturation is the other, measured case.
+      if (remainingNow !== null && remainingNow <= 0) {
+        this.supply.noteExhausted(key);
+        node.lastError = `supply-exhausted:${outcome.kind}`;
+      }
       // A refusal is terminal for this node: the bucket either has no supply or
       // no budget, and retrying in place only spends more.
       node.status = "dead";

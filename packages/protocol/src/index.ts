@@ -241,6 +241,18 @@ export interface RunnerReport {
   changesSpent: number;
   allowance: number | null;
   runId: string | null;
+  /**
+   * Supply state, optional so a stored report from before the saturation rule
+   * still loads. `filling` still has Changes to spend, `saturated` is waiting out
+   * a measured empty streak, `exhausted` was refused by the relay itself.
+   */
+  supply?: "filling" | "saturated" | "exhausted";
+  /** The longest consecutive metered-empty purchase streak at publish time. */
+  emptyPurchases?: number;
+  /** Changes spent on purchases that produced no unique live Exit. */
+  emptyChanges?: number;
+  /** When supply last produced an accepted exit; `null` when none did. */
+  lastProductiveAt?: number | null;
 }
 
 export type ClientMessage =

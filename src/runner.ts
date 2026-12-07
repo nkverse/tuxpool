@@ -29,6 +29,7 @@ import {
   type ProbeFn,
   type TreeReport,
 } from "./tree.ts";
+import { SupplyTracker } from "./supply.ts";
 
 type RecycleReason =
   | "egress-ip-reused"
@@ -77,6 +78,17 @@ export interface SlotOptions {
   resolveEndpoint?: EndpointResolver;
   /** The live exit probe, injected so tests never touch the network. */
   probe?: ProbeFn;
+  /**
+   * Consecutive metered-empty purchases that saturate a Bucket. Defaults to the
+   * tracker's `K = 3`; `TUXPOOL_SATURATION_STRIKES` overrides it in the script.
+   */
+  saturationStrikes?: number;
+  /**
+   * How long a saturated Bucket stops spending. Defaults to the tracker's five
+   * minutes; `TUXPOOL_SATURATION_COOLDOWN_MS` overrides it in the script and tests
+   * pass milliseconds.
+   */
+  saturationCooldownMs?: number;
   /** Read this slot's bucket; injected so tests never log in to the real relay. */
   bucketReader?: (options: BucketOptions) => Promise<BucketState>;
   log?: (line: string) => void;
@@ -170,6 +182,12 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   const builders: TreeBuilder[] = [];
   const reports: TreeReport[] = [];
   let budgetHit = false;
+  /**
+   * Exits the registry has already kept. A heartbeat re-settles every held exit,
+   * and only the first keep may reset the Bucket's empty streak — otherwise the
+   * heartbeat would quietly erase strikes earned after the last purchase.
+   */
+  const confirmedProductive = new Map<TreeBuilder, Set<string>>();
 
   // One ledger for every root this runner builds: roots are separate builders, so
   // without a shared one they can each hand out the same live address.
@@ -186,6 +204,17 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   const changes = new ChangeLedger(remaining);
   log(`bucket allowance: ${remaining === null ? "unmetered" : `${remaining} change(s)`}`);
 
+  // One supply tracker for the whole slot: every builder and every refill shares
+  // it, so two Children under one Root share one streak and one quiet clock.
+  const supply = new SupplyTracker({
+    ...(options.saturationStrikes === undefined
+      ? {}
+      : { strikes: options.saturationStrikes }),
+    ...(options.saturationCooldownMs === undefined
+      ? {}
+      : { cooldownMs: options.saturationCooldownMs }),
+  });
+
   let stopRequested = false;
   let draining = false;
   let holding = false;
@@ -199,8 +228,29 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     };
   };
 
+  /**
+   * The Buckets the slot can still reach for a new purchase: home, plus the Bucket
+   * of every live Root that still has allowance. A Bucket whose Root was dropped
+   * is unreachable and must not hide a saturated home Bucket in the report.
+   */
+  const reachableSupplyKeys = (): string[] => {
+    const keys = new Set<string>(["home"]);
+    for (const builder of builders) {
+      for (const exit of builder.snapshot().exits) {
+        if (exit.depth !== 0) continue;
+        const own = builder.ownSupplyKey(exit.id);
+        if (own === null) continue;
+        const left = changes.remainingFor(own);
+        if (left !== null && left <= 0) continue;
+        keys.add(own);
+      }
+    }
+    return [...keys];
+  };
+
   const publish = (): void => {
     if (options.report === undefined) return;
+    const health = supply.summary(Date.now(), reachableSupplyKeys());
     try {
       options.report({
         slot: slotName,
@@ -212,6 +262,12 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         // bucket's opening allowance: the cockpit shows this next to
         // `changesSpent`, so the two must add up.
         allowance: changes.remaining,
+        // Whether supply is still filling, stopped by the measured empty streak,
+        // or refused by the relay, plus the cost of the empty purchases.
+        supply: health.state,
+        emptyPurchases: health.meteredEmpty,
+        emptyChanges: health.emptyChanges,
+        lastProductiveAt: health.lastProductiveAt,
         runId: options.runId ?? null,
       });
     } catch (error) {
@@ -304,6 +360,11 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       concurrency: 3,
       ledger,
       changes,
+      supply,
+      // With a shared registry the builder only reports acquisition; the settle
+      // below confirms a kept exit as productive. A shadowed one must not reset
+      // the streak it just earned.
+      supplyConfirmedBySettlement: options.registry !== undefined,
       ...(options.resolveEndpoint === undefined
         ? {}
         : { resolveEndpoint: options.resolveEndpoint }),
@@ -381,8 +442,13 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         firstSeen: Date.now(),
         lastSeen: Date.now(),
       });
+      const payer = builder.payingSupplyKey(exit.id);
       if (result.status === "shadowed") {
         log(`registry: duplicate ${exit.ip}:${exit.port} shadowed — dropping it`);
+        // A metered Change bought an address another live Slot already holds: an
+        // empty purchase on the Bucket that paid for it, charged before the exit
+        // leaves so a repeated shadow eventually stops the spend.
+        if (payer !== null) supply.noteMeteredEmpty(payer, Date.now());
         if (exit.children > 0) {
           // A productive root: its children are reachable only through it, so the
           // whole subtree leaves the pool and every held address is unregistered.
@@ -401,6 +467,19 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
           await options.registry.unregister(exit.ip, exit.port, slotName);
         } catch (error) {
           log(`registry: unregister ${exit.ip} failed (${(error as Error).message})`);
+        }
+      }
+      // The registry is the authority on a productive purchase: only a kept exit
+      // resets the Bucket's streak, and only the first time it is kept.
+      if (result.status === "kept" && payer !== null) {
+        let confirmed = confirmedProductive.get(builder);
+        if (confirmed === undefined) {
+          confirmed = new Set<string>();
+          confirmedProductive.set(builder, confirmed);
+        }
+        if (!confirmed.has(exit.id)) {
+          confirmed.add(exit.id);
+          supply.noteProductive(payer, Date.now());
         }
       }
     } catch (error) {
@@ -474,6 +553,13 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
    * applied before the pass and between purchases, so `stop` and `drain` interrupt
    * it. A pass with nothing to restore returns at once: the next attempt is the
    * next probe sweep or command, never a spin.
+   *
+   * The first check is the home Bucket's supply: once it is saturated or exhausted
+   * the pass buys nothing, so a Slot whose whole supply came from home keeps
+   * holding instead of burning Changes on an address that yields nothing.
+   *
+   * Each purchase publishes, so the moment a purchase is counted empty the report
+   * carries that supply state, instead of waiting for the slow heartbeat.
    */
   const refill = async (): Promise<void> => {
     await applyCommands();
@@ -483,12 +569,14 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       !stopRequested &&
       !draining &&
       liveRootCount() < roots &&
-      homeHasAllowance()
+      homeHasAllowance() &&
+      supply.canSpend("home", Date.now())
     ) {
       const builder = await buyRootTree();
       if (builder === null) break;
       purchases += 1;
       await settleBuilder(builder);
+      publish();
       await applyCommands();
     }
   };
