@@ -74,6 +74,10 @@ type ExitRow = {
   /** The rotate argument: the runner matches on IP, not IP:port. */
   ip: string;
   address: string;
+  /** The relay server that serves the port; the address a consumer dials. */
+  relayHost: string | null;
+  /** 0 is a root lease, 1 is a child; null predates the field. */
+  depth: number | null;
   city: string;
   /** The relay's claimed country; the Country column and its filter. */
   country: string;
@@ -100,6 +104,7 @@ type ExitRow = {
 
 type ExitColumnKey =
   | "address"
+  | "role"
   | "city"
   | "country"
   | "probe"
@@ -113,6 +118,7 @@ const EXIT_COLUMNS: ReadonlyArray<{
   label: string;
 }> = [
   { key: "address", label: "Exit" },
+  { key: "role", label: "Role" },
   { key: "city", label: "City" },
   { key: "country", label: "Country" },
   { key: "probe", label: "Probe" },
@@ -123,16 +129,17 @@ const EXIT_COLUMNS: ReadonlyArray<{
 ];
 
 // The required live-data columns come first, so the status word stays visible
-// beside the table even while the inspector is open.
+// beside the table even while the inspector is open. First seen is inspector
+// evidence only: the default row must keep fitting beside the open panel.
 const DEFAULT_COLUMNS: ExitColumnKey[] = [
   "address",
+  "role",
   "city",
   "country",
   "probe",
   "verified",
   "live",
   "slot",
-  "age",
 ];
 
 /**
@@ -145,6 +152,13 @@ const COMPACT_COLUMNS: ReadonlySet<ExitColumnKey> = new Set([
   "live",
   "slot",
 ]);
+
+/** The lease type, so a root lease never has to be told apart by its IP. */
+function roleLabel(depth: number | null): string {
+  if (depth === 0) return "Root";
+  if (depth !== null && depth >= 1) return "Child";
+  return DASH;
+}
 
 const styles = stylex.create({
   pageShell: {
@@ -198,6 +212,11 @@ function rowFrom(exit: ExitRecord, now: number): ExitRow {
     id: `${exit.ip}:${exit.port}`,
     ip: exit.ip,
     address: `${exit.ip}:${exit.port}`,
+    relayHost:
+      exit.relayHost === undefined || exit.relayHost === ""
+        ? null
+        : exit.relayHost,
+    depth: exit.depth ?? null,
     city: city ?? DASH,
     country: country ?? DASH,
     rawCountry: country,
@@ -225,6 +244,19 @@ function columnsFor(): Record<ExitColumnKey, TableColumn<ExitRow>> {
       width: proportional(2, { minWidth: 120 }),
       sortable: true,
       renderCell: row => <Text hasTabularNumbers>{row.address}</Text>,
+    },
+    role: {
+      key: "role",
+      header: "Role",
+      width: pixel(80),
+      sortable: { sortKey: "depth" },
+      renderCell: row => (
+        <Text
+          color={row.depth === null ? "secondary" : undefined}
+          data-testid={`exit-role-${row.address}`}>
+          {roleLabel(row.depth)}
+        </Text>
+      ),
     },
     city: {
       key: "city",
@@ -736,6 +768,19 @@ export function ExitTable({
           <MetadataListItem label="Address">
             <Text type="body" hasTabularNumbers>
               {active.address}
+            </Text>
+          </MetadataListItem>
+          <MetadataListItem label="Role">
+            <Text type="body" color={active.depth === null ? "secondary" : undefined}>
+              {roleLabel(active.depth)}
+            </Text>
+          </MetadataListItem>
+          <MetadataListItem label="Relay host">
+            <Text
+              type="body"
+              hasTabularNumbers
+              color={active.relayHost === null ? "secondary" : undefined}>
+              {active.relayHost ?? DASH}
             </Text>
           </MetadataListItem>
           <MetadataListItem label="Slot">
