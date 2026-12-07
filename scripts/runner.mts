@@ -72,6 +72,11 @@ if (poolReady) {
 }
 
 const probeIntervalMs = Number(process.env.EXIT_PROBE_INTERVAL_MS ?? "");
+// Saturation tuning: K metered-empty purchases and the cooldown. The defaults
+// live in `src/supply.ts`; these two overrides let a measured duplicate rate tune
+// them without a protocol change.
+const saturationStrikes = Number(process.env.TUXPOOL_SATURATION_STRIKES ?? "");
+const saturationCooldownMs = Number(process.env.TUXPOOL_SATURATION_COOLDOWN_MS ?? "");
 
 const result = await runSlot({
   email,
@@ -82,6 +87,10 @@ const result = await runSlot({
   holdMinutes: Number(arg("--hold", "60")),
   pacingMs: Number(arg("--pacing", "5000")),
   ...(Number.isFinite(probeIntervalMs) && probeIntervalMs > 0 ? { probeIntervalMs } : {}),
+  ...(Number.isFinite(saturationStrikes) && saturationStrikes > 0 ? { saturationStrikes } : {}),
+  ...(Number.isFinite(saturationCooldownMs) && saturationCooldownMs > 0
+    ? { saturationCooldownMs }
+    : {}),
   ...(registry === undefined ? {} : { registry }),
   ...(channel === undefined ? {} : { report: (report) => channel.report(report) }),
   inbox,

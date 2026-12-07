@@ -11,14 +11,14 @@ import test from "node:test";
 
 import type { BucketState } from "./bucket.ts";
 import { CommandInbox } from "./pool/command-inbox.ts";
-import type { CommandRecord } from "./pool/protocol.ts";
+import type { CommandRecord, RunnerReport } from "./pool/protocol.ts";
 import {
   MemoryRegistry,
   type ExitRecord,
   type PoolRegistry,
   type RegisterResult,
 } from "./pool/registry.ts";
-import { runSlot, type SlotOptions } from "./runner.ts";
+import { MAX_BRANCH, MAX_ROOTS, runSlot, type SlotOptions } from "./runner.ts";
 import {
   ChangeLedger,
   TreeBuilder,
@@ -26,6 +26,7 @@ import {
   type TreeReport,
 } from "./tree.ts";
 import { IpLedger } from "./ip-ledger.ts";
+import { SupplyTracker } from "./supply.ts";
 import { FakeRelay, type FakeChange } from "./tuxler/fake-relay.ts";
 
 const EMAIL = "operator@example.test";
@@ -56,6 +57,7 @@ function makeBuilder(
   changes: ChangeLedger,
   ledger: IpLedger,
   branch: number,
+  supply?: SupplyTracker,
 ): TreeBuilder {
   return new TreeBuilder({
     email: EMAIL,
@@ -71,6 +73,7 @@ function makeBuilder(
     changes,
     probe: probeOk,
     resolveEndpoint: relay.resolve,
+    ...(supply === undefined ? {} : { supply }),
   });
 }
 
@@ -154,13 +157,23 @@ test("an exhausted parent bucket marks its remaining children and leaves home al
   try {
     const report = await builder.build();
 
+    const ready = builder.tree.filter((node) => node.status === "ready");
+    const dead = builder.tree.filter((node) => node.status === "dead");
     assert.equal(report.leasable, 3, "the root is leasable beside its two children");
+    assert.equal(ready.length, 3, "exactly the root and its two children are ready");
     assert.equal(relay.stats().changeRequests, 3, "one root change and two children");
-    assert.equal(
-      builder.tree.filter((node) => node.lastError === "budget-exhausted").length,
-      3,
-      "the other three children never open a change",
-    );
+    // The other three Children found the Bucket spent and bought nothing. Which of
+    // them hit the zero gate (`budget-exhausted`) and which saw the tracker already
+    // exhausted (`supply-exhausted`) depends on scheduling, so the observable fact
+    // is a spent-Bucket reason and no Change, not a count of one string.
+    assert.equal(dead.length, 3, "the other three children are dead");
+    const spentReasons = new Set(["budget-exhausted", "supply-exhausted"]);
+    for (const node of dead) {
+      assert.ok(
+        node.lastError !== null && spentReasons.has(node.lastError),
+        `${node.id} stops with a spent-Bucket reason, got ${node.lastError}`,
+      );
+    }
     assert.equal(changes.homeRemaining, 9, "only the root touched home");
     assert.equal(changes.remaining, 9);
   } finally {
@@ -172,7 +185,9 @@ test("an exhausted parent bucket marks its remaining children and leaves home al
 test("an unmetered account reports no allowance figure at all", () => {
   const changes = new ChangeLedger(null);
 
-  changes.spend(null);
+  // An unmetered Bucket reserves nothing; the metered reply still commits a spend.
+  assert.equal(changes.reserve(null), true);
+  changes.commit(null);
 
   assert.equal(changes.spent, 1);
   assert.equal(changes.remaining, null);
@@ -249,18 +264,21 @@ function rotateCommand(arg: string): CommandRecord {
   };
 }
 
-test("a shadowed productive root leaves the pool with its whole subtree", async () => {
+test("a shadowed build root is replaced by a fresh Root tree instead of ending build-failed", async () => {
   const relay = await FakeRelay.start({
     changes: distinctChanges(12),
     changesUsed: 0,
     changesLimit: 10,
+    // Each Root Bucket has exactly the two Changes its Children need, so the
+    // replacement tree is all that can be bought: no growth muddies the count.
+    viaExitChangesUsed: 8,
     tunnelHosts: TUNNELS,
   });
   const registry = new RecordingRegistry();
   const now = Date.now();
   try {
     // An earlier live record on the root's IP wins the pool's reconcile, so the
-    // root this runner built is shadowed.
+    // root this runner built is shadowed at the first settle.
     await registry.register({
       ip: "198.51.100.10",
       port: 40_000,
@@ -273,22 +291,33 @@ test("a shadowed productive root leaves the pool with its whole subtree", async 
       lastSeen: now,
     });
 
-    const result = await runSlot({ ...slotOptions(relay), registry, slot: "local" });
+    const result = await runSlot({
+      // Two home Changes: the build's Root and its replacement, and no more.
+      ...slotOptions(relay, { bucketReader: async () => ({ ...idleBucket(), changesLimit: 2 }) }),
+      registry,
+      slot: "local",
+    });
 
-    assert.equal(result.leasable, 0, "a shadowed root takes its children with it");
-    const removed = registry.unregistered
-      .filter((entry) => entry.slot === "local")
-      .map((entry) => entry.ip)
-      .sort();
+    // The build's only Root left with its subtree, and the slot bought a new tree
+    // in the same tick rather than reporting build-failed with nothing leasable.
+    assert.equal(result.leasable, 3, "a fresh Root tree replaced the shadowed one");
+    assert.equal(result.reason, "hold-complete");
+    const local = registry.registered.filter((record) => record.slot === "local");
     assert.deepEqual(
-      removed,
-      ["198.51.100.10", "198.51.100.11", "198.51.100.12"],
-      "the root and both children are unregistered",
+      [...new Set(local.filter((record) => record.depth === 0).map((record) => record.ip))],
+      ["198.51.100.10", "198.51.100.13"],
+      "the shadowed Root was replaced by a whole new depth-1 tree",
     );
-    assert.equal(
-      registry.registered.filter((record) => record.slot === "local").length,
-      1,
-      "only the root reached the registry before the subtree left",
+    // The shadowed subtree leaves first; the replacement tree is only released at
+    // the end of the slot, like every other held exit.
+    assert.deepEqual(
+      registry.unregistered
+        .filter((entry) => entry.slot === "local")
+        .slice(0, 3)
+        .map((entry) => entry.ip)
+        .sort(),
+      ["198.51.100.10", "198.51.100.11", "198.51.100.12"],
+      "the shadowed subtree still left the pool",
     );
   } finally {
     await relay.close();
@@ -395,5 +424,1839 @@ test("rotating a child replaces only that child, and the root registers its prob
     );
   } finally {
     await relay.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Refill on death (ticket 02).
+//
+// Every test drives the same `runSlot` seam a production runner uses: the fake
+// relay, an injected probe, the injected bucket reader and the shared registry.
+// Nothing here reads a builder's private map, so what is asserted is what an
+// operator sees: relay change requests, registry records, and the slot result.
+// ---------------------------------------------------------------------------
+
+/**
+ * A probe that is healthy during the build and fails the named exits once the
+ * hold begins. `report` fires at the first publish, which is after the build, so
+ * a failing probe can never poison the initial tree.
+ */
+function holdingProbe(dead: ReadonlySet<string>, state: { holding: boolean }) {
+  return async (input: { ip: string }): Promise<ProbeResult> => {
+    if (state.holding && dead.has(input.ip)) {
+      return { kind: "tunnel", detail: `held exit ${input.ip} is gone` };
+    }
+    return { kind: "ok", ip: input.ip, country: "US" };
+  };
+}
+
+interface RegistryCall {
+  kind: "register" | "unregister";
+  ip: string;
+  depth: number | null;
+}
+
+/** Records register/unregister order so a test can see when an address left. */
+class RefillRegistry extends RecordingRegistry {
+  readonly calls: RegistryCall[] = [];
+  onRegister?: (record: ExitRecord) => void;
+
+  override async register(record: ExitRecord, now?: number): Promise<RegisterResult> {
+    this.calls.push({ kind: "register", ip: record.ip, depth: record.depth ?? null });
+    this.onRegister?.(record);
+    return super.register(record, now);
+  }
+
+  override async unregister(ip: string, port: number, slot: string): Promise<boolean> {
+    this.calls.push({ kind: "unregister", ip, depth: null });
+    return super.unregister(ip, port, slot);
+  }
+}
+
+/**
+ * Slot defaults for the refill tests. The hold is a fraction of a minute and the
+ * tick is milliseconds so a two-sweep death is quick; `probeIntervalMs: 0` probes
+ * every tick. These are the same options a runner passes, nothing test-only below
+ * the seam.
+ */
+function refillOptions(relay: FakeRelay, extra: Partial<SlotOptions> = {}): SlotOptions {
+  return {
+    email: EMAIL,
+    password: PASSWORD,
+    relayHost: "127.0.0.1",
+    roots: 1,
+    branch: 2,
+    country: "any",
+    holdMinutes: 0.02,
+    pacingMs: 0,
+    tickMs: 5,
+    probeIntervalMs: 0,
+    resolveEndpoint: relay.resolve,
+    probe: probeOk,
+    bucketReader: async () => idleBucket(),
+    log: () => {},
+    ...extra,
+  };
+}
+
+function controlCommand(action: "stop" | "drain"): CommandRecord {
+  return {
+    id: `cmd-${action}`,
+    action,
+    slot: "local",
+    arg: null,
+    params: null,
+    issuedAt: Date.now(),
+    issuedBy: "ui",
+    status: "queued",
+    result: null,
+  };
+}
+
+/**
+ * The shared refill relay. `viaExitChangesUsed` is the Changes already spent in the
+ * Bucket each exit hands to its Children, so it sizes how far Child growth may go;
+ * a test whose subject is not growth passes the exact spend its scenario makes.
+ */
+async function refillRelay(viaExitChangesUsed = 0): Promise<FakeRelay> {
+  return FakeRelay.start({
+    changes: distinctChanges(30),
+    changesUsed: 0,
+    changesLimit: 10,
+    viaExitChangesUsed,
+    tunnelHosts: TUNNELS,
+  });
+}
+
+test("a retired child is replaced under its root without touching the home bucket", async () => {
+  // Three Changes on the Root Bucket: two build Children and the replacement.
+  const relay = await refillRelay(7);
+  const registry = new RefillRegistry();
+  const state = { holding: false };
+  try {
+    const result = await runSlot({
+      // One home change: the root spends it. A child replacement paid by the root's
+      // own bucket must still succeed, which is how an operator sees home unchanged.
+      ...refillOptions(relay, { bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }) }),
+      registry,
+      slot: "local",
+      probe: holdingProbe(new Set(["198.51.100.11"]), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+
+    assert.equal(relay.stats().changeRequests, 4, "the retired child is bought again");
+    assert.equal(result.leasable, 3, "the root and two children are still leasable");
+    const local = registry.registered.filter((record) => record.slot === "local");
+    assert.ok(
+      local.some((record) => record.ip === "198.51.100.13" && record.depth === 1),
+      "the replacement child registers with a new IP",
+    );
+    assert.ok(
+      registry.unregistered.some((entry) => entry.ip === "198.51.100.11"),
+      "the dead child leaves the registry",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a retired root is replaced by a whole new tree from the home bucket", async () => {
+  // Two Changes per Root Bucket: each tree's two build Children, no growth.
+  const relay = await refillRelay(8);
+  const registry = new RefillRegistry();
+  const state = { holding: false };
+  try {
+    const result = await runSlot({
+      // Two home Changes: the build's Root and its replacement. The rest of the
+      // Allowance would otherwise be spent growing Roots past the floor (ticket 04).
+      ...refillOptions(relay, {
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 2 }),
+      }),
+      registry,
+      slot: "local",
+      probe: holdingProbe(new Set(["198.51.100.10"]), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+
+    assert.equal(relay.stats().changeRequests, 6, "one new root plus its two children");
+    assert.equal(result.leasable, 3, "the new tree replaces the dead one");
+    assert.equal(result.reports.length, 2, "the refilled tree reports alongside the build");
+    const local = registry.registered.filter((record) => record.slot === "local");
+    assert.deepEqual(
+      [...new Set(local.filter((record) => record.depth === 0).map((record) => record.ip))],
+      ["198.51.100.10", "198.51.100.13"],
+      "a second root tree was bought, not the old one reattached",
+    );
+    assert.deepEqual(
+      [...new Set(local.filter((record) => record.depth === 1).map((record) => record.ip))].sort(),
+      ["198.51.100.11", "198.51.100.12", "198.51.100.14", "198.51.100.15"],
+      "the new root brought its own children",
+    );
+    // Growth can buy the new tree on the first failed probe, before the second one
+    // confirms the death. What must hold either way is that the dead Root's whole
+    // subtree leaves the registry and the slot is left with the new, whole tree.
+    const unregistered = registry.unregistered.map((entry) => entry.ip);
+    for (const dead of ["198.51.100.10", "198.51.100.11", "198.51.100.12"]) {
+      assert.ok(unregistered.includes(dead), `${dead} left the registry with its subtree`);
+    }
+  } finally {
+    await relay.close();
+  }
+});
+
+test("with roots: 1 and a productive home bucket, refill grows a second Root and its Children", async () => {
+  // Two Changes per Root Bucket: the two build Children of each tree, no growth.
+  const relay = await refillRelay(8);
+  const registry = new RefillRegistry();
+  try {
+    const result = await runSlot({
+      // Two home Changes: the build's Root and one grown Root. The grown tree's
+      // Children are paid by its own Bucket, so the home remainder ends at zero and
+      // the slot stops exactly one Root past the configured floor.
+      ...refillOptions(relay, {
+        holdMinutes: 0.01,
+        tickMs: 2,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 2 }),
+      }),
+      registry,
+      slot: "local",
+    });
+
+    assert.equal(result.reports.length, 2, "the floor root and one grown root tree");
+    assert.equal(relay.stats().changeRequests, 6, "the grown root brought its two children");
+    const local = registry.registered.filter((record) => record.slot === "local");
+    assert.deepEqual(
+      local.filter((record) => record.depth === 0).map((record) => record.ip),
+      ["198.51.100.10", "198.51.100.13"],
+      "a second depth-1 tree was bought beyond the floor, not a third",
+    );
+    assert.deepEqual(
+      local
+        .filter((record) => record.depth === 1)
+        .map((record) => record.ip)
+        .sort(),
+      ["198.51.100.11", "198.51.100.12", "198.51.100.14", "198.51.100.15"],
+      "the grown root registered its own Children",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("stop issued during a refill pass stops further root purchases", async () => {
+  const relay = await refillRelay();
+  const registry = new RefillRegistry();
+  const inbox = new CommandInbox();
+  const state = { holding: false };
+  const acks: Array<Promise<string>> = [];
+  const knownRoots = new Set<string>();
+  let stopQueued = false;
+  registry.onRegister = (record) => {
+    if (record.depth !== 0) return;
+    const isNew = !knownRoots.has(record.ip);
+    knownRoots.add(record.ip);
+    // The first depth-0 address that appears after the hold starts is a refill
+    // purchase. Stop there: the pass must apply the command before the next buy.
+    if (!state.holding || !isNew || stopQueued) return;
+    stopQueued = true;
+    acks.push(inbox.push(controlCommand("stop")));
+  };
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay, { roots: 3 }),
+      registry,
+      slot: "local",
+      inbox,
+      probe: holdingProbe(new Set(["198.51.100.10", "198.51.100.13"]), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+    const [ack] = await Promise.all(acks);
+
+    assert.equal(ack, "stopped");
+    assert.equal(
+      relay.stats().changeRequests,
+      13,
+      "one grown Child and one refill tree, then the command stops the second purchase",
+    );
+    assert.equal(result.reason, "stop-requested");
+    assert.equal(result.recycle, false);
+    assert.equal(
+      result.leasable,
+      13,
+      "the three build trees, the grown Child and the refill tree are held",
+    );
+    const localRoots = registry.registered
+      .filter((record) => record.slot === "local" && record.depth === 0)
+      .map((record) => record.ip);
+    assert.deepEqual(
+      [...new Set(localRoots)],
+      ["198.51.100.10", "198.51.100.13", "198.51.100.16", "198.51.100.20"],
+      "the pass stopped before buying a second refill Root",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("drain issued during a refill pass prevents new root purchases but keeps holding", async () => {
+  const relay = await refillRelay();
+  const registry = new RefillRegistry();
+  const inbox = new CommandInbox();
+  const state = { holding: false };
+  const acks: Array<Promise<string>> = [];
+  const knownRoots = new Set<string>();
+  let drainQueued = false;
+  registry.onRegister = (record) => {
+    if (record.depth !== 0) return;
+    const isNew = !knownRoots.has(record.ip);
+    knownRoots.add(record.ip);
+    if (!state.holding || !isNew || drainQueued) return;
+    drainQueued = true;
+    acks.push(inbox.push(controlCommand("drain")));
+  };
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay, { roots: 3 }),
+      registry,
+      slot: "local",
+      inbox,
+      probe: holdingProbe(new Set(["198.51.100.10", "198.51.100.13"]), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+    const [ack] = await Promise.all(acks);
+
+    assert.equal(ack, "draining");
+    assert.equal(
+      relay.stats().changeRequests,
+      13,
+      "one grown Child and one refill tree, then drain stops the second purchase",
+    );
+    assert.equal(result.reason, "drained");
+    assert.equal(result.recycle, true);
+    assert.equal(result.leasable, 6, "the health it already held is kept to the end");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a slot with no spendable home bucket holds its exits and buys nothing", async () => {
+  // Two Changes per Root Bucket: the two build Children of each tree, no growth.
+  const relay = await refillRelay(8);
+  const registry = new RefillRegistry();
+  const state = { holding: false };
+  try {
+    const result = await runSlot({
+      // Two home changes, both spent on the two initial roots: no allowance remains
+      // when one root dies, so the refill pass must not even attempt a purchase.
+      ...refillOptions(relay, {
+        roots: 2,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 2 }),
+      }),
+      registry,
+      slot: "local",
+      probe: holdingProbe(new Set(["198.51.100.10"]), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+
+    assert.equal(relay.stats().changeRequests, 6, "the spent home bucket buys no replacement root");
+    assert.equal(result.leasable, 3, "the productive tree is still held");
+    assert.equal(result.reason, "hold-complete");
+    const local = registry.registered.filter((record) => record.slot === "local");
+    assert.deepEqual(
+      [...new Set(local.map((record) => record.ip))].sort(),
+      [
+        "198.51.100.10",
+        "198.51.100.11",
+        "198.51.100.12",
+        "198.51.100.13",
+        "198.51.100.14",
+        "198.51.100.15",
+      ],
+      "nothing beyond the initial forest was ever bought",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a refill pass with nothing to spend does not spin", async () => {
+  // Two Changes on the Root Bucket: the build's two Children, no growth.
+  const relay = await refillRelay(8);
+  const registry = new RefillRegistry();
+  // Many probe ticks with a spent home bucket and a full forest: a pass with
+  // nothing to restore must return immediately rather than spin or buy.
+  const result = await runSlot({
+    ...refillOptions(relay, {
+      holdMinutes: 0.02,
+      tickMs: 2,
+      bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+    }),
+    registry,
+    slot: "local",
+  });
+  try {
+    assert.equal(relay.stats().changeRequests, 3, "no change was spent on an unnecessary pass");
+    assert.equal(result.leasable, 3);
+    assert.equal(result.reason, "hold-complete");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a shadowed refill purchase is dropped, never registered as a duplicate", async () => {
+  // Two Changes per Root Bucket: each bought tree's two build Children, no growth.
+  const relay = await refillRelay(8);
+  const registry = new RefillRegistry();
+  const state = { holding: false };
+  const now = Date.now();
+  try {
+    // Another slot already holds the address the refill root will be given. It is
+    // live and older, so the registry must shadow the refill purchase.
+    await registry.register({
+      ip: "198.51.100.13",
+      port: 40_000,
+      country: "US",
+      city: null,
+      slot: "other",
+      bucket: null,
+      live: true,
+      firstSeen: now - 60_000,
+      lastSeen: now,
+    });
+
+    const result = await runSlot({
+      // Exactly two home changes: the initial root and one refill root, so a
+      // shadowed purchase cannot be retried for the rest of the hold.
+      ...refillOptions(relay, { bucketReader: async () => ({ ...idleBucket(), changesLimit: 2 }) }),
+      registry,
+      slot: "local",
+      probe: holdingProbe(new Set(["198.51.100.10"]), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+
+    assert.equal(relay.stats().changeRequests, 6, "the shadowed tree was bought once");
+    assert.equal(result.leasable, 0, "the shadowed tree did not stay in the pool");
+    assert.deepEqual(
+      (await registry.list()).map((record) => ({ ip: record.ip, slot: record.slot })),
+      [{ ip: "198.51.100.13", slot: "other" }],
+      "the pool keeps the older live copy, not the refill duplicate",
+    );
+    assert.ok(
+      registry.unregistered.some((entry) => entry.ip === "198.51.100.13"),
+      "the shadowed root is unregistered immediately",
+    );
+    assert.equal(
+      registry.registered.filter((record) => record.slot === "local" && record.ip === "198.51.100.14")
+        .length,
+      0,
+      "its children are never registered behind a shadowed root",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("holdMinutes: 0 still buys once and stops", async () => {
+  const relay = await refillRelay();
+  const registry = new RefillRegistry();
+  const state = { holding: false };
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay, { holdMinutes: 0 }),
+      registry,
+      slot: "local",
+      probe: holdingProbe(new Set(["198.51.100.10"]), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+
+    assert.equal(relay.stats().changeRequests, 3, "the build buys once and the hold never probes");
+    assert.equal(result.leasable, 3);
+    assert.equal(result.changesSpent, 3);
+    assert.equal(result.reason, "hold-complete");
+    assert.equal(
+      registry.registered.filter((record) => record.slot === "local").length,
+      3,
+      "the built tree is settled exactly as before",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Saturation, exhaustion and supply reporting (ticket 03).
+//
+// The rule comes from docs/measurements.md §13: a fresh Root returned a distinct
+// IP for every metered Change, and every "repeat" was the exit the previous buy
+// had just delivered, answered without moving the Bucket counter. A strike is
+// therefore a **metered** Change that produced no unique live Exit. Repeats are
+// unmoved requests: they keep the Bucket's quiet window, cost nothing and never
+// strike. The tuning values stay the tracker's defaults (K = 3, 5 minutes); the
+// slot tests pass millisecond cooldowns instead of sleeping.
+// ---------------------------------------------------------------------------
+
+async function registerOther(registry: RefillRegistry, ips: string[]): Promise<void> {
+  const now = Date.now();
+  for (const [index, ip] of ips.entries()) {
+    await registry.register({
+      ip,
+      port: 40_100 + index,
+      country: "US",
+      city: null,
+      slot: "other",
+      bucket: null,
+      live: true,
+      firstSeen: now - 60_000,
+      lastSeen: now,
+    });
+  }
+}
+
+test("K shadowed purchases saturate home, the slot holds, and it resumes after the cooldown", async () => {
+  // One Change per Root Bucket: the single build Child, no growth.
+  const relay = await refillRelay(9);
+  const registry = new RefillRegistry();
+  const state = { holding: false };
+  const reports: RunnerReport[] = [];
+  try {
+    // Three fresh refill Roots are already held by another live Slot, so each is a
+    // metered Change that produced no unique live Exit: one strike per purchase.
+    await registerOther(registry, ["198.51.100.12", "198.51.100.14", "198.51.100.16"]);
+
+    const result = await runSlot({
+      ...refillOptions(relay, {
+        roots: 1,
+        branch: 1,
+        holdMinutes: 0.05,
+        saturationCooldownMs: 400,
+        // Five home Changes: the build's Root, three shadowed Roots and the Root
+        // bought after the cooldown. Growth past the floor cannot extend the run.
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 5 }),
+      }),
+      registry,
+      slot: "local",
+      probe: holdingProbe(new Set(["198.51.100.10"]), state),
+      report: (report) => {
+        reports.push(report);
+        state.holding = true;
+      },
+    });
+
+    // Build: root .10 + child .11. Three shadowed refill trees cost Change 3-8.
+    // The ninth and tenth buys are the Cooldown's productive root and its child.
+    assert.equal(relay.stats().changeRequests, 10, "three shadowed buys, then one productive buy");
+    assert.equal(result.leasable, 2, "the resumed tree is the only holding left");
+    assert.equal(result.reason, "hold-complete", "a saturated slot keeps holding");
+
+    const unregistered = registry.unregistered.map((entry) => entry.ip);
+    for (const shadowed of ["198.51.100.12", "198.51.100.14", "198.51.100.16"]) {
+      assert.ok(unregistered.includes(shadowed), `${shadowed} left the registry immediately`);
+    }
+    const local = registry.registered.filter((record) => record.slot === "local");
+    assert.ok(
+      local.some((record) => record.ip === "198.51.100.18" && record.depth === 0),
+      "the cooldown bought a new Root",
+    );
+
+    // The live Root Bucket stays reachable, so the slot-wide state is still
+    // `filling`; what the report must carry is home's stopped streak and its cost.
+    const paused = reports.find((report) => report.emptyPurchases === 3);
+    assert.ok(paused !== undefined, "the report carries the stopped home streak");
+    assert.equal(paused.emptyChanges, 3, "three Changes spent on empty purchases");
+    assert.equal(typeof paused.lastProductiveAt, "number", "the last productive buy is reported");
+
+    // Nothing was bought for the cooldown, and the resume waited it out.
+    const times = relay.stats().changeRequestTimes;
+    assert.ok(times.length === 10);
+    assert.ok(
+      (times[8] ?? 0) - (times[7] ?? 0) >= 200,
+      "the next Root buy came after the cooldown, not during it",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("an unmetered repeat-by-IP is retried after the quiet window without charging the ledger", async () => {
+  const relay = await FakeRelay.start({
+    // The second Root asks again inside the quiet window and the relay answers with
+    // the exit it just delivered; the third reply is the metered move.
+    changes: [
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.11" },
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.12" },
+      { kind: "changed", ip: "198.51.100.13" },
+    ],
+    changesUsed: 0,
+    changesLimit: 10,
+    tunnelHosts: TUNNELS,
+  });
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay, { roots: 2, branch: 1, holdMinutes: 0, pacingMs: 120 }),
+      slot: "local",
+    });
+
+    assert.equal(relay.stats().changeRequests, 5, "the repeat was asked again, not dropped");
+    assert.equal(
+      result.changesSpent,
+      4,
+      "only the four metered replies were charged; the repeat cost nothing",
+    );
+    assert.equal(result.leasable, 4, "both roots and both children are held");
+    const times = relay.stats().changeRequestTimes;
+    assert.ok(
+      (times[3] ?? 0) - (times[2] ?? 0) >= 100,
+      "the repeat was retried after the Bucket's quiet window",
+    );
+
+    const roots = result.reports
+      .flatMap((report) => report.exits)
+      .filter((exit) => exit.depth === 0)
+      .map((exit) => exit.ip)
+      .sort();
+    assert.deepEqual(roots, ["198.51.100.10", "198.51.100.12"], "the next metered buy succeeded");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a silent attempt is charged as a Change and never counted as a strike", async () => {
+  const relay = await FakeRelay.start({
+    // The first Change goes unanswered; the retry in the same acquisition is metered.
+    changes: [{ kind: "silent" }, { kind: "changed", ip: "198.51.100.10" }],
+    changesUsed: 0,
+    changesLimit: 10,
+    tunnelHosts: TUNNELS,
+  });
+  // One strike would saturate home and refuse the retry, so a bought exit proves
+  // silence did not advance the streak.
+  const supply = new SupplyTracker({ strikes: 1, cooldownMs: 1_000 });
+  const changes = new ChangeLedger(10);
+  const builder = new TreeBuilder({
+    email: EMAIL,
+    password: PASSWORD,
+    relayHost: "server1.ipsharkk.com",
+    depth: 1,
+    branch: 0,
+    country: "any",
+    pacingMs: 0,
+    changeTimeoutMs: 300,
+    ledger: new IpLedger(),
+    changes,
+    supply,
+    probe: probeOk,
+    resolveEndpoint: relay.resolve,
+  });
+  try {
+    const report = await builder.build();
+
+    assert.equal(report.ready, 1, "the retried Change bought the exit");
+    assert.equal(
+      report.changesSpent,
+      2,
+      "the silent attempt is a Change and is recorded, like the metered retry",
+    );
+    assert.equal(changes.homeRemaining, 8, "both Changes came out of the home Bucket");
+    const summary = supply.summary(Date.now(), ["home"]);
+    assert.equal(summary.state, "filling", "silence did not strike the Bucket");
+    assert.equal(summary.emptyChanges, 0, "silence says nothing about the Bucket's supply");
+  } finally {
+    builder.stop();
+    await relay.close();
+  }
+});
+
+test("a Bucket whose ledger reaches zero reports exhausted, not filling", async () => {
+  const relay = await FakeRelay.start({
+    changes: distinctChanges(4),
+    changesUsed: 0,
+    changesLimit: 10,
+    // The Root Bucket's last Change buys its only Child: both Buckets end spent.
+    viaExitChangesUsed: 9,
+    tunnelHosts: TUNNELS,
+  });
+  const reports: RunnerReport[] = [];
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay, {
+        roots: 1,
+        branch: 1,
+        holdMinutes: 0,
+        bucketReader: async () => ({
+          ...idleBucket(),
+          changesLimit: 1,
+          // A future relay reset keeps the exhaustion in force for this run.
+          resetAt: "2099-01-01T00:00:00Z",
+        }),
+      }),
+      slot: "local",
+      report: (report) => reports.push(report),
+    });
+
+    assert.equal(result.leasable, 2, "the Root and its Child were bought");
+    assert.equal(result.reason, "hold-complete");
+    assert.equal(reports.at(-1)?.supply, "exhausted", "spent is spent, not filling");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a unique live Exit between empty purchases resets the streak", async () => {
+  const relay = await FakeRelay.start({
+    changes: [
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.11" },
+    ],
+    changesUsed: 0,
+    changesLimit: 10,
+    tunnelHosts: TUNNELS,
+  });
+  const supply = new SupplyTracker({ strikes: 3, cooldownMs: 1_000 });
+  const ledger = new IpLedger();
+  const changes = new ChangeLedger(10);
+  // The first metered Change is dead on probe; the retry is a unique live Exit.
+  const probe = async (input: { ip: string }): Promise<ProbeResult> =>
+    input.ip === "198.51.100.10"
+      ? { kind: "tunnel", detail: "dead on arrival" }
+      : { kind: "ok", ip: input.ip, country: "US" };
+  const builder = new TreeBuilder({
+    email: EMAIL,
+    password: PASSWORD,
+    relayHost: "server1.ipsharkk.com",
+    depth: 1,
+    branch: 0,
+    country: "any",
+    pacingMs: 0,
+    changeTimeoutMs: 2_000,
+    ledger,
+    changes,
+    supply,
+    probe,
+    resolveEndpoint: relay.resolve,
+  });
+  try {
+    const report = await builder.build();
+
+    assert.equal(report.ready, 1, "the retry produced a live exit");
+    assert.equal(report.exits[0]?.ip, "198.51.100.11");
+    assert.equal(report.changesSpent, 2, "both metered Changes were charged");
+    const summary = supply.summary(Date.now(), ["home"]);
+    assert.equal(summary.state, "filling", "one dead purchase did not saturate the Bucket");
+    assert.equal(summary.meteredEmpty, 0, "the live Exit reset the streak");
+    assert.equal(summary.emptyChanges, 1, "the dead purchase is still counted as empty");
+    assert.notEqual(summary.lastProductiveAt, null);
+  } finally {
+    builder.stop();
+    await relay.close();
+  }
+});
+
+test("two children under one Root are spaced by that Root Bucket's quiet window", async () => {
+  const relay = await refillRelay();
+  try {
+    await runSlot({
+      ...refillOptions(relay, { roots: 1, branch: 2, holdMinutes: 0, pacingMs: 120 }),
+      slot: "local",
+    });
+
+    assert.equal(relay.stats().changeRequests, 3, "one Root and two Children");
+    const times = relay.stats().changeRequestTimes;
+    // Home pays for the Root; the Root's own Bucket pays both Children, so only
+    // the sibling gap is paced.
+    assert.ok((times[1] ?? 0) - (times[0] ?? 0) < 100, "a Root does not wait on home's old clock");
+    assert.ok(
+      (times[2] ?? 0) - (times[1] ?? 0) >= 100,
+      "the second Child waited the Root Bucket's quiet window",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a Root purchase does not inherit a Child's clock on a different Bucket", async () => {
+  const relay = await FakeRelay.start({
+    changes: distinctChanges(10),
+    changesUsed: 0,
+    changesLimit: 10,
+    tunnelHosts: TUNNELS,
+  });
+  const supply = new SupplyTracker();
+  const ledger = new IpLedger();
+  const changes = new ChangeLedger(10);
+  const first = new TreeBuilder({
+    email: EMAIL,
+    password: PASSWORD,
+    relayHost: "server1.ipsharkk.com",
+    depth: 1,
+    branch: 2,
+    country: "any",
+    pacingMs: 100,
+    changeTimeoutMs: 2_000,
+    ledger,
+    changes,
+    supply,
+    probe: probeOk,
+    resolveEndpoint: relay.resolve,
+  });
+  const second = new TreeBuilder({
+    email: EMAIL,
+    password: PASSWORD,
+    relayHost: "server1.ipsharkk.com",
+    depth: 1,
+    branch: 2,
+    country: "any",
+    pacingMs: 100,
+    changeTimeoutMs: 2_000,
+    ledger,
+    changes,
+    supply,
+    probe: probeOk,
+    resolveEndpoint: relay.resolve,
+  });
+  try {
+    await first.build();
+    await second.build();
+
+    assert.equal(relay.stats().changeRequests, 6, "two Roots and two Children each");
+    const times = relay.stats().changeRequestTimes;
+    // first: root at 0, child A immediately, child B at +100. second: root on home,
+    // whose own clock is the first Root at 0, so it issues at ~+100 — not at the
+    // last Child's +100 plus another window.
+    assert.ok(
+      (times[3] ?? 0) - (times[2] ?? 0) < 80,
+      "the second Root did not inherit the first Root's last Child clock",
+    );
+    assert.ok(
+      (times[5] ?? 0) - (times[4] ?? 0) >= 80,
+      "the second Root's Children were paced on their own Bucket",
+    );
+  } finally {
+    first.stop();
+    second.stop();
+    await relay.close();
+  }
+});
+
+test("a limit on the Bucket's last Change is retried and the next metered reply buys the Child", async () => {
+  const relay = await FakeRelay.start({
+    // The Root's Bucket has exactly one Change left. A `limit` on it is a
+    // throttle, not proof the Bucket is spent: the retry is metered and bought.
+    changes: [
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "limit" },
+      { kind: "changed", ip: "198.51.100.11" },
+    ],
+    changesUsed: 0,
+    changesLimit: 10,
+    viaExitChangesUsed: 9,
+    tunnelHosts: TUNNELS,
+  });
+  const registry = new RefillRegistry();
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay, { roots: 1, branch: 1, holdMinutes: 0, pacingMs: 80 }),
+      registry,
+      slot: "local",
+    });
+
+    assert.equal(relay.stats().changeRequests, 3, "the limit was retried, not treated as exhausted");
+    assert.equal(result.leasable, 2, "the Root and the retried Child are held");
+    assert.ok(
+      registry.registered.some(
+        (record) => record.slot === "local" && record.ip === "198.51.100.11" && record.depth === 1,
+      ),
+      "the metered reply after the throttle bought the Child",
+    );
+    const times = relay.stats().changeRequestTimes;
+    assert.ok(
+      (times[2] ?? 0) - (times[1] ?? 0) >= 60,
+      "the retry came after the Bucket's quiet window",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a limit on every retry exhausts a Bucket with allowance, so a later replacement asks nothing", async () => {
+  const relay = await FakeRelay.start({
+    // The Root Bucket keeps allowance (three Changes seeded, two spent on the
+    // Children), yet the relay answers `limit` on every throttled retry. After the
+    // retry budget the Bucket is exhausted; the next dead Child is not even asked.
+    changes: [
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.11" },
+      { kind: "changed", ip: "198.51.100.12" },
+      { kind: "limit" },
+    ],
+    changesUsed: 0,
+    changesLimit: 10,
+    viaExitChangesUsed: 7,
+    tunnelHosts: TUNNELS,
+  });
+  const registry = new RefillRegistry();
+  const state = { holding: false };
+  try {
+    const result = await runSlot({
+      // One home Change: the Root. Growth past the floor is blocked, so the run
+      // measures only the refused Child replacements.
+      ...refillOptions(relay, {
+        roots: 1,
+        branch: 2,
+        holdMinutes: 0.03,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+      }),
+      registry,
+      slot: "local",
+      probe: holdingProbe(new Set(["198.51.100.11", "198.51.100.12"]), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+
+    assert.equal(
+      relay.stats().changeRequests,
+      6,
+      "one Root, two Children, three throttled limits; the second replacement made no request",
+    );
+    assert.equal(result.leasable, 1, "only the Root is left; both Children are gone");
+    assert.equal(result.reason, "hold-complete", "the slot still holds its healthy Root");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("not-available with allowance marks the Bucket exhausted, so a later replacement asks nothing", async () => {
+  const relay = await FakeRelay.start({
+    // `not-available` refuses the Bucket rather than the request, so it is terminal
+    // even while the ledger still shows allowance. The next dead Child is not asked.
+    changes: [
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.11" },
+      { kind: "changed", ip: "198.51.100.12" },
+      { kind: "not-available" },
+    ],
+    changesUsed: 0,
+    changesLimit: 10,
+    viaExitChangesUsed: 7,
+    tunnelHosts: TUNNELS,
+  });
+  const registry = new RefillRegistry();
+  const state = { holding: false };
+  try {
+    const result = await runSlot({
+      // One home Change: the Root. Growth past the floor is blocked, so the run
+      // measures only the refused Child replacements.
+      ...refillOptions(relay, {
+        roots: 1,
+        branch: 2,
+        holdMinutes: 0.03,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+      }),
+      registry,
+      slot: "local",
+      probe: holdingProbe(new Set(["198.51.100.11", "198.51.100.12"]), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+
+    assert.equal(
+      relay.stats().changeRequests,
+      4,
+      "one Root, two Children, one `not-available`; the second replacement made no request",
+    );
+    assert.equal(result.leasable, 1, "only the Root is left; the refusal was not retried");
+    assert.deepEqual(
+      [
+        ...new Set(
+          registry.registered
+            .filter((record) => record.slot === "local")
+            .map((record) => record.ip),
+        ),
+      ],
+      ["198.51.100.10", "198.51.100.11", "198.51.100.12"],
+      "no replacement Child was registered against the exhausted Bucket",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a limit answered while allowance remains is retried as a throttle, not exhausted", async () => {
+  const relay = await FakeRelay.start({
+    changes: [
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.11" },
+      { kind: "limit" },
+      { kind: "changed", ip: "198.51.100.12" },
+      { kind: "changed", ip: "198.51.100.13" },
+    ],
+    changesUsed: 0,
+    changesLimit: 10,
+    // One Change per Root Bucket: the single build Child, no growth.
+    viaExitChangesUsed: 9,
+    tunnelHosts: TUNNELS,
+  });
+  const registry = new RefillRegistry();
+  const state = { holding: false };
+  try {
+    const result = await runSlot({
+      // Two home Changes: the build's Root and the retried replacement Root.
+      ...refillOptions(relay, {
+        roots: 1,
+        branch: 1,
+        holdMinutes: 0.02,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 2 }),
+      }),
+      registry,
+      slot: "local",
+      probe: holdingProbe(new Set(["198.51.100.10"]), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+
+    assert.equal(relay.stats().changeRequests, 5, "the throttled Root buy was retried and succeeded");
+    assert.equal(result.leasable, 2, "the refill tree is held");
+    assert.ok(
+      registry.registered.some(
+        (record) => record.slot === "local" && record.ip === "198.51.100.12" && record.depth === 0,
+      ),
+      "the retry bought the new Root tree",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a duplicate that replaces a dead holder is accepted and is not an empty purchase", async () => {
+  const relay = await FakeRelay.start({
+    changes: [
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.11" },
+    ],
+    changesUsed: 0,
+    changesLimit: 10,
+    tunnelHosts: TUNNELS,
+  });
+  const ledger = new IpLedger();
+  // Another Slot held this address and stopped answering: the newer copy wins.
+  ledger.claim("198.51.100.10", { id: "other:root", isLive: () => false });
+  const supply = new SupplyTracker({ strikes: 1, cooldownMs: 1_000 });
+  const changes = new ChangeLedger(10);
+  const builder = makeBuilder(relay, changes, ledger, 0, supply);
+  try {
+    const report = await builder.build();
+
+    assert.equal(report.ready, 1, "the takeover was accepted, not struck into saturation");
+    assert.equal(report.exits[0]?.ip, "198.51.100.10");
+    assert.equal(report.changesSpent, 1);
+    const summary = supply.summary(Date.now(), ["home"]);
+    assert.equal(summary.state, "filling");
+    assert.equal(summary.meteredEmpty, 0, "a takeover is not an empty purchase");
+    assert.equal(ledger.report().takeovers, 1);
+  } finally {
+    builder.stop();
+    await relay.close();
+  }
+});
+
+test("one saturated Root Bucket does not block another Root's child replacement", async () => {
+  const relay = await FakeRelay.start({
+    // Root 1's Child is answered with Root 1's own live IP: a metered duplicate.
+    // With K = 1 that Root Bucket is saturated; Root 2's Bucket is untouched.
+    changes: [
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.12" },
+      { kind: "changed", ip: "198.51.100.13" },
+      { kind: "changed", ip: "198.51.100.14" },
+    ],
+    changesUsed: 0,
+    changesLimit: 10,
+    viaExitChangesUsed: 8,
+    tunnelHosts: TUNNELS,
+  });
+  const registry = new RefillRegistry();
+  const state = { holding: false };
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay, {
+        roots: 2,
+        branch: 1,
+        holdMinutes: 0.02,
+        saturationStrikes: 1,
+        // Both initial Roots spend the home Allowance, so no growth competes with
+        // the Root Bucket replacement this test measures. Each Root Bucket has
+        // exactly its build Child and one replacement, so Child growth has nothing
+        // left to spend either.
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 2 }),
+      }),
+      registry,
+      slot: "local",
+      probe: holdingProbe(new Set(["198.51.100.13"]), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+
+    assert.equal(relay.stats().changeRequests, 5, "root1's duplicate was not retried after saturation");
+    assert.ok(
+      registry.registered.some(
+        (record) => record.slot === "local" && record.ip === "198.51.100.14" && record.depth === 1,
+      ),
+      "root2's dead Child was replaced while root1's Bucket was saturated",
+    );
+    assert.equal(result.leasable, 3, "both Roots and the replacement Child are held");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("home saturation leaves a productive Root Bucket able to replace its dead Child", async () => {
+  // Two Changes per Root Bucket. Root 1 spends the build Child, the grown Children
+  // and then the replacement. The pass budget is why growth is spent before the
+  // retirement is confirmed, which is the order the refill pass defines.
+  const relay = await FakeRelay.start({
+    changes: [
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.11" },
+      { kind: "changed", ip: "198.51.100.12" },
+      { kind: "changed", ip: "198.51.100.13" },
+      // The pass buys a Child first, then a whole Root tree from home. That Root is
+      // the address another live Slot already holds, so the strike lands on home.
+      { kind: "changed", ip: "198.51.100.15" },
+      { kind: "changed", ip: "198.51.100.14" },
+      ...distinctChanges(40).slice(7),
+    ],
+    changesUsed: 0,
+    changesLimit: 10,
+    viaExitChangesUsed: 4,
+    tunnelHosts: TUNNELS,
+  });
+  const registry = new RefillRegistry();
+  const state = { holding: false };
+  const reports: RunnerReport[] = [];
+  try {
+    // The growth Root that home will buy is already held by another live Slot, so
+    // home saturates with K = 1. Root 1 stays productive; its own Child dying must
+    // still be replaced from Root 1's Bucket.
+    await registerOther(registry, ["198.51.100.14"]);
+
+    const result = await runSlot({
+      ...refillOptions(relay, {
+        roots: 2,
+        branch: 1,
+        holdMinutes: 0.05,
+        saturationStrikes: 1,
+        saturationCooldownMs: 400,
+        // Four home Changes: two build Roots, the shadowed growth and the Root
+        // bought after the cooldown. Growth stops when that Allowance is spent.
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 4 }),
+      }),
+      registry,
+      slot: "local",
+      probe: holdingProbe(new Set(["198.51.100.11", "198.51.100.12"]), state),
+      report: (report) => {
+        reports.push(report);
+        state.holding = true;
+      },
+    });
+
+    // Build .10/.11 and .12/.13, a grown Child .15, the shadowed home Root .14 and
+    // its Child .17, then Root 1's replacement Child .21; after the cooldown home
+    // buys .22 and its Child .23. Growth and restoration both spend Root Buckets,
+    // never home after the shadowed purchase.
+    assert.ok(
+      registry.unregistered.some((entry) => entry.ip === "198.51.100.11"),
+      "Root 1's dead Child left the pool",
+    );
+    const local = registry.registered.filter((record) => record.slot === "local");
+    assert.ok(
+      local.some((record) => record.ip === "198.51.100.21" && record.depth === 1),
+      "Root 1's replacement Child was bought from its own Bucket",
+    );
+    assert.ok(
+      reports.some((report) => report.emptyPurchases === 1 && report.emptyChanges === 1),
+      "one home Change was spent on the shadowed growth Root",
+    );
+    assert.ok(
+      local.some((record) => record.ip === "198.51.100.22" && record.depth === 0),
+      "after the cooldown a Root is bought again",
+    );
+    const replacementAt = registry.calls.findIndex(
+      (call) => call.kind === "register" && call.ip === "198.51.100.21",
+    );
+    const resumedAt = registry.calls.findIndex(
+      (call) => call.kind === "register" && call.ip === "198.51.100.22",
+    );
+    assert.ok(
+      replacementAt !== -1 && replacementAt < resumedAt,
+      "the replacement Child was bought while home was still saturated",
+    );
+    const times = relay.stats().changeRequestTimes;
+    assert.ok(
+      (times[11] ?? 0) - (times[4] ?? 0) >= 300,
+      "the resumed Root came after the cooldown, not during it",
+    );
+    assert.equal(result.reason, "hold-complete");
+  } finally {
+    await relay.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Growth past the floor (ticket 04).
+//
+// `roots` and `branch` are floors and initial shape, not ceilings. While the home
+// Bucket is `filling`, has Allowance and the slot holds fewer than `MAX_ROOTS`
+// live Roots, each refill pass keeps buying whole depth-1 Trees. A pass is still
+// bounded by `REFILL_PASS_BUDGET`, so growth continues on later probe sweeps; it
+// stops on a spent Allowance, on saturation/exhaustion, on `stop`/`drain`, and at
+// the Root maximum. Each test sizes the home Allowance so the run measures one
+// stop rule rather than growing to the cap first.
+// ---------------------------------------------------------------------------
+
+test("root growth stops after K metered-empty purchases and resumes after the cooldown", async () => {
+  // One Change per Root Bucket: the single build Child, no Child growth.
+  const relay = await refillRelay(9);
+  const registry = new RefillRegistry();
+  const reports: RunnerReport[] = [];
+  try {
+    // The two Roots that growth will try next are already held by another live
+    // Slot. With K = 2, the second shadowed purchase saturates home; after the
+    // cooldown the next pass grows a productive Root again.
+    await registerOther(registry, ["198.51.100.14", "198.51.100.16"]);
+
+    const result = await runSlot({
+      // Five home Changes: build, one productive growth, two shadowed growths, then
+      // the productive Root bought after the cooldown.
+      ...refillOptions(relay, {
+        roots: 1,
+        branch: 1,
+        holdMinutes: 0.06,
+        tickMs: 3,
+        saturationStrikes: 2,
+        saturationCooldownMs: 200,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 5 }),
+      }),
+      registry,
+      slot: "local",
+      report: (report) => {
+        reports.push(report);
+      },
+    });
+
+    // Build 2 requests, growth .12/.13, .14/.15, .16/.17, then the resumed .18/.19.
+    assert.equal(relay.stats().changeRequests, 10, "growth paused during the cooldown");
+
+    const local = registry.registered.filter((record) => record.slot === "local");
+    assert.deepEqual(
+      local
+        .filter((record) => record.depth === 0)
+        .map((record) => record.ip),
+      ["198.51.100.10", "198.51.100.12", "198.51.100.14", "198.51.100.16", "198.51.100.18"],
+      "a productive Root was grown before and after the cooldown",
+    );
+    const unregistered = registry.unregistered.map((entry) => entry.ip);
+    for (const shadowed of ["198.51.100.14", "198.51.100.16"]) {
+      assert.ok(unregistered.includes(shadowed), `${shadowed} left the registry immediately`);
+    }
+
+    const paused = reports.find((report) => report.emptyPurchases === 2);
+    assert.ok(paused !== undefined, "the report carries the two empty home purchases");
+    assert.equal(paused.emptyChanges, 2, "two home Changes were spent on empty purchases");
+
+    const times = relay.stats().changeRequestTimes;
+    assert.ok(times.length === 10);
+    assert.ok(
+      (times[8] ?? 0) - (times[6] ?? 0) >= 150,
+      "the resumed Root came after the cooldown, not during it",
+    );
+    assert.equal(result.reason, "hold-complete", "a saturated slot keeps holding");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("root growth stops at the home bucket's Allowance", async () => {
+  // One Change per Root Bucket: the single build Child, no Child growth.
+  const relay = await refillRelay(9);
+  const registry = new RefillRegistry();
+  try {
+    const result = await runSlot({
+      // Four home Changes: the build's Root plus three grown Roots. The fourth
+      // purchase leaves home spent, so a fifth Root is never asked for.
+      ...refillOptions(relay, {
+        roots: 1,
+        branch: 1,
+        holdMinutes: 0.03,
+        tickMs: 2,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 4 }),
+      }),
+      registry,
+      slot: "local",
+    });
+
+    assert.equal(result.reports.length, 4, "the floor plus three grown Root trees");
+    assert.equal(relay.stats().changeRequests, 8, "four Roots and one Child each");
+    assert.deepEqual(
+      registry.registered
+        .filter((record) => record.slot === "local" && record.depth === 0)
+        .map((record) => record.ip),
+      ["198.51.100.10", "198.51.100.12", "198.51.100.14", "198.51.100.16"],
+      "growth stopped when the home Allowance was spent",
+    );
+    assert.equal(result.reason, "hold-complete");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("root growth stops at the Root maximum with Allowance still left", async () => {
+  const relay = await FakeRelay.start({
+    changes: distinctChanges(60),
+    changesUsed: 0,
+    changesLimit: 10,
+    // One Change per Root Bucket: the single build Child, no Child growth.
+    viaExitChangesUsed: 9,
+    tunnelHosts: TUNNELS,
+  });
+  const registry = new RefillRegistry();
+  try {
+    const result = await runSlot({
+      // Thirty home Changes, more than the Root maximum: only the cap can stop
+      // growth, so the run proves the cap is not merely a spent Allowance.
+      ...refillOptions(relay, {
+        roots: 1,
+        branch: 1,
+        holdMinutes: 0.1,
+        tickMs: 5,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 30 }),
+      }),
+      registry,
+      slot: "local",
+    });
+
+    assert.equal(MAX_ROOTS, 20, "the Root maximum is the configured 20");
+    assert.equal(result.reports.length, MAX_ROOTS, "growth stopped exactly at the maximum");
+    assert.equal(
+      relay.stats().changeRequests,
+      MAX_ROOTS * 2,
+      "twenty Roots and one Child each; a twenty-first Root was never bought",
+    );
+    assert.equal(
+      registry.registered.filter((record) => record.slot === "local" && record.depth === 0).length,
+      MAX_ROOTS,
+      "the registry holds exactly the maximum number of Roots",
+    );
+    assert.equal(result.reason, "hold-complete");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a spent or exhausted home bucket buys no Root", async () => {
+  // Spent: the home Allowance covers only the build's Root, so a death cannot be
+  // replaced even though the slot holds far below the Root maximum.
+  {
+    // One Change per Root Bucket: the single build Child, no growth.
+    const relay = await refillRelay(9);
+    const registry = new RefillRegistry();
+    const state = { holding: false };
+    try {
+      const result = await runSlot({
+        ...refillOptions(relay, {
+          roots: 1,
+          branch: 1,
+          holdMinutes: 0.03,
+          tickMs: 2,
+          bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+        }),
+        registry,
+        slot: "local",
+        probe: holdingProbe(new Set(["198.51.100.10"]), state),
+        report: () => {
+          state.holding = true;
+        },
+      });
+
+      assert.equal(relay.stats().changeRequests, 2, "a spent home bucket bought no Root");
+      assert.equal(
+        registry.registered.filter((record) => record.slot === "local" && record.depth === 0).length,
+        1,
+        "no replacement or grown Root registered",
+      );
+      assert.equal(result.reason, "hold-complete");
+    } finally {
+      await relay.close();
+    }
+  }
+
+  // Exhausted: home still shows Allowance in the ledger, but the relay refuses the
+  // Bucket, so later passes must not ask again.
+  {
+    const relay = await FakeRelay.start({
+      changes: [
+        { kind: "changed", ip: "198.51.100.10" },
+        { kind: "changed", ip: "198.51.100.11" },
+        { kind: "not-available" },
+      ],
+      changesUsed: 0,
+      changesLimit: 10,
+      // One Change per Root Bucket: the single build Child, no growth.
+      viaExitChangesUsed: 9,
+      tunnelHosts: TUNNELS,
+    });
+    const registry = new RefillRegistry();
+    const state = { holding: false };
+    try {
+      const result = await runSlot({
+        ...refillOptions(relay, { roots: 1, branch: 1, holdMinutes: 0.03, tickMs: 2 }),
+        registry,
+        slot: "local",
+        probe: holdingProbe(new Set(["198.51.100.10"]), state),
+        report: () => {
+          state.holding = true;
+        },
+      });
+
+      assert.equal(
+        relay.stats().changeRequests,
+        3,
+        "one refused Root buy exhausted home; later passes asked nothing",
+      );
+      assert.equal(
+        registry.registered.filter((record) => record.slot === "local" && record.depth === 0).length,
+        1,
+        "no Root was registered after the refusal",
+      );
+      assert.equal(result.reason, "hold-complete");
+    } finally {
+      await relay.close();
+    }
+  }
+});
+
+test("stop and drain interrupt a Root-buying growth pass", async () => {
+  for (const action of ["stop", "drain"] as const) {
+    const relay = await refillRelay();
+    const registry = new RefillRegistry();
+    const inbox = new CommandInbox();
+    const state = { holding: false };
+    const acks: Array<Promise<string>> = [];
+    let queued = false;
+    const knownRoots = new Set<string>();
+    registry.onRegister = (record) => {
+      if (record.depth !== 0) return;
+      const isNew = !knownRoots.has(record.ip);
+      knownRoots.add(record.ip);
+      // The first *new* Root registered after the build is a growth purchase (a
+      // settle re-registers the one already held). Queue the command there: the
+      // pass must apply it before buying another tree.
+      if (!state.holding || !isNew || queued) return;
+      queued = true;
+      acks.push(inbox.push(controlCommand(action)));
+    };
+    try {
+      const result = await runSlot({
+        ...refillOptions(relay, { roots: 1, branch: 2, holdMinutes: 0.03, tickMs: 2 }),
+        registry,
+        slot: "local",
+        inbox,
+        report: () => {
+          state.holding = true;
+        },
+      });
+      const [ack] = await Promise.all(acks);
+
+      assert.equal(ack, action === "stop" ? "stopped" : "draining");
+      assert.equal(
+        relay.stats().changeRequests,
+        7,
+        `${action}: one grown Child, one grown Root tree, then no second purchase`,
+      );
+      assert.equal(result.reason, action === "stop" ? "stop-requested" : "drained");
+      assert.equal(result.recycle, action === "drain");
+      assert.equal(
+        result.leasable,
+        7,
+        `${action}: the build, the grown Child and the grown tree are held`,
+      );
+    } finally {
+      await relay.close();
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Child growth toward the branch maximum (ticket 05).
+//
+// `branch` is the starting shape. While a live Root's own Bucket is `filling`
+// and has Allowance, each refill pass buys one more Child under it, up to
+// `MAX_BRANCH` (the config maximum). The pass budget is shared with Root
+// purchases, a saturated or spent Root Bucket only stops its own growth, and a
+// Child is always metered on its Root's Bucket, never on home.
+// ---------------------------------------------------------------------------
+
+/** The distinct addresses a registry saw, in first-seen order: a settle re-registers. */
+function addressed(records: ExitRecord[]): string[] {
+  return [...new Set(records.map((record) => record.ip))];
+}
+
+test("addChild buys on the Root Bucket and never touches home allowance", async () => {
+  const relay = await FakeRelay.start({
+    changes: distinctChanges(20),
+    changesUsed: 0,
+    changesLimit: 10,
+    tunnelHosts: TUNNELS,
+  });
+  const ledger = new IpLedger();
+  const changes = new ChangeLedger(2);
+  const builder = makeBuilder(relay, changes, ledger, 1);
+  try {
+    const report = await builder.build();
+    assert.equal(report.ready, 2, "one Root and its branch: 1 Child");
+    assert.equal(changes.homeRemaining, 1, "the Root spent one home Change");
+
+    const rootId = report.exits.find((exit) => exit.depth === 0)?.id;
+    assert.ok(rootId !== undefined, "the built Root is ready");
+    const root = builder.tree.find((node) => node.id === rootId);
+    assert.ok(root !== undefined, "the Root node is held");
+    const own = builder.ownSupplyKey(rootId);
+    assert.ok(own !== null, "the Root hands a Bucket to its Children");
+    assert.equal(changes.remainingFor(own), 9, "the build Child was metered on the Root Bucket");
+
+    const first = await builder.addChild(rootId);
+    const second = await builder.addChild(rootId);
+    assert.ok(first !== null && second !== null, "two more Children were bought");
+    assert.deepEqual(root.children, ["root/0", first.id, second.id], "each Child joined its Root");
+    assert.equal(changes.homeRemaining, 1, "growing Children never spends home");
+    assert.equal(changes.remainingFor(own), 7, "both Children were metered on the Root Bucket");
+    assert.equal(
+      builder.snapshot().exits.filter((exit) => exit.depth === 1).length,
+      3,
+      "three Children are ready under the Root",
+    );
+
+    // The acquisition path is the only one: a missing parent, a dead parent and a
+    // non-Root parent are all refused without a purchase.
+    assert.equal(await builder.addChild("root/missing"), null, "a missing parent is refused");
+    assert.equal(await builder.addChild(first.id), null, "a Child is not a growth parent");
+    assert.equal(
+      relay.stats().changeRequests,
+      4,
+      "the refusals bought nothing: Root, build Child and two grown Children only",
+    );
+  } finally {
+    builder.stop();
+    await relay.close();
+  }
+});
+
+test("a productive Root Bucket buys Children beyond branch: 1 without spending home", async () => {
+  const relay = await refillRelay();
+  const registry = new RefillRegistry();
+  try {
+    const result = await runSlot({
+      // One home Change: only the build's Root. Root growth is blocked, so every
+      // further purchase must be a Child on the Root's own Bucket.
+      ...refillOptions(relay, {
+        roots: 1,
+        branch: 1,
+        holdMinutes: 0.03,
+        tickMs: 2,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+      }),
+      registry,
+      slot: "local",
+    });
+
+    const local = registry.registered.filter((record) => record.slot === "local");
+    assert.deepEqual(
+      addressed(local.filter((record) => record.depth === 0)),
+      ["198.51.100.10"],
+      "home bought only the build's Root",
+    );
+    const children = addressed(local.filter((record) => record.depth === 1));
+    assert.ok(children.length > 1, "the Root Bucket bought Children beyond branch: 1");
+    assert.ok(result.leasable > 2, "the grown Children are leasable");
+    assert.equal(result.reason, "hold-complete");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("Child growth stops after K metered-empty purchases and resumes after the cooldown", async () => {
+  const relay = await FakeRelay.start({
+    // Build .10/.11. The Root Bucket's next two metered buys repeat a live held IP
+    // (Root 1's own address, then its Child's), so each is an empty purchase and a
+    // strike. After the cooldown the next metered buy is a productive Child.
+    changes: [
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.11" },
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.11" },
+      { kind: "changed", ip: "198.51.100.12" },
+    ],
+    changesUsed: 0,
+    changesLimit: 10,
+    // Four Changes on the Root Bucket: the build's Child, the two empty purchases
+    // and the resumed Child. The resumed purchase spends the last Change, so no
+    // further growth buy can follow it.
+    viaExitChangesUsed: 6,
+    tunnelHosts: TUNNELS,
+  });
+  const registry = new RefillRegistry();
+  const reports: RunnerReport[] = [];
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay, {
+        roots: 1,
+        branch: 1,
+        holdMinutes: 0.06,
+        tickMs: 3,
+        saturationStrikes: 2,
+        saturationCooldownMs: 200,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+      }),
+      registry,
+      slot: "local",
+      report: (report) => reports.push(report),
+    });
+
+    assert.equal(relay.stats().changeRequests, 5, "growth paused for the cooldown, then resumed");
+    const children = addressed(
+      registry.registered.filter((record) => record.slot === "local" && record.depth === 1),
+    );
+    assert.deepEqual(
+      children,
+      ["198.51.100.11", "198.51.100.12"],
+      "only the build Child and the resumed Child were bought",
+    );
+    const times = relay.stats().changeRequestTimes;
+    assert.ok(times.length === 5);
+    assert.ok(
+      (times[4] ?? 0) - (times[3] ?? 0) >= 150,
+      "the resumed Child came after the cooldown, not during it",
+    );
+    assert.equal(result.leasable, 3);
+    assert.equal(result.reason, "hold-complete", "a saturated Root Bucket keeps holding");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("Child growth stops at the Root Bucket's Allowance and at MAX_BRANCH", async () => {
+  // Allowance: two Changes on the Root Bucket. The build's Child spends one and
+  // growth buys exactly one more, well below the cap.
+  {
+    const relay = await FakeRelay.start({
+      changes: distinctChanges(10),
+      changesUsed: 0,
+      changesLimit: 10,
+      viaExitChangesUsed: 8,
+      tunnelHosts: TUNNELS,
+    });
+    const registry = new RefillRegistry();
+    try {
+      const result = await runSlot({
+        ...refillOptions(relay, {
+          roots: 1,
+          branch: 1,
+          holdMinutes: 0.03,
+          tickMs: 2,
+          bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+        }),
+        registry,
+        slot: "local",
+      });
+
+      assert.equal(
+        addressed(
+          registry.registered.filter((record) => record.slot === "local" && record.depth === 1),
+        ).length,
+        2,
+        "the build Child plus one grown Child",
+      );
+      assert.equal(
+        relay.stats().changeRequests,
+        3,
+        "the Root Bucket's Allowance stopped the third Child",
+      );
+      assert.equal(result.leasable, 3);
+    } finally {
+      await relay.close();
+    }
+  }
+
+  // Cap: the Root Bucket has far more Changes than Children allowed, so only
+  // `MAX_BRANCH` can stop growth.
+  {
+    const relay = await FakeRelay.start({
+      changes: distinctChanges(40),
+      changesUsed: 0,
+      changesLimit: 30,
+      viaExitChangesUsed: 0,
+      tunnelHosts: TUNNELS,
+    });
+    const registry = new RefillRegistry();
+    try {
+      const result = await runSlot({
+        ...refillOptions(relay, {
+          roots: 1,
+          branch: 1,
+          holdMinutes: 0.05,
+          tickMs: 2,
+          bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+        }),
+        registry,
+        slot: "local",
+      });
+
+      assert.equal(MAX_BRANCH, 10, "the Child maximum is the configured 10");
+      assert.equal(
+        relay.stats().changeRequests,
+        1 + MAX_BRANCH,
+        "one Root and exactly MAX_BRANCH Children; a further Child was never bought",
+      );
+      assert.equal(
+        addressed(
+          registry.registered.filter((record) => record.slot === "local" && record.depth === 1),
+        ).length,
+        MAX_BRANCH,
+        "the Root stopped at the Child maximum",
+      );
+      assert.equal(result.leasable, 1 + MAX_BRANCH);
+    } finally {
+      await relay.close();
+    }
+  }
+});
+
+test("one saturated Root Bucket does not block a productive sibling Root Bucket", async () => {
+  const relay = await FakeRelay.start({
+    // Root 1's first growth buy repeats Root 1's own live IP: a metered empty
+    // purchase, which saturates its Bucket with K = 1. Root 2's growth then buys a
+    // Child on its own Bucket.
+    changes: [
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.11" },
+      { kind: "changed", ip: "198.51.100.12" },
+      { kind: "changed", ip: "198.51.100.13" },
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.14" },
+    ],
+    changesUsed: 0,
+    changesLimit: 10,
+    // Two Changes per Root Bucket: Root 1 spends one on the strike, Root 2 spends
+    // one on the build Child and one on the grown Child.
+    viaExitChangesUsed: 8,
+    tunnelHosts: TUNNELS,
+  });
+  const registry = new RefillRegistry();
+  const reports: RunnerReport[] = [];
+  try {
+    const result = await runSlot({
+      // Both initial Roots spend the home Allowance, so growth past the floor
+      // cannot compete with the Child growth this test measures.
+      ...refillOptions(relay, {
+        roots: 2,
+        branch: 1,
+        holdMinutes: 0.05,
+        tickMs: 3,
+        saturationStrikes: 1,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 2 }),
+      }),
+      registry,
+      slot: "local",
+      report: (report) => reports.push(report),
+    });
+
+    assert.equal(
+      relay.stats().changeRequests,
+      6,
+      "Root 1's saturated Bucket was not retried; Root 2's Child was bought",
+    );
+    const local = registry.registered.filter((record) => record.slot === "local");
+    assert.deepEqual(
+      addressed(local.filter((record) => record.depth === 0)),
+      ["198.51.100.10", "198.51.100.12"],
+      "both Roots were built and neither grew a new Root",
+    );
+    assert.deepEqual(
+      addressed(local.filter((record) => record.depth === 1)),
+      ["198.51.100.11", "198.51.100.13", "198.51.100.14"],
+      "Root 2 grew a Child while Root 1's Bucket was saturated",
+    );
+    assert.equal(result.leasable, 5, "both Roots and the three Children are held");
+    assert.equal(result.reason, "hold-complete");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("stop and drain interrupt a Child-buying growth pass", async () => {
+  for (const action of ["stop", "drain"] as const) {
+    const relay = await FakeRelay.start({
+      changes: distinctChanges(40),
+      changesUsed: 0,
+      changesLimit: 30,
+      tunnelHosts: TUNNELS,
+    });
+    const registry = new RefillRegistry();
+    const inbox = new CommandInbox();
+    const state = { holding: false };
+    const acks: Array<Promise<string>> = [];
+    let queued = false;
+    registry.onRegister = (record) => {
+      // The first Child registered after the build is a growth purchase. Queue the
+      // command there: the pass must apply it before buying another Child.
+      if (record.depth !== 1 || !state.holding || queued) return;
+      queued = true;
+      acks.push(inbox.push(controlCommand(action)));
+    };
+    try {
+      const result = await runSlot({
+        ...refillOptions(relay, {
+          roots: 1,
+          branch: 1,
+          holdMinutes: 0.05,
+          tickMs: 2,
+          bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+        }),
+        registry,
+        slot: "local",
+        inbox,
+        report: () => {
+          state.holding = true;
+        },
+      });
+      const [ack] = await Promise.all(acks);
+
+      assert.equal(ack, action === "stop" ? "stopped" : "draining");
+      assert.equal(relay.stats().changeRequests, 3, `${action}: one grown Child, then no second buy`);
+      assert.equal(result.reason, action === "stop" ? "stop-requested" : "drained");
+      assert.equal(result.recycle, action === "drain");
+      assert.equal(result.leasable, 3, `${action}: the build and the one grown Child are held`);
+    } finally {
+      await relay.close();
+    }
   }
 });

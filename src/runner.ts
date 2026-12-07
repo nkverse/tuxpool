@@ -29,6 +29,8 @@ import {
   type ProbeFn,
   type TreeReport,
 } from "./tree.ts";
+import { HOME_SUPPLY_KEY, SupplyTracker } from "./supply.ts";
+import { MAX_BRANCH, MAX_ROOTS } from "./limits.ts";
 
 type RecycleReason =
   | "egress-ip-reused"
@@ -48,13 +50,22 @@ export interface SlotOptions {
   relayHost?: string;
   /** Child sessions per root. Five matches the relay's measured concurrent tunnels. */
   branch?: number;
-  /** Root exits to buy from this bucket. Each costs one change. */
+  /**
+   * Root trees to build at the start. A floor and initial shape, not a ceiling:
+   * a productive home Bucket keeps growing the forest up to `MAX_ROOTS`.
+   */
   roots?: number;
   country?: string;
   holdMinutes?: number;
   pacingMs?: number;
   /** How often held exits are probed; defaults to 60 s. */
   probeIntervalMs?: number;
+  /**
+   * How often the hold loop applies commands and probes; defaults to 5 s. It is a
+   * test/ops knob: tests shrink it so a two-sweep death is quick, production keeps
+   * the cadence that makes `stop` feel immediate.
+   */
+  tickMs?: number;
   /** The shared registry that settles duplicate exits across runners. */
   registry?: PoolRegistry;
   /** This runner's identity in the registry; defaults to `local`. */
@@ -71,6 +82,17 @@ export interface SlotOptions {
   resolveEndpoint?: EndpointResolver;
   /** The live exit probe, injected so tests never touch the network. */
   probe?: ProbeFn;
+  /**
+   * Consecutive metered-empty purchases that saturate a Bucket. Defaults to the
+   * tracker's `K = 3`; `TUXPOOL_SATURATION_STRIKES` overrides it in the script.
+   */
+  saturationStrikes?: number;
+  /**
+   * How long a saturated Bucket stops spending. Defaults to the tracker's five
+   * minutes; `TUXPOOL_SATURATION_COOLDOWN_MS` overrides it in the script and tests
+   * pass milliseconds.
+   */
+  saturationCooldownMs?: number;
   /** Read this slot's bucket; injected so tests never log in to the real relay. */
   bucketReader?: (options: BucketOptions) => Promise<BucketState>;
   log?: (line: string) => void;
@@ -91,10 +113,23 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 /** Default cadence for the hold-time live probe. */
 const EXIT_PROBE_INTERVAL_MS = 60_000;
 
+/** Default hold-loop tick: command latency and the floor between probe sweeps. */
+const HOLD_TICK_MS = 5_000;
+
+/** A refill pass buys at most this many trees; growth continues on later sweeps. */
+const REFILL_PASS_BUDGET = 5;
+
+/** The Root and Child caps live in `limits.ts`; re-exported here for `runner.ts` importers. */
+export { MAX_BRANCH, MAX_ROOTS };
+
 export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   const log = options.log ?? ((line: string) => console.log(line));
-  const roots = Math.max(1, options.roots ?? 10);
-  const branch = Math.max(1, options.branch ?? 5);
+  // `roots` is the starting floor and initial shape. Clamping it to the same
+  // maximum growth enforces means an oversized config cannot outgrow the cap.
+  const roots = Math.max(1, Math.min(options.roots ?? 10, MAX_ROOTS));
+  // `branch` is the starting floor and initial fan-out. Clamping it to the same
+  // maximum growth enforces means an oversized config cannot outgrow the cap.
+  const branch = Math.max(1, Math.min(options.branch ?? 5, MAX_BRANCH));
   const probeInterval = options.probeIntervalMs ?? EXIT_PROBE_INTERVAL_MS;
 
   let bucket: BucketState;
@@ -158,6 +193,12 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   const builders: TreeBuilder[] = [];
   const reports: TreeReport[] = [];
   let budgetHit = false;
+  /**
+   * Exits the registry has already kept. A heartbeat re-settles every held exit,
+   * and only the first keep may reset the Bucket's empty streak — otherwise the
+   * heartbeat would quietly erase strikes earned after the last purchase.
+   */
+  const confirmedProductive = new Map<TreeBuilder, Set<string>>();
 
   // One ledger for every root this runner builds: roots are separate builders, so
   // without a shared one they can each hand out the same live address.
@@ -174,6 +215,21 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   const changes = new ChangeLedger(remaining);
   log(`bucket allowance: ${remaining === null ? "unmetered" : `${remaining} change(s)`}`);
 
+  // One supply tracker for the whole slot: every builder and every refill shares
+  // it, so two Children under one Root share one streak and one quiet clock.
+  const supply = new SupplyTracker({
+    ...(options.saturationStrikes === undefined
+      ? {}
+      : { strikes: options.saturationStrikes }),
+    ...(options.saturationCooldownMs === undefined
+      ? {}
+      : { cooldownMs: options.saturationCooldownMs }),
+  });
+  // The home Bucket is the only Bucket whose relay reset this Slot can read, so
+  // its exhaustion clears then; a Root Bucket keeps the tracker's infinite default.
+  const homeResetAt = Date.parse(bucket.resetAt ?? "");
+  if (Number.isFinite(homeResetAt)) supply.noteResetAt(HOME_SUPPLY_KEY, homeResetAt);
+
   let stopRequested = false;
   let draining = false;
   let holding = false;
@@ -187,8 +243,29 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     };
   };
 
+  /**
+   * The Buckets the slot can still reach for a new purchase: home, plus the Bucket
+   * of every live Root that still has allowance. A Bucket whose Root was dropped
+   * is unreachable and must not hide a saturated home Bucket in the report.
+   */
+  const reachableSupplyKeys = (): string[] => {
+    const keys = new Set<string>([HOME_SUPPLY_KEY]);
+    for (const builder of builders) {
+      for (const exit of builder.snapshot().exits) {
+        if (exit.depth !== 0) continue;
+        const own = builder.ownSupplyKey(exit.id);
+        if (own === null) continue;
+        const left = changes.remainingFor(own);
+        if (left !== null && left <= 0) continue;
+        keys.add(own);
+      }
+    }
+    return [...keys];
+  };
+
   const publish = (): void => {
     if (options.report === undefined) return;
+    const health = supply.summary(Date.now(), reachableSupplyKeys());
     try {
       options.report({
         slot: slotName,
@@ -200,6 +277,12 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         // bucket's opening allowance: the cockpit shows this next to
         // `changesSpent`, so the two must add up.
         allowance: changes.remaining,
+        // Whether supply is still filling, stopped by the measured empty streak,
+        // or refused by the relay, plus the cost of the empty purchases.
+        supply: health.state,
+        emptyPurchases: health.meteredEmpty,
+        emptyChanges: health.emptyChanges,
+        lastProductiveAt: health.lastProductiveAt,
         runId: options.runId ?? null,
       });
     } catch (error) {
@@ -275,11 +358,13 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     }
   };
 
-  for (let root = 0; root < roots; root += 1) {
-    await applyCommands();
-    if (stopRequested || draining) break;
-
-    const builder = new TreeBuilder({
+  /**
+   * One depth-1 tree: a root exit and its `branch` children. Every builder in a
+   * slot shares the duplicate-IP ledger and the change ledger, so a refilled tree
+   * cannot re-hand an address or spend a bucket another tree already spent.
+   */
+  const createBuilder = (): TreeBuilder =>
+    new TreeBuilder({
       email: options.email,
       password: options.password,
       ...(options.relayHost === undefined ? {} : { relayHost: options.relayHost }),
@@ -290,6 +375,11 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       concurrency: 3,
       ledger,
       changes,
+      supply,
+      // With a shared registry the builder only reports acquisition; the settle
+      // below confirms a kept exit as productive. A shadowed one must not reset
+      // the streak it just earned.
+      supplyConfirmedBySettlement: options.registry !== undefined,
       ...(options.resolveEndpoint === undefined
         ? {}
         : { resolveEndpoint: options.resolveEndpoint }),
@@ -300,6 +390,12 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         }
       },
     });
+
+  for (let root = 0; root < roots; root += 1) {
+    await applyCommands();
+    if (stopRequested || draining) break;
+
+    const builder = createBuilder();
     builders.push(builder);
 
     let report: TreeReport;
@@ -324,14 +420,25 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     }
   }
 
-  // Settle every exit against the shared registry: a duplicate this runner loses
-  // is dropped here, not merely hidden. Re-settling each heartbeat also evicts a
-  // duplicate that another runner claims later.
+  // Refill restores up to this floor. A build that came up short is still the
+  // budget-exhausted outcome, not a hold.
+  const builtRoots = reports.length;
+
+  /**
+   * Settle one exit against the shared registry. A duplicate this runner loses is
+   * dropped here, not merely hidden, and a re-settle each heartbeat evicts a
+   * duplicate another runner claims later.
+   *
+   * Returns how many exits this dropped as shadowed: `0` when it was kept (or the
+   * registry is absent), the subtree size for a shadowed parent, `1` for a shadowed
+   * leaf. A caller that sees a drop runs a refill pass, so a build whose only Root
+   * was shadowed is replaced instead of ending build-failed.
+   */
   const settleOne = async (
     builder: TreeBuilder,
     exit: TreeReport["exits"][number],
-  ): Promise<void> => {
-    if (options.registry === undefined) return;
+  ): Promise<number> => {
+    if (options.registry === undefined) return 0;
     try {
       const result = await options.registry.register({
         ip: exit.ip,
@@ -357,8 +464,13 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         firstSeen: Date.now(),
         lastSeen: Date.now(),
       });
+      const payer = builder.payingSupplyKey(exit.id);
       if (result.status === "shadowed") {
         log(`registry: duplicate ${exit.ip}:${exit.port} shadowed — dropping it`);
+        // A metered Change bought an address another live Slot already holds: an
+        // empty purchase on the Bucket that paid for it, charged before the exit
+        // leaves so a repeated shadow eventually stops the spend.
+        if (payer !== null) supply.noteMeteredEmpty(payer, Date.now());
         if (exit.children > 0) {
           // A productive root: its children are reachable only through it, so the
           // whole subtree leaves the pool and every held address is unregistered.
@@ -370,7 +482,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
               log(`registry: unregister ${dropped.ip} failed (${(error as Error).message})`);
             }
           }
-          return;
+          return removed.length;
         }
         builder.dropNode(exit.id);
         try {
@@ -378,24 +490,186 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         } catch (error) {
           log(`registry: unregister ${exit.ip} failed (${(error as Error).message})`);
         }
+        return 1;
+      }
+      // The registry is the authority on a productive purchase: only a kept exit
+      // resets the Bucket's streak, and only the first time it is kept.
+      if (result.status === "kept" && payer !== null) {
+        let confirmed = confirmedProductive.get(builder);
+        if (confirmed === undefined) {
+          confirmed = new Set<string>();
+          confirmedProductive.set(builder, confirmed);
+        }
+        if (!confirmed.has(exit.id)) {
+          confirmed.add(exit.id);
+          supply.noteProductive(payer, Date.now());
+        }
       }
     } catch (error) {
       log(`registry: register ${exit.ip} failed (${(error as Error).message})`);
     }
+    return 0;
   };
 
-  const settle = async (): Promise<void> => {
-    if (options.registry === undefined) return;
+  /**
+   * Settle one builder's exits against the registry. Kept separate because a
+   * refilled tree must be visible the moment it is bought, exactly like the build.
+   * Returns how many exits the settle dropped as shadowed.
+   */
+  const settleBuilder = async (builder: TreeBuilder): Promise<number> => {
+    if (options.registry === undefined) return 0;
+    // One snapshot per exit, and an id that a shadowed parent dropped is simply
+    // absent from the next read, so its children are never put back.
+    let dropped = 0;
+    const seen = new Set<string>();
+    for (;;) {
+      const next = builder.snapshot().exits.find((exit) => !seen.has(exit.id));
+      if (next === undefined) break;
+      seen.add(next.id);
+      dropped += await settleOne(builder, next);
+    }
+    return dropped;
+  };
+
+  const settle = async (): Promise<number> => {
+    let dropped = 0;
+    for (const builder of builders) dropped += await settleBuilder(builder);
+    return dropped;
+  };
+
+  /** Trees with a live depth-0 exit: the productive shape a refill pass restores. */
+  const liveRootCount = (): number =>
+    builders.filter((builder) => builder.snapshot().exits.some((exit) => exit.depth === 0)).length;
+
+  /** The home bucket pays for roots; `null` is unmetered, not spent. */
+  const homeHasAllowance = (): boolean => {
+    const remaining = changes.homeRemaining;
+    return remaining === null || remaining > 0;
+  };
+
+  /**
+   * Buy one new Root tree from the home bucket.
+   *
+   * A dead Root cannot be revived: every Child was dialled through its tunnel, so
+   * the replacement is the Root and its Children together. A build that yields no
+   * ready exit returns null so the pass stops instead of buying against the same
+   * refusal; the attempt's Changes still show in the totals.
+   */
+  const buyRootTree = async (): Promise<TreeBuilder | null> => {
+    const builder = createBuilder();
+    builders.push(builder);
+    try {
+      const report = await builder.build();
+      reports.push(report);
+      log(
+        `refill: new root tree ${report.ready} ready, ${report.leasable} leasable, ` +
+          `${report.changesSpent} changes`,
+      );
+      return report.ready === 0 ? null : builder;
+    } catch (error) {
+      log(`refill: root tree failed: ${(error as Error).message}`);
+      builder.stop();
+      builders.splice(builders.indexOf(builder), 1);
+      return null;
+    }
+  };
+
+  /**
+   * Buy one more Child under the first live Root whose Bucket can pay, toward
+   * `MAX_BRANCH`. Returns true when a Child was bought.
+   *
+   * A Child is metered on its Root's own Bucket, so this never spends home. A Root
+   * whose Bucket is saturated, exhausted or spent is skipped and the next Root is
+   * still tried, so partial supply is used. A failed buy adds that builder to
+   * `skip` so the pass does not retry the same refusal; the next pass may try again.
+   * The caller shares one pass budget between this and a Root purchase.
+   */
+  const growOneChild = async (skip: Set<TreeBuilder>): Promise<boolean> => {
     for (const builder of builders) {
-      // One snapshot per exit, and an id that a shadowed parent dropped is simply
-      // absent from the next read, so its children are never put back.
-      const seen = new Set<string>();
-      for (;;) {
-        const next = builder.snapshot().exits.find((exit) => !seen.has(exit.id));
-        if (next === undefined) break;
-        seen.add(next.id);
-        await settleOne(builder, next);
+      if (skip.has(builder)) continue;
+      if (stopRequested || draining) return false;
+      // A builder holds one depth-0 tree; a dead Root has no subtree to grow.
+      const root = builder.snapshot().exits.find((exit) => exit.depth === 0);
+      if (root === undefined || root.children >= MAX_BRANCH) {
+        skip.add(builder);
+        continue;
       }
+      const own = builder.ownSupplyKey(root.id);
+      if (own === null) {
+        skip.add(builder);
+        continue;
+      }
+      // Only a reported zero forbids the buy; `null` is unmetered or unknown.
+      const left = changes.remainingFor(own);
+      if (left !== null && left <= 0) {
+        skip.add(builder);
+        continue;
+      }
+      if (!supply.canSpend(own, Date.now())) {
+        skip.add(builder);
+        continue;
+      }
+
+      const child = await builder.addChild(root.id);
+      if (child === null) {
+        skip.add(builder);
+        continue;
+      }
+      await settleBuilder(builder);
+      publish();
+      await applyCommands();
+      return true;
+    }
+    return false;
+  };
+
+  /**
+   * Build the configured shape, then keep buying while Allowance and supply last.
+   *
+   * `roots` and `branch` are floors, not ceilings: with Allowance and supply left, a
+   * pass grows the forest past them until `MAX_ROOTS`/`MAX_BRANCH` or the paying
+   * Bucket's Allowance runs out. A dead Root cannot be revived (every Child was
+   * dialled through its tunnel), so either way the purchase is a new depth-1 tree
+   * from the home Bucket.
+   *
+   * One Child purchase and one new Root tree alternate inside the pass, Child
+   * first: a productive home Bucket opens new Root Buckets and a productive Root
+   * Bucket fills its Children in the same pass, so per-Root Allowance is spent
+   * alongside home rather than after it. Every purchase settles, publishes and
+   * applies commands, and both sides share `REFILL_PASS_BUDGET`. A pass with
+   * nothing to buy returns at once: the next attempt is the next probe sweep or
+   * command, never a spin.
+   */
+  const refill = async (): Promise<void> => {
+    await applyCommands();
+    const skip = new Set<TreeBuilder>();
+    let purchases = 0;
+    while (purchases < REFILL_PASS_BUDGET && !stopRequested && !draining) {
+      let bought = false;
+      // A productive Root Bucket's Allowance is spent before home's, so a death is
+      // restored even when home is saturated.
+      if (await growOneChild(skip)) {
+        purchases += 1;
+        bought = true;
+      }
+      if (stopRequested || draining || purchases >= REFILL_PASS_BUDGET) break;
+
+      if (
+        liveRootCount() < MAX_ROOTS &&
+        homeHasAllowance() &&
+        supply.canSpend(HOME_SUPPLY_KEY, Date.now())
+      ) {
+        const builder = await buyRootTree();
+        if (builder !== null) {
+          purchases += 1;
+          bought = true;
+          await settleBuilder(builder);
+          publish();
+          await applyCommands();
+        }
+      }
+      // Neither Bucket could buy: the pass is over, not a spin.
+      if (!bought) break;
     }
   };
 
@@ -420,8 +694,12 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   /**
    * Probe every held exit and settle the result. A retired exit must leave the
    * registry now: waiting for the heartbeat would leave a dead address listed.
+   *
+   * Returns how many exits left the pool. A non-zero count means the sweep also
+   * replaced a Child under its Root, so the caller settles the new address at once
+   * rather than waiting for the next heartbeat to publish it.
    */
-  const probeHeldExits = async (): Promise<void> => {
+  const probeHeldExits = async (): Promise<number> => {
     let probed = 0;
     let ok = 0;
     let definitive = 0;
@@ -448,16 +726,20 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         }
       }
     }
-    if (probed === 0) return;
+    if (probed === 0) return 0;
     const outageNote = outage ? " · endpoint outage, nothing retired" : "";
     const removedNote = removed > 0 ? ` · ${removed} retired` : "";
     log(
       `probe: ${probed} probed, ${ok} ok, ${definitive} definitive, ` +
         `${timeout} timeout, ${endpoint} endpoint${outageNote}${removedNote}`,
     );
+    return removed;
   };
 
-  await settle();
+  // A settle that drops an Exit as shadowed leaves the Slot short: refill at once,
+  // so a build whose only Root the registry shadowed is replaced here instead of
+  // ending build-failed.
+  if ((await settle()) > 0) await refill();
 
   const snapshots = builders.map((builder) => builder.snapshot());
   const uniqueIps = new Set(snapshots.flatMap((snap) => snap.exits.map((exit) => exit.ip))).size;
@@ -488,23 +770,31 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   holding = true;
   publish();
   await applyCommands();
+  const tickMs = options.tickMs ?? HOLD_TICK_MS;
   let lastLog = 0;
   let lastBeat = Date.now();
   let lastProbe = Date.now();
   // Commands are checked every few seconds even though the registry heartbeat is
   // slower: stop should feel immediate, not wait out a 30 s tick.
   while (Date.now() < until && !stopRequested) {
-    await sleep(5_000);
+    await sleep(tickMs);
     await applyCommands();
     if (stopRequested) break;
 
     if (Date.now() - lastProbe >= probeInterval) {
-      await probeHeldExits();
+      const retired = await probeHeldExits();
+      // A replaced Child is a new address under a live Root; publish it now, not
+      // at the next heartbeat, so the pool does not show a hole after a death.
+      if (retired > 0) await settle();
+      // A death found by the sweep is replaced in the same tick: Children under
+      // their Root, a Root as a whole new tree. A pass with nothing to do returns
+      // immediately, so an idle slot does not spend.
+      await refill();
       lastProbe = Date.now();
     }
 
     if (Date.now() - lastBeat >= 30_000) {
-      await settle();
+      const dropped = await settle();
       if (options.registry !== undefined) {
         try {
           await options.registry.heartbeat(slotName);
@@ -512,6 +802,9 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
           log(`registry: heartbeat failed (${(error as Error).message})`);
         }
       }
+      // A cross-Slot duplicate found at the heartbeat is a death detected outside
+      // the probe cadence: replace it before the next heartbeat, not a minute later.
+      if (dropped > 0) await refill();
       publish();
       lastBeat = Date.now();
     }
@@ -524,6 +817,14 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   }
 
   options.inbox?.failAll("slot ended before the command was applied");
+  // Report what the slot holds now, including trees a refill bought, rather than
+  // the forest as it stood before the hold began.
+  const finalSnapshots = builders.map((builder) => builder.snapshot());
+  const finalUniqueIps = new Set(
+    finalSnapshots.flatMap((snap) => snap.exits.map((exit) => exit.ip)),
+  ).size;
+  const finalLeasable = finalSnapshots.reduce((total, snap) => total + snap.leasable, 0);
+  const finalChangesSpent = finalSnapshots.reduce((total, snap) => total + snap.changesSpent, 0);
   for (const builder of builders) builder.stop();
   await releaseRegistry();
 
@@ -535,13 +836,13 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       ? "stop-requested"
       : draining
         ? "drained"
-        : budgetHit || reports.length < roots
+        : budgetHit || builtRoots < roots
           ? "budget-exhausted"
           : "hold-complete",
     bucket,
     reports,
-    uniqueIps,
-    leasable,
-    changesSpent,
+    uniqueIps: finalUniqueIps,
+    leasable: finalLeasable,
+    changesSpent: finalChangesSpent,
   };
 }

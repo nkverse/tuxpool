@@ -70,6 +70,12 @@ export interface FakeRelayOptions {
   conformanceMatch?: string;
   /** Change replies in order; the last one repeats. Absent means one US consumer exit. */
   changes?: FakeChange[];
+  /**
+   * Hold every change reply this long, so two concurrent sessions have both sent
+   * their request before either answer lands. That is the only way to script the
+   * "siblings race for the Bucket's last Change" case deterministically.
+   */
+  changeDelayMs?: number;
   /** The exit address the default change reply names. */
   changeIp?: string;
   /** What the exit tunnels can reach. Anything else is refused, as the relay would. */
@@ -98,6 +104,8 @@ export interface FakeRelayStats {
   secondConnectionHosts: string[];
   /** One per change the client asked for. */
   changeRequests: number;
+  /** When each change request arrived, in order; pacing is measured from these. */
+  changeRequestTimes: number[];
   /** Ports the relay named in change replies, in order. */
   exitPorts: number[];
   /** Connections onto exit tunnels, and the exit port each one landed on. */
@@ -132,6 +140,7 @@ const DEFAULTS: Normalized = {
   dropAfterLoginMs: null,
   conformanceMatch: "FAKE-RELAY-PROBE-OK",
   changes: [],
+  changeDelayMs: 0,
   changeIp: "198.51.100.7",
   tunnelHosts: { "echo.example.test": "address-echo", "chatty.example.test": "echo" },
 };
@@ -171,6 +180,7 @@ export class FakeRelay {
     secondPort: 0,
     secondConnectionHosts: [],
     changeRequests: 0,
+    changeRequestTimes: [],
     exitPorts: [],
     tunnelConnections: 0,
     tunnelPorts: [],
@@ -199,6 +209,7 @@ export class FakeRelay {
       connectedHosts: [...this.counters.connectedHosts],
       conformanceVerdicts: [...this.counters.conformanceVerdicts],
       exitPorts: [...this.counters.exitPorts],
+      changeRequestTimes: [...this.counters.changeRequestTimes],
       tunnelPorts: [...this.counters.tunnelPorts],
       tunnelTargets: this.counters.tunnelTargets.map((target) => ({ ...target })),
     };
@@ -402,7 +413,13 @@ export class FakeRelay {
 
   private queueChange(socket: net.Socket): void {
     this.counters.changeRequests += 1;
-    this.changeQueue = this.changeQueue.then(() => this.sendChange(socket));
+    this.counters.changeRequestTimes.push(Date.now());
+    this.changeQueue = this.changeQueue.then(async () => {
+      if (this.options.changeDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, this.options.changeDelayMs));
+      }
+      await this.sendChange(socket);
+    });
   }
 
   /**
