@@ -82,6 +82,10 @@ A ticket is ready for an agent when all of these hold:
   browser can see and click), not through internal structure or class names.
 - A criterion about a browser control names that control by its existing `data-testid`, so the
   check that proves it selects the same element.
+- A criterion that requires two events in one run names the mechanism that makes both
+  observable; "a rotation is evidenced and a second probe sweep runs in the same Cycle" was
+  not ready, because a rotation that ends the run on the first sweep cannot also evidence a
+  second sweep.
 - The checks that prove it are named.
 
 ## Definition of done
