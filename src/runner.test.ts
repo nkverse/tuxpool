@@ -397,3 +397,437 @@ test("rotating a child replaces only that child, and the root registers its prob
     await relay.close();
   }
 });
+
+// ---------------------------------------------------------------------------
+// Refill on death (ticket 02).
+//
+// Every test drives the same `runSlot` seam a production runner uses: the fake
+// relay, an injected probe, the injected bucket reader and the shared registry.
+// Nothing here reads a builder's private map, so what is asserted is what an
+// operator sees: relay change requests, registry records, and the slot result.
+// ---------------------------------------------------------------------------
+
+/**
+ * A probe that is healthy during the build and fails the named exits once the
+ * hold begins. `report` fires at the first publish, which is after the build, so
+ * a failing probe can never poison the initial tree.
+ */
+function holdingProbe(dead: ReadonlySet<string>, state: { holding: boolean }) {
+  return async (input: { ip: string }): Promise<ProbeResult> => {
+    if (state.holding && dead.has(input.ip)) {
+      return { kind: "tunnel", detail: `held exit ${input.ip} is gone` };
+    }
+    return { kind: "ok", ip: input.ip, country: "US" };
+  };
+}
+
+interface RegistryCall {
+  kind: "register" | "unregister";
+  ip: string;
+  depth: number | null;
+}
+
+/** Records register/unregister order so a test can see when an address left. */
+class RefillRegistry extends RecordingRegistry {
+  readonly calls: RegistryCall[] = [];
+  onRegister?: (record: ExitRecord) => void;
+
+  override async register(record: ExitRecord, now?: number): Promise<RegisterResult> {
+    this.calls.push({ kind: "register", ip: record.ip, depth: record.depth ?? null });
+    this.onRegister?.(record);
+    return super.register(record, now);
+  }
+
+  override async unregister(ip: string, port: number, slot: string): Promise<boolean> {
+    this.calls.push({ kind: "unregister", ip, depth: null });
+    return super.unregister(ip, port, slot);
+  }
+}
+
+/**
+ * Slot defaults for the refill tests. The hold is a fraction of a minute and the
+ * tick is milliseconds so a two-sweep death is quick; `probeIntervalMs: 0` probes
+ * every tick. These are the same options a runner passes, nothing test-only below
+ * the seam.
+ */
+function refillOptions(relay: FakeRelay, extra: Partial<SlotOptions> = {}): SlotOptions {
+  return {
+    email: EMAIL,
+    password: PASSWORD,
+    relayHost: "127.0.0.1",
+    roots: 1,
+    branch: 2,
+    country: "any",
+    holdMinutes: 0.02,
+    pacingMs: 0,
+    tickMs: 5,
+    probeIntervalMs: 0,
+    resolveEndpoint: relay.resolve,
+    probe: probeOk,
+    bucketReader: async () => idleBucket(),
+    log: () => {},
+    ...extra,
+  };
+}
+
+function controlCommand(action: "stop" | "drain"): CommandRecord {
+  return {
+    id: `cmd-${action}`,
+    action,
+    slot: "local",
+    arg: null,
+    params: null,
+    issuedAt: Date.now(),
+    issuedBy: "ui",
+    status: "queued",
+    result: null,
+  };
+}
+
+async function refillRelay(): Promise<FakeRelay> {
+  return FakeRelay.start({
+    changes: distinctChanges(30),
+    changesUsed: 0,
+    changesLimit: 10,
+    tunnelHosts: TUNNELS,
+  });
+}
+
+test("a retired child is replaced under its root without touching the home bucket", async () => {
+  const relay = await refillRelay();
+  const registry = new RefillRegistry();
+  const state = { holding: false };
+  try {
+    const result = await runSlot({
+      // One home change: the root spends it. A child replacement paid by the root's
+      // own bucket must still succeed, which is how an operator sees home unchanged.
+      ...refillOptions(relay, { bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }) }),
+      registry,
+      slot: "local",
+      probe: holdingProbe(new Set(["198.51.100.11"]), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+
+    assert.equal(relay.stats().changeRequests, 4, "the retired child is bought again");
+    assert.equal(result.leasable, 3, "the root and two children are still leasable");
+    const local = registry.registered.filter((record) => record.slot === "local");
+    assert.ok(
+      local.some((record) => record.ip === "198.51.100.13" && record.depth === 1),
+      "the replacement child registers with a new IP",
+    );
+    assert.ok(
+      registry.unregistered.some((entry) => entry.ip === "198.51.100.11"),
+      "the dead child leaves the registry",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a retired root is replaced by a whole new tree from the home bucket", async () => {
+  const relay = await refillRelay();
+  const registry = new RefillRegistry();
+  const state = { holding: false };
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay),
+      registry,
+      slot: "local",
+      probe: holdingProbe(new Set(["198.51.100.10"]), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+
+    assert.equal(relay.stats().changeRequests, 6, "one new root plus its two children");
+    assert.equal(result.leasable, 3, "the new tree replaces the dead one");
+    assert.equal(result.reports.length, 2, "the refilled tree reports alongside the build");
+    const local = registry.registered.filter((record) => record.slot === "local");
+    assert.deepEqual(
+      local.filter((record) => record.depth === 0).map((record) => record.ip),
+      ["198.51.100.10", "198.51.100.13"],
+      "a second root tree was bought, not the old one reattached",
+    );
+    assert.deepEqual(
+      local.filter((record) => record.depth === 1).map((record) => record.ip).sort(),
+      ["198.51.100.11", "198.51.100.12", "198.51.100.14", "198.51.100.15"],
+      "the new root brought its own children",
+    );
+    // A dead root's addresses must be gone before the new tree is allowed in.
+    const old = new Set(["198.51.100.10", "198.51.100.11", "198.51.100.12"]);
+    const lastOldUnregister = registry.calls.reduce(
+      (last, call, index) => (call.kind === "unregister" && old.has(call.ip) ? index : last),
+      -1,
+    );
+    const firstNewRegister = registry.calls.findIndex(
+      (call) => call.kind === "register" && call.ip === "198.51.100.13",
+    );
+    assert.ok(lastOldUnregister !== -1 && firstNewRegister !== -1);
+    assert.ok(
+      lastOldUnregister < firstNewRegister,
+      "the dead subtree is unregistered before the new root registers",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("with roots: 1 and a rich home bucket, refill restores and never grows a second root", async () => {
+  const relay = await refillRelay();
+  const registry = new RefillRegistry();
+  const state = { holding: false };
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay),
+      registry,
+      slot: "local",
+      probe: holdingProbe(new Set(["198.51.100.10"]), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+
+    assert.equal(result.reports.length, 2, "exactly one tree was bought to restore the floor");
+    assert.equal(relay.stats().changeRequests, 6, "growth past the configured root floor is refused");
+    assert.equal(
+      registry.registered.filter((record) => record.slot === "local" && record.depth === 0).length,
+      2,
+      "the original root and its one replacement, never a third",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("stop issued during a refill pass stops further root purchases", async () => {
+  const relay = await refillRelay();
+  const registry = new RefillRegistry();
+  const inbox = new CommandInbox();
+  const state = { holding: false };
+  const acks: Array<Promise<string>> = [];
+  const knownRoots = new Set<string>();
+  let stopQueued = false;
+  registry.onRegister = (record) => {
+    if (record.depth !== 0) return;
+    const isNew = !knownRoots.has(record.ip);
+    knownRoots.add(record.ip);
+    // The first depth-0 address that appears after the hold starts is a refill
+    // purchase. Stop there: the pass must apply the command before the next buy.
+    if (!state.holding || !isNew || stopQueued) return;
+    stopQueued = true;
+    acks.push(inbox.push(controlCommand("stop")));
+  };
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay, { roots: 3 }),
+      registry,
+      slot: "local",
+      inbox,
+      probe: holdingProbe(new Set(["198.51.100.10", "198.51.100.13"]), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+    const [ack] = await Promise.all(acks);
+
+    assert.equal(ack, "stopped");
+    assert.equal(relay.stats().changeRequests, 12, "one refill tree, then no second purchase");
+    assert.equal(result.reason, "stop-requested");
+    assert.equal(result.recycle, false);
+    assert.equal(result.leasable, 6, "the surviving tree and the one refill tree are held");
+    const localRoots = registry.registered
+      .filter((record) => record.slot === "local" && record.depth === 0)
+      .map((record) => record.ip);
+    assert.deepEqual(
+      [...new Set(localRoots)],
+      ["198.51.100.10", "198.51.100.13", "198.51.100.16", "198.51.100.19"],
+      "the pass stopped before buying the second missing root",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("drain issued during a refill pass prevents new root purchases but keeps holding", async () => {
+  const relay = await refillRelay();
+  const registry = new RefillRegistry();
+  const inbox = new CommandInbox();
+  const state = { holding: false };
+  const acks: Array<Promise<string>> = [];
+  const knownRoots = new Set<string>();
+  let drainQueued = false;
+  registry.onRegister = (record) => {
+    if (record.depth !== 0) return;
+    const isNew = !knownRoots.has(record.ip);
+    knownRoots.add(record.ip);
+    if (!state.holding || !isNew || drainQueued) return;
+    drainQueued = true;
+    acks.push(inbox.push(controlCommand("drain")));
+  };
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay, { roots: 3 }),
+      registry,
+      slot: "local",
+      inbox,
+      probe: holdingProbe(new Set(["198.51.100.10", "198.51.100.13"]), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+    const [ack] = await Promise.all(acks);
+
+    assert.equal(ack, "draining");
+    assert.equal(relay.stats().changeRequests, 12, "drain stops the second purchase");
+    assert.equal(result.reason, "drained");
+    assert.equal(result.recycle, true);
+    assert.equal(result.leasable, 6, "the health it already held is kept to the end");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a slot with no spendable home bucket holds its exits and buys nothing", async () => {
+  const relay = await refillRelay();
+  const registry = new RefillRegistry();
+  const state = { holding: false };
+  try {
+    const result = await runSlot({
+      // Two home changes, both spent on the two initial roots: no allowance remains
+      // when one root dies, so the refill pass must not even attempt a purchase.
+      ...refillOptions(relay, {
+        roots: 2,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 2 }),
+      }),
+      registry,
+      slot: "local",
+      probe: holdingProbe(new Set(["198.51.100.10"]), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+
+    assert.equal(relay.stats().changeRequests, 6, "the spent home bucket buys no replacement root");
+    assert.equal(result.leasable, 3, "the productive tree is still held");
+    assert.equal(result.reason, "hold-complete");
+    const local = registry.registered.filter((record) => record.slot === "local");
+    assert.deepEqual(
+      [...new Set(local.map((record) => record.ip))].sort(),
+      [
+        "198.51.100.10",
+        "198.51.100.11",
+        "198.51.100.12",
+        "198.51.100.13",
+        "198.51.100.14",
+        "198.51.100.15",
+      ],
+      "nothing beyond the initial forest was ever bought",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a refill pass with nothing to restore does not spin", async () => {
+  const relay = await refillRelay();
+  const registry = new RefillRegistry();
+  // Many probe ticks with a rich home bucket and a full forest: a pass that has
+  // nothing to restore must return immediately rather than buy another root.
+  const result = await runSlot({
+    ...refillOptions(relay, { holdMinutes: 0.02, tickMs: 2 }),
+    registry,
+    slot: "local",
+  });
+  try {
+    assert.equal(relay.stats().changeRequests, 3, "no change was spent on an unnecessary pass");
+    assert.equal(result.leasable, 3);
+    assert.equal(result.reason, "hold-complete");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a shadowed refill purchase is dropped, never registered as a duplicate", async () => {
+  const relay = await refillRelay();
+  const registry = new RefillRegistry();
+  const state = { holding: false };
+  const now = Date.now();
+  try {
+    // Another slot already holds the address the refill root will be given. It is
+    // live and older, so the registry must shadow the refill purchase.
+    await registry.register({
+      ip: "198.51.100.13",
+      port: 40_000,
+      country: "US",
+      city: null,
+      slot: "other",
+      bucket: null,
+      live: true,
+      firstSeen: now - 60_000,
+      lastSeen: now,
+    });
+
+    const result = await runSlot({
+      // Exactly two home changes: the initial root and one refill root, so a
+      // shadowed purchase cannot be retried for the rest of the hold.
+      ...refillOptions(relay, { bucketReader: async () => ({ ...idleBucket(), changesLimit: 2 }) }),
+      registry,
+      slot: "local",
+      probe: holdingProbe(new Set(["198.51.100.10"]), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+
+    assert.equal(relay.stats().changeRequests, 6, "the shadowed tree was bought once");
+    assert.equal(result.leasable, 0, "the shadowed tree did not stay in the pool");
+    assert.deepEqual(
+      (await registry.list()).map((record) => ({ ip: record.ip, slot: record.slot })),
+      [{ ip: "198.51.100.13", slot: "other" }],
+      "the pool keeps the older live copy, not the refill duplicate",
+    );
+    assert.ok(
+      registry.unregistered.some((entry) => entry.ip === "198.51.100.13"),
+      "the shadowed root is unregistered immediately",
+    );
+    assert.equal(
+      registry.registered.filter((record) => record.slot === "local" && record.ip === "198.51.100.14")
+        .length,
+      0,
+      "its children are never registered behind a shadowed root",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("holdMinutes: 0 still buys once and stops", async () => {
+  const relay = await refillRelay();
+  const registry = new RefillRegistry();
+  const state = { holding: false };
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay, { holdMinutes: 0 }),
+      registry,
+      slot: "local",
+      probe: holdingProbe(new Set(["198.51.100.10"]), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+
+    assert.equal(relay.stats().changeRequests, 3, "the build buys once and the hold never probes");
+    assert.equal(result.leasable, 3);
+    assert.equal(result.changesSpent, 3);
+    assert.equal(result.reason, "hold-complete");
+    assert.equal(
+      registry.registered.filter((record) => record.slot === "local").length,
+      3,
+      "the built tree is settled exactly as before",
+    );
+  } finally {
+    await relay.close();
+  }
+});

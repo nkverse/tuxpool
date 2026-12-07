@@ -55,6 +55,12 @@ export interface SlotOptions {
   pacingMs?: number;
   /** How often held exits are probed; defaults to 60 s. */
   probeIntervalMs?: number;
+  /**
+   * How often the hold loop applies commands and probes; defaults to 5 s. It is a
+   * test/ops knob: tests shrink it so a two-sweep death is quick, production keeps
+   * the cadence that makes `stop` feel immediate.
+   */
+  tickMs?: number;
   /** The shared registry that settles duplicate exits across runners. */
   registry?: PoolRegistry;
   /** This runner's identity in the registry; defaults to `local`. */
@@ -90,6 +96,12 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Default cadence for the hold-time live probe. */
 const EXIT_PROBE_INTERVAL_MS = 60_000;
+
+/** Default hold-loop tick: command latency and the floor between probe sweeps. */
+const HOLD_TICK_MS = 5_000;
+
+/** A refill pass buys at most this many trees; saturation is a later ticket's rule. */
+const REFILL_PASS_BUDGET = 5;
 
 export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   const log = options.log ?? ((line: string) => console.log(line));
@@ -275,11 +287,13 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     }
   };
 
-  for (let root = 0; root < roots; root += 1) {
-    await applyCommands();
-    if (stopRequested || draining) break;
-
-    const builder = new TreeBuilder({
+  /**
+   * One depth-1 tree: a root exit and its `branch` children. Every builder in a
+   * slot shares the duplicate-IP ledger and the change ledger, so a refilled tree
+   * cannot re-hand an address or spend a bucket another tree already spent.
+   */
+  const createBuilder = (): TreeBuilder =>
+    new TreeBuilder({
       email: options.email,
       password: options.password,
       ...(options.relayHost === undefined ? {} : { relayHost: options.relayHost }),
@@ -300,6 +314,12 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         }
       },
     });
+
+  for (let root = 0; root < roots; root += 1) {
+    await applyCommands();
+    if (stopRequested || draining) break;
+
+    const builder = createBuilder();
     builders.push(builder);
 
     let report: TreeReport;
@@ -323,6 +343,10 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       break;
     }
   }
+
+  // Refill restores up to this floor. A build that came up short is still the
+  // budget-exhausted outcome, not a hold.
+  const builtRoots = reports.length;
 
   // Settle every exit against the shared registry: a duplicate this runner loses
   // is dropped here, not merely hidden. Re-settling each heartbeat also evicts a
@@ -384,18 +408,88 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     }
   };
 
-  const settle = async (): Promise<void> => {
+  /**
+   * Settle one builder's exits against the registry. Kept separate because a
+   * refilled tree must be visible the moment it is bought, exactly like the build.
+   */
+  const settleBuilder = async (builder: TreeBuilder): Promise<void> => {
     if (options.registry === undefined) return;
-    for (const builder of builders) {
-      // One snapshot per exit, and an id that a shadowed parent dropped is simply
-      // absent from the next read, so its children are never put back.
-      const seen = new Set<string>();
-      for (;;) {
-        const next = builder.snapshot().exits.find((exit) => !seen.has(exit.id));
-        if (next === undefined) break;
-        seen.add(next.id);
-        await settleOne(builder, next);
-      }
+    // One snapshot per exit, and an id that a shadowed parent dropped is simply
+    // absent from the next read, so its children are never put back.
+    const seen = new Set<string>();
+    for (;;) {
+      const next = builder.snapshot().exits.find((exit) => !seen.has(exit.id));
+      if (next === undefined) break;
+      seen.add(next.id);
+      await settleOne(builder, next);
+    }
+  };
+
+  const settle = async (): Promise<void> => {
+    for (const builder of builders) await settleBuilder(builder);
+  };
+
+  /** Trees with a live depth-0 exit: the productive shape a refill pass restores. */
+  const liveRootCount = (): number =>
+    builders.filter((builder) => builder.snapshot().exits.some((exit) => exit.depth === 0)).length;
+
+  /** The home bucket pays for roots; `null` is unmetered, not spent. */
+  const homeHasAllowance = (): boolean => {
+    const remaining = changes.homeRemaining;
+    return remaining === null || remaining > 0;
+  };
+
+  /**
+   * Buy one new Root tree from the home bucket.
+   *
+   * A dead Root cannot be revived: every Child was dialled through its tunnel, so
+   * the replacement is the Root and its Children together. A build that yields no
+   * ready exit returns null so the pass stops instead of buying against the same
+   * refusal; the attempt's Changes still show in the totals.
+   */
+  const buyRootTree = async (): Promise<TreeBuilder | null> => {
+    const builder = createBuilder();
+    builders.push(builder);
+    try {
+      const report = await builder.build();
+      reports.push(report);
+      log(
+        `refill: new root tree ${report.ready} ready, ${report.leasable} leasable, ` +
+          `${report.changesSpent} changes`,
+      );
+      return report.ready === 0 ? null : builder;
+    } catch (error) {
+      log(`refill: root tree failed: ${(error as Error).message}`);
+      builder.stop();
+      builders.splice(builders.indexOf(builder), 1);
+      return null;
+    }
+  };
+
+  /**
+   * Restore the slot's configured shape: one live Root tree per configured Root.
+   *
+   * This ticket restores only. `roots` is still a floor, so a rich home bucket
+   * never adds a second root beyond it; growth is a later ticket. Commands are
+   * applied before the pass and between purchases, so `stop` and `drain` interrupt
+   * it. A pass with nothing to restore returns at once: the next attempt is the
+   * next probe sweep or command, never a spin.
+   */
+  const refill = async (): Promise<void> => {
+    await applyCommands();
+    let purchases = 0;
+    while (
+      purchases < REFILL_PASS_BUDGET &&
+      !stopRequested &&
+      !draining &&
+      liveRootCount() < roots &&
+      homeHasAllowance()
+    ) {
+      const builder = await buyRootTree();
+      if (builder === null) break;
+      purchases += 1;
+      await settleBuilder(builder);
+      await applyCommands();
     }
   };
 
@@ -420,8 +514,12 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   /**
    * Probe every held exit and settle the result. A retired exit must leave the
    * registry now: waiting for the heartbeat would leave a dead address listed.
+   *
+   * Returns how many exits left the pool. A non-zero count means the sweep also
+   * replaced a Child under its Root, so the caller settles the new address at once
+   * rather than waiting for the next heartbeat to publish it.
    */
-  const probeHeldExits = async (): Promise<void> => {
+  const probeHeldExits = async (): Promise<number> => {
     let probed = 0;
     let ok = 0;
     let definitive = 0;
@@ -448,13 +546,14 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         }
       }
     }
-    if (probed === 0) return;
+    if (probed === 0) return 0;
     const outageNote = outage ? " · endpoint outage, nothing retired" : "";
     const removedNote = removed > 0 ? ` · ${removed} retired` : "";
     log(
       `probe: ${probed} probed, ${ok} ok, ${definitive} definitive, ` +
         `${timeout} timeout, ${endpoint} endpoint${outageNote}${removedNote}`,
     );
+    return removed;
   };
 
   await settle();
@@ -488,18 +587,26 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   holding = true;
   publish();
   await applyCommands();
+  const tickMs = options.tickMs ?? HOLD_TICK_MS;
   let lastLog = 0;
   let lastBeat = Date.now();
   let lastProbe = Date.now();
   // Commands are checked every few seconds even though the registry heartbeat is
   // slower: stop should feel immediate, not wait out a 30 s tick.
   while (Date.now() < until && !stopRequested) {
-    await sleep(5_000);
+    await sleep(tickMs);
     await applyCommands();
     if (stopRequested) break;
 
     if (Date.now() - lastProbe >= probeInterval) {
-      await probeHeldExits();
+      const retired = await probeHeldExits();
+      // A replaced Child is a new address under a live Root; publish it now, not
+      // at the next heartbeat, so the pool does not show a hole after a death.
+      if (retired > 0) await settle();
+      // A death found by the sweep is replaced in the same tick: Children under
+      // their Root, a Root as a whole new tree. A pass with nothing to do returns
+      // immediately, so an idle slot does not spend.
+      await refill();
       lastProbe = Date.now();
     }
 
@@ -524,6 +631,14 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   }
 
   options.inbox?.failAll("slot ended before the command was applied");
+  // Report what the slot holds now, including trees a refill bought, rather than
+  // the forest as it stood before the hold began.
+  const finalSnapshots = builders.map((builder) => builder.snapshot());
+  const finalUniqueIps = new Set(
+    finalSnapshots.flatMap((snap) => snap.exits.map((exit) => exit.ip)),
+  ).size;
+  const finalLeasable = finalSnapshots.reduce((total, snap) => total + snap.leasable, 0);
+  const finalChangesSpent = finalSnapshots.reduce((total, snap) => total + snap.changesSpent, 0);
   for (const builder of builders) builder.stop();
   await releaseRegistry();
 
@@ -535,13 +650,13 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       ? "stop-requested"
       : draining
         ? "drained"
-        : budgetHit || reports.length < roots
+        : budgetHit || builtRoots < roots
           ? "budget-exhausted"
           : "hold-complete",
     bucket,
     reports,
-    uniqueIps,
-    leasable,
-    changesSpent,
+    uniqueIps: finalUniqueIps,
+    leasable: finalLeasable,
+    changesSpent: finalChangesSpent,
   };
 }
