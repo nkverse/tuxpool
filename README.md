@@ -70,7 +70,8 @@ egress IP)` bucket.
    children (depth 1), and holds the forest.
 3. When the hold ends or the bucket is spent, it exits. The workflow re-dispatches
    the same slot, so a new VM with a new address takes over.
-4. `.github/workflows/supervisor.yml` fills any slot that died without recycling.
+4. The pool object's alarm replaces a slot that died without recycling; the
+   `.github/workflows/supervisor.yml` script remains a manual safety net.
 
 Concurrency is grouped **per slot**, so every slot the pool config declares (one
 by default) runs in parallel. The demo's

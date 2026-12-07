@@ -1,7 +1,7 @@
 /**
  * Runner-slot entry point.
  *
- *   node --import tsx scripts/runner.mts --roots 10 --branch 5 --hold 60
+ *   node --import tsx scripts/runner.mts --roots 10 --branch 10 --hold 30
  *
  * Exits 0 and writes `recycle=yes` plus a reason to $GITHUB_OUTPUT. The workflow
  * decides whether to re-dispatch; the process never tries to resurrect itself.
@@ -95,9 +95,9 @@ const result = await runSlot({
   email,
   password,
   roots: Number(arg("--roots", "10")),
-  branch: Number(arg("--branch", "5")),
+  branch: Number(arg("--branch", "10")),
   country,
-  holdMinutes: Number(arg("--hold", "60")),
+  holdMinutes: Number(arg("--hold", "30")),
   pacingMs: Number(arg("--pacing", "5000")),
   ...(Number.isFinite(probeIntervalMs) && probeIntervalMs > 0 ? { probeIntervalMs } : {}),
   ...(Number.isFinite(saturationStrikes) && saturationStrikes > 0 ? { saturationStrikes } : {}),

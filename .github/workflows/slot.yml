@@ -29,7 +29,7 @@ on:
       branch:
         description: Children per root
         required: true
-        default: "5"
+        default: "10"
       country:
         description: Exit country
         required: true
@@ -37,13 +37,13 @@ on:
       holdMinutes:
         description: Minutes to hold the forest
         required: true
-        default: "60"
+        default: "30"
       cycle:
         required: true
         default: "1"
       maxCycles:
         required: true
-        default: "50"
+        default: "500"
 
 run-name: "tuxpool slot ${{ inputs.slot }} c${{ inputs.cycle }}"
 

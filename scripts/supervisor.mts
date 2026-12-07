@@ -1,8 +1,10 @@
 /**
- * The scheduled supervisor: fill the configured pool and nothing else.
+ * The manual supervisor: fill the configured pool and nothing else.
  *
  *   node --import tsx scripts/supervisor.mts [--dry-run]
  *
+ * This is the manual safety net, kept for a forced refill after a dispatch
+ * outage; the pool object's own alarm is what replaces a dead slot now.
  * It reads the pool snapshot first and fails closed if that read or its shape is
  * wrong. Only then does it combine the config with per-slot intent and the live
  * workflow runs, and dispatch the slots that are both configured, meant to be

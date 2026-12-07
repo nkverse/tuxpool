@@ -1313,22 +1313,25 @@ async function main(): Promise<void> {
     const baseSlots = ["slot-0"];
     const defaultDoc: PoolConfig = {
       slots: baseSlots,
-      defaults: { country: "US", roots: 10, branch: 5, holdMinutes: 60, maxCycles: 50 },
+      defaults: { country: "US", roots: 10, branch: 10, holdMinutes: 30, maxCycles: 500 },
       updatedAt: 0,
     };
 
     const initial = await readConfig();
     if (initial.updatedAt === 0) {
       assert.deepEqual(initial, defaultDoc);
-      ok("a pool with no stored config reports the defaults");
+      const freshSnapshot = await api<PoolSnapshot>("/v1/snapshot");
+      assert.deepEqual(freshSnapshot.config.defaults, defaultDoc.defaults);
+      ok("a pool with no stored config reports the documented start defaults");
     } else {
       console.log("  --  defaults check skipped: this pool already has a config");
     }
 
     // A complete document is written whole; the server owns `updatedAt`.
+    // `roots: 10` is the daily change allowance, so it must be storable.
     const custom: PoolConfig = {
       slots: [...baseSlots, "slot-extra"],
-      defaults: { country: "DE", roots: 7, branch: 3, holdMinutes: 30, maxCycles: 25 },
+      defaults: { country: "DE", roots: 10, branch: 3, holdMinutes: 30, maxCycles: 25 },
       updatedAt: 0,
     };
     const written = await putConfig(custom);
@@ -1352,14 +1355,14 @@ async function main(): Promise<void> {
     assert.deepEqual(await duplicate.json(), { error: 'duplicate slot name "slot-0"' });
     const badRoots = await putConfig({
       ...stored,
-      defaults: { ...stored.defaults, roots: 21 },
+      defaults: { ...stored.defaults, roots: 11 },
     });
     assert.equal(badRoots.status, 400);
     assert.deepEqual(await badRoots.json(), {
-      error: "defaults.roots must be an integer between 1 and 20",
+      error: "defaults.roots must not exceed the 10 changes a bucket has per day",
     });
     assert.deepEqual(await readConfig(), stored);
-    ok("an invalid config is rejected with the exact message and changes nothing");
+    ok("eleven roots is refused by name and the config changes nothing");
 
     // Adding a slot is free: intent only, no workflow dispatch.
     const afterAdd = await api<PoolSnapshot>("/v1/snapshot");
@@ -1497,8 +1500,22 @@ async function main(): Promise<void> {
       params: { roots: 0 },
     });
     assert.equal(badRoots.status, "failed");
-    assert.equal(badRoots.result, "params.roots must be an integer between 1 and 20");
+    assert.equal(badRoots.result, "params.roots must be an integer between 1 and 10");
     ok("invalid start params fail with the validator message");
+
+    const overAllowance = await control({
+      action: "start",
+      slot: invalidSlot,
+      arg: "any",
+      params: { roots: 11 },
+    });
+    assert.equal(overAllowance.status, "failed");
+    assert.equal(
+      overAllowance.result,
+      "params.roots must not exceed the 10 changes a bucket has per day",
+      "a start above the allowance names the allowance instead of failing later",
+    );
+    ok("a start above the daily change allowance is refused by name");
 
     const afterInvalid = await api<PoolSnapshot>("/v1/snapshot");
     const invalidView = afterInvalid.slots.find((slot) => slot.slot === invalidSlot);
@@ -1509,7 +1526,7 @@ async function main(): Promise<void> {
       action: "start",
       slot: invalidSlot,
       arg: "any",
-      params: { roots: 1, branch: 1, holdMinutes: 1, maxCycles: 1 },
+      params: { roots: 10, branch: 10, holdMinutes: 30, maxCycles: 500 },
     });
     assert.equal(
       validStart.result?.startsWith("params."),
@@ -1521,7 +1538,7 @@ async function main(): Promise<void> {
       afterValid.slots.find((slot) => slot.slot === invalidSlot)?.desired,
       "running",
     );
-    ok("a valid start with country any passes validation and records running intent");
+    ok("a start at the allowance passes validation and records running intent");
   }
   // --- end start parameter validation --------------------------------------
 
