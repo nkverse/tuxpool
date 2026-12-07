@@ -241,10 +241,22 @@ test("the detail names the Bucket condition, the leasable count and the threshol
   );
 });
 
-test("the threshold defaults to the configured roots, clamped like the floor", () => {
-  assert.equal(rotateBelowFor(undefined, 10), 10);
+test("the threshold defaults to seven roots, or the asked shape when smaller", () => {
+  assert.equal(rotateBelowFor(undefined, 10), 7, "the documented default shape rotates below 7");
   assert.equal(rotateBelowFor(undefined, 0), 1, "a zero floor cannot disable rotation");
-  assert.equal(rotateBelowFor(undefined, 99), MAX_ROOTS, "the default shares the Root maximum");
+  assert.equal(rotateBelowFor(undefined, 99), 7, "the default is the allowance, not the forest cap");
+  assert.equal(rotateBelowFor(undefined, 4), 4, "an operator asking for four roots rotates below four");
+});
+
+test("a slot with the default shape rotates when six exits are leasable and holds at seven", () => {
+  const rotateBelow = rotateBelowFor(undefined, 10);
+
+  const six = decide({ supply: "exhausted", leasable: 6, rotateBelow });
+  assert.equal(six.rotate, true, "fewer than seven roots ends the cycle early");
+  assert.equal(six.detail, "own Bucket exhausted, 6 leasable under 7");
+
+  const seven = decide({ supply: "exhausted", leasable: 7, rotateBelow });
+  assert.equal(seven.rotate, false, "seven leasable is still the shape the pool asked for");
 });
 
 test("an explicit threshold is clamped to 0..MAX_ROTATE_BELOW", () => {

@@ -12,7 +12,7 @@ import test from "node:test";
 
 import { defaultPoolConfig, type PoolConfig } from "../pool/config.ts";
 import type { CommandRecord } from "../pool/protocol.ts";
-import { PoolObject } from "./pool-object.ts";
+import { PoolObject, RECONCILE_MS } from "./pool-object.ts";
 
 const NOW = Date.now();
 const MINUTE = 60_000;
@@ -71,6 +71,7 @@ function storedView(slot: string, over: Record<string, unknown> = {}): Record<st
 function fakeContext(initial: unknown, sockets: FakeSocket[] = []) {
   let stored: unknown = initial;
   let puts = 0;
+  const alarms: number[] = [];
   const ctx = {
     storage: {
       get: async (key: string) => (key === "pool" ? stored : undefined),
@@ -81,7 +82,9 @@ function fakeContext(initial: unknown, sockets: FakeSocket[] = []) {
         }
       },
       getAlarm: async () => null,
-      setAlarm: async () => {},
+      setAlarm: async (at: number) => {
+        alarms.push(at);
+      },
     },
     blockConcurrencyWhile: async (fn: () => Promise<void>) => {
       await fn();
@@ -93,6 +96,7 @@ function fakeContext(initial: unknown, sockets: FakeSocket[] = []) {
     ctx: ctx as unknown as DurableObjectState,
     sockets,
     puts: () => puts,
+    alarms: () => alarms,
     state: () => stored as Record<string, unknown>,
   };
 }
@@ -804,6 +808,223 @@ test("a delivered command past its acknowledgement deadline fails with the stale
   const stored = (fake.state().commands as Array<Record<string, unknown>>)[0];
   assert.equal(stored?.ackDeadlineAt, null);
   assert.equal(stored?.status, "failed");
+});
+
+test("a runner that disconnects without a stop intent is replaced by the alarm", async () => {
+  const dispatchEnv = {
+    ...env,
+    GITHUB_DISPATCH_TOKEN: "dispatch-token",
+    GITHUB_API_BASE: "https://github.test",
+  };
+  const runner = fakeSocket({
+    role: "runner",
+    slot: "slot-a",
+    runId: "run-1",
+    socketId: "socket-a",
+  });
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-a"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
+      slots: {
+        "slot-a": storedView("slot-a", { runtime: "holding", ownerSocketId: "socket-a" }),
+      },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  await settle();
+
+  // The socket is gone; its close is the only event the pool receives.
+  await pool.webSocketClose(runner as unknown as WebSocket);
+  const lost = pool.snapshot().slots.find((slot) => slot.slot === "slot-a");
+  assert.equal(lost?.runtime, "lost");
+  assert.equal(lost?.connected, false);
+
+  const calls: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    calls.push(String(input));
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+
+  try {
+    // No operator command: the alarm alone is the replacement path.
+    await pool.alarm();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.equal(calls.length, 1, "the alarm dispatches exactly one replacement");
+  assert.match(calls[0] ?? "", /\/actions\/workflows\/[^/]+\/dispatches$/);
+
+  const replacement = pool.snapshot().slots.find((slot) => slot.slot === "slot-a");
+  assert.equal(replacement?.runtime, "awaiting-supervisor");
+  assert.equal(replacement?.desired, "running");
+  assert.equal(typeof replacement?.runtimeDeadlineAt, "number");
+
+  const command = pool
+    .snapshot()
+    .commands.find((entry) => entry.slot === "slot-a" && entry.action === "start");
+  assert.equal(command?.issuedBy, "alarm", "the replacement names who dispatched it");
+  assert.equal(command?.status, "delivered");
+  assert.equal(command?.result, "workflow dispatched");
+});
+
+test("a slot whose intent is stopped is never re-dispatched, even after it is lost", async () => {
+  const dispatchEnv = {
+    ...env,
+    GITHUB_DISPATCH_TOKEN: "dispatch-token",
+    GITHUB_API_BASE: "https://github.test",
+  };
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-a"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
+      slots: {
+        "slot-a": storedView("slot-a", {
+          runtime: "lost",
+          connected: false,
+          deadlineAt: null,
+        }),
+      },
+      desired: { "slot-a": { state: "stopped", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  await settle();
+
+  const calls: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    calls.push(String(input));
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+
+  try {
+    await pool.alarm();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.deepEqual(calls, [], "a stopped slot is never dispatched");
+  assert.equal(pool.snapshot().commands.length, 0, "no start command is recorded");
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
+  assert.equal(slot?.desired, "stopped");
+  assert.equal(slot?.runtime, "lost");
+});
+
+test("a slot with an outstanding dispatch is not dispatched twice", async () => {
+  const dispatchEnv = {
+    ...env,
+    GITHUB_DISPATCH_TOKEN: "dispatch-token",
+    GITHUB_API_BASE: "https://github.test",
+  };
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-a"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
+      slots: {
+        "slot-a": storedView("slot-a", {
+          runtime: "awaiting-supervisor",
+          connected: false,
+          deadlineAt: NOW + MINUTE,
+        }),
+      },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  await settle();
+
+  const calls: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    calls.push(String(input));
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+
+  try {
+    await pool.alarm();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.deepEqual(calls, [], "a dispatch still inside its window owns the slot");
+  assert.equal(pool.snapshot().commands.length, 0);
+});
+
+test("a slot that just lost its dispatch window is reported lost before it is replaced", async () => {
+  const dispatchEnv = {
+    ...env,
+    GITHUB_DISPATCH_TOKEN: "dispatch-token",
+    GITHUB_API_BASE: "https://github.test",
+  };
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-a"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
+      slots: {
+        "slot-a": storedView("slot-a", {
+          runtime: "awaiting-supervisor",
+          connected: false,
+          deadlineAt: NOW - 1,
+        }),
+      },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  await settle();
+
+  const calls: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    calls.push(String(input));
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+
+  try {
+    await pool.alarm();
+    assert.deepEqual(calls, [], "the loss is reported before a retry is dispatched");
+    assert.equal(
+      pool.snapshot().slots.find((slot) => slot.slot === "slot-a")?.runtime,
+      "lost",
+    );
+
+    await pool.alarm();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.equal(calls.length, 1, "the next tick dispatches the replacement");
+  assert.equal(
+    pool.snapshot().slots.find((slot) => slot.slot === "slot-a")?.runtime,
+    "awaiting-supervisor",
+  );
+});
+
+test("the pool arms its replacement check within a named interval shorter than the old cron", async () => {
+  const fake = fakeContext(storedState());
+  new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const next = fake.alarms().at(-1) ?? 0;
+  assert.ok(next > 0, "the pool always has a next wake-up");
+  assert.ok(next - Date.now() <= RECONCILE_MS, "the wake-up is at most one interval away");
+  assert.ok(RECONCILE_MS < 10 * MINUTE, "the interval is shorter than the old ten-minute cron");
 });
 
 test("a refused start leaves desired and runtime untouched", async () => {

@@ -13,6 +13,7 @@
     "probe:logins": "node --env-file-if-exists=.env.local --import tsx scripts/probe-logins.mts",
     "probe:nesting": "node --env-file-if-exists=.env.local --import tsx scripts/probe-nesting.mts",
     "probe:lifetime": "node --env-file-if-exists=.env.local --import tsx scripts/probe-lifetime.mts",
+    "probe:exit-dial": "node --env-file-if-exists=.env --import tsx scripts/probe-exit-dial.mts",
     "probe:api": "node --env-file-if-exists=.env.local --import tsx scripts/probe-api.mts",
     "probe:change": "node --env-file-if-exists=.env.local --import tsx scripts/probe-change.mts",
     "probe:dupes": "node --env-file-if-exists=.env.local --import tsx scripts/probe-dupes.mts",
