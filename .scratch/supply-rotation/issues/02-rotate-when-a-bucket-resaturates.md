@@ -20,7 +20,7 @@ is the only case where a first cooldown rotates.
 - [x] `npm test`: a metered-empty purchase after that cooldown with a below-threshold pool ends the Cycle with `budget-exhausted` and `recycle: true`, while the same purchase with the pool at the threshold keeps holding.
 - [x] `npm test`: an expired cooldown alone rotates nothing; only a post-cooldown metered-empty purchase makes the Bucket dry.
 - [x] `npm test`: a cooldown that would end after `holdMinutes` rotates the Cycle immediately, and no other first-cooldown case does.
-- [ ] `npm run lint` and `npm run check:issues` pass.
+- [x] `npm run lint` and `npm run check:issues` pass.
 
 ## Comments
 
