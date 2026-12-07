@@ -166,6 +166,9 @@ const ip = (n: number) => `${prefix}.${n}`;
 
 function exit(over: Partial<ExitRecord> & Pick<ExitRecord, "ip" | "slot">): ExitRecord {
   return {
+    // `ip` is the egress identity; `(relayHost, port)` is what a consumer dials.
+    relayHost: "server1.ipsharkk.com",
+    depth: 0,
     port: 30_000,
     country: "United States",
     city: "Springfield",
@@ -580,6 +583,60 @@ async function main(): Promise<void> {
     await api("/v1/unregister", { ip: recordIp, port, slot });
   }
   ok("the country checks clean up after themselves");
+
+  // --- exit addressing ------------------------------------------------------
+  // `ip` is the residential egress identity; `(relayHost, port)` is the address
+  // a consumer dials. A record that cannot be dialled must be refused, not
+  // stored and listed as usable.
+  const withoutHost = exit({ ip: ip(8), port: 30_008, slot: "edge-address-nohost" });
+  delete withoutHost.relayHost;
+  const noHost = await fetch(`${url}/v1/register`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ record: withoutHost }),
+  });
+  assert.equal(noHost.status, 400, "a record with no relay host must be refused");
+  const noHostBody = (await noHost.json()) as { error?: string };
+  assert.match(noHostBody.error ?? "", /^record\.relayHost required$/);
+  assert.equal(
+    (await api<PoolSnapshot>("/v1/snapshot")).exits.some((record) => record.ip === ip(8)),
+    false,
+    "a record refused for missing addressing must not appear in the snapshot",
+  );
+  ok("a record with no relay host is refused and never reaches the snapshot");
+
+  // A root (depth 0) is a leasable exit while its session is alive, so it
+  // registers with its relay host and depth and is live on fresh probe evidence.
+  await api<RegisterResult>("/v1/register", {
+    record: exit({
+      ip: ip(10),
+      port: 30_010,
+      slot: "edge-root-lease",
+      relayHost: "server53.ipsharkk.com",
+      depth: 0,
+      requestedCountry: "US",
+      country: "United States",
+      relayCountryIso: "US",
+      registryCountry: "US",
+      probedCountry: "US",
+      probedIp: ip(10),
+      probeOk: true,
+      lastProbeAt: Date.now(),
+      probeExpiresAt: Date.now() + 2 * 60_000,
+      // A writer's own live flag is never trusted; the probe decides.
+      live: false,
+    }),
+  });
+  const rootRecord = (await api<PoolSnapshot>("/v1/snapshot")).exits.find(
+    (record) => record.ip === ip(10),
+  );
+  assert.equal(rootRecord?.live, true, "a fresh probe makes a depth-0 root live");
+  assert.equal(rootRecord?.relayHost, "server53.ipsharkk.com");
+  assert.equal(rootRecord?.depth, 0);
+  ok("a depth-0 root with probe evidence is live and carries its relay host and depth");
+
+  await api("/v1/unregister", { ip: ip(10), port: 30_010, slot: "edge-root-lease" });
+  ok("the exit addressing checks clean up after themselves");
 
   // --- browser session authentication ---------------------------------------
   // Node's fetch has no cookie jar, so the Set-Cookie header is parsed and sent

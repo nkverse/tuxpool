@@ -1615,10 +1615,22 @@ function parseRecord(value: unknown): ExitRecord | Response {
     return fail("record.port must be a positive integer");
   }
   if (typeof slot !== "string" || slot === "") return fail("record.slot required");
+  // A consumer dials `(relayHost, port)`; `ip` is only the egress identity, so a
+  // record without a host could never be leased and must be refused, not stored.
+  const relayHost = record.relayHost;
+  if (typeof relayHost !== "string" || relayHost.trim() === "") {
+    return fail("record.relayHost required");
+  }
+  const depth = record.depth;
+  if (typeof depth !== "number" || !Number.isInteger(depth) || depth < 0) {
+    return fail("record.depth must be a non-negative integer");
+  }
   const firstSeen = typeof record.firstSeen === "number" ? record.firstSeen : Date.now();
   return {
     ip,
+    relayHost,
     port,
+    depth,
     country: typeof record.country === "string" ? record.country : null,
     city: typeof record.city === "string" ? record.city : null,
     slot,
@@ -1642,11 +1654,15 @@ function parseRecord(value: unknown): ExitRecord | Response {
   };
 }
 
-/** Fill the probe fields an older stored record never had; it loads unverified. */
+/** Fill the addressing and probe fields an older stored record never had. */
 function normaliseStoredRecord(record: Partial<ExitRecord>): ExitRecord {
+  const relayHost = storedRelayHost(record.relayHost);
+  const depth = storedDepth(record.depth);
   return {
     ip: record.ip ?? "",
+    relayHost,
     port: record.port ?? 0,
+    depth,
     country: record.country ?? null,
     city: record.city ?? null,
     slot: record.slot ?? "",
@@ -1657,7 +1673,10 @@ function normaliseStoredRecord(record: Partial<ExitRecord>): ExitRecord {
     registryCountry: record.registryCountry ?? null,
     probedCountry: record.probedCountry ?? null,
     probedIp: record.probedIp ?? null,
-    probeOk: record.probeOk === true,
+    // A record written before the relay host existed cannot be dialled, so its
+    // probe evidence is stale by construction: it loads unverified and stays
+    // out of the live list until it is registered again with addressing.
+    probeOk: isDialable({ relayHost, depth }) && record.probeOk === true,
     lastProbeAt: typeof record.lastProbeAt === "number" ? record.lastProbeAt : null,
     probeExpiresAt:
       typeof record.probeExpiresAt === "number" ? record.probeExpiresAt : null,
@@ -1667,15 +1686,36 @@ function normaliseStoredRecord(record: Partial<ExitRecord>): ExitRecord {
   };
 }
 
+/** A stored host is the one a consumer dials; blank or absent is no host at all. */
+function storedRelayHost(value: string | null | undefined): string | null {
+  return typeof value === "string" && value.trim() !== "" ? value : null;
+}
+
+/** A stored depth is the record's role: 0 for a root, 1 for a child. */
+function storedDepth(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
+}
+
+/**
+ * Whether a consumer could dial this record from the record alone. `ip` is the
+ * residential egress identity; `(relayHost, port)` is the address, and `depth`
+ * says whether it is a root or a child.
+ */
+function isDialable(record: Pick<ExitRecord, "relayHost" | "depth">): boolean {
+  return storedRelayHost(record.relayHost) !== null && storedDepth(record.depth) !== null;
+}
+
 /**
  * The pool's single liveness rule. A writer's `live` flag is never trusted: an
- * exit is live only while its last probe passed and has not expired.
+ * exit is live only while it is dialable, its last probe passed and the probe
+ * has not expired.
  */
 function isEffectivelyLive(
-  record: Pick<ExitRecord, "probeOk" | "probeExpiresAt">,
+  record: Pick<ExitRecord, "probeOk" | "probeExpiresAt" | "relayHost" | "depth">,
   now: number,
 ): boolean {
   return (
+    isDialable(record) &&
     record.probeOk === true &&
     typeof record.probeExpiresAt === "number" &&
     record.probeExpiresAt > now
