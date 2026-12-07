@@ -10,13 +10,26 @@
  * most of the time by the relay (docs/measurements.md §10). Depth 1 turns a
  * 10-change bucket into roughly `roots × branch` leasable exits.
  */
-import { emptyBucketState, isSpent, readBucket, type BucketState } from "./bucket.ts";
+import {
+  emptyBucketState,
+  isSpent,
+  readBucket,
+  type BucketOptions,
+  type BucketState,
+} from "./bucket.ts";
 import { TuxlerSessionError } from "./tuxler/control.ts";
 import { IpLedger } from "./ip-ledger.ts";
 import type { CommandInbox } from "./pool/command-inbox.ts";
 import type { RunnerReport } from "./pool/protocol.ts";
 import type { PoolRegistry } from "./pool/registry.ts";
-import { ChangeLedger, TreeBuilder, type TreeReport } from "./tree.ts";
+import type { EndpointResolver } from "./tuxler/transport.ts";
+import {
+  ChangeLedger,
+  TreeBuilder,
+  type ProbeInput,
+  type ProbeResult,
+  type TreeReport,
+} from "./tree.ts";
 
 type RecycleReason =
   | "egress-ip-reused"
@@ -55,6 +68,12 @@ export interface SlotOptions {
   report?: (report: RunnerReport) => void;
   /** GitHub Actions run id, so the cockpit can cancel a stuck slot. */
   runId?: string | null;
+  /** Where `serverN.ipsharkk.com` resolves; identity in production, loopback in tests. */
+  resolveEndpoint?: EndpointResolver;
+  /** The live exit probe, injected so tests never touch the network. */
+  probe?: (input: ProbeInput) => Promise<ProbeResult>;
+  /** Read this slot's bucket; injected so tests never log in to the real relay. */
+  bucketReader?: (options: BucketOptions) => Promise<BucketState>;
   log?: (line: string) => void;
 }
 
@@ -81,7 +100,8 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
 
   let bucket: BucketState;
   try {
-    bucket = await readBucket({
+    const read = options.bucketReader ?? readBucket;
+    bucket = await read({
       email: options.email,
       password: options.password,
       ...(options.relayHost === undefined ? {} : { relayHost: options.relayHost }),
@@ -192,8 +212,18 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   const rotate = async (ip: string | null): Promise<string> => {
     for (const builder of builders) {
       const exits = builder.snapshot().exits;
-      const target = ip === null ? exits[0] : exits.find((exit) => exit.ip === ip);
+      // With no ip, rotate a leaf: a bare rotate must not select the root, whose
+      // children make it non-rotatable.
+      const target =
+        ip === null
+          ? (exits.find((exit) => exit.children === 0) ?? exits[0])
+          : exits.find((exit) => exit.ip === ip);
       if (target === undefined) continue;
+      // Replacing a parent would either strand its children or silently drop the
+      // whole subtree behind a live root, so a productive root is refused by name.
+      if (target.children > 0) {
+        return `cannot rotate a root that carries ${target.children} child(ren); rotate a child or drain`;
+      }
       // Rotating buys a change from the bucket that pays for this exit: its
       // parent's, or home when it is a root. Its siblings' bucket, not home.
       const allowance = builder.changeAllowance(target.id);
@@ -261,6 +291,10 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       concurrency: 3,
       ledger,
       changes,
+      ...(options.resolveEndpoint === undefined
+        ? {}
+        : { resolveEndpoint: options.resolveEndpoint }),
+      ...(options.probe === undefined ? {} : { probe: options.probe }),
       onEvent: (event) => {
         if (event.kind === "ready" || event.kind === "dead") {
           log(`${event.kind} [${event.node}] ${event.detail}`);
@@ -302,7 +336,9 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     try {
       const result = await options.registry.register({
         ip: exit.ip,
+        relayHost: exit.relayHost,
         port: exit.port,
+        depth: exit.depth,
         country: exit.country,
         city: exit.city,
         slot: slotName,
@@ -323,6 +359,19 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       });
       if (result.status === "shadowed") {
         log(`registry: duplicate ${exit.ip}:${exit.port} shadowed — dropping it`);
+        if (exit.children > 0) {
+          // A productive root: its children are reachable only through it, so the
+          // whole subtree leaves the pool and every held address is unregistered.
+          const removed = builder.dropSubtree(exit.id);
+          for (const dropped of removed) {
+            try {
+              await options.registry.unregister(dropped.ip, dropped.port, slotName);
+            } catch (error) {
+              log(`registry: unregister ${dropped.ip} failed (${(error as Error).message})`);
+            }
+          }
+          return;
+        }
         builder.dropNode(exit.id);
         try {
           await options.registry.unregister(exit.ip, exit.port, slotName);
@@ -338,7 +387,13 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   const settle = async (): Promise<void> => {
     if (options.registry === undefined) return;
     for (const builder of builders) {
-      for (const exit of builder.snapshot().exits) await settleOne(builder, exit);
+      // Re-read by id: shadowing a productive root drops its children too, and a
+      // stale snapshot entry must not put them back in the registry.
+      for (const id of builder.snapshot().exits.map((exit) => exit.id)) {
+        const exit = builder.snapshot().exits.find((entry) => entry.id === id);
+        if (exit === undefined) continue;
+        await settleOne(builder, exit);
+      }
     }
   };
 
