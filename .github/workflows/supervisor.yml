@@ -1,16 +1,21 @@
 name: tuxpool supervisor
 
-# Manual safety net only: the pool object's own alarm now replaces a dead slot,
-# so this workflow no longer carries a schedule.
+# The pool object's alarm replaces a dead slot once that Worker release is
+# deployed. Until then this workflow keeps its schedule: removing it now would
+# leave production with neither the cron nor the alarm, and a slot that dies
+# without recycling would never come back. Drop this schedule in the release
+# that deploys the alarm.
 #
-# Fills exactly the slots in the pool config when an operator runs it by hand.
-# It reads the live snapshot first. If the pool cannot be read, this job fails and
-# dispatches nothing: resurrecting a slot the operator stopped on purpose is worse
-# than a visible failed run. A slot whose desired state is `stopped` is skipped,
-# and a slot that is already building is not dispatched twice.
+# Fills exactly the slots in the pool config. It reads the live snapshot first. If
+# the pool cannot be read, this job fails and dispatches nothing: resurrecting a
+# slot the operator stopped on purpose is worse than a visible failed run. A slot
+# whose desired state is `stopped` is skipped, and a slot that is already building
+# is not dispatched twice.
 
 on:
-  # The one dispatch path left: a forced refill after a dispatch outage.
+  schedule:
+    - cron: "*/10 * * * *"
+  # Manual run: a forced refill after a dispatch outage.
   workflow_dispatch:
     inputs:
       dry_run:
