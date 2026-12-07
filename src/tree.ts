@@ -917,6 +917,11 @@ export class TreeBuilder {
         return false;
       }
 
+      // The allowance this caller saw *before* its reservation. A Bucket with one
+      // Change left is not spent, so a transient `limit` on that last Change is a
+      // throttle to retry, not evidence that the Bucket has nothing left.
+      const allowance = changes?.remainingFor(paying) ?? null;
+
       // Reserve before asking: siblings share this Bucket, so without a reservation
       // they would all pass the allowance gate and overspend while their replies
       // are in flight. Only a metered reply commits it.
@@ -1099,17 +1104,15 @@ export class TreeBuilder {
         continue;
       }
 
-      // Read the allowance while this request's reservation is still held: a
-      // `limit` on the last reserved Change is a spent Bucket, not a throttle.
-      const remainingNow = changes?.remainingFor(paying) ?? null;
       // Every remaining outcome (limit, refusal, overload) answered without
       // metering: the reservation goes back.
       changes?.release(paying);
 
-      // A `LIMITS` reply is not always an empty bucket: the relay returns it on
-      // 0/10 buckets as a throttle and charges nothing. Retry it while the ledger
-      // still shows allowance; only a truly spent Bucket is exhausted.
-      if (outcome.kind === "limit" && limitIsThrottle(remainingNow) && rounds < retries) {
+      // A `LIMITS` reply is not always an empty Bucket: the relay returns it on a
+      // Bucket with allowance as a throttle and charges nothing. Retry it while
+      // allowance remains and the retry budget lasts. Once that budget is spent the
+      // relay is the authority: it keeps saying `limit`, so the Bucket is exhausted.
+      if (outcome.kind === "limit" && limitIsThrottle(allowance) && rounds < retries) {
         this.fail("limit-throttle");
         this.emit(node.id, "refused", `${outcome.tag} — throttled, retrying`);
         rounds += 1;
@@ -1120,12 +1123,20 @@ export class TreeBuilder {
         continue;
       }
 
+      // Only `limit` reaches here after the throttle branch above, so any `limit`
+      // now is exhausted. `not-available` and `not-entitled` refuse the Bucket
+      // outright, and `exit-unavailable …_AND_YOU_HAVE_REACHED_LIMITS` says the
+      // same. Exhausted is not saturated: no retry until a reset.
+      const bucketExhausted =
+        outcome.kind === "limit" ||
+        outcome.kind === "not-available" ||
+        outcome.kind === "not-entitled" ||
+        (outcome.kind === "exit-unavailable" && outcome.limitReached);
+
       node.lastError = `${outcome.kind}:${outcome.tag}`;
       this.fail(outcome.kind);
       this.emit(node.id, "refused", node.lastError);
-      // The relay refused the Bucket itself with no allowance left: exhausted, so
-      // no retry until a reset. Saturation is the other, measured case.
-      if (remainingNow !== null && remainingNow <= 0) {
+      if (bucketExhausted) {
         this.supply.noteExhausted(key);
         node.lastError = `supply-exhausted:${outcome.kind}`;
       }

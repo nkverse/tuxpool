@@ -1105,13 +1105,15 @@ test("a Root purchase does not inherit a Child's clock on a different Bucket", a
   }
 });
 
-test("a limit on the Bucket's last Change is answered once and never retried", async () => {
+test("a limit on the Bucket's last Change is retried and the next metered reply buys the Child", async () => {
   const relay = await FakeRelay.start({
-    // The Root's Bucket has one Change left, so the Child reserves it. The relay
-    // answers `limit`: the ledger now shows zero, so the refusal is not a throttle
-    // and no second request is made. (The exhausted-vs-saturated state itself is
-    // proved in src/supply.test.ts; here the operator-visible fact is "no retry".)
-    changes: [{ kind: "changed", ip: "198.51.100.10" }, { kind: "limit" }],
+    // The Root's Bucket has exactly one Change left. A `limit` on it is a
+    // throttle, not proof the Bucket is spent: the retry is metered and bought.
+    changes: [
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "limit" },
+      { kind: "changed", ip: "198.51.100.11" },
+    ],
     changesUsed: 0,
     changesLimit: 10,
     viaExitChangesUsed: 9,
@@ -1120,17 +1122,113 @@ test("a limit on the Bucket's last Change is answered once and never retried", a
   const registry = new RefillRegistry();
   try {
     const result = await runSlot({
-      ...refillOptions(relay, { roots: 1, branch: 1, holdMinutes: 0.02 }),
+      ...refillOptions(relay, { roots: 1, branch: 1, holdMinutes: 0, pacingMs: 80 }),
       registry,
       slot: "local",
     });
 
-    assert.equal(relay.stats().changeRequests, 2, "the limit was answered once, never retried");
-    assert.equal(result.leasable, 1, "the Root is held; the refused Child is gone");
-    assert.equal(result.reason, "hold-complete", "the slot still holds its healthy exit");
+    assert.equal(relay.stats().changeRequests, 3, "the limit was retried, not treated as exhausted");
+    assert.equal(result.leasable, 2, "the Root and the retried Child are held");
+    assert.ok(
+      registry.registered.some(
+        (record) => record.slot === "local" && record.ip === "198.51.100.11" && record.depth === 1,
+      ),
+      "the metered reply after the throttle bought the Child",
+    );
+    const times = relay.stats().changeRequestTimes;
+    assert.ok(
+      (times[2] ?? 0) - (times[1] ?? 0) >= 60,
+      "the retry came after the Bucket's quiet window",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a limit on every retry exhausts a Bucket with allowance, so a later replacement asks nothing", async () => {
+  const relay = await FakeRelay.start({
+    // The Root Bucket keeps allowance (three Changes seeded, two spent on the
+    // Children), yet the relay answers `limit` on every throttled retry. After the
+    // retry budget the Bucket is exhausted; the next dead Child is not even asked.
+    changes: [
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.11" },
+      { kind: "changed", ip: "198.51.100.12" },
+      { kind: "limit" },
+    ],
+    changesUsed: 0,
+    changesLimit: 10,
+    viaExitChangesUsed: 7,
+    tunnelHosts: TUNNELS,
+  });
+  const registry = new RefillRegistry();
+  const state = { holding: false };
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay, { roots: 1, branch: 2, holdMinutes: 0.03 }),
+      registry,
+      slot: "local",
+      probe: holdingProbe(new Set(["198.51.100.11", "198.51.100.12"]), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+
+    assert.equal(
+      relay.stats().changeRequests,
+      6,
+      "one Root, two Children, three throttled limits; the second replacement made no request",
+    );
+    assert.equal(result.leasable, 1, "only the Root is left; both Children are gone");
+    assert.equal(result.reason, "hold-complete", "the slot still holds its healthy Root");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("not-available with allowance marks the Bucket exhausted, so a later replacement asks nothing", async () => {
+  const relay = await FakeRelay.start({
+    // `not-available` refuses the Bucket rather than the request, so it is terminal
+    // even while the ledger still shows allowance. The next dead Child is not asked.
+    changes: [
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.11" },
+      { kind: "changed", ip: "198.51.100.12" },
+      { kind: "not-available" },
+    ],
+    changesUsed: 0,
+    changesLimit: 10,
+    viaExitChangesUsed: 7,
+    tunnelHosts: TUNNELS,
+  });
+  const registry = new RefillRegistry();
+  const state = { holding: false };
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay, { roots: 1, branch: 2, holdMinutes: 0.03 }),
+      registry,
+      slot: "local",
+      probe: holdingProbe(new Set(["198.51.100.11", "198.51.100.12"]), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+
+    assert.equal(
+      relay.stats().changeRequests,
+      4,
+      "one Root, two Children, one `not-available`; the second replacement made no request",
+    );
+    assert.equal(result.leasable, 1, "only the Root is left; the refusal was not retried");
     assert.deepEqual(
-      registry.registered.filter((record) => record.slot === "local").map((record) => record.ip),
-      ["198.51.100.10"],
+      [
+        ...new Set(
+          registry.registered
+            .filter((record) => record.slot === "local")
+            .map((record) => record.ip),
+        ),
+      ],
+      ["198.51.100.10", "198.51.100.11", "198.51.100.12"],
       "no replacement Child was registered against the exhausted Bucket",
     );
   } finally {
