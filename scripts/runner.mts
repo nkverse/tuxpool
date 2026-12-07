@@ -115,7 +115,7 @@ const result = await runSlot({
 
 channel?.stop();
 
-output("recycle", String(result.recycle));
+output("recycle", result.recycle ? "yes" : "no");
 output("reason", result.reason);
 output("egress_ip", result.bucket.clientIp ?? "");
 output("unique_ips", String(result.uniqueIps));

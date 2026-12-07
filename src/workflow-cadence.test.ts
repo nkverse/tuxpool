@@ -24,6 +24,26 @@ function runStep(text: string): string {
   return text.slice(start, end);
 }
 
+/**
+ * The recycle guard is a contract between two files: the workflow compares the
+ * run step's `recycle` output to a literal, and the runner script writes it. A
+ * `true`/`yes` mismatch silently disables every recycle, so the two are checked
+ * against each other rather than each against its own memory.
+ */
+test("the runner's recycle output matches the workflow's guard", () => {
+  const workflowText = readFileSync(workflow, "utf8");
+  const guard = /steps\.run\.outputs\.recycle\s*==\s*'([^']+)'/.exec(workflowText);
+  assert.ok(guard, "the recycle step must compare the run step's recycle output");
+  const expected = guard[1];
+  const script = readFileSync(join(here, "..", "scripts", "runner.mts"), "utf8");
+
+  assert.ok(
+    script.includes(`output("recycle", result.recycle ? "${expected}" : "no")`),
+    `scripts/runner.mts must write recycle=${expected} when a Slot should recycle, ` +
+      `because slot.yml only re-dispatches on recycle == '${expected}'`,
+  );
+});
+
 test("the slot workflow probes held exits every 30 seconds", () => {
   const text = readFileSync(workflow, "utf8");
   const env = runStep(text);
