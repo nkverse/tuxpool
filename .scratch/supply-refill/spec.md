@@ -1,6 +1,6 @@
 # Slot supply refill and saturation
 
-Status: ready-for-agent
+Status: implemented
 
 Related: ADR-0001 §3–§4 and §10, ADR-0002, `docs/measurements.md` §4, §5, §10 and §12,
 `README.md` "Non-negotiables", `GLOSSARY.md` (Slot, Bucket, Exit, Root, Child, Allowance, Change,
