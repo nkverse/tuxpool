@@ -462,3 +462,86 @@ probe: 6 probed, 2 ok, 3 definitive, 1 timeout, 0 endpoint · endpoint outage, n
 one egress and one sample; the 6-definitive sweep mixes genuine exit churn with
 endpoint flakiness, and is not a lifetime measurement. It is evidence that the
 refill, duplicate and saturation paths operate against the real relay.
+
+## 15. Live rotation onto a fresh Bucket (2026-12-07)
+
+One rotation chain and one cadence arm on GitHub-hosted runners' fresh egress, with
+no pool connection so production state was untouched. The temporary workflow ran:
+
+```
+node --import tsx scripts/runner.mts --roots 3 --branch 2 --country US --hold 10
+```
+
+with `EXIT_PROBE_INTERVAL_MS=30000` and `TUXPOOL_ROTATE_BELOW=250`. The threshold is
+above the maximum forest (20 roots × 11 exits), so the documented "rotate whenever
+the runner's own Bucket is dry" meaning applies regardless of pool size. The chain
+was dispatched with `cycle=1, maxCycles=2` at code commit `b92b0cf1`, and its
+Recycle step dispatched cycle 2 with the same commit.
+
+Cycle 1 ([run 47885236184](https://github.com/nkverse/tuxpool/actions/runs/47885236184)):
+
+```
+egress ip 3.42.157.120 · tier unknown · used 0/10
+bucket allowance: 10 change(s)
+rotate: own Bucket exhausted, 16 leasable under 250, recycling for a fresh egress IP
+{"reason":"budget-exhausted","egressIp":"3.42.157.120","tier":"unknown","uniqueIps":16,"leasable":16,"changesSpent":23}
+re-dispatched slot as cycle 2
+```
+
+Cycle 2 ([run 47886167297](https://github.com/nkverse/tuxpool/actions/runs/47886167297)):
+
+```
+egress ip 13.71.232.144 · tier unknown · used 0/10
+bucket allowance: 10 change(s)
+rotate: own Bucket exhausted, 15 leasable under 250, recycling for a fresh egress IP
+{"reason":"budget-exhausted","egressIp":"13.71.232.144","tier":"unknown","uniqueIps":15,"leasable":15,"changesSpent":25}
+```
+
+The cadence arm ([run 47887505548](https://github.com/nkverse/tuxpool/actions/runs/47887505548))
+ran the same workflow with `TUXPOOL_ROTATE_BELOW=1` and `--hold 3` on egress
+`134.33.81.170` (fresh `0/10`), so the dry Bucket kept holding instead of rotating:
+
+```
+2026-12-07T18:12:24.1274997Z probe: 3 probed, 3 ok, 0 definitive, 0 timeout, 0 endpoint
+2026-12-07T18:13:50.7633991Z probe: 5 probed, 4 ok, 1 definitive, 0 timeout, 0 endpoint
+2026-12-07T18:14:23.4187988Z probe: 5 probed, 3 ok, 2 definitive, 0 timeout, 0 endpoint · 1 retired
+2026-12-07T18:14:55.8864097Z probe: 4 probed, 3 ok, 1 definitive, 0 timeout, 0 endpoint · 1 retired
+```
+
+**What it shows:**
+
+- **Rotation is early and real.** Both Cycles ended at the first dry tick, about
+  2 m 40 s into a 10-minute hold (cycle 1: hold 18:01:03 → rotate 18:03:43; cycle 2:
+  18:06:53 → 18:09:30). Each read its own Bucket as `exhausted` with a pool of 16 and
+  15 leasable Exits, far under the 250 threshold, and ended `budget-exhausted` with
+  `recycle: true`.
+- **The re-dispatch works and lands on a fresh Bucket.** The Recycle step printed
+  `re-dispatched slot as cycle 2` at 18:03:48, five seconds after rotation, and the
+  new runner opened on `13.71.232.144` with `used 0/10` and `10 change(s)`. The new
+  IP is different from the rotated one, so this is a fresh Bucket rather than a
+  reused spent address; no `egress-ip-reused` exit occurred.
+- **The 30-second probe cadence holds.** In the cadence arm the last two sweeps are
+  32.7 s and 32.4 s apart. The 86.6 s gap between the first two is a refill pass
+  buying Roots between sweeps: a probe sweep is followed by `refill()` in the same
+  tick, and the next sweep starts only once the pass ends. The same reason explains
+  why the rotating Cycles each log one sweep — rotation fires on the first dry tick,
+  before a second sweep can happen — so the cadence is measured here, where the dry
+  Bucket holds.
+- **The counter is total spend, not the threshold.** Cycle 1 spent 23 Changes and
+  cycle 2 spent 25, including the Roots and Children bought before the home Bucket
+  emptied.
+
+**Contradiction found by the first run:** `scripts/runner.mts` wrote `recycle=true`
+while `slot.yml` compared `recycle == 'yes'`, so the first rotation ([run
+47884363907](https://github.com/nkverse/tuxpool/actions/runs/47884363907), commit
+`532398b9`) ended `success` with `rotate: own Bucket exhausted, 13 leasable under
+250` and its Recycle step **skipped**: no Slot had ever re-dispatched. That
+contradicts the spec's "the workflow already re-dispatches on `recycle=yes`". Commit
+`b92b0cf1` writes `yes`/`no` and adds a test that reads the workflow's literal and
+the runner's output together; the chain above is the run after that fix.
+
+**Cost:** 23 + 25 Changes for the chain, 11 for the cadence arm, and 29 for the run
+that exposed the mismatch — 88 Changes, each Bucket being a fresh egress with 10
+Changes/day. The chain is one sample on one pair of addresses; it is evidence that
+rotation, re-dispatch and the fresh-Bucket reading operate against the real relay,
+not a rate measurement.
