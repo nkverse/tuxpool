@@ -38,13 +38,13 @@ jobs:
           TUXLER_USERNAME: ${{ secrets.TUXLER_USERNAME }}
           TUXLER_PASSWD: ${{ secrets.TUXLER_PASSWD }}
           EXIT_PROBE_INTERVAL_MS: "30000"
-          TUXPOOL_ROTATE_BELOW: "250"
+          TUXPOOL_ROTATE_BELOW: "1"
         run: |
           node --import tsx scripts/runner.mts \
             --roots 3 \
             --branch 2 \
             --country US \
-            --hold 10
+            --hold 3
       - name: Recycle this slot
         if: always() && steps.run.outputs.recycle == 'yes' && inputs.cycle < inputs.maxCycles
         env:
