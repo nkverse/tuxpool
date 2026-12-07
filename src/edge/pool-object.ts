@@ -27,6 +27,12 @@ import {
 import type { RelayHop } from "@tuxpool/protocol";
 import { reconcile, type ExitRecord, type RegisterResult } from "../pool/registry.ts";
 import {
+  aliveRun,
+  planSupervisor,
+  type LiveRun,
+  type SupervisorSnapshot,
+} from "../pool/supervisor.ts";
+import {
   applyCommandEvent,
   createSlotActor,
   sendSlotEvent,
@@ -131,7 +137,15 @@ interface SocketAttachment {
 }
 
 const MAX_COMMANDS = 50;
-const ALARM_MS = 60_000;
+/**
+ * The reconcile interval: the alarm's ordinary cadence, and so the longest a
+ * slot that should be running can stay without a runner before the pool
+ * dispatches its replacement itself. It replaces the ten-minute supervisor cron
+ * as the thing that keeps the pool full; a dead slot is now replaced in at most
+ * this long rather than at the next cron tick. Callers that need a shorter wait
+ * arm the alarm at a slot deadline instead.
+ */
+export const RECONCILE_MS = 30_000;
 /** A slot that has not reported for this long is forgotten, not just hidden. */
 const SLOT_TTL_MS = 30 * 60_000;
 const DEFAULT_EXIT_TTL_MS = 180_000;
@@ -296,10 +310,10 @@ export class PoolObject implements DurableObject {
     await this.armAlarm();
   }
 
-  /** Arm at the nearest window, never later than the ordinary 60 s cadence. */
+  /** Arm at the nearest window, never later than the reconcile interval. */
   private async armAlarm(): Promise<void> {
     const now = Date.now();
-    let target = now + ALARM_MS;
+    let target = now + RECONCILE_MS;
     for (const view of Object.values(this.state.slots)) {
       if (view.deadlineAt !== null) target = Math.min(target, view.deadlineAt);
     }
@@ -1407,18 +1421,86 @@ export class PoolObject implements DurableObject {
     }
   }
 
+  // --- reconcile ----------------------------------------------------------
+
+  /** A pool with no dispatch transport cannot replace a slot. */
+  private canDispatch(): boolean {
+    const token = this.env.GITHUB_DISPATCH_TOKEN;
+    const repo = this.env.GITHUB_REPO;
+    return token !== undefined && token !== "" && repo !== undefined && repo !== "";
+  }
+
+  /**
+   * The planner's view of live runs, from facts the pool already holds: a slot
+   * with an attached runner is alive, and so is one whose dispatch window has
+   * not closed yet. Without the second case the alarm would race the runner it
+   * just asked for and dispatch twice.
+   */
+  private liveRuns(now: number, slots: readonly string[]): LiveRun[] {
+    const runs: LiveRun[] = [];
+    for (const slot of slots) {
+      if (this.runnerSockets(slot).length > 0) {
+        runs.push(aliveRun(slot));
+        continue;
+      }
+      const view = this.state.slots[slot];
+      if (
+        view !== undefined &&
+        view.runtime === "awaiting-supervisor" &&
+        view.deadlineAt !== null &&
+        view.deadlineAt > now
+      ) {
+        runs.push(aliveRun(slot, "queued"));
+      }
+    }
+    return runs;
+  }
+
+  /**
+   * Replace every slot that is meant to be running and has no runner.
+   *
+   * The decision is the supervisor's pure planner fed the pool's own facts, so
+   * the alarm and the manual script cannot disagree about intent or liveness.
+   * Dispatch reuses the operator's start path, which is the one I/O shell.
+   */
+  private async reconcileDeadSlots(
+    now: number,
+    justLost: ReadonlySet<string>,
+  ): Promise<void> {
+    // The operator's own start names the misconfiguration; reconciling without a
+    // transport would only record a failed command every tick.
+    if (!this.canDispatch()) return;
+    const config = this.config();
+    const snapshot: SupervisorSnapshot = {
+      config,
+      slots: config.slots.map((slot) => ({
+        slot,
+        desired: this.state.desired[slot]?.state ?? "running",
+      })),
+    };
+    const { dispatches } = planSupervisor(snapshot, this.liveRuns(now, config.slots));
+    for (const job of dispatches) {
+      // A slot whose window closed in this pass is reported lost first and
+      // retried on the next tick, so a loss is never silently reverted.
+      if (justLost.has(job.slot)) continue;
+      await this.command({ action: "start", slot: job.slot }, "alarm");
+    }
+  }
+
   // --- alarm --------------------------------------------------------------
 
   async alarm(): Promise<void> {
     await this.prune(DEFAULT_EXIT_TTL_MS);
     const now = Date.now();
     let changed = false;
+    const justLost = new Set<string>();
 
     for (const slot of Object.keys(this.state.slots)) {
       const view = this.state.slots[slot];
       if (view === undefined || view.deadlineAt === null || now < view.deadlineAt) continue;
       if (this.applySlotTransition(slot, { type: "DEADLINE_ELAPSED", at: now }, now)) {
         changed = true;
+        justLost.add(slot);
       }
     }
 
@@ -1446,6 +1528,9 @@ export class PoolObject implements DurableObject {
       await this.persist();
       this.broadcast();
     }
+    // Replace dead slots last: a loss that just landed is visible in the
+    // snapshot above before a retry takes the slot back to awaiting-supervisor.
+    await this.reconcileDeadSlots(now, justLost);
     // Persist already re-arms; this covers the no-change case too.
     await this.armAlarm();
   }

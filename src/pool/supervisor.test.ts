@@ -12,6 +12,7 @@ import test from "node:test";
 
 import { defaultPoolConfig, type PoolConfig } from "./config.ts";
 import {
+  aliveRun,
   isSlotRunAlive,
   parseSupervisorSnapshot,
   planSupervisor,
@@ -140,6 +141,19 @@ test("liveness requires a live status and the exact slot title, not a prefix col
   assert.equal(isSlotRunAlive(run("tuxpool slot 10 c1"), "1"), false);
   assert.equal(isSlotRunAlive(run("tuxpool slot 1 c1"), "10"), false);
   assert.equal(isSlotRunAlive(run("other slot 1 c1"), "1"), false);
+});
+
+test("a run the pool itself sees alive is the same shape the planner accepts", () => {
+  // The alarm synthesizes these from a socket or an outstanding dispatch, so
+  // the pool and the script must agree on what "alive" looks like.
+  assert.equal(isSlotRunAlive(aliveRun("slot-a"), "a"), true);
+  assert.equal(isSlotRunAlive(aliveRun("slot-b-2", "queued"), "b-2"), true);
+  const plan = planSupervisor(
+    snapshot([{ slot: "slot-a" }], { slots: ["slot-a"] }),
+    [aliveRun("slot-a")],
+  );
+  assert.deepEqual(plan.dispatches, []);
+  assert.deepEqual(plan.skipped, [{ slot: "slot-a", reason: "alive" }]);
 });
 
 test("a snapshot that is not the promised shape is refused", () => {

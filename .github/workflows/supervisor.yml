@@ -1,19 +1,16 @@
 name: tuxpool supervisor
 
-# Fills exactly the slots in the pool config. Each slot re-dispatches itself when
-# it finishes, so this is a safety net: it only fills a slot that died without
-# recycling (runner eviction, a crash before the recycle step, a cancelled run).
+# Manual safety net only: the pool object's own alarm now replaces a dead slot,
+# so this workflow no longer carries a schedule.
 #
+# Fills exactly the slots in the pool config when an operator runs it by hand.
 # It reads the live snapshot first. If the pool cannot be read, this job fails and
 # dispatches nothing: resurrecting a slot the operator stopped on purpose is worse
 # than a visible failed run. A slot whose desired state is `stopped` is skipped,
 # and a slot that is already building is not dispatched twice.
 
 on:
-  schedule:
-    - cron: "*/10 * * * *"
-  # Manual run usually takes no parameters: the pool config is the source of
-  # truth. `dry_run` prints the same decisions without starting a workflow.
+  # The one dispatch path left: a forced refill after a dispatch outage.
   workflow_dispatch:
     inputs:
       dry_run:

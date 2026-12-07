@@ -59,7 +59,7 @@ rewritten whole on every persist (`:146-148`). One instance named `pool`
 |---|---|---|---|
 | Exit registry | `exits[\`ip:port\`]` | register `:219-224`, heartbeat `:243`, prune `:269`, unregister `:388` | Exactly one record per IP (`src/pool/registry.ts:78`). Only the holding slot may remove (`:383-387`). `firstSeen` preserved so a refresh cannot outrank an older record (`:216`, `registry.ts:68`). |
 | Exit liveness | `exits[*].live` | `register` only | Never re-evaluated after registration; heartbeat touches `lastSeen` only (`:243`). |
-| Command log | `commands[]` | `recordCommand` `:485-487`, status updates `:439, :514, :560, :611-621, :711` | Last 50 (`:84`). `issuedBy` is `"ui"` in practice only. |
+| Command log | `commands[]` | `recordCommand` `:485-487`, status updates `:439, :514, :560, :611-621, :711` | Last 50 (`:84`). `issuedBy` is `"ui"`, `"runner"` or `"alarm"` (the pool's own replacement). |
 | Duplicates removed | `duplicatesRemoved` | register `:224` | Monotonic counter; never corrected when an evicted exit returns. |
 
 ### 1.4 Events into the machine
@@ -77,7 +77,7 @@ refactor each becomes a transition request that the machine accepts or rejects.
 | `RunnerReported` | WS `report` `:698-704` → `:775-792` | replaces the view wholesale |
 | `CommandAcked` | WS `ack` `:705-724` | command status, phase for stop/drain |
 | `RunnerDisconnected` | close `:730-757` | `connected`, phase, leasable, unique IPs |
-| `DeadlineElapsed` | alarm `:887-890` (60 s) | nothing today — prune only |
+| `DeadlineElapsed` | alarm (every `RECONCILE_MS`, 30 s) | runtime to `lost`/`stopped`; the same alarm then replaces a desired-running slot with no runner |
 | `ConfigChanged` | `PUT /v1/config` `:342-370` | intent per added/removed slot, possibly a stop command |
 
 ## 2. Client state
