@@ -1,6 +1,6 @@
 # End a Cycle early when the Slot cannot grow
 
-Status: ready-for-agent
+Status: implemented
 
 Related: `.scratch/supply-refill/spec.md`, ADR-0001 §3–§6 and §10, `GLOSSARY.md`
 (Slot, Bucket, Cycle, Allowance, Change, Root, Child, Leasable/Lease), and
