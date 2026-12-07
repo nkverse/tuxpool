@@ -49,7 +49,10 @@ export interface SlotOptions {
   relayHost?: string;
   /** Child sessions per root. Five matches the relay's measured concurrent tunnels. */
   branch?: number;
-  /** Root exits to buy from this bucket. Each costs one change. */
+  /**
+   * Root trees to build at the start. A floor and initial shape, not a ceiling:
+   * a productive home Bucket keeps growing the forest up to `MAX_ROOTS`.
+   */
   roots?: number;
   country?: string;
   holdMinutes?: number;
@@ -112,12 +115,21 @@ const EXIT_PROBE_INTERVAL_MS = 60_000;
 /** Default hold-loop tick: command latency and the floor between probe sweeps. */
 const HOLD_TICK_MS = 5_000;
 
-/** A refill pass buys at most this many trees; saturation is a later ticket's rule. */
+/** A refill pass buys at most this many trees; growth continues on later sweeps. */
 const REFILL_PASS_BUDGET = 5;
+
+/**
+ * The most Root trees one Slot may hold. `roots` is a starting floor and initial
+ * shape, so a productive home Bucket keeps buying Roots until this cap, its
+ * Allowance runs out, or the Bucket is saturated.
+ */
+export const MAX_ROOTS = 20;
 
 export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   const log = options.log ?? ((line: string) => console.log(line));
-  const roots = Math.max(1, options.roots ?? 10);
+  // `roots` is the starting floor and initial shape. Clamping it to the same
+  // maximum growth enforces means an oversized config cannot outgrow the cap.
+  const roots = Math.max(1, Math.min(options.roots ?? 10, MAX_ROOTS));
   const branch = Math.max(1, options.branch ?? 5);
   const probeInterval = options.probeIntervalMs ?? EXIT_PROBE_INTERVAL_MS;
 
@@ -546,13 +558,16 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   };
 
   /**
-   * Restore the slot's configured shape: one live Root tree per configured Root.
+   * Build the configured shape: one live Root tree per configured Root, then keep
+   * buying whole Root trees while the home Bucket is productive.
    *
-   * This ticket restores only. `roots` is still a floor, so a rich home bucket
-   * never adds a second root beyond it; growth is a later ticket. Commands are
-   * applied before the pass and between purchases, so `stop` and `drain` interrupt
-   * it. A pass with nothing to restore returns at once: the next attempt is the
-   * next probe sweep or command, never a spin.
+   * `roots` is a floor, not a ceiling: with Allowance and supply left, a pass grows
+   * the forest past it until `MAX_ROOTS` or the home Bucket's Allowance runs out.
+   * A dead Root cannot be revived (every Child was dialled through its tunnel), so
+   * either way the purchase is a new depth-1 tree from the home Bucket. Commands
+   * are applied before the pass and between purchases, so `stop` and `drain`
+   * interrupt it. A pass with nothing to buy returns at once: the next attempt is
+   * the next probe sweep or command, never a spin.
    *
    * The first check is the home Bucket's supply: once it is saturated or exhausted
    * the pass buys nothing, so a Slot whose whole supply came from home keeps
@@ -568,7 +583,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       purchases < REFILL_PASS_BUDGET &&
       !stopRequested &&
       !draining &&
-      liveRootCount() < roots &&
+      liveRootCount() < MAX_ROOTS &&
       homeHasAllowance() &&
       supply.canSpend("home", Date.now())
     ) {
