@@ -649,6 +649,16 @@ connect server75.ipsharkk.com:30612; send header for example.com:80 after 999999
 279ms closed
 ```
 
+```
+connect server75.ipsharkk.com:30612; send header for example.com:80 after 1000ms
+162ms connected
+291ms closed
+1163ms wrote header
+```
+
+The second run had already been closed at 291 ms; its header write at 1163 ms went
+to a dead socket, which is the same close the probe's own header saw.
+
 Control: an exit this laptop opened itself, from its own account, dialled with the
 same `dialThrough` and the same probe endpoint, works on the first try.
 
