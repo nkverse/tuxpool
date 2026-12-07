@@ -67,6 +67,46 @@ test("exhaustion is distinct from saturation and outlives the cooldown", () => {
   assert.equal(supply.state("home", T0 + 60_001), "exhausted");
 });
 
+test("exhaustion clears when a future reset is observed, and a past one never blocks", () => {
+  const supply = new SupplyTracker();
+  const resetAt = T0 + 60_000;
+
+  supply.noteExhausted("home", resetAt);
+  assert.equal(supply.state("home", resetAt - 1), "exhausted", "still before the reset");
+  assert.equal(supply.canSpend("home", resetAt - 1), false);
+  assert.equal(supply.state("home", resetAt), "filling", "the reset is observed");
+  assert.equal(supply.canSpend("home", resetAt), true);
+
+  // A reset the relay already announced is in the past: the Bucket is not blocked.
+  supply.noteExhausted("home", T0 - 1);
+  assert.equal(supply.state("home", T0), "filling");
+  assert.equal(supply.canSpend("home", T0), true);
+});
+
+test("an exhaustion with no reset reading lasts the Slot's life", () => {
+  const supply = new SupplyTracker();
+  supply.noteExhausted("root-a");
+  assert.equal(supply.state("root-a", T0), "exhausted");
+  assert.equal(
+    supply.canSpend("root-a", Number.MAX_SAFE_INTEGER),
+    false,
+    "a Root Bucket has no reset of its own, so the next Runner gets a new address",
+  );
+});
+
+test("a remembered reset is the default deadline for home's exhaustion", () => {
+  const supply = new SupplyTracker();
+
+  supply.noteResetAt("home", T0 - 1);
+  supply.noteExhausted("home");
+  assert.equal(supply.state("home", T0), "filling", "a past reset has already cleared it");
+
+  supply.noteResetAt("home", T0 + 60_000);
+  supply.noteExhausted("home");
+  assert.equal(supply.state("home", T0), "exhausted");
+  assert.equal(supply.state("home", T0 + 60_001), "filling");
+});
+
 test("unmoved requests are not strikes: recording a Change or an issued IP leaves the streak", () => {
   const supply = new SupplyTracker({ strikes: 2, cooldownMs: 1_000 });
   supply.noteMeteredEmpty("home", T0);

@@ -84,6 +84,38 @@ export interface DuplicateRateSummary {
 
 const BANDS: readonly DepletionBand[] = ["first", "middle", "last"];
 
+/** A duplicate verdict in either column: same IP on the same or a new port. */
+export function isRepeat(verdict: BuyVerdict): boolean {
+  return verdict === "repeat-same-port" || verdict === "repeat-new-port";
+}
+
+/**
+ * The Allowance a Bucket reading leaves, or `null` when the read carried no
+ * usable used/limit pair. An unmetered Bucket reports no limit, and saying "0
+ * left" there would stop a probe that has plenty to spend — so `null` means "no
+ * figure", never "nothing left".
+ */
+export function remainingAllowance(
+  changesUsed: number | null,
+  changesLimit: number | null,
+): number | null {
+  if (changesUsed === null || changesLimit === null) return null;
+  return Math.max(0, changesLimit - changesUsed);
+}
+
+/**
+ * Why the live probe must stop before the next buy, from the Bucket reading
+ * alone. Only a **known** remaining figure of zero is a cap; an unmetered Bucket
+ * has no figure to stop on, so `--buys` is its only bound.
+ */
+export function probeStopReason(
+  changesUsed: number | null,
+  changesLimit: number | null,
+): "limit" | null {
+  const remaining = remainingAllowance(changesUsed, changesLimit);
+  return remaining !== null && remaining <= 0 ? "limit" : null;
+}
+
 /**
  * Which third of the Bucket's allowance a buy was spent from.
  *
@@ -155,7 +187,7 @@ export function classifyBuys(buys: readonly BuyObservation[]): DuplicateRateSumm
   const classified: ClassifiedBuy[] = buys.map((buy) => {
     const verdict = classifyOne(buy, seen);
     const band = depletionBand(buy.changesUsed, buy.changesLimit);
-    const repeated = verdict === "repeat-same-port" || verdict === "repeat-new-port";
+    const repeated = isRepeat(verdict);
     const tally = band === null ? null : bands[BANDS.indexOf(band)];
 
     outcomes[buy.kind] = (outcomes[buy.kind] ?? 0) + 1;
@@ -185,9 +217,7 @@ export function classifyBuys(buys: readonly BuyObservation[]): DuplicateRateSumm
   }
 
   const distinct = classified.filter((buy) => buy.verdict === "distinct").length;
-  const repeats = classified.filter(
-    (buy) => buy.verdict === "repeat-same-port" || buy.verdict === "repeat-new-port",
-  ).length;
+  const repeats = classified.filter((buy) => isRepeat(buy.verdict)).length;
   const refusals = classified.filter((buy) => buy.verdict === "refusal").length;
   const limit = classified.find((buy) => buy.changesLimit !== null)?.changesLimit ?? null;
 

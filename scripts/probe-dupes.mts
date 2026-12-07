@@ -36,7 +36,14 @@ import {
   readBucketFromSession,
   type BucketState,
 } from "../src/bucket.ts";
-import { classifyBuys, type BuyObservation, type ClassifiedBuy } from "../src/duplicate-rate.ts";
+import {
+  classifyBuys,
+  isRepeat,
+  probeStopReason,
+  remainingAllowance,
+  type BuyObservation,
+  type ClassifiedBuy,
+} from "../src/duplicate-rate.ts";
 import { classifyLifetime } from "../src/lifetime.ts";
 import { defaultProbe, parseProbeEndpoint } from "../src/tree.ts";
 import type { ChangeOutcome } from "../src/tuxler/change.ts";
@@ -254,14 +261,13 @@ async function main(): Promise<number> {
     run.usedStart ??= before.changesUsed;
     run.limit = before.changesLimit;
 
-    const remaining =
-      before.changesUsed === null || before.changesLimit === null
-        ? null
-        : Math.max(0, before.changesLimit - before.changesUsed);
-    if (remaining === null || remaining <= 0) {
-      // The Allowance is spent before this buy: reading it was the measurement.
+    const remaining = remainingAllowance(before.changesUsed, before.changesLimit);
+    const capStop = probeStopReason(before.changesUsed, before.changesLimit);
+    if (capStop !== null) {
+      // A known, spent Allowance is the measurement: reading it is enough. An
+      // unmetered Bucket has no figure, so only `--buys` bounds that run.
       run.usedEnd = before.changesUsed;
-      run.stop = "limit";
+      run.stop = capStop;
       stop(session);
       break;
     }
@@ -297,8 +303,7 @@ async function main(): Promise<number> {
 
     run.records.push(observation);
     const classified: ClassifiedBuy = classifyBuys(run.records).buys[buy - 1];
-    const repeated =
-      classified.verdict === "repeat-same-port" || classified.verdict === "repeat-new-port";
+    const repeated = isRepeat(classified.verdict);
 
     // Hold the last delivered exit only when the liveness arm will use it; any
     // earlier one is closed so the run does not accumulate live sessions.

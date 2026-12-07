@@ -13,6 +13,9 @@ import test from "node:test";
 import {
   classifyBuys,
   depletionBand,
+  isRepeat,
+  probeStopReason,
+  remainingAllowance,
   type BuyObservation,
   type BuyVerdict,
   type DepletionBand,
@@ -239,4 +242,60 @@ test("the first seen port decides same-port, so a changed port later is a new po
     ["distinct", "repeat-new-port", "repeat-same-port"],
     "the third buy reuses the first buy's port, not the second's",
   );
+});
+
+/**
+ * The probe cap. The bug this pins: an unmetered home Bucket reports no
+ * used/limit pair, and treating "no remaining figure" as "no allowance" stopped
+ * the probe before buy 1. Only a **known** remaining figure of zero stops a buy.
+ */
+const STOP_ROWS: Array<{
+  name: string;
+  changesUsed: number | null;
+  changesLimit: number | null;
+  stop: "limit" | null;
+  remaining: number | null;
+}> = [
+  {
+    name: "an unmetered bucket has no figure to stop on",
+    changesUsed: null,
+    changesLimit: null,
+    stop: null,
+    remaining: null,
+  },
+  {
+    name: "nine of ten Changes used still has one buy",
+    changesUsed: 9,
+    changesLimit: 10,
+    stop: null,
+    remaining: 1,
+  },
+  {
+    name: "ten of ten Changes used is spent",
+    changesUsed: 10,
+    changesLimit: 10,
+    stop: "limit",
+    remaining: 0,
+  },
+  {
+    name: "a used count above the limit is still spent",
+    changesUsed: 12,
+    changesLimit: 10,
+    stop: "limit",
+    remaining: 0,
+  },
+];
+
+for (const row of STOP_ROWS) {
+  test(`probeStopReason: ${row.name}`, () => {
+    assert.equal(row.stop, probeStopReason(row.changesUsed, row.changesLimit));
+    assert.equal(row.remaining, remainingAllowance(row.changesUsed, row.changesLimit));
+  });
+}
+
+test("isRepeat names both duplicate verdicts and nothing else", () => {
+  assert.equal(isRepeat("repeat-same-port"), true);
+  assert.equal(isRepeat("repeat-new-port"), true);
+  assert.equal(isRepeat("distinct"), false);
+  assert.equal(isRepeat("refusal"), false);
 });

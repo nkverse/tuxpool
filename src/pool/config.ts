@@ -8,6 +8,7 @@
  */
 
 import type { PoolConfig, PoolDefaults } from "@tuxpool/protocol";
+import { MAX_BRANCH, MAX_ROOTS } from "../limits.ts";
 
 export type { PoolConfig, PoolDefaults };
 
@@ -61,8 +62,8 @@ export function validatePoolConfig(value: unknown): string | null {
   if (countryError !== null) return countryError;
 
   return (
-    rangeError("defaults.roots", fields.roots, 1, 20) ??
-    rangeError("defaults.branch", fields.branch, 1, 10) ??
+    rangeError("defaults.roots", fields.roots, 1, MAX_ROOTS) ??
+    rangeError("defaults.branch", fields.branch, 1, MAX_BRANCH) ??
     rangeError("defaults.holdMinutes", fields.holdMinutes, 1, 180) ??
     rangeError("defaults.maxCycles", fields.maxCycles, 1, 500)
   );
@@ -91,8 +92,8 @@ export function validateStartParams(value: unknown): string | null {
   }
 
   return (
-    rangeError("params.roots", params.roots, 1, 20, true) ??
-    rangeError("params.branch", params.branch, 1, 10, true) ??
+    rangeError("params.roots", params.roots, 1, MAX_ROOTS, true) ??
+    rangeError("params.branch", params.branch, 1, MAX_BRANCH, true) ??
     rangeError("params.holdMinutes", params.holdMinutes, 1, 180, true) ??
     rangeError("params.maxCycles", params.maxCycles, 1, 500, true)
   );

@@ -23,6 +23,13 @@
 /** What a Bucket can do right now. */
 export type SupplyState = "filling" | "saturated" | "exhausted";
 
+/**
+ * The supply key of the home Bucket: it pays for Roots, and its relay reset is
+ * the only reset reading a Slot gets. Exit Buckets are keyed by their Root's
+ * instance-qualified id, so nothing else can collide with this one.
+ */
+export const HOME_SUPPLY_KEY = "home";
+
 /** Per-Bucket state, for tests and for a future cockpit view. */
 interface SupplyBucketState {
   key: string;
@@ -74,7 +81,8 @@ interface Bucket {
   meteredEmpty: number;
   emptyChanges: number;
   saturatedUntil: number;
-  exhausted: boolean;
+  /** Epoch ms at which the relay's reset clears exhaustion; `0` when not exhausted. */
+  exhaustedUntil: number;
   lastIssuedIp: string | null;
   lastChangeAt: number | null;
   lastProductiveAt: number | null;
@@ -85,11 +93,35 @@ function freshBucket(): Bucket {
     meteredEmpty: 0,
     emptyChanges: 0,
     saturatedUntil: 0,
-    exhausted: false,
+    exhaustedUntil: 0,
     lastIssuedIp: null,
     lastChangeAt: null,
     lastProductiveAt: null,
   };
+}
+
+/** The public view of one Bucket; the one copy of the field shape the summary uses. */
+function toState(key: string, bucket: Bucket, now: number): SupplyBucketState {
+  return {
+    key,
+    state: bucketState(bucket, now),
+    meteredEmpty: bucket.meteredEmpty,
+    emptyChanges: bucket.emptyChanges,
+    saturatedUntil: bucket.saturatedUntil,
+    lastIssuedIp: bucket.lastIssuedIp,
+    lastChangeAt: bucket.lastChangeAt,
+    lastProductiveAt: bucket.lastProductiveAt,
+  };
+}
+
+/**
+ * `exhausted` outranks `saturated`; a cooldown or an announced reset that elapsed
+ * is `filling` again.
+ */
+function bucketState(bucket: Bucket, now: number): SupplyState {
+  if (bucket.exhaustedUntil > now) return "exhausted";
+  if (bucket.saturatedUntil > now) return "saturated";
+  return "filling";
 }
 
 /**
@@ -105,6 +137,8 @@ export class SupplyTracker {
   readonly strikes: number;
   readonly cooldownMs: number;
   private readonly buckets = new Map<string, Bucket>();
+  /** The relay reset that will clear each Bucket's exhaustion, when it reports one. */
+  private readonly resets = new Map<string, number>();
 
   constructor(options: SupplyOptions = {}) {
     this.strikes = Math.max(1, options.strikes ?? DEFAULT_SATURATION_STRIKES);
@@ -129,9 +163,7 @@ export class SupplyTracker {
   state(key: string, now = Date.now()): SupplyState {
     const bucket = this.buckets.get(key);
     if (bucket === undefined) return "filling";
-    if (bucket.exhausted) return "exhausted";
-    if (bucket.saturatedUntil > now) return "saturated";
-    return "filling";
+    return bucketState(bucket, now);
   }
 
   /**
@@ -158,11 +190,30 @@ export class SupplyTracker {
 
   /**
    * The relay refused the Bucket itself (`limit` with no allowance left,
-   * `not-available`, `not-entitled`). Exhausted is not saturated: no retry is
-   * attempted, and a later productive purchase must not silently clear it.
+   * `not-available`, `not-entitled`), or its ledger reached zero: spent is spent.
+   * Exhausted is not saturated: no retry is attempted, and a later productive
+   * purchase must not silently clear it.
+   *
+   * `until` is the relay's reset, after which the Bucket fills again. It defaults
+   * to the reset this tracker was told about for `key` (`noteResetAt`): the home
+   * Bucket gets one, and a Root Bucket has no reading of its own, so it keeps the
+   * infinite default and its exhaustion lasts the Slot's life — the next Runner
+   * gets a new address.
    */
-  noteExhausted(key: string): void {
-    this.bucket(key).exhausted = true;
+  noteExhausted(
+    key: string,
+    until = this.resets.get(key) ?? Number.POSITIVE_INFINITY,
+  ): void {
+    this.bucket(key).exhaustedUntil = until;
+  }
+
+  /**
+   * Remember the relay reset that clears `key`'s exhaustion. The home Bucket
+   * reports one; a Root Bucket has no reading of its own. Only a finite instant is
+   * recorded, so a run without a `RESET_INFO` keeps the infinite default.
+   */
+  noteResetAt(key: string, until: number): void {
+    if (Number.isFinite(until)) this.resets.set(key, until);
   }
 
   /** The IP of the last metered Change on `key`, used to spot unmetered repeats. */
@@ -204,28 +255,7 @@ export class SupplyTracker {
     const selected = [...(keys ?? this.buckets.keys())];
     const buckets = selected.map((key): SupplyBucketState => {
       const bucket = this.buckets.get(key);
-      if (bucket === undefined) {
-        return {
-          key,
-          state: "filling",
-          meteredEmpty: 0,
-          emptyChanges: 0,
-          saturatedUntil: 0,
-          lastIssuedIp: null,
-          lastChangeAt: null,
-          lastProductiveAt: null,
-        };
-      }
-      return {
-        key,
-        state: this.state(key, now),
-        meteredEmpty: bucket.meteredEmpty,
-        emptyChanges: bucket.emptyChanges,
-        saturatedUntil: bucket.saturatedUntil,
-        lastIssuedIp: bucket.lastIssuedIp,
-        lastChangeAt: bucket.lastChangeAt,
-        lastProductiveAt: bucket.lastProductiveAt,
-      };
+      return bucket === undefined ? toState(key, freshBucket(), now) : toState(key, bucket, now);
     });
 
     const states = buckets.map((bucket) => bucket.state);
