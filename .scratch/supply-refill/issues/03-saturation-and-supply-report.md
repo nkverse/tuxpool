@@ -12,22 +12,62 @@ count and the Changes spent on empty purchases.
 
 **Blocked by:** 01, 02
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] `npm test`: `K` consecutive **metered** purchases that yield no unique live Exit (duplicate held by a live owner, shadowed, or dead on arrival) stop further spending on that Bucket until the cooldown elapses; then a unique Exit is bought.
-- [ ] `npm test`: an unmetered repeat-by-IP (the paying Bucket's last issued address, no counter movement) does not advance the streak, does not charge the Change ledger, and is retried after the quiet window; the next metered buy succeeds.
-- [ ] `npm test`: a unique live Exit between empty purchases resets the streak, so the Bucket is not marked saturated.
-- [ ] `npm test`: two Children under one Root do not issue a Change inside the Bucket's quiet window, and a Root purchase does not inherit a Child's clock on a different Bucket.
-- [ ] `npm test`: a `limit` reply marks the Bucket exhausted, not saturated, and no retry is attempted until reset; a `limit` answered while allowance remains is still retried as a throttle.
-- [ ] `npm test`: a registry-shadowed purchase is unregistered immediately and counts as a metered-empty purchase.
-- [ ] `npm test`: a duplicate that displaces a dead holder is accepted and does not count as empty.
-- [ ] `npm test`: while every Bucket is saturated, the Slot stays `holding`, spends nothing, and resumes after the cooldown; the report carries the supply state, the metered-empty count and the Changes spent on empty purchases.
-- [ ] `npm test`: the home Bucket's saturation does not block a productive Root Bucket, and one saturated Root Bucket does not block the others.
-- [ ] `docs/measurements.md` §13 is cited when fixing `K`, the cooldown and the metered-empty definition; any contradiction is recorded there and in the spec's Further Notes.
-- [ ] `npm run lint` and `npm run check:issues` pass.
+- [x] `npm test`: `K` consecutive **metered** purchases that yield no unique live Exit (duplicate held by a live owner, shadowed, or dead on arrival) stop further spending on that Bucket until the cooldown elapses; then a unique Exit is bought.
+- [x] `npm test`: an unmetered repeat-by-IP (the paying Bucket's last issued address, no counter movement) does not advance the streak, does not charge the Change ledger, and is retried after the quiet window; the next metered buy succeeds.
+- [x] `npm test`: a unique live Exit between empty purchases resets the streak, so the Bucket is not marked saturated.
+- [x] `npm test`: two Children under one Root do not issue a Change inside the Bucket's quiet window, and a Root purchase does not inherit a Child's clock on a different Bucket.
+- [x] `npm test`: a `limit` reply marks the Bucket exhausted, not saturated, and no retry is attempted until reset; a `limit` answered while allowance remains is still retried as a throttle.
+- [x] `npm test`: a registry-shadowed purchase is unregistered immediately and counts as a metered-empty purchase.
+- [x] `npm test`: a duplicate that displaces a dead holder is accepted and does not count as empty.
+- [x] `npm test`: while every Bucket is saturated, the Slot stays `holding`, spends nothing, and resumes after the cooldown; the report carries the supply state, the metered-empty count and the Changes spent on empty purchases.
+- [x] `npm test`: the home Bucket's saturation does not block a productive Root Bucket, and one saturated Root Bucket does not block the others.
+- [x] `docs/measurements.md` §13 is cited when fixing `K`, the cooldown and the metered-empty definition; any contradiction is recorded there and in the spec's Further Notes.
+- [x] `npm run lint` and `npm run check:issues` pass.
 
 ## Comments
 
 - Measurement (§13) overturned the original duplicate-streak premise: every metered Change returned
   a distinct IP (10/10), and every repeat was an unmetered answer for an unchanged Bucket. The stop
   rule therefore strikes on metered empties and leaves repeats to pacing.
+- Branch: `ticket/supply-refill-03`
+- Commit: `606fda31` (code and tests); the issue/docs evidence is the commit that closes this ticket.
+- `npm test` — 536/536 pass (35 in `src/supply.test.ts` + `src/runner.test.ts`).
+- `npm run lint` — pass (typecheck, worker typecheck, web typecheck, test tsconfig, knip).
+- `npm run check:issues` — pass.
+- `src/supply.ts` — `SupplyTracker`, one instance per slot, shared by every builder. Per-key API:
+  `canSpend`, `state` (`filling` | `saturated` | `exhausted`), `noteMeteredEmpty`, `noteProductive`,
+  `noteExhausted`, `lastIssued`/`noteIssued`, `lastChangeAt`/`noteChange`, `paceDelayMs`, `summary`.
+  Defaults live only here: `DEFAULT_SATURATION_STRIKES = 3`,
+  `DEFAULT_SATURATION_COOLDOWN_MS = 300_000`. `SlotOptions.saturationStrikes` /
+  `SlotOptions.saturationCooldownMs` override them; `scripts/runner.mts` reads
+  `TUXPOOL_SATURATION_STRIKES` / `TUXPOOL_SATURATION_COOLDOWN_MS`.
+- `changeAllowance`/`ChangeLedger` gained in-flight reservations (`reserve`, `release`, `commit`).
+  Charging only metered Changes removed the old pre-request debit, and two concurrent Children would
+  then both pass the allowance gate and overspend; the reservation restores the gate without charging
+  an unmetered reply. Existing budget tests still pass.
+- `TreeOptions.supplyConfirmedBySettlement` lets the runner defer the "productive" reset to registry
+  settlement, because otherwise a shadowed refill Root would reset the very streak it just earned.
+  Reports are also published after each refill purchase so the saturated state is visible without
+  waiting for the 30 s heartbeat; the payload shape is unchanged.
+- New slot-seam tests in `src/runner.test.ts`: "K shadowed purchases saturate home, the slot holds,
+  and it resumes after the cooldown", "an unmetered repeat-by-IP is retried after the quiet window
+  without charging the ledger", "a unique live Exit between empty purchases resets the streak",
+  "two children under one Root are spaced by that Root Bucket's quiet window", "a Root purchase does
+  not inherit a Child's clock on a different Bucket", "a limit on the Bucket's last Change is
+  answered once and never retried", "a limit answered while allowance remains is retried as a
+  throttle, not exhausted", "a duplicate that replaces a dead holder is accepted and is not an empty
+  purchase", "one saturated Root Bucket does not block another Root's child replacement", "home
+  saturation leaves a productive Root Bucket able to replace its dead Child".
+- New tracker tests in `src/supply.test.ts`: "K consecutive metered empties saturate a Bucket until
+  the cooldown elapses", "a productive exit resets the streak and clears the cooldown", "exhaustion
+  is distinct from saturation and outlives the cooldown", "unmoved requests are not strikes",
+  "summary aggregates empty Changes and reports the shared state", "every reachable Bucket exhausted
+  reports exhausted, not saturated", "one saturated or exhausted Bucket does not block another", "the
+  pacing clock is the Bucket's, and pacing is per key", "the defaults live in the tracker".
+- Exhaustion proof is split: `src/supply.test.ts` proves the exhausted state is distinct from
+  saturation and survives the cooldown; the slot seam proves a `limit` on the Bucket's last reserved
+  Change is answered once and never retried. A slot-seam assertion of the *state* is not observable
+  on that Bucket, because the same zero allowance that makes the reply exhausted also trips the
+  budget gate before any later retry, so the two conditions cannot be told apart from outside.

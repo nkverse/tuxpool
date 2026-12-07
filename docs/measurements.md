@@ -393,6 +393,13 @@ supply was healthy was 2 (buys 1–3: distinct, repeat, repeat), one short of th
 productive Bucket saturated on its third buy even though the next metered buy
 delivered a new address.
 
+**Adopted for the runner (ticket 03):** `K = 3` consecutive **metered empty** purchases
+and a five-minute cooldown, both in `src/supply.ts`. An empty purchase is a metered
+Change that returned no unique live Exit (duplicate held by a live owner, registry
+shadow, dead on probe, or `incomplete`). A repeat-by-IP is an unmoved request: it is
+retried after the paying Bucket's quiet window, spends no Change and never strikes.
+The rules above and this implementation agree, so no contradiction is recorded.
+
 **Not measured:** the `--liveness` arm did not run. The run ended on `limit`, so no
 repeat exit was still held to probe; the arm spends no Change by construction and
 reports skipped, not failed, for an unusable endpoint or a non-repeating latest exit.
