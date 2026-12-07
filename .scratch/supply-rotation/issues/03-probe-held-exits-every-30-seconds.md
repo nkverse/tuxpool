@@ -8,7 +8,7 @@ check fails if the workflow setting is dropped in a later edit.
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] A check fails when the slot workflow does not carry `EXIT_PROBE_INTERVAL_MS` set to `"30000"`, so the cadence cannot be silently dropped.
 - [ ] `npm test`: a runner given an explicit probe interval probes at that interval, proving the workflow value — not the code default — is what changes behaviour.
