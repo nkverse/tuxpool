@@ -201,7 +201,7 @@ test("a cooldown is counted once when it starts, not per metered-empty purchase"
   assert.equal(supply.cooldownEnd("home", T0 + 900), T0 + 1_001);
 });
 
-test("the cooldown figure is per Bucket key and survives a running cooldown", () => {
+test("the cooldown figure is per Bucket key, and a productive purchase ends the episode", () => {
   const supply = new SupplyTracker({ strikes: 1, cooldownMs: 1_000 });
 
   supply.noteMeteredEmpty("home", T0);
@@ -210,19 +210,19 @@ test("the cooldown figure is per Bucket key and survives a running cooldown", ()
   assert.equal(supply.cooldownsUsed("root-a"), 1, "root-a has its own figure");
   assert.equal(supply.cooldownsUsed("root-b"), 0, "an untouched Bucket has used none");
 
-  // A productive purchase clears the streak and the cooldown, but the figure is
-  // cumulative for the Slot: it records cooldowns used, not the current state.
+  // A productive purchase ends the episode and resets the figure, so a Bucket
+  // that recovered is healthy again: the next saturation is a first one.
   supply.noteProductive("home", T0 + 2);
-  assert.equal(supply.cooldownsUsed("home"), 1, "a productive buy does not erase the count");
+  assert.equal(supply.cooldownsUsed("home"), 0, "a productive buy ends the episode");
   assert.equal(supply.cooldownEnd("home", T0 + 2), 0, "the cooldown is over");
 
   // Time alone starts no cooldown; the next metered empty after the cooldown does.
   assert.equal(supply.state("home", T0 + 1_002), "filling");
-  assert.equal(supply.cooldownsUsed("home"), 1);
+  assert.equal(supply.cooldownsUsed("home"), 0);
   assert.equal(supply.cooldownEnd("home", T0 + 1_002), 0);
 
   supply.noteMeteredEmpty("home", T0 + 1_003);
-  assert.equal(supply.cooldownsUsed("home"), 2, "a post-cooldown metered empty re-saturates");
+  assert.equal(supply.cooldownsUsed("home"), 1, "the next saturation is a first one again");
   assert.equal(supply.cooldownEnd("home", T0 + 1_003), T0 + 2_003);
   assert.equal(supply.cooldownsUsed("root-a"), 1, "the keys never share a count");
 });
