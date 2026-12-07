@@ -404,3 +404,61 @@ The rules above and this implementation agree, so no contradiction is recorded.
 repeat exit was still held to probe; the arm spends no Change by construction and
 reports skipped, not failed, for an unusable endpoint or a non-repeating latest exit.
 
+
+## 14. Live slot with growth and saturation (2026-12-07)
+
+One real Slot on a GitHub-hosted runner's fresh egress, with no pool connection so
+production state was untouched. The workflow ran:
+
+```
+node --import tsx scripts/runner.mts --roots 3 --branch 2 --country US --hold 5
+```
+
+with `EXIT_PROBE_INTERVAL_MS=20000`. The fresh Bucket read `0/10`. Verbatim lines
+(the event stream is trimmed to the ones this measurement uses):
+
+```
+egress ip 134.33.81.174 · tier unknown · used 0/10
+bucket allowance: 10 change(s)
+root 1/3: 2 ready, 2 leasable, 4 changes
+root 2/3: 3 ready, 3 leasable, 3 changes
+root 3/3: 3 ready, 3 leasable, 4 changes
+forest: 8 leasable, 8 unique IPs, 11 changes
+ip ledger: {"held":8,"duplicates":2,"takeovers":0}
+probe: 8 probed, 8 ok, 0 definitive, 0 timeout, 0 endpoint
+dead [root/2] silent: the relay did not answer the change within 30000 ms
+ready [root/2] 72.79.123.29 United States/Newark
+refill: new root tree 0 ready, 0 leasable, 3 changes
+ready [root/3] 67.184.14.34 United States/Naperville
+ready [root/4] 99.119.38.253 United States/Crestwood
+hold: 13 ready
+probe: 13 probed, 7 ok, 6 definitive, 0 timeout, 0 endpoint
+probe: 15 probed, 7 ok, 8 definitive, 1 timeout, 0 endpoint · 6 retired
+hold: 9 ready
+probe: 9 probed, 6 ok, 3 definitive, 0 timeout, 0 endpoint · 2 retired
+probe: 7 probed, 5 ok, 2 definitive, 0 timeout, 0 endpoint · 1 retired
+probe: 6 probed, 2 ok, 3 definitive, 1 timeout, 0 endpoint · endpoint outage, nothing retired · 1 retired
+{"reason":"hold-complete","egressIp":"134.33.81.174","tier":"unknown","uniqueIps":5,"leasable":5,"changesSpent":32}
+```
+
+**What it shows:**
+
+- **Duplicates are refused, not handed out.** The build met two duplicate replies on
+  Child changes and refused them; the IP ledger ended the build with 8 unique held
+  addresses.
+- **A silent change is charged and retried.** Child `root/2` got no reply for 30 s;
+  the attempt was charged, the session was re-dialled, and the next reply delivered
+  `72.79.123.29`. The review's silence rule is the observed behaviour, not a guess.
+- **Home saturation stops Root growth, per-Root supply keeps filling.** One refill
+  pass bought a whole Root tree and got **0 ready for 3 Changes**: three metered
+  replies, each an address already held. That is `K = 3` metered-empty strikes on
+  the home Bucket, so no further `refill: new root tree` line appears. Root Buckets
+  kept growing Children in the same period (`hold: 13 ready`), which is the
+  independence the rule is for.
+- **Deaths are replaced, then the slot ends on time.** Probe sweeps retired 6, 2, 1
+  and 1 exits; replacements kept 5 exits leasable until `hold-complete`.
+
+**Cost:** 32 Changes across the home and exit Buckets over ~7.8 minutes. The run is
+one egress and one sample; the 6-definitive sweep mixes genuine exit churn with
+endpoint flakiness, and is not a lifetime measurement. It is evidence that the
+refill, duplicate and saturation paths operate against the real relay.
