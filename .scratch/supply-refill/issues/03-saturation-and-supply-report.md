@@ -32,8 +32,9 @@ count and the Changes spent on empty purchases.
   a distinct IP (10/10), and every repeat was an unmetered answer for an unchanged Bucket. The stop
   rule therefore strikes on metered empties and leaves repeats to pacing.
 - Branch: `ticket/supply-refill-03`
-- Commit: `606fda31` (code and tests); the issue/docs evidence is the commit that closes this ticket.
-- `npm test` — 536/536 pass (35 in `src/supply.test.ts` + `src/runner.test.ts`).
+- Commit: `606fda31` (code and tests), `067cafc0` (throttle/exhaustion correctness fixes); the
+  issue/docs evidence is the commit that closes this ticket.
+- `npm test` — 538/538 pass (37 in `src/supply.test.ts` + `src/runner.test.ts`).
 - `npm run lint` — pass (typecheck, worker typecheck, web typecheck, test tsconfig, knip).
 - `npm run check:issues` — pass.
 - `src/supply.ts` — `SupplyTracker`, one instance per slot, shared by every builder. Per-key API:
@@ -56,8 +57,10 @@ count and the Changes spent on empty purchases.
   without charging the ledger", "a unique live Exit between empty purchases resets the streak",
   "two children under one Root are spaced by that Root Bucket's quiet window", "a Root purchase does
   not inherit a Child's clock on a different Bucket", "a limit on the Bucket's last Change is
-  answered once and never retried", "a limit answered while allowance remains is retried as a
-  throttle, not exhausted", "a duplicate that replaces a dead holder is accepted and is not an empty
+  retried and the next metered reply buys the Child", "a limit on every retry exhausts a Bucket with
+  allowance, so a later replacement asks nothing", "not-available with allowance marks the Bucket
+  exhausted, so a later replacement asks nothing", "a limit answered while allowance remains is
+  retried as a throttle, not exhausted", "a duplicate that replaces a dead holder is accepted and is not an empty
   purchase", "one saturated Root Bucket does not block another Root's child replacement", "home
   saturation leaves a productive Root Bucket able to replace its dead Child".
 - New tracker tests in `src/supply.test.ts`: "K consecutive metered empties saturate a Bucket until
@@ -66,8 +69,11 @@ count and the Changes spent on empty purchases.
   "summary aggregates empty Changes and reports the shared state", "every reachable Bucket exhausted
   reports exhausted, not saturated", "one saturated or exhausted Bucket does not block another", "the
   pacing clock is the Bucket's, and pacing is per key", "the defaults live in the tracker".
-- Exhaustion proof is split: `src/supply.test.ts` proves the exhausted state is distinct from
-  saturation and survives the cooldown; the slot seam proves a `limit` on the Bucket's last reserved
-  Change is answered once and never retried. A slot-seam assertion of the *state* is not observable
-  on that Bucket, because the same zero allowance that makes the reply exhausted also trips the
-  budget gate before any later retry, so the two conditions cannot be told apart from outside.
+- Final throttle/exhaustion rule: read the Bucket's allowance *before* the request's reservation, so
+  a `limit` on the last Change is retried as a throttle; if the relay answers `limit` again after the
+  `retries` budget, the relay is the authority and the Bucket is exhausted. `not-available`,
+  `not-entitled` and `exit-unavailable …_AND_YOU_HAVE_REACHED_LIMITS` exhaust the Bucket
+  unconditionally, even while the ledger still shows allowance; `exit-unavailable` without
+  `limitReached` is about that exit only. The slot seam observes exhaustion through the next spend
+  attempt on the Bucket: a dead Child's replacement makes no change request, and a refusal with
+  allowance left (`not-available`) likewise gets no retry and no later request.
