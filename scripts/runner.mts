@@ -77,6 +77,14 @@ const probeIntervalMs = Number(process.env.EXIT_PROBE_INTERVAL_MS ?? "");
 // them without a protocol change.
 const saturationStrikes = Number(process.env.TUXPOOL_SATURATION_STRIKES ?? "");
 const saturationCooldownMs = Number(process.env.TUXPOOL_SATURATION_COOLDOWN_MS ?? "");
+// Early rotation: the leasable pool size below which a dry own Bucket ends the
+// Cycle. `0` is meaningful (disabled), so blank or unset must be `NaN` (fall back
+// to the configured roots), not `Number("") === 0`.
+const rotateBelowRaw = process.env.TUXPOOL_ROTATE_BELOW;
+const rotateBelow =
+  rotateBelowRaw === undefined || rotateBelowRaw.trim() === ""
+    ? Number.NaN
+    : Number(rotateBelowRaw);
 
 const result = await runSlot({
   email,
@@ -91,6 +99,7 @@ const result = await runSlot({
   ...(Number.isFinite(saturationCooldownMs) && saturationCooldownMs > 0
     ? { saturationCooldownMs }
     : {}),
+  ...(Number.isFinite(rotateBelow) ? { rotateBelow } : {}),
   ...(registry === undefined ? {} : { registry }),
   ...(channel === undefined ? {} : { report: (report) => channel.report(report) }),
   inbox,

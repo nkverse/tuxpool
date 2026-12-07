@@ -1803,7 +1803,9 @@ test("a spent or exhausted home bucket buys no Root", async () => {
         1,
         "no replacement or grown Root registered",
       );
-      assert.equal(result.reason, "hold-complete");
+      // The dead Root left the pool empty while home is spent, so the rotation
+      // policy ends the Cycle rather than holding an empty Slot (ticket 01).
+      assert.equal(result.reason, "budget-exhausted");
     } finally {
       await relay.close();
     }
@@ -1847,7 +1849,9 @@ test("a spent or exhausted home bucket buys no Root", async () => {
         1,
         "no Root was registered after the refusal",
       );
-      assert.equal(result.reason, "hold-complete");
+      // The refusal is dryness, and the dead Root left zero leasable Exits: the
+      // Cycle ends instead of holding an empty Slot (ticket 01).
+      assert.equal(result.reason, "budget-exhausted");
     } finally {
       await relay.close();
     }
@@ -2258,5 +2262,505 @@ test("stop and drain interrupt a Child-buying growth pass", async () => {
     } finally {
       await relay.close();
     }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Early rotation (supply-rotation ticket 01).
+//
+// A Slot stops holding when it can no longer grow: its own Bucket (the one named
+// by its egress IP, and the only source of new Roots) is dry, and the pool is
+// under the configured starting shape. These tests drive the same `runSlot` seam
+// as the rest of the file and assert only what an operator sees: how long the
+// hold ran, why it ended, whether the workflow would recycle, what the relay was
+// asked to spend, and the log line that explains it.
+// ---------------------------------------------------------------------------
+
+/**
+ * How long the Slot held, with the build's own duration removed. A rotation ends
+ * the hold on the first tick; a full hold spends `holdMinutes`. Normalising by
+ * the build keeps the assertion honest on a slow machine.
+ */
+function heldFor(started: number, reports: TreeReport[]): number {
+  const buildMs = Math.max(0, ...reports.map((report) => report.durationMs));
+  return Date.now() - started - buildMs;
+}
+
+test("a spent own Bucket with one leasable exit rotates within a tick", async () => {
+  const relay = await refillRelay(10);
+  const lines: string[] = [];
+  const started = Date.now();
+  try {
+    const result = await runSlot({
+      // One home Change buys the only Root. `roots: 3` makes the default
+      // threshold the shape asked for, and the pool is far below it.
+      ...refillOptions(relay, {
+        roots: 3,
+        branch: 0,
+        holdMinutes: 0.005,
+        tickMs: 10,
+        probeIntervalMs: 60_000,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+        log: (line) => lines.push(line),
+      }),
+      slot: "local",
+    });
+
+    assert.equal(result.reason, "budget-exhausted");
+    assert.equal(result.recycle, true, "the workflow sends a fresh runner");
+    assert.equal(result.leasable, 1, "the build's only Root is still held");
+    assert.equal(result.changesSpent, 1);
+    assert.equal(
+      relay.stats().changeRequests,
+      1,
+      "rotation bought nothing: the relay was asked for no further Change",
+    );
+    assert.ok(
+      heldFor(started, result.reports) < 200,
+      "the Cycle ended within a tick, not at holdMinutes",
+    );
+    assert.ok(
+      lines.includes(
+        "rotate: own Bucket exhausted, 1 leasable under 3, recycling for a fresh egress IP",
+      ),
+      `the rotation line explains itself; got ${JSON.stringify(lines)}`,
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a spent own Bucket with the pool at the threshold holds the full holdMinutes", async () => {
+  // One Change per Root Bucket: the single build Child, no growth or refill.
+  const relay = await FakeRelay.start({
+    changes: distinctChanges(10),
+    changesUsed: 0,
+    changesLimit: 10,
+    viaExitChangesUsed: 9,
+    tunnelHosts: TUNNELS,
+  });
+  const started = Date.now();
+  try {
+    const result = await runSlot({
+      // One home Change: one Root and its Child. The second Root was never built,
+      // so the final reason is budget-exhausted; only the elapsed time says the
+      // threshold did not fire early.
+      ...refillOptions(relay, {
+        roots: 2,
+        branch: 1,
+        holdMinutes: 0.005,
+        tickMs: 2,
+        probeIntervalMs: 60_000,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+      }),
+      slot: "local",
+    });
+
+    assert.equal(result.leasable, 2, "the Root and its Child are the starting shape");
+    assert.equal(result.reason, "budget-exhausted");
+    assert.equal(result.recycle, true);
+    assert.ok(
+      heldFor(started, result.reports) >= 200,
+      "at the threshold the Slot held for holdMinutes instead of rotating",
+    );
+    assert.equal(
+      relay.stats().changeRequests,
+      2,
+      "the relay was not asked for a Root Change the spent Bucket cannot pay for",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("every reachable Bucket spent with zero leasable exits ends the hold immediately", async () => {
+  // One Change per Root Bucket: the single build Child, no growth.
+  const relay = await FakeRelay.start({
+    changes: distinctChanges(10),
+    changesUsed: 0,
+    changesLimit: 10,
+    viaExitChangesUsed: 9,
+    tunnelHosts: TUNNELS,
+  });
+  const state = { holding: false };
+  const started = Date.now();
+  try {
+    const result = await runSlot({
+      // One home Change buys the tree; when the probe retires its Root the pool is
+      // empty and the spent Bucket cannot replace it. `rotateBelow: 1` is the
+      // "empty pool" threshold, not a special case.
+      ...refillOptions(relay, {
+        roots: 1,
+        branch: 1,
+        rotateBelow: 1,
+        holdMinutes: 0.005,
+        tickMs: 5,
+        probeIntervalMs: 0,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+      }),
+      slot: "local",
+      probe: holdingProbe(new Set(["198.51.100.10"]), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+
+    assert.equal(result.leasable, 0, "the dead Root took its Child with it");
+    assert.equal(result.reason, "budget-exhausted");
+    assert.equal(result.recycle, true);
+    assert.equal(relay.stats().changeRequests, 2, "nothing further could be bought");
+    assert.ok(heldFor(started, result.reports) < 250, "an empty Slot does not wait out the hold");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("relay refusals of the Bucket itself count as dry; a limit with allowance is a throttle", async () => {
+  const cases: Array<{ label: string; responses: FakeChange[]; requests: number }> = [
+    {
+      label: "limit after throttle retries",
+      responses: [{ kind: "limit" }, { kind: "limit" }, { kind: "limit" }],
+      requests: 4,
+    },
+    { label: "not-available", responses: [{ kind: "not-available" }], requests: 2 },
+    { label: "not-entitled", responses: [{ kind: "not-entitled" }], requests: 2 },
+    {
+      label: "exit-unavailable with limits",
+      responses: [{ kind: "exit-unavailable", limitReached: true }],
+      requests: 2,
+    },
+  ];
+
+  for (const refusal of cases) {
+    // One Change per Root Bucket: no Child growth competes with the home refusal.
+    const relay = await FakeRelay.start({
+      changes: [{ kind: "changed", ip: "198.51.100.10" }, ...refusal.responses],
+      changesUsed: 0,
+      changesLimit: 10,
+      viaExitChangesUsed: 10,
+      tunnelHosts: TUNNELS,
+    });
+    const started = Date.now();
+    try {
+      const result = await runSlot({
+        // The build spends one home Change and leaves nine; the refill Root is
+        // refused, which must be dry rather than waited out.
+        ...refillOptions(relay, {
+          roots: 1,
+          branch: 0,
+          rotateBelow: 2,
+          holdMinutes: 0.005,
+          tickMs: 5,
+          probeIntervalMs: 0,
+          bucketReader: async () => ({ ...idleBucket(), changesLimit: 10 }),
+        }),
+        slot: "local",
+      });
+
+      assert.equal(result.leasable, 1, `${refusal.label}: the Root is still held`);
+      assert.equal(result.reason, "budget-exhausted", refusal.label);
+      assert.equal(result.recycle, true, `${refusal.label}: a refusal is not waited out`);
+      assert.ok(
+        heldFor(started, result.reports) < 300,
+        `${refusal.label}: the Cycle ends at once`,
+      );
+      assert.ok(
+        relay.stats().changeRequests <= refusal.requests,
+        `${refusal.label}: no Change was asked for after the Bucket was refused`,
+      );
+    } finally {
+      await relay.close();
+    }
+  }
+});
+
+test("a limit answered with allowance still left is retried as a throttle, not dry", async () => {
+  const relay = await FakeRelay.start({
+    // The refill Root is throttled once and the retry is productive; the Slot then
+    // keeps buying. A dry reading would have rotated with the pool far below 1000.
+    changes: [
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "limit" },
+      { kind: "changed", ip: "198.51.100.12" },
+      { kind: "changed", ip: "198.51.100.13" },
+      { kind: "changed", ip: "198.51.100.14" },
+      { kind: "changed", ip: "198.51.100.15" },
+      { kind: "changed", ip: "198.51.100.16" },
+    ],
+    changesUsed: 0,
+    changesLimit: 10,
+    viaExitChangesUsed: 10,
+    tunnelHosts: TUNNELS,
+  });
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay, {
+        roots: 1,
+        branch: 0,
+        rotateBelow: 1_000,
+        // One hold tick, longer than the hold itself: the refill pass runs once.
+        holdMinutes: 0.005,
+        tickMs: 400,
+        probeIntervalMs: 0,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 10 }),
+      }),
+      slot: "local",
+    });
+
+    assert.equal(result.reason, "hold-complete", "a throttle is not dryness");
+    assert.equal(result.recycle, true);
+    assert.ok(relay.stats().changeRequests >= 3, "the throttled Root was retried, not dropped");
+    assert.ok(result.leasable > 1, "the retry and later purchases grew the pool");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("an unmetered own Bucket holds its full time and is never treated as spent", async () => {
+  const relay = await refillRelay(10);
+  const started = Date.now();
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay, {
+        roots: 1,
+        branch: 0,
+        rotateBelow: 3,
+        holdMinutes: 0.005,
+        tickMs: 5,
+        probeIntervalMs: 60_000,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: null }),
+      }),
+      slot: "local",
+    });
+
+    assert.equal(result.leasable, 2, "the Root and its Child are held on an unmetered account");
+    assert.equal(result.reason, "hold-complete", "an unmetered Bucket is not spent");
+    assert.equal(result.recycle, true);
+    assert.ok(heldFor(started, result.reports) >= 200, "the whole hold ran");
+    assert.equal(relay.stats().changeRequests, 2, "no Change was needed during the hold");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a relay reset announced before the hold ends reopens the Bucket instead of rotating", async () => {
+  const state = { holding: false };
+  const relay = await FakeRelay.start({
+    // Build .10/.11, refuse the next home Root, then buy a productive Replacement.
+    changes: [
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.11" },
+      { kind: "not-available" },
+      { kind: "changed", ip: "198.51.100.12" },
+      { kind: "changed", ip: "198.51.100.13" },
+    ],
+    changesUsed: 0,
+    changesLimit: 10,
+    viaExitChangesUsed: 9,
+    tunnelHosts: TUNNELS,
+  });
+  const started = Date.now();
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay, {
+        roots: 1,
+        branch: 1,
+        rotateBelow: 3,
+        // The first tick is later than the announced reset, so the exhausted Bucket
+        // is `filling` by the time rotation is asked. Without the reset, the pool
+        // at 2 leasable under 3 would have rotated.
+        holdMinutes: 0.008,
+        tickMs: 200,
+        probeIntervalMs: 0,
+        bucketReader: async () => ({
+          ...idleBucket(),
+          changesLimit: 2,
+          resetAt: new Date(Date.now() + 100).toISOString(),
+        }),
+        log: () => {},
+      }),
+      registry: undefined,
+      slot: "local",
+      probe: holdingProbe(new Set(), state),
+      report: () => {
+        state.holding = true;
+      },
+    });
+
+    assert.equal(result.reason, "hold-complete", "the reset made rotating unnecessary");
+    assert.equal(result.recycle, true);
+    assert.ok(heldFor(started, result.reports) >= 300, "the Slot kept holding");
+    assert.ok(result.leasable >= 4, "it bought a fresh Root tree after the reset");
+    assert.ok(
+      relay.stats().changeRequests >= 5,
+      "the reopened Bucket was asked for a Change, and paid for it",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("the threshold edge: 0 disables, non-finite falls back, huge rotates", async () => {
+  const cases: Array<{ rotateBelow: number; rotates: boolean }> = [
+    { rotateBelow: 0, rotates: false },
+    { rotateBelow: Number.NaN, rotates: true },
+    { rotateBelow: Number.POSITIVE_INFINITY, rotates: true },
+    { rotateBelow: 5_000, rotates: true },
+  ];
+
+  for (const edge of cases) {
+    const relay = await refillRelay(10);
+    const started = Date.now();
+    try {
+      const result = await runSlot({
+        // One home Change: one Root, pool 1. The default threshold is roots: 3, so
+        // a fallback rotates; a clamped 0 holds.
+        ...refillOptions(relay, {
+          roots: 3,
+          branch: 0,
+          rotateBelow: edge.rotateBelow,
+          holdMinutes: 0.005,
+          tickMs: 5,
+          probeIntervalMs: 60_000,
+          bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+        }),
+        slot: "local",
+      });
+
+      assert.equal(result.reason, "budget-exhausted");
+      assert.equal(result.leasable, 1);
+      const held = heldFor(started, result.reports);
+      if (edge.rotates) {
+        assert.ok(held < 200, `rotateBelow ${String(edge.rotateBelow)} rotated early`);
+      } else {
+        assert.ok(held >= 200, `rotateBelow ${String(edge.rotateBelow)} held the full time`);
+      }
+      assert.ok(
+        relay.stats().changeRequests <= 2,
+        `rotateBelow ${String(edge.rotateBelow)} bought nothing it could not pay for`,
+      );
+    } finally {
+      await relay.close();
+    }
+  }
+});
+
+test("drain with a spent Bucket and a below-threshold pool finishes the hold", async () => {
+  const relay = await refillRelay(10);
+  const inbox = new CommandInbox();
+  const acks: Array<Promise<string>> = [];
+  const started = Date.now();
+  let queued = false;
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay, {
+        roots: 3,
+        branch: 0,
+        holdMinutes: 0.005,
+        tickMs: 10,
+        probeIntervalMs: 60_000,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+      }),
+      slot: "local",
+      inbox,
+      report: () => {
+        if (queued) return;
+        queued = true;
+        acks.push(inbox.push(controlCommand("drain")));
+      },
+    });
+    const [ack] = await Promise.all(acks);
+
+    assert.equal(ack, "draining");
+    assert.equal(result.reason, "drained");
+    assert.equal(result.recycle, true);
+    assert.equal(result.leasable, 1, "the health it held is kept to the end");
+    assert.ok(
+      heldFor(started, result.reports) >= 200,
+      "draining is not silently converted into an early recycle",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("stop during a below-threshold hold wins with stop-requested and no recycle", async () => {
+  const relay = await refillRelay(10);
+  const inbox = new CommandInbox();
+  const acks: Array<Promise<string>> = [];
+  const started = Date.now();
+  let queued = false;
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay, {
+        roots: 3,
+        branch: 0,
+        holdMinutes: 0.05,
+        tickMs: 10,
+        probeIntervalMs: 60_000,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+      }),
+      slot: "local",
+      inbox,
+      report: () => {
+        if (queued) return;
+        queued = true;
+        acks.push(inbox.push(controlCommand("stop")));
+      },
+    });
+    const [ack] = await Promise.all(acks);
+
+    assert.equal(ack, "stopped");
+    assert.equal(result.reason, "stop-requested");
+    assert.equal(result.recycle, false, "a stopped Slot must not come back as a new runner");
+    assert.equal(result.leasable, 1);
+    assert.ok(Date.now() - started < 1_000, "stop is immediate");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a refill that spends the last Change rotates in the same tick and reports the spend", async () => {
+  const relay = await refillRelay(10);
+  const registry = new RefillRegistry();
+  const started = Date.now();
+  try {
+    const result = await runSlot({
+      // Two home Changes: the build's Root and one refill Root, which leaves the
+      // Bucket spent while the pool is under the configured shape.
+      ...refillOptions(relay, {
+        roots: 1,
+        branch: 0,
+        rotateBelow: 4,
+        holdMinutes: 0.005,
+        tickMs: 5,
+        probeIntervalMs: 0,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 2 }),
+      }),
+      registry,
+      slot: "local",
+    });
+
+    assert.equal(result.reason, "budget-exhausted");
+    assert.equal(result.recycle, true);
+    assert.equal(result.leasable, 2, "the build's Root and the refill's Root are leasable");
+    assert.equal(
+      result.changesSpent,
+      2,
+      "the Change the refill spent is reported, not lost by the early end",
+    );
+    assert.equal(relay.stats().changeRequests, 2);
+    assert.ok(
+      registry.registered.some(
+        (record) => record.slot === "local" && record.ip === "198.51.100.11" && record.depth === 0,
+      ),
+      "the refill Root was bought before the decision was taken",
+    );
+    assert.ok(
+      heldFor(started, result.reports) < 300,
+      "the decision ran in the same tick as the purchase",
+    );
+  } finally {
+    await relay.close();
   }
 });
