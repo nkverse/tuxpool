@@ -27,7 +27,7 @@ no-live-exit path.
 
 **2026-12-07 — spike run, verdict FAIL (gate fails; the spec needs a rewrite).**
 
-Branch `ticket/01-prove-exit-dialable`; commit recorded below. The instrument is in
+Branch `ticket/01-prove-exit-dialable` at commit `64e41f14`. The instrument is in
 place: `npm run probe:exit-dial` (`scripts/probe-exit-dial.mts`, selection and echo
 judgement in `src/pool/exit-dial.ts`, test `src/pool/exit-dial.test.ts`). It reads
 `GET /v1/snapshot`, dials one live exit root-first with `dialThrough`, fetches
