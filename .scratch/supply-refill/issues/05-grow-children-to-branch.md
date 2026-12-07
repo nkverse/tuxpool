@@ -7,7 +7,7 @@
 **Status:** ready-for-agent
 
 - [ ] `npm test`: a Root Bucket with Allowance buys a Child beyond `branch: 1` and registers it; home Allowance is unchanged.
-- [ ] `npm test`: Child growth stops after `K` empty purchases on that Root Bucket and resumes after the cooldown.
+- [ ] `npm test`: Child growth stops after `K` metered-empty purchases on that Root Bucket and resumes after the cooldown.
 - [ ] `npm test`: Child growth stops at the Root Bucket's Allowance and at the config maximum.
 - [ ] `npm test`: one saturated Root Bucket does not block a productive sibling Root Bucket.
 - [ ] `npm test`: `stop` and `drain` interrupt a Child-buying pass.

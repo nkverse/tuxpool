@@ -22,18 +22,23 @@ The three operator questions and their measured answers:
 - **New IPs are never searched for.** After the build the Slot can only spend on Buckets it
   already holds. A new home Bucket requires a new Runner with a new egress IP.
 - **Duplicates stop an Exit, not a Bucket.** A duplicate IP is retried twice for one acquisition and
-  then that Exit is given up. Nothing notices that Tuxler is returning only duplicates, so nothing
-  stops spending on an exhausted address and nothing resumes when supply returns.
+  then that Exit is given up. Nothing records how often a Bucket returns a metered purchase that
+  yields no usable Exit, so nothing stops spending on an exhausted address and nothing resumes when
+  supply returns. Worse, the ledger charges a Change for every attempt, including a reply the relay
+  did not meter.
 
-The duplicate hypothesis itself is unmeasured. `docs/measurements.md` records that a child change
-returned the Root's own IP (§4), and that a duplicate retry produced no distinct Child (§12), but
-nothing measures duplicate rate as a Bucket depletes, and nothing tests whether a newly bought
-Root returns duplicates once supply is exhausted. A refill stop rule built on a guess would either
-stop early or burn the day's Allowance.
+The duplicate hypothesis is now measured (`docs/measurements.md` §13). A fresh Root does **not**
+start returning duplicates as the Bucket depletes: every metered Change returned a distinct IP
+(10/10), the duplicate rate was flat across depletion bands (0.50 / 0.40 / 0.50), and each repeat was
+the exit the previous buy had just delivered, returned **without moving the Bucket's counter**. A
+repeat is an unmoved request, not evidence of depletion. At buy 4 of that run three repeats had
+already appeared with nine Changes still unspent, so a rule that counts repeats as strikes would stop
+a productive Bucket early. The stop rule must strike on metered Changes that produce no new Exit, and
+the fix for the repeats themselves is to pace Changes per paying Bucket rather than per node.
 
 ## Solution
 
-Four changes, in dependency order.
+Five changes, in dependency order.
 
 1. **Measure the duplicate hypothesis first.** A new live probe buys Roots from one home Bucket,
    one fresh session per buy, and records each returned IP, whether it duplicates an IP already
@@ -46,18 +51,24 @@ Four changes, in dependency order.
    home Bucket is productive, and grows Children under productive Roots toward the branch maximum.
    `roots` and `branch` become the starting shape, not a ceiling: the Slot may grow past them until
    every reachable Bucket is saturated or its Allowance is spent, bounded by the config maxima.
-3. **Stop at saturation, resume after a cooldown.** Each Bucket tracks consecutive purchases that
-   produced no new live Exit. After `K` consecutive (default 3, configurable) the Bucket is
-   saturated: no further Change is spent there until a cooldown (default 5 minutes, configurable)
-   expires. A unique live Exit resets the streak. A relay `limit`, `not-available` or
-   `not-entitled` reply marks the Bucket exhausted instead, with no retry until the relay's reset.
-   When every Bucket is saturated or exhausted the Slot stays in `holding`, reports the supply
-   state, and tries again when the earliest cooldown or reset arrives.
-4. **Keep duplicate safety where it lives.** The in-runner IP ledger and the shared registry remain
-   the authorities. A purchase that duplicates a live held IP is dropped and counted as empty; a
-   registry `shadowed` result is unregistered immediately and also counted. No Slot hands out a
-   duplicate. A duplicate that replaces a dead holder is still accepted, because the newer copy is
-   the working one.
+3. **Stop at saturation, resume after a cooldown.** Each Bucket tracks consecutive **metered empty**
+   purchases: a Change the relay charged that produced no unique live Exit. After `K` consecutive
+   (default 3, configurable) the Bucket is saturated: no further Change is spent there until a
+   cooldown (default 5 minutes, configurable) expires. A unique live Exit resets the streak. A
+   repeat-by-IP that the Bucket counter did not move is an **unmoved request**: it is not charged to
+   the ledger, not counted as a strike, and is retried after the Bucket's quiet window. A relay
+   `limit`, `not-available` or `not-entitled` reply marks the Bucket exhausted instead, with no retry
+   until the relay's reset. When every Bucket is saturated or exhausted the Slot stays in `holding`,
+   reports the supply state, and tries again when the earliest cooldown or reset arrives.
+4. **Pace Changes per paying Bucket.** The quiet window after a change is a property of the Bucket,
+   not of one node's session, so two siblings on the same Bucket must not change within it. Pacing
+   moves from node id to the paying Bucket key; this is the root cause the probe exposed, and it
+   keeps a healthy Bucket from looking like a duplicate-prone one.
+5. **Keep duplicate safety where it lives.** The in-runner IP ledger and the shared registry remain
+   the authorities. A metered purchase that duplicates a live held IP is dropped and counted as
+   empty; a registry `shadowed` result is unregistered immediately and also counted. No Slot hands
+   out a duplicate. A duplicate that replaces a dead holder is still accepted, because the newer copy
+   is the working one.
 
 ## User Stories
 
@@ -77,8 +88,8 @@ Four changes, in dependency order.
    a rich Bucket fills as much as Tuxler will give.
 8. As an operator, I want growth bounded by the config maxima (`roots` 20, `branch` 10), so that
    "as much as possible" cannot become unbounded.
-9. As an operator, I want a Bucket marked saturated after K consecutive purchases with no new Exit,
-   so that the refiller stops burning Changes on an exhausted address.
+9. As an operator, I want a Bucket marked saturated after K consecutive **metered** purchases that
+   produced no new Exit, so that the refiller stops burning Changes on an exhausted address.
 10. As an operator, I want a successful new Exit to reset the streak, so that intermittent supply is
     not mistaken for exhaustion.
 11. As an operator, I want a saturated Slot to keep holding its healthy exits and retry supply after
@@ -131,6 +142,11 @@ Four changes, in dependency order.
     so that build and probe paths keep their behaviour.
 35. As a maintainer, I want the existing recycle reasons unchanged, so that the workflow and
     Supervisor do not need a new contract.
+36. As an operator, I want an unmetered repeat-by-IP retried after the Bucket's quiet window rather
+    than counted as a strike or charged to the ledger, so that a healthy Bucket is never stopped by
+    the relay's own pacing.
+37. As a maintainer, I want Changes paced per paying Bucket, so that siblings sharing a Bucket cannot
+    collide and manufacture duplicates that look like exhaustion.
 
 ## Implementation Decisions
 
@@ -163,29 +179,53 @@ Four changes, in dependency order.
 
 ### Saturation and exhaustion
 
-- Each Bucket keeps two counters: consecutive empty purchases and the time until which it is
-  saturated. A purchase is **empty** when the relay returns a duplicate IP held by a live owner,
-  the registry returns `shadowed`, the relay returns `no-change` or `incomplete`, or the acquired
-  Exit is immediately probed dead. A purchase is **productive** when it yields a unique IP that is
-  accepted by the ledger and registry and is not immediately dead.
-- `K` consecutive empty purchases (default 3) mark the Bucket saturated until `now + cooldown`
-  (default 5 minutes). Both are Runner options with environment-variable overrides; the defaults
-  live in one place. Tests set a millisecond cooldown so they do not sleep.
+- Each Bucket keeps two counters: consecutive **metered empty** purchases and the time until which it
+  is saturated. A purchase is **empty** only when a Change was metered and it produced no usable
+  Exit: the returned IP duplicates one held by a live owner, the registry returns `shadowed`, the
+  acquired Exit is immediately probed dead, or the relay answers `no-change`/`incomplete` after
+  metering. A purchase is **productive** when it yields a unique IP accepted by the ledger and
+  registry and not immediately dead.
+- A **repeat-by-IP that did not move the paying Bucket** is an unmoved request, not an empty
+  purchase. It is not charged to the Change ledger, does not advance the streak, and is retried after
+  the Bucket's quiet window (the same `pacingMs`, now keyed by the paying Bucket). The measurement in
+  `docs/measurements.md` §13 is the evidence: every metered Change was distinct and every repeat was
+  the exit the previous buy had just delivered.
+- Metering is inferred from the repeat itself because the `CHANGE` reply carries no counter: a
+  `changed` reply whose IP equals the paying Bucket's last issued IP is unmetered; a `changed` reply
+  with a new IP is metered. The runner's ledger is charged only for metered purchases, so its
+  `remaining` matches the Bucket counter instead of drifting down on free repeats.
+- `K` consecutive metered empty purchases (default 3) mark the Bucket saturated until `now +
+  cooldown` (default 5 minutes). Both are Runner options with environment-variable overrides; the
+  defaults live in one place. Tests set a millisecond cooldown so they do not sleep.
 - A productive purchase resets the counter and clears the cooldown.
 - A relay `limit`, `not-available` or `not-entitled` reply marks the Bucket **exhausted**. Exhausted
-  is not saturated: it is not retried until the relay's reset, and it is reported separately.
-- A registry `shadowed` purchase is unregistered immediately, as it is today, and counts as empty
-  for the Bucket that bought it.
+  is not saturated: it is not retried until the relay's reset, and it is reported separately. The
+  existing `limit`-is-a-throttle retry stays: a `limit` answered while the ledger still shows
+  allowance is retried, and only a truly spent Bucket is exhausted.
+- A registry `shadowed` purchase is unregistered immediately, as it is today, and counts as a
+  metered empty for the Bucket that bought it.
 - When every reachable Bucket is saturated or exhausted, the Slot is **saturated** (or
   **exhausted** if every Bucket is exhausted). It keeps `holding`, does not spend, and retries when
   the earliest saturation cooldown expires or the relay reset is observed.
 - A saturated Bucket never overrides a zero Allowance, and a zero Allowance never counts as a
   saturation strike.
 
+### Pacing per paying Bucket
+
+- The relay ignores a second change inside a short window, and returns the current exit unchanged
+  and unmetered. That window belongs to the Bucket, so the pacing clock is keyed by the paying Bucket
+  key (`home` for Roots, the Root's instance-qualified id for its Children), not by node id.
+- The consequence is that Children under one Root are bought one quiet window apart. That is slower
+  than the old per-node pacing and is the price of not manufacturing duplicates; a Root's Children
+  are still independent of another Root's Children.
+- Pacing stays `pacingMs` (default 5 s) and is not a new option.
+
 ### Duplicate identity
 
 - Duplicate identity stays IP-based: the in-runner ledger claims by IP, and the shared registry
   reconciles by IP. A new port on an already-held address is still a duplicate.
+- An unmetered repeat-by-IP is recognised by the paying Bucket's last issued IP and retried, not
+  treated as a duplicate strike; a metered duplicate held by a live owner is a strike.
 - Cross-Slot duplicates stay post-hoc, because Tuxler chooses the IP. The fix is to count the
   shadowed purchase and stop spending on that Bucket, not to predict the address before buying.
 - A duplicate that displaces a dead holder is accepted, not counted as empty.
@@ -244,10 +284,12 @@ saturated, a shadowed Exit is unregistered. It does not assert private maps, tim
   existing pure-model tests (for example the lifetime verdict classification).
 - **Fake relay, slot behaviour.** Cases: a retired Child is replaced under its Root; a retired Root
   gets a new Root tree; a productive home Bucket buys beyond the configured `roots` floor; a spent
-  home Bucket with productive Root Buckets fills Children instead; K empty purchases stop spending
-  and a cooldown resumes; a productive purchase resets the streak; `limit` marks exhausted without
-  retry; a shadowed purchase is unregistered and counted; `stop` interrupts a pass; a slot with no
-  spendable Bucket holds and does not spin; `holdMinutes: 0` keeps the old buy-once shape.
+  home Bucket with productive Root Buckets fills Children instead; K **metered-empty** purchases stop
+  spending and a cooldown resumes; a productive purchase resets the streak; an unmetered
+  repeat-by-IP neither charges the ledger nor advances the streak and is retried; two siblings on one
+  Bucket do not change inside the quiet window; `limit` marks exhausted without retry; a shadowed
+  purchase is unregistered and counted; `stop` interrupts a pass; a slot with no spendable Bucket
+  holds and does not spin; `holdMinutes: 0` keeps the old buy-once shape.
 - **Prior art for the loop.** The existing refill pool tests already exercise pacing, a
   no-progress stop, a reset re-arm and a Root-never-leased rule. They are the model for the new
   loop tests, but the new tests target the slot seam, not that legacy pool.
@@ -269,10 +311,17 @@ saturated, a shadowed Exit is unregistered. It does not assert private maps, tim
 
 ## Further Notes
 
-- The duplicate hypothesis is unmeasured. If fresh Roots do not duplicate until the Bucket is empty,
-  K can be higher and the refiller can keep buying; if they duplicate from the first buy, saturation
-  is effectively global and the refiller should stop buying Roots early. The verdict is recorded
-  before the default is tuned.
+- The duplicate hypothesis was measured (§13) and is not supported. A fresh Root keeps returning
+  distinct IPs while the Bucket has Allowance; repeats are unmetered answers for an unchanged Bucket,
+  not exhaustion. `K = 3` therefore counts metered empty purchases, which is the rare case the streak
+  exists for. If a later measurement shows metered duplicates arriving before the Bucket is spent, K
+  and the cooldown are tuned together, and the new values are recorded in `docs/measurements.md`.
+- The measured run also exposed a cost bug: the ledger charged every attempt, including replies the
+  relay did not meter. That is fixed here by charging only metered purchases. Without it, the runner
+  would report a Bucket spent while it still had Allowance.
+- Pacing per paying Bucket makes a tree of `branch` Children take up to `branch` quiet windows to
+  build. The measured relay behaviour makes that unavoidable if duplicates are to be avoided; a
+  later measurement of the true quiet window could shrink `pacingMs`, but not in this feature.
 - "Fresh Root" means a new session, not a new Bucket. A Bucket is `(account, egress IP)`, so every
   Root a Runner buys is metered on the same home Bucket.
 - Spending Changes is the only real cost. The probe is capped, the refill pass is bounded, and a
