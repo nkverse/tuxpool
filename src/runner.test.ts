@@ -157,13 +157,23 @@ test("an exhausted parent bucket marks its remaining children and leaves home al
   try {
     const report = await builder.build();
 
+    const ready = builder.tree.filter((node) => node.status === "ready");
+    const dead = builder.tree.filter((node) => node.status === "dead");
     assert.equal(report.leasable, 3, "the root is leasable beside its two children");
+    assert.equal(ready.length, 3, "exactly the root and its two children are ready");
     assert.equal(relay.stats().changeRequests, 3, "one root change and two children");
-    assert.equal(
-      builder.tree.filter((node) => node.lastError === "budget-exhausted").length,
-      3,
-      "the other three children never open a change",
-    );
+    // The other three Children found the Bucket spent and bought nothing. Which of
+    // them hit the zero gate (`budget-exhausted`) and which saw the tracker already
+    // exhausted (`supply-exhausted`) depends on scheduling, so the observable fact
+    // is a spent-Bucket reason and no Change, not a count of one string.
+    assert.equal(dead.length, 3, "the other three children are dead");
+    const spentReasons = new Set(["budget-exhausted", "supply-exhausted"]);
+    for (const node of dead) {
+      assert.ok(
+        node.lastError !== null && spentReasons.has(node.lastError),
+        `${node.id} stops with a spent-Bucket reason, got ${node.lastError}`,
+      );
+    }
     assert.equal(changes.homeRemaining, 9, "only the root touched home");
     assert.equal(changes.remaining, 9);
   } finally {
