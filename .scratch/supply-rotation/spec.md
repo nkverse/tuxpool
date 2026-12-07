@@ -321,6 +321,16 @@ internal flags or the order of unrelated branches.
   runner's own Bucket is dry. That is why the range is documented rather than inferred.
 - **The first real rotation is the measurement.** Until a live run shows a new egress IP and a fresh
   Bucket reading after a rotation, this is a plan, not a shipped behaviour.
+- **The first live rotation found a broken recycle guard — fixed in the same wave.** The spec assumed
+  "the workflow already re-dispatches on `recycle=yes`", but `scripts/runner.mts` wrote `recycle=true`
+  while `slot.yml` compared `recycle == 'yes'`. The first live rotation (run 47884363907, commit
+  `532398b9`) rotated correctly and its Recycle step was skipped, so no Slot had ever recycled. Commit
+  `b92b0cf1` writes `yes`/`no` and a test reads both files together; the re-run then re-dispatched
+  cycle 2 onto a different fresh egress. Measurements §15 records the evidence and the failure.
+- **A 30-second probe cadence is a floor, not a metronome.** A probe sweep is followed by `refill()` in
+  the same tick, so a sweep that buys Roots can delay the next sweep by minutes. That is invisible in
+  the rotation chain, where rotation fires on the first dry tick; the cadence arm in §15 measures it
+  where the dry Bucket holds (32.7 s and 32.4 s between sweeps, with an 86.6 s gap across a refill).
 - **A run of spent egress IPs has no backoff — planned follow-up.** The `egress-ip-reused` startup
   exit is the only defence against GitHub handing back an address that has already spent a Change,
   and it re-dispatches immediately for up to `maxCycles` (default 50) Cycles. A bad GitHub IP pool can
