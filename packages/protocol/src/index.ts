@@ -26,7 +26,7 @@ export const PROTOCOL_VERSION = 1;
  * release can prove the live object is running the code just deployed, instead
  * of an old instance kept alive by its sockets.
  */
-export const SNAPSHOT_SCHEMA = 3;
+export const SNAPSHOT_SCHEMA = 4;
 
 export type { RuntimeState, SlotIntent } from "./deadlines.ts";
 export {
@@ -54,8 +54,18 @@ export interface SlotActionView {
 export interface ExitRecord {
   /** The exit address the relay gave us. Two records with the same IP are duplicates. */
   ip: string;
-  /** The relay's port for that exit; the pair identifies one held tunnel. */
+  /**
+   * The relay server that serves `port`, e.g. `server53.ipsharkk.com`. `ip` is the
+   * residential egress identity, not the address a consumer dials.
+   */
+  relayHost?: string | null;
+  /** The relay's port for that exit; `(relayHost, port)` identifies one held tunnel. */
   port: number;
+  /**
+   * 0 for a root (depth-0 exit), 1 for a child. Null only for a record written
+   * before the field existed. A root is a tunnel and, since schema 4, also a lease.
+   */
+  depth?: number | null;
   country: string | null;
   city: string | null;
   /** The slot (or runner) that holds it, e.g. `slot-3`. */
