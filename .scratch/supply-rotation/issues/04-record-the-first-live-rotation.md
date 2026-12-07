@@ -10,7 +10,7 @@ run and the spec is written down there and in the spec's Further Notes rather th
 
 **Blocked by:** 01, 02, 03
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] A live Slot on a throwaway egress IP, with its own Bucket at zero Allowance and its pool below the threshold, ends its Cycle early with `budget-exhausted` and `recycle: true`.
 - [ ] The worked log shows the rotation line, the workflow re-dispatching the slot, the next Cycle's egress IP differing from the rotated one, and a fresh Bucket reading on the new IP.
