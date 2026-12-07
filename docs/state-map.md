@@ -4,8 +4,9 @@ Every piece of state in tuxpool: what owns it, how long it lives, who may write 
 surfaces read it. Written before the slot-state-machine refactor so that "nothing is ignored"
 can be checked against a document instead of a memory.
 
-Companion documents: `.scratch/slot-state-machine/spec.md` (the chart and the plan),
-`GLOSSARY.md` (canonical terms).
+Companion documents: `GLOSSARY.md` (canonical terms),
+`docs/adr/0002-shared-authoritative-state-machine.md` (why one machine is authoritative),
+`packages/protocol/src/deadlines.ts` (the one deadline table).
 
 ## Owners
 
@@ -189,13 +190,15 @@ must make true.
 
 1. **Ownership checks**: the guards that protect a slot's model — a report naming another slot,
    an acknowledgement from a socket that did not receive the command, a second runner on a held
-   slot — belong to the slot-state refactor. The boundary ones (pool-wide prune with a caller's
-   window, exit registration for arbitrary slots, configuration writes without a timestamp
-   comparison) are tracked in `.scratch/pool-authorization/spec.md`.
-2. **Deadlines** live in one table in the slot-state spec. The acknowledgement deadline is read
-   from the runtime state a command landed in, because a command issued during a build is only
-   applied at a root boundary and would otherwise be failed while it is still legitimate.
-3. **Config write shape**: deferred with the authorization spec. The cause is the missing
-   timestamp comparison; a patch narrows the window without closing it.
+   slot — are enforced in the slot's own actor. The boundary guards live in
+   `src/edge/pool-object.ts`: `countryRefusal` at `/v1/register`, the caller's window clamped in
+   `prune`, and a server-stamped `updatedAt` on every config write.
+2. **Deadlines** live in one table, `packages/protocol/src/deadlines.ts`. The acknowledgement
+   deadline is read from the runtime state a command landed in, because a command issued during
+   a build is only applied at a root boundary and would otherwise be failed while it is still
+   legitimate.
+3. **Config write shape**: the server stamps `updatedAt`, so a client cannot backdate a write.
+   `readStoredConfig` reverts a stored config that carries no timestamp, so storage outliving
+   the code cannot resurrect an unversioned write.
 4. **Totals**: deferred to its own change. Moving two numbers to server-side counts is a display
    correction, not a state-model one.
