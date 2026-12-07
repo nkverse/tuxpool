@@ -40,6 +40,11 @@ A usable **exit** handed to a consumer while its **runner** still holds the sess
 outlives its session.
 _Avoid_: rental, assignment
 
+**Gateway**:
+The one stable public `ip:port` a consumer dials. It turns whatever **exits** are live into
+**leases**, and it is the only authenticated door into the **pool**.
+_Avoid_: edge relay, endpoint, proxy server
+
 **Relay host**:
 The `serverN` relay server that serves an **exit**'s port. `(relay host, port)` is the address a
 consumer dials; the **exit**'s IP is only its egress identity.
