@@ -337,3 +337,63 @@ its children. Because the port is anonymous while alive, a lease must be authent
 by the pool, never by knowing the port. This is the combined reading of the three
 policies in `exit-lifetime`: **roots leasable while held, exits session-bound for
 lifetime, ports anonymous while alive.**
+
+## 13. Duplicate rate from fresh Roots (`npm run probe:dupes -- --buys 20`, 10 changes)
+
+Free tier, `2026-12-07`.
+
+Each buy opens a fresh session, reads the home Bucket `(account, egress IP)` and asks
+for one change, so every buy is a fresh Root metered on the same Bucket. Duplicate
+identity is by IP across all buys. The buy lines below are verbatim; the summary line
+is the reducer's output over those same 19 lines, regenerated without another buy
+after the Change-metering fix in the same commit.
+
+```
+{"buy":1,"freshSession":true,"freshRoot":true,"homeBucket":"160.179.231.254","relayHost":"server137.ipsharkk.com","kind":"changed","tag":"IP_CHANGED_SUCCESSFULLY","lastOfBucket":false,"ip":"74.138.167.110","port":31468,"verdict":"distinct","band":"first","sameIpSamePort":false,"bucket":{"usedBefore":0,"usedAfter":1,"limit":10,"remainingBefore":10}}
+{"buy":2,"freshSession":true,"freshRoot":true,"homeBucket":"160.179.231.254","relayHost":"server137.ipsharkk.com","kind":"changed","tag":"IP_CHANGED_SUCCESSFULLY","lastOfBucket":false,"ip":"74.138.167.110","port":31468,"verdict":"repeat-same-port","band":"first","sameIpSamePort":true,"bucket":{"usedBefore":1,"usedAfter":1,"limit":10,"remainingBefore":9}}
+{"buy":3,"freshSession":true,"freshRoot":true,"homeBucket":"160.179.231.254","relayHost":"server137.ipsharkk.com","kind":"changed","tag":"IP_CHANGED_SUCCESSFULLY","lastOfBucket":false,"ip":"74.138.167.110","port":31468,"verdict":"repeat-same-port","band":"first","sameIpSamePort":true,"bucket":{"usedBefore":1,"usedAfter":1,"limit":10,"remainingBefore":9}}
+{"buy":4,"freshSession":true,"freshRoot":true,"homeBucket":"160.179.231.254","relayHost":"server82.ipsharkk.com","kind":"changed","tag":"IP_CHANGED_SUCCESSFULLY","lastOfBucket":false,"ip":"38.236.185.115","port":32464,"verdict":"distinct","band":"first","sameIpSamePort":false,"bucket":{"usedBefore":1,"usedAfter":2,"limit":10,"remainingBefore":9}}
+{"buy":5,"freshSession":true,"freshRoot":true,"homeBucket":"160.179.231.254","relayHost":"server82.ipsharkk.com","kind":"changed","tag":"IP_CHANGED_SUCCESSFULLY","lastOfBucket":false,"ip":"38.236.185.115","port":32464,"verdict":"repeat-same-port","band":"first","sameIpSamePort":true,"bucket":{"usedBefore":2,"usedAfter":2,"limit":10,"remainingBefore":8}}
+{"buy":6,"freshSession":true,"freshRoot":true,"homeBucket":"160.179.231.254","relayHost":"server33.ipsharkk.com","kind":"changed","tag":"IP_CHANGED_SUCCESSFULLY","lastOfBucket":false,"ip":"187.234.92.24","port":31144,"verdict":"distinct","band":"first","sameIpSamePort":false,"bucket":{"usedBefore":2,"usedAfter":3,"limit":10,"remainingBefore":8}}
+{"buy":7,"freshSession":true,"freshRoot":true,"homeBucket":"160.179.231.254","relayHost":"server33.ipsharkk.com","kind":"changed","tag":"IP_CHANGED_SUCCESSFULLY","lastOfBucket":false,"ip":"187.234.92.24","port":30796,"verdict":"repeat-new-port","band":"first","sameIpSamePort":false,"bucket":{"usedBefore":3,"usedAfter":3,"limit":10,"remainingBefore":7}}
+{"buy":8,"freshSession":true,"freshRoot":true,"homeBucket":"160.179.231.254","relayHost":"server30.ipsharkk.com","kind":"changed","tag":"IP_CHANGED_SUCCESSFULLY","lastOfBucket":false,"ip":"72.198.194.175","port":32596,"verdict":"distinct","band":"first","sameIpSamePort":false,"bucket":{"usedBefore":3,"usedAfter":4,"limit":10,"remainingBefore":7}}
+{"buy":9,"freshSession":true,"freshRoot":true,"homeBucket":"160.179.231.254","relayHost":"server30.ipsharkk.com","kind":"changed","tag":"IP_CHANGED_SUCCESSFULLY","lastOfBucket":false,"ip":"72.198.194.175","port":32596,"verdict":"repeat-same-port","band":"middle","sameIpSamePort":true,"bucket":{"usedBefore":4,"usedAfter":4,"limit":10,"remainingBefore":6}}
+{"buy":10,"freshSession":true,"freshRoot":true,"homeBucket":"160.179.231.254","relayHost":"server66.ipsharkk.com","kind":"changed","tag":"IP_CHANGED_SUCCESSFULLY","lastOfBucket":false,"ip":"76.98.207.151","port":30336,"verdict":"distinct","band":"middle","sameIpSamePort":false,"bucket":{"usedBefore":4,"usedAfter":5,"limit":10,"remainingBefore":6}}
+{"buy":11,"freshSession":true,"freshRoot":true,"homeBucket":"160.179.231.254","relayHost":"server66.ipsharkk.com","kind":"changed","tag":"IP_CHANGED_SUCCESSFULLY","lastOfBucket":false,"ip":"76.98.207.151","port":30336,"verdict":"repeat-same-port","band":"middle","sameIpSamePort":true,"bucket":{"usedBefore":5,"usedAfter":5,"limit":10,"remainingBefore":5}}
+{"buy":12,"freshSession":true,"freshRoot":true,"homeBucket":"160.179.231.254","relayHost":"server66.ipsharkk.com","kind":"changed","tag":"IP_CHANGED_SUCCESSFULLY","lastOfBucket":false,"ip":"208.80.214.10","port":31068,"verdict":"distinct","band":"middle","sameIpSamePort":false,"bucket":{"usedBefore":5,"usedAfter":6,"limit":10,"remainingBefore":5}}
+{"buy":13,"freshSession":true,"freshRoot":true,"homeBucket":"160.179.231.254","relayHost":"server146.ipsharkk.com","kind":"changed","tag":"IP_CHANGED_SUCCESSFULLY","lastOfBucket":false,"ip":"70.115.130.118","port":30112,"verdict":"distinct","band":"middle","sameIpSamePort":false,"bucket":{"usedBefore":6,"usedAfter":7,"limit":10,"remainingBefore":4}}
+{"buy":14,"freshSession":true,"freshRoot":true,"homeBucket":"160.179.231.254","relayHost":"server146.ipsharkk.com","kind":"changed","tag":"IP_CHANGED_SUCCESSFULLY","lastOfBucket":false,"ip":"70.115.130.118","port":30112,"verdict":"repeat-same-port","band":"last","sameIpSamePort":true,"bucket":{"usedBefore":7,"usedAfter":7,"limit":10,"remainingBefore":3}}
+{"buy":15,"freshSession":true,"freshRoot":true,"homeBucket":"160.179.231.254","relayHost":"server132.ipsharkk.com","kind":"changed","tag":"IP_CHANGED_SUCCESSFULLY","lastOfBucket":false,"ip":"75.35.187.42","port":30132,"verdict":"distinct","band":"last","sameIpSamePort":false,"bucket":{"usedBefore":7,"usedAfter":8,"limit":10,"remainingBefore":3}}
+{"buy":16,"freshSession":true,"freshRoot":true,"homeBucket":"160.179.231.254","relayHost":"server132.ipsharkk.com","kind":"changed","tag":"IP_CHANGED_SUCCESSFULLY","lastOfBucket":false,"ip":"75.35.187.42","port":30132,"verdict":"repeat-same-port","band":"last","sameIpSamePort":true,"bucket":{"usedBefore":8,"usedAfter":8,"limit":10,"remainingBefore":2}}
+{"buy":17,"freshSession":true,"freshRoot":true,"homeBucket":"160.179.231.254","relayHost":"server63.ipsharkk.com","kind":"changed","tag":"IP_CHANGED_SUCCESSFULLY","lastOfBucket":false,"ip":"98.97.12.228","port":32044,"verdict":"distinct","band":"last","sameIpSamePort":false,"bucket":{"usedBefore":8,"usedAfter":9,"limit":10,"remainingBefore":2}}
+{"buy":18,"freshSession":true,"freshRoot":true,"homeBucket":"160.179.231.254","relayHost":"server63.ipsharkk.com","kind":"changed","tag":"IP_CHANGED_SUCCESSFULLY","lastOfBucket":false,"ip":"98.97.12.228","port":32044,"verdict":"repeat-same-port","band":"last","sameIpSamePort":true,"bucket":{"usedBefore":9,"usedAfter":9,"limit":10,"remainingBefore":1}}
+{"buy":19,"freshSession":true,"freshRoot":true,"homeBucket":"160.179.231.254","relayHost":"server112.ipsharkk.com","kind":"changed","tag":"IP_CHANGED_SUCCESSFULLY","lastOfBucket":false,"ip":"76.36.142.167","port":30708,"verdict":"distinct","band":"last","sameIpSamePort":false,"bucket":{"usedBefore":9,"usedAfter":10,"limit":10,"remainingBefore":1}}
+{"summary":true,"homeBucket":"160.179.231.254","freshRootPerBuy":true,"requestedBuys":20,"buys":19,"distinct":10,"repeats":9,"refusals":0,"sameIpSamePort":8,"sameIpNewPort":1,"duplicateRate":0.47368421052631576,"bands":[{"band":"first","buys":8,"distinct":4,"repeats":4,"refusals":0,"sameIpSamePort":3,"sameIpNewPort":1,"duplicateRate":0.5},{"band":"middle","buys":5,"distinct":3,"repeats":2,"refusals":0,"sameIpSamePort":2,"sameIpNewPort":0,"duplicateRate":0.4},{"band":"last","buys":6,"distinct":3,"repeats":3,"refusals":0,"sameIpSamePort":3,"sameIpNewPort":0,"duplicateRate":0.5}],"unbanded":{"buys":0,"distinct":0,"repeats":0,"refusals":0},"outcomes":{"changed":19},"changesSpent":10,"changesMetered":"bucket","changesLimit":10,"bucket":{"usedStart":0,"usedEnd":10,"limit":10},"stop":"limit","liveness":"not-requested"}
+```
+
+**Change cost:** 19 buys for **10 Changes**, `0 → 10` of 10. The Bucket's own counter
+is the ground truth: nine `changed` replies moved nothing and metered nothing, and
+eight of those were the exact `ip:port` the previous buy delivered. The run stopped on
+`limit` when the Allowance ran out; the 20-buy cap was not reached.
+
+**Verdict: the hypothesis is not supported.** A fresh Root does not start returning
+duplicates as the Bucket depletes. The duplicate rate is flat across the bands
+(first 0.50, middle 0.40, last 0.50), every repeat was the exit the previous buy had
+just delivered (8 same `ip:port`, 1 new port on the same IP), and every **metered**
+Change returned a distinct address: 10 Changes, 10 distinct IPs, 0 refusals. Tuxler
+answers a request inside an unchanged Bucket state with the exit already issued and
+does not charge for it; the request that finally moves is charged and always returned
+a new IP. A duplicate is therefore an artifact of asking again without the Bucket
+moving, not evidence that the address is exhausted.
+
+**Consequence for the saturation rule:** key the strike on metered Changes, or on the
+Bucket counter, not on duplicate replies. The longest unmetered repeat streak while
+supply was healthy was 2 (buys 1–3: distinct, repeat, repeat), one short of the default
+`K = 3`; counting an unmetered repeat as an empty purchase would have marked a
+productive Bucket saturated on its third buy even though the next metered buy
+delivered a new address.
+
+**Not measured:** the `--liveness` arm did not run. The run ended on `limit`, so no
+repeat exit was still held to probe; the arm spends no Change by construction and
+reports skipped, not failed, for an unusable endpoint or a non-repeating latest exit.
+
