@@ -72,7 +72,10 @@ const DRAWER_LABEL = "Navigation";
 const RUN_ID = "scenario-run";
 const EXIT = {
   ip: "198.51.100.10",
+  relayHost: "server1.ipsharkk.com",
   port: 31_001,
+  // A root is a tunnel and, since schema 4, a lease of its own.
+  depth: 0,
   country: "US",
   city: "Ashburn",
   bucket: "203.0.113.7",
@@ -83,6 +86,20 @@ const EXIT = {
   probeOk: true,
   lastProbeAt: Date.now(),
   probeExpiresAt: Date.now() + 2 * 60_000,
+};
+// A child is labelled as such and is not a standalone lease: it has no passing
+// probe of its own, so the row reads held.
+const CHILD_EXIT = {
+  ip: "198.51.100.11",
+  relayHost: "server1.ipsharkk.com",
+  port: 31_002,
+  depth: 1,
+  country: "US",
+  city: "Ashburn",
+  bucket: "203.0.113.7",
+  live: false,
+  requestedCountry: "US",
+  registryCountry: "US",
 };
 const ACK_RESULT = "stopped by scenario";
 const ACK_DELAY_MS = 1_500;
@@ -577,9 +594,17 @@ async function seedPool(): Promise<void> {
       probeExpiresAt: seededAt + 2 * 60_000,
     },
   });
+  await api("/v1/register", {
+    record: {
+      ...CHILD_EXIT,
+      slot: SLOT,
+      firstSeen: seededAt + 1,
+      lastSeen: seededAt + 1,
+    },
+  });
 
   // The socket report and the HTTP register reach the same Durable Object; wait
-  // until the snapshot the browser will read already has the seeded row.
+  // until the snapshot the browser will read already has the seeded rows.
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
     const snapshot = await api<SeedSnapshot>("/v1/snapshot");
@@ -587,12 +612,22 @@ async function seedPool(): Promise<void> {
     const exit = snapshot.exits.find(
       entry => entry.ip === EXIT.ip && entry.port === EXIT.port,
     );
-    if (slot?.connected === true && slot.runtime === "holding" && exit !== undefined) {
+    const child = snapshot.exits.find(
+      entry => entry.ip === CHILD_EXIT.ip && entry.port === CHILD_EXIT.port,
+    );
+    if (
+      slot?.connected === true &&
+      slot.runtime === "holding" &&
+      exit !== undefined &&
+      child !== undefined
+    ) {
       return;
     }
     await delay(200);
   }
-  throw new Error(`seeded slot ${SLOT} and exit ${EXIT.ip}:${EXIT.port} did not appear`);
+  throw new Error(
+    `seeded slot ${SLOT} and exits ${EXIT.ip}:${EXIT.port}, ${CHILD_EXIT.ip}:${CHILD_EXIT.port} did not appear`,
+  );
 }
 
 /* --- browser steps ------------------------------------------------------- */
@@ -734,6 +769,24 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       verifiedCell,
       "Verified",
       `the exit row's verification state is ${JSON.stringify(verifiedCell)}, not Verified`,
+    );
+    // The lease type is readable without the IP: a root lease reads Root and a
+    // child reads Child, so the operator never has to know the address order.
+    const roleCell = (
+      await browserText(`[data-testid="exit-role-${EXIT.ip}:${EXIT.port}"]`)
+    ).trim();
+    assert.equal(
+      roleCell,
+      "Root",
+      `the root exit row's Role cell is ${JSON.stringify(roleCell)}, not Root`,
+    );
+    const childRoleCell = (
+      await browserText(`[data-testid="exit-role-${CHILD_EXIT.ip}:${CHILD_EXIT.port}"]`)
+    ).trim();
+    assert.equal(
+      childRoleCell,
+      "Child",
+      `the child exit row's Role cell is ${JSON.stringify(childRoleCell)}, not Child`,
     );
   }
   await ab(["screenshot", EXITS_DESKTOP_SCREENSHOT]);
