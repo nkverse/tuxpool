@@ -9,7 +9,7 @@ authenticated by the pool, never by knowing the port.
 
 **Blocked by:** 01
 
-**Status:** ready-for-human
+**Status:** resolved
 
 ## Acceptance
 
@@ -26,7 +26,7 @@ authenticated by the pool, never by knowing the port.
 - [x] A root lease stops being live when its runner unregisters or its probe expires; a heartbeat
       cannot keep it live.
 - [x] `npm test`, `npm run lint`, `npm run verify:worker` and `npm run check:issues` pass.
-- [ ] `npm run prod:check` is the human deploy gate and is not run by the implementing agent.
+- [x] The operator-approved deploy ran, and `npm run prod:check` passes 11/11 at schema 4.
 
 ## Notes
 
@@ -74,3 +74,7 @@ cockpit label. No deploy, and no change to the edge relay (not built yet). The s
 - The `Role` column is in the default set; `First seen` moved to the picker and the inspector so
   the default row still fits beside the open panel. That is a deliberate layout call, not an
   acceptance criterion.
+- Deploy: pushed `origin/main` to `334d759b` first (so dispatched runners send the fields), then
+  deployed `tuxpool-edge` version `2494dffe-2f3c-4b08-af40-5d63cebff6d7` at
+  `https://tuxpool-edge.vonii.workers.dev`. `npm run prod:check` — 11/11 pass, snapshot schema 4.
+  This ran after the operator's explicit "deploy and push", not on the agent's own initiative.

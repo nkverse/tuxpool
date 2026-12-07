@@ -1,6 +1,6 @@
 # Exit lifetime and root reuse
 
-Status: ready-for-human
+Status: implemented
 
 Related: ADR-0001 §2–§4, `docs/measurements.md` §2, §4, §8 and §12, `README.md`
 "Non-negotiables", `GLOSSARY.md` (Bucket, Exit, Change, Allowance).
