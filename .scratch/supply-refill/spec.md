@@ -110,12 +110,12 @@ Five changes, in dependency order.
     long buying streak.
 19. As an operator, I want the refiller to stop buying at `drain`, so that a draining Slot does not
     buy capacity it is about to lose.
-20. As an operator, I want the refill state published at the existing heartbeat cadence, so that the
-    cockpit does not need a new protocol.
+20. As an operator, I want the refill state published with the existing report, also after a refill
+    purchase, so that the cockpit shows saturation without a new protocol.
 21. As an operator, I want the Slot to end at `holdMinutes` as it does today, so that refill does not
     create an immortal Runner.
-22. As an operator, I want a budget-exhausted home Bucket to end the Cycle with a stated reason, so
-    that the Supervisor can replace the egress IP.
+22. As an operator, I want a Slot with a spent home Bucket to keep holding its productive depth-1
+    capacity and end at `holdMinutes`, so healthy exits are not thrown away early.
 23. As an operator, I want one saturated Root Bucket to not block healthy Root Buckets, so that
     partial supply is still used.
 24. As an operator, I want the home Bucket's saturation to be independent of Root Buckets, so that
@@ -153,24 +153,25 @@ Five changes, in dependency order.
 ### The refill pass
 
 - The hold loop keeps its 5-second command tick, probe sweep, registry heartbeat and publish
-  cadence. After a probe sweep it runs one refill pass. A pass is also allowed when a retirement or
-  a purchase leaves the Slot below its productive shape, so a death detected outside the probe
-  cadence does not wait a full interval.
+  cadence. After a probe sweep it runs one refill pass. A pass is also allowed when a retirement,
+  a registry shadow, or a purchase leaves the Slot below its productive shape, so a death detected
+  outside the probe cadence does not wait a full interval.
 - A pass is ordered and bounded:
   1. apply queued commands and stop on `stop` or `drain`;
   2. restore dead Children under productive Roots;
-  3. while the home Bucket is unsaturated and has Allowance and the Root count is below the config
-     maximum, buy one new Root tree (Root plus its initial Children);
-  4. for each Root Bucket that is unsaturated and has Allowance, grow its Children toward
-     `branch`, up to the config maximum;
-  5. stop at a pass budget (default 5 purchases), when no Bucket can spend, or when a command
+  3. alternate one Child purchase under a productive Root Bucket with one new Root tree bought
+     from the home Bucket, so per-Root Allowance is spent alongside home Allowance rather than
+     after it;
+  4. stop at a pass budget (default 5 purchases), when no Bucket can spend, or when a command
      arrives; apply commands between purchases.
-- The order spends per-Root Allowance before or alongside home Allowance where possible, and it is
-  the answer to "roots or children depending on the context": a productive home Bucket opens new
-  Root Buckets, and a productive Root Bucket fills its Children.
+- The alternation is the answer to "roots or children depending on the context": a productive home
+  Bucket opens new Root Buckets, and a productive Root Bucket fills its Children, in the same pass.
 - A Root purchase always creates a new depth-1 tree. A dead Root's subtree cannot be reattached,
   so the Root and its Children are bought together. A dead Child is replaced under the same Root
   using the existing replacement path.
+- A Root that the registry shadows is dropped with its subtree by the settle pass; when that settle
+  removes an Exit, a refill pass runs before the next heartbeat, so a build whose only Root was
+  shadowed is replaced instead of ending build-failed.
 - `roots` and `branch` are floors and initial shape. Growth is bounded only by saturation, the
   paying Bucket's Allowance, and the existing config maxima. The refill pass never exceeds a
   Bucket's Allowance; the change ledger stays the only authority.
@@ -182,26 +183,34 @@ Five changes, in dependency order.
 - Each Bucket keeps two counters: consecutive **metered empty** purchases and the time until which it
   is saturated. A purchase is **empty** only when a Change was metered and it produced no usable
   Exit: the returned IP duplicates one held by a live owner, the registry returns `shadowed`, the
-  acquired Exit is immediately probed dead, or the relay answers `no-change`/`incomplete` after
-  metering. A purchase is **productive** when it yields a unique IP accepted by the ledger and
-  registry and not immediately dead.
+  acquired Exit is immediately probed dead, or the relay answers `incomplete` after metering. A
+  purchase is **productive** when it yields a unique IP accepted by the ledger and registry and not
+  immediately dead.
 - A **repeat-by-IP that did not move the paying Bucket** is an unmoved request, not an empty
-  purchase. It is not charged to the Change ledger, does not advance the streak, and is retried after
-  the Bucket's quiet window (the same `pacingMs`, now keyed by the paying Bucket). The measurement in
-  `docs/measurements.md` §13 is the evidence: every metered Change was distinct and every repeat was
-  the exit the previous buy had just delivered.
+  purchase. A `no-change` reply ("already using") is the same case. Neither is charged to the Change
+  ledger, advances the streak, or is retried before the Bucket's quiet window (the same `pacingMs`,
+  now keyed by the paying Bucket). The measurement in `docs/measurements.md` §13 is the evidence:
+  every metered Change was distinct and every repeat was the exit the previous buy had just
+  delivered.
 - Metering is inferred from the repeat itself because the `CHANGE` reply carries no counter: a
   `changed` reply whose IP equals the paying Bucket's last issued IP is unmetered; a `changed` reply
   with a new IP is metered. The runner's ledger is charged only for metered purchases, so its
   `remaining` matches the Bucket counter instead of drifting down on free repeats.
+- Silence is not a repeat and cannot be proved unmetered, so a silent attempt is charged as a Change
+  (the probe family's own measurement is that each attempt costs one). It is not an empty purchase:
+  silence says nothing about the Bucket's supply.
 - `K` consecutive metered empty purchases (default 3) mark the Bucket saturated until `now +
   cooldown` (default 5 minutes). Both are Runner options with environment-variable overrides; the
   defaults live in one place. Tests set a millisecond cooldown so they do not sleep.
 - A productive purchase resets the counter and clears the cooldown.
 - A relay `limit`, `not-available` or `not-entitled` reply marks the Bucket **exhausted**. Exhausted
-  is not saturated: it is not retried until the relay's reset, and it is reported separately. The
-  existing `limit`-is-a-throttle retry stays: a `limit` answered while the ledger still shows
-  allowance is retried, and only a truly spent Bucket is exhausted.
+  is not saturated: it is not retried until the relay's reset, and it is reported separately. A
+  `limit` answered while the ledger still shows allowance is first retried as a throttle; if the
+  relay keeps answering `limit` after the retry budget, the relay is the authority and the Bucket is
+  exhausted. A Bucket whose ledger reaches zero is exhausted too: spent is spent.
+- Exhaustion clears when the home Bucket's `resetAt` is observed in the past. A Root Bucket has no
+  reset reading of its own, so its exhaustion lasts for the Slot's life; the next Runner gets a new
+  egress address.
 - A registry `shadowed` purchase is unregistered immediately, as it is today, and counts as a
   metered empty for the Bucket that bought it.
 - When every reachable Bucket is saturated or exhausted, the Slot is **saturated** (or
@@ -252,7 +261,8 @@ Five changes, in dependency order.
   A duplicate is decided by IP, matching the ledger and registry.
 - The summary reports duplicate rate overall and per depletion band, plus a distinct / repeat /
   refusal table. Same-IP/new-port and same-IP/same-port are separate columns.
-- The probe is capped by `--buys` and by the Bucket's remaining Allowance. It stops on `limit`,
+- The probe is capped by `--buys` and by the Bucket's remaining Allowance. An unmetered Bucket
+  reports no remaining figure, so the cap is then the only bound. It stops on `limit`,
   `not-available`, silence or the cap, and reports the Changes spent. It never exceeds the cap.
 - An optional liveness arm proves a repeated IP through the existing probe path; it spends no
   Change and is skipped when the probe endpoint is unusable.
