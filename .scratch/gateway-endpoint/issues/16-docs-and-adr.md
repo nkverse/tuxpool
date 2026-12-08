@@ -22,7 +22,7 @@
 - `npm run check:issues`: pass (`gateway-endpoint: 17 tickets`, `slot-gateway: 8 tickets`).
 - `npm run lint`: pass in the pre-commit hook (preflight, typecheck, web typecheck, test typecheck, knip).
 - No code changes. The review brief was copied from the main checkout and committed here.
-- `git merge feat/gateway-endpoint`: already up to date at `dbd116fc`; no conflicts.
+- Merged `feat/gateway-endpoint` at `b775d649`; no conflicts.
 
 ## Notes
 
