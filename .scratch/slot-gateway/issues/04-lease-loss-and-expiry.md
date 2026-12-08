@@ -4,7 +4,7 @@
 
 **Blocked by:** 03
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] A consumer receives `lease-lost` with `dead` when its Exit fails a probe and is retired.
 - [ ] A consumer receives `unregistered` when its Exit is unregistered, evicted as a duplicate, or pruned, unless a probe failed first, in which case the reason is `dead`.

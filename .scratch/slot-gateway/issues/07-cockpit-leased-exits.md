@@ -4,7 +4,7 @@
 
 **Blocked by:** 03
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] The Exits destination shows a lease column for each row, and the row keeps its existing `data-testid` of `exit-row-<address>`.
 - [ ] The lease column names the holding consumer, and the cockpit shows a leased count that matches the snapshot.
