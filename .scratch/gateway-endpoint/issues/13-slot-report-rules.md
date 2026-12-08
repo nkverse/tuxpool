@@ -4,7 +4,7 @@
 
 **Blocked by:** 08
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] A report whose gateway host or port differs from the previous report ends the Slot's Leases with `gateway-changed`, and the next allocation uses the new endpoint.
 - [ ] A report with the same endpoint after a reconnect keeps the Leases and does not send a terminal event.

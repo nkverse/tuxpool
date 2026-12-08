@@ -17,6 +17,7 @@ import {
   clampParallel,
   countLeasable,
   readMaxConsumerParallel,
+  surplusLeaseIds,
   type LeaseAssignment,
   type LeaseDemand,
 } from "./leases.ts";
@@ -443,5 +444,85 @@ test("an empty pool sends nothing rather than failing", () => {
       now: NOW,
     }),
     [],
+  );
+});
+
+test("countLeasable is exactly the number the allocator would offer under unlimited demand", () => {
+  const exits = [
+    exit({ ip: "198.51.100.1", port: 30_001, slot: "slot-a", firstSeen: 1 }),
+    exit({ ip: "198.51.100.2", port: 30_002, slot: "slot-a", firstSeen: 2 }),
+    exit({ ip: "198.51.100.3", port: 30_003, slot: "slot-offline", firstSeen: 3 }),
+    exit({ ip: "198.51.100.4", port: 30_004, slot: "slot-dead", live: false, firstSeen: 4 }),
+    exit({ ip: "198.51.100.5", port: 30_005, slot: "slot-no-gateway", firstSeen: 5 }),
+    exit({ ip: "198.51.100.6", port: 30_006, slot: "slot-draining", firstSeen: 6 }),
+    exit({ ip: "198.51.100.7", port: 30_007, slot: "slot-over", firstSeen: 7 }),
+  ];
+  const slots = [
+    slot({ slot: "slot-a" }),
+    slot({ slot: "slot-offline", connected: false }),
+    slot({ slot: "slot-dead" }),
+    slot({ slot: "slot-no-gateway", gateway: null }),
+    slot({ slot: "slot-draining", runtime: "draining" }),
+    slot({ slot: "slot-over", holdUntil: NOW - 1 }),
+  ];
+  const leases = [
+    { consumer: "consumer-1", exit: "198.51.100.1:30001", expiresAt: NOW + 60_000 },
+  ];
+
+  const count = countLeasable({ leases, exits, slots, now: NOW });
+  const offered = allocateLeases({
+    leases,
+    exits,
+    slots,
+    demands: [demand("unlimited", exits.length)],
+    reserved: [],
+    now: NOW,
+  });
+
+  assert.equal(count, offered.length, "the snapshot count and the allocator agree");
+  assert.equal(count, 1, "only the unleased Exit on a healthy Slot remains");
+});
+
+test("a lower demand selects the newest surplus Leases first", () => {
+  const leases = [
+    { id: "old", consumer: "consumer-1", issuedAt: 1, expiresAt: NOW + 60_000 },
+    { id: "middle", consumer: "consumer-1", issuedAt: 2, expiresAt: NOW + 60_000 },
+    { id: "new", consumer: "consumer-1", issuedAt: 3, expiresAt: NOW + 60_000 },
+    { id: "other", consumer: "consumer-2", issuedAt: 4, expiresAt: NOW + 60_000 },
+    { id: "expired", consumer: "consumer-1", issuedAt: 5, expiresAt: NOW - 1 },
+  ];
+
+  assert.deepEqual(
+    surplusLeaseIds({ leases, consumer: "consumer-1", parallel: 2, now: NOW }),
+    ["new"],
+    "one surplus is the newest active Lease",
+  );
+  assert.deepEqual(
+    surplusLeaseIds({ leases, consumer: "consumer-1", parallel: 1, now: NOW }),
+    ["new", "middle"],
+    "a larger surplus walks back in time so the oldest survives",
+  );
+  assert.deepEqual(
+    surplusLeaseIds({ leases, consumer: "consumer-1", parallel: 0, now: NOW }),
+    ["new", "middle", "old"],
+    "zero demand ends every active Lease",
+  );
+  assert.deepEqual(
+    surplusLeaseIds({ leases, consumer: "consumer-1", parallel: 3, now: NOW }),
+    [],
+    "no surplus means no reduction",
+  );
+});
+
+test("same-instant Leases are reduced newest-first by issuance order", () => {
+  const leases = [
+    { id: "first", consumer: "consumer-1", issuedAt: NOW, expiresAt: NOW + 60_000 },
+    { id: "second", consumer: "consumer-1", issuedAt: NOW, expiresAt: NOW + 60_000 },
+  ];
+
+  assert.deepEqual(
+    surplusLeaseIds({ leases, consumer: "consumer-1", parallel: 1, now: NOW }),
+    ["second"],
+    "the later Lease in issuance order is the newest",
   );
 });

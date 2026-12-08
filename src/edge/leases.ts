@@ -58,6 +58,15 @@ export interface LeasableInput {
   now: number;
 }
 
+/** A consumer's Leases and the parallel it now asks for. */
+export interface SurplusLeaseInput {
+  /** Leases in issuance order, oldest first. */
+  leases: readonly Pick<LeaseView, "id" | "consumer" | "issuedAt" | "expiresAt">[];
+  consumer: string;
+  parallel: number;
+  now: number;
+}
+
 /** The Durable Object's configured ceiling, or the default when it is unset. */
 export function readMaxConsumerParallel(value: string | undefined): number {
   if (value === undefined || value.trim() === "") return MAX_CONSUMER_PARALLEL;
@@ -88,10 +97,30 @@ export function countLeasable(input: LeasableInput): number {
   const used = new Set(
     input.leases.filter((lease) => lease.expiresAt > now).map((lease) => lease.exit),
   );
-  const slots = new Map(input.slots.map((slot) => [slot.slot, slot]));
-  return input.exits
-    .filter((record) => isOfferable(record, slots, now))
-    .filter((record) => !used.has(exitKey(record))).length;
+  return offerableExits(input).filter((record) => !used.has(exitKey(record))).length;
+}
+
+/**
+ * The Lease ids a lower demand must end: the newest surplus first, so the
+ * oldest identities survive. Table order breaks an issuance-time tie, because
+ * Leases minted in one pass share an `issuedAt` but are appended in order.
+ */
+export function surplusLeaseIds(input: SurplusLeaseInput): string[] {
+  const active = input.leases
+    .map((lease, index) => ({ lease, index }))
+    .filter(
+      (entry) =>
+        entry.lease.consumer === input.consumer && entry.lease.expiresAt > input.now,
+    );
+  const surplus = active.length - Math.max(0, Math.trunc(input.parallel));
+  if (surplus <= 0) return [];
+  return active
+    .sort(
+      (left, right) =>
+        right.lease.issuedAt - left.lease.issuedAt || right.index - left.index,
+    )
+    .slice(0, surplus)
+    .map((entry) => entry.lease.id);
 }
 
 /**
@@ -116,14 +145,12 @@ export function allocateLeases(input: LeaseAllocationInput): LeaseAssignment[] {
   }
 
   const slots = new Map(input.slots.map((slot) => [slot.slot, slot]));
-  const exits = input.exits
-    .filter((record) => isOfferable(record, slots, now))
-    .sort(
-      (left, right) =>
-        left.firstSeen - right.firstSeen ||
-        left.ip.localeCompare(right.ip) ||
-        left.port - right.port,
-    );
+  const exits = offerableExits(input, slots).sort(
+    (left, right) =>
+      left.firstSeen - right.firstSeen ||
+      left.ip.localeCompare(right.ip) ||
+      left.port - right.port,
+  );
 
   const pending = input.demands
     .map((entry) => ({
@@ -163,6 +190,16 @@ export function allocateLeases(input: LeaseAllocationInput): LeaseAssignment[] {
 /** The registry key for an Exit; one Lease per key. */
 export function exitKey(record: Pick<ExitRecord, "ip" | "port">): string {
   return `${record.ip}:${record.port}`;
+}
+
+/** Every Exit the allocator would consider now, without the per-Lease filter. */
+function offerableExits(
+  input: { exits: readonly ExitRecord[]; slots: readonly SlotView[]; now: number },
+  slots: ReadonlyMap<string, SlotView> = new Map(
+    input.slots.map((slot) => [slot.slot, slot]),
+  ),
+): ExitRecord[] {
+  return input.exits.filter((record) => isOfferable(record, slots, input.now));
 }
 
 /**
