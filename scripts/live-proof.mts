@@ -4,14 +4,15 @@
  *   npm run live:proof
  *
  * The command joins the Pool feed as a consumer, waits a bounded time for one
- * Lease, opens that Lease's Gateway as a SOCKS5 client with the Lease's own
- * username and password, sends an HTTP GET to the echo endpoint (default
- * `http://ipwho.is/`), and prints:
+ * Lease, asks the session to probe itself through the Lease's own Gateway and
+ * signed token, then prints:
  *
  *   live-proof lease=... slot=... exit=... gateway=host:port observed=... echo=...
  *
- * then releases the Lease. The pass condition is the echo naming the Lease's
- * Exit address: a healthy relay is not proof that the Exit serves.
+ * and releases the Lease. The probe fetches a configurable echo endpoint
+ * (default `http://ipwho.is/`) through the Exit and passes only when the echoed
+ * address is the Lease's Exit address: a healthy relay is not proof that the
+ * Exit serves.
  *
  * The consumer token arrives only from the environment. It is never printed,
  * never placed on a command line and never written to a file, and no failure
@@ -27,12 +28,13 @@
  *   7  probe failed (echo unreachable, HTTP error, bad body, address mismatch)
  *   130 interrupted (SIGINT)
  */
-import net from "node:net";
 import { pathToFileURL } from "node:url";
 import {
   connectLeaseClient,
   type LeaseClientOptions,
   type LeaseNextResult,
+  type LeaseProbeResult,
+  type LeaseSession,
 } from "@tuxpool/lease-client";
 import { parseProbeEndpoint, type ProbeEndpoint } from "../src/tree.ts";
 
@@ -60,6 +62,7 @@ export interface ProbeLease {
   gateway: { host: string; port: number };
   username: string;
   password: string;
+  expiresAt: number;
 }
 
 /** The slice of the lease feed the proof drives, so a test can stand one up. */
@@ -96,30 +99,16 @@ class Interrupted extends Error {
   override name = "Interrupted";
 }
 
-class ProbeTimeout extends Error {
-  override name = "ProbeTimeout";
-}
-
-type ProbeVerdict =
-  | { kind: "ok"; observedIp: string }
-  | { kind: "wrong-username"; username: string }
-  | { kind: "wrong-password" }
-  | { kind: "connect-refused"; host: string; port: number; code: number }
-  | { kind: "failed"; detail: string }
-  | { kind: "interrupted" };
-
-/**
- * One socket attempt. `authenticated` is the stop-after-auth mode used to tell
- * a wrong username from a wrong password: retrying the Lease id without a
- * CONNECT proves the id still authenticates.
- */
-type SocksAttempt =
-  | { kind: "authenticated" }
-  | { kind: "ok"; observedIp: string }
-  | { kind: "auth-rejected" }
-  | { kind: "connect-refused"; host: string; port: number; code: number }
-  | { kind: "failed"; detail: string }
-  | { kind: "interrupted" };
+const REPLY_TEXT: Record<number, string> = {
+  0x01: "general failure",
+  0x02: "not allowed",
+  0x03: "network unreachable",
+  0x04: "host unreachable",
+  0x05: "connection refused",
+  0x06: "TTL expired",
+  0x07: "command not supported",
+  0x08: "address type not supported",
+};
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -159,382 +148,12 @@ function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Pro
   });
 }
 
-/* --- the SOCKS5 client ---------------------------------------------------- */
-
-const METHOD_USERNAME_PASSWORD = 0x02;
-const AUTH_SUCCEEDED = 0x00;
-const REPLY_GRANTED = 0x00;
-
-const REPLY_TEXT: Record<number, string> = {
-  0x01: "general failure",
-  0x02: "not allowed",
-  0x03: "network unreachable",
-  0x04: "host unreachable",
-  0x05: "connection refused",
-  0x06: "TTL expired",
-  0x07: "command not supported",
-  0x08: "address type not supported",
-};
-
-/** Buffers socket bytes so a SOCKS reply and the start of the body can share one read. */
-class SocketBuffer {
-  #buffer = Buffer.alloc(0);
-  #ended = false;
-  #failure: Error | null = null;
-  #wake: (() => void) | null = null;
-
-  constructor(socket: net.Socket) {
-    socket.on("data", (chunk: Buffer) => {
-      this.#buffer = Buffer.concat([this.#buffer, chunk]);
-      this.#signal();
-    });
-    socket.on("end", () => {
-      this.#ended = true;
-      this.#signal();
-    });
-    socket.on("close", () => {
-      this.#ended = true;
-      this.#signal();
-    });
-    socket.on("error", (error) => {
-      this.#failure = error;
-      this.#signal();
-    });
-  }
-
-  #signal(): void {
-    const wake = this.#wake;
-    this.#wake = null;
-    wake?.();
-  }
-
-  #park(): Promise<void> {
-    return new Promise<void>((resolve) => {
-      this.#wake = resolve;
-    });
-  }
-
-  async take(size: number): Promise<Buffer> {
-    while (this.#buffer.length < size) {
-      if (this.#failure !== null) throw this.#failure;
-      if (this.#ended) {
-        throw new Error(`the Gateway closed after ${this.#buffer.length} of ${size} bytes`);
-      }
-      await this.#park();
-    }
-    const taken = this.#buffer.subarray(0, size);
-    this.#buffer = this.#buffer.subarray(size);
-    return taken;
-  }
-
-  /** Everything up to the close, which `Connection: close` makes the whole response. */
-  async rest(limit = 1_048_576): Promise<Buffer> {
-    while (!this.#ended && this.#failure === null && this.#buffer.length < limit) {
-      await this.#park();
-    }
-    if (this.#failure !== null) throw this.#failure;
-    const taken = this.#buffer;
-    this.#buffer = Buffer.alloc(0);
-    return taken;
-  }
-
-  /** The bytes through `marker`, so the header block ends the read, not the close. */
-  async takeUntil(marker: Buffer, limit = 1_048_576): Promise<Buffer> {
-    let index = this.#buffer.indexOf(marker);
-    while (index === -1) {
-      if (this.#failure !== null) throw this.#failure;
-      if (this.#ended) throw new Error("the endpoint closed before its HTTP headers ended");
-      if (this.#buffer.length >= limit) throw new Error("the HTTP headers exceeded the limit");
-      await this.#park();
-      index = this.#buffer.indexOf(marker);
-    }
-    const end = index + marker.length;
-    const taken = this.#buffer.subarray(0, end);
-    this.#buffer = this.#buffer.subarray(end);
-    return taken;
-  }
-
-  /** A chunked body ends at its zero chunk, so a keep-alive socket is not waited on. */
-  async takeChunked(limit = 1_048_576): Promise<Buffer> {
-    while (!this.#chunkedComplete()) {
-      if (this.#failure !== null) throw this.#failure;
-      if (this.#ended) break;
-      if (this.#buffer.length >= limit) throw new Error("the HTTP body exceeded the limit");
-      await this.#park();
-    }
-    const taken = this.#buffer;
-    this.#buffer = Buffer.alloc(0);
-    return taken;
-  }
-
-  #chunkedComplete(): boolean {
-    let index = 0;
-    for (;;) {
-      const lineEnd = this.#buffer.indexOf("\r\n", index);
-      if (lineEnd === -1) return false;
-      const size = Number.parseInt(
-        this.#buffer.subarray(index, lineEnd).toString("latin1").split(";")[0]!.trim(),
-        16,
-      );
-      if (!Number.isInteger(size)) return false;
-      index = lineEnd + 2;
-      if (size === 0) return this.#buffer.length >= index + 2;
-      if (this.#buffer.length < index + size + 2) return false;
-      index += size + 2;
-    }
-  }
-}
-
-interface AttemptOptions {
-  username: string;
-  timeoutMs: number;
-  signal: AbortSignal | undefined;
-  stopAfterAuth: boolean;
-}
-
-async function socksAttempt(
-  lease: ProbeLease,
-  echo: ProbeEndpoint,
-  options: AttemptOptions,
-): Promise<SocksAttempt> {
-  if (isAborted(options.signal)) return { kind: "interrupted" };
-  const socket = net.connect({ host: lease.gateway.host, port: lease.gateway.port });
-  socket.setNoDelay(true);
-  const onAbort = (): void => {
-    socket.destroy(new Interrupted());
-  };
-  options.signal?.addEventListener("abort", onAbort, { once: true });
-  socket.setTimeout(options.timeoutMs, () => {
-    socket.destroy(new ProbeTimeout(`no answer within ${options.timeoutMs} ms`));
-  });
-
-  const reader = new SocketBuffer(socket);
-  try {
-    await onceConnected(socket, options.timeoutMs, options.signal);
-
-    socket.write(Buffer.from([0x05, 0x01, METHOD_USERNAME_PASSWORD]));
-    const greeting = await reader.take(2);
-    if (greeting[0] !== 0x05) {
-      return { kind: "failed", detail: "the Gateway did not answer as SOCKS5" };
-    }
-    if (greeting[1] !== METHOD_USERNAME_PASSWORD) {
-      return {
-        kind: "failed",
-        detail: "the Gateway did not offer username/password authentication",
-      };
-    }
-
-    const username = Buffer.from(options.username, "latin1");
-    const password = Buffer.from(lease.password, "latin1");
-    if (username.length > 255 || password.length > 255) {
-      return { kind: "failed", detail: "the Lease credential exceeds the SOCKS5 field limit" };
-    }
-    socket.write(
-      Buffer.concat([
-        Buffer.from([0x01, username.length]),
-        username,
-        Buffer.from([password.length]),
-        password,
-      ]),
-    );
-    const auth = await reader.take(2);
-    if (auth[0] !== 0x01) {
-      return { kind: "failed", detail: "the Gateway answered the credentials with a bad version" };
-    }
-    if (auth[1] !== AUTH_SUCCEEDED) return { kind: "auth-rejected" };
-    if (options.stopAfterAuth) return { kind: "authenticated" };
-
-    const host = Buffer.from(echo.host, "latin1");
-    if (host.length === 0 || host.length > 255) {
-      return { kind: "failed", detail: "the echo host does not fit a SOCKS5 domain name" };
-    }
-    socket.write(
-      Buffer.concat([
-        Buffer.from([0x05, 0x01, 0x00, 0x03, host.length]),
-        host,
-        Buffer.from([(echo.port >> 8) & 0xff, echo.port & 0xff]),
-      ]),
-    );
-
-    const head = await reader.take(4);
-    if (head[0] !== 0x05) {
-      return { kind: "failed", detail: "the Gateway answered CONNECT with a bad version" };
-    }
-    const code = head[1]!;
-    const addressType = head[3]!;
-    if (addressType === 0x01) {
-      await reader.take(6);
-    } else if (addressType === 0x04) {
-      await reader.take(18);
-    } else if (addressType === 0x03) {
-      const length = (await reader.take(1))[0]!;
-      await reader.take(length + 2);
-    } else {
-      return { kind: "failed", detail: `the Gateway sent address type 0x${addressType.toString(16)}` };
-    }
-    if (code !== REPLY_GRANTED) {
-      return { kind: "connect-refused", host: echo.host, port: echo.port, code };
-    }
-
-    const hostHeader = echo.port === 80 ? echo.host : `${echo.host}:${echo.port}`;
-    socket.write(
-      `GET ${echo.path} HTTP/1.1\r\n` +
-        `Host: ${hostHeader}\r\n` +
-        "Accept: application/json\r\n" +
-        "Connection: close\r\n\r\n",
-    );
-
-    const headerBlock = await reader.takeUntil(Buffer.from("\r\n\r\n"));
-    const headerText = headerBlock.subarray(0, headerBlock.length - 4).toString("latin1");
-    const status = /^HTTP\/\d(?:\.\d)? (\d{3})/.exec(headerText);
-    if (status === null) {
-      return { kind: "failed", detail: "the echo response had no HTTP status" };
-    }
-    if (status[1] !== "200") {
-      return { kind: "failed", detail: `the echo endpoint answered HTTP ${status[1]}` };
-    }
-
-    let bodyBytes: Buffer;
-    const lengthHeader = /content-length:\s*(\d+)/i.exec(headerText);
-    if (lengthHeader !== null) {
-      bodyBytes = await reader.take(Number(lengthHeader[1]));
-    } else if (/transfer-encoding:\s*chunked/i.test(headerText)) {
-      bodyBytes = decodeChunked(await reader.takeChunked());
-    } else {
-      bodyBytes = await reader.rest();
-    }
-    let body: unknown;
-    try {
-      body = JSON.parse(bodyBytes.toString("utf8")) as unknown;
-    } catch {
-      return { kind: "failed", detail: "the echo body was not JSON" };
-    }
-    const observedIp =
-      body !== null && typeof body === "object"
-        ? (body as { ip?: unknown }).ip
-        : undefined;
-    if (typeof observedIp !== "string" || observedIp === "") {
-      return { kind: "failed", detail: "the echo body carried no ip" };
-    }
-    return { kind: "ok", observedIp };
-  } catch (error) {
-    if (isAborted(options.signal) || error instanceof Interrupted) {
-      return { kind: "interrupted" };
-    }
-    return { kind: "failed", detail: describe(error) };
-  } finally {
-    options.signal?.removeEventListener("abort", onAbort);
-    socket.setTimeout(0);
-    socket.destroy();
-  }
-}
-
-/** Resolve on connect, reject on the socket's own timeout or an abort. */
-function onceConnected(
-  socket: net.Socket,
-  timeoutMs: number,
-  signal: AbortSignal | undefined,
-): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      cleanup();
-      reject(new ProbeTimeout(`the Gateway did not accept a connection within ${timeoutMs} ms`));
-    }, timeoutMs);
-    const onConnect = (): void => {
-      cleanup();
-      resolve();
-    };
-    const onError = (error: Error): void => {
-      cleanup();
-      reject(error);
-    };
-    const onAbort = (): void => {
-      cleanup();
-      reject(new Interrupted());
-    };
-    const cleanup = (): void => {
-      clearTimeout(timer);
-      socket.off("connect", onConnect);
-      socket.off("error", onError);
-      signal?.removeEventListener("abort", onAbort);
-    };
-    socket.once("connect", onConnect);
-    socket.once("error", onError);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-/** A `Transfer-Encoding: chunked` body, decoded without a dependency. */
-function decodeChunked(raw: Buffer): Buffer {
-  const parts: Buffer[] = [];
-  let index = 0;
-  while (index < raw.length) {
-    const lineEnd = raw.indexOf("\r\n", index);
-    if (lineEnd === -1) break;
-    const size = Number.parseInt(
-      raw.subarray(index, lineEnd).toString("latin1").split(";")[0]!.trim(),
-      16,
-    );
-    if (!Number.isInteger(size) || size <= 0) break;
-    const start = lineEnd + 2;
-    parts.push(raw.subarray(start, Math.min(start + size, raw.length)));
-    index = start + size + 2;
-  }
-  return Buffer.concat(parts);
-}
-
-/* --- the proof ------------------------------------------------------------ */
-
-async function probeLease(
-  lease: ProbeLease,
-  echo: ProbeEndpoint,
-  options: { timeoutMs: number; signal: AbortSignal | undefined },
-): Promise<ProbeVerdict> {
-  const first = await socksAttempt(lease, echo, {
-    username: lease.username,
-    timeoutMs: options.timeoutMs,
-    signal: options.signal,
-    stopAfterAuth: false,
-  });
-
-  if (first.kind === "ok") return { kind: "ok", observedIp: first.observedIp };
-  if (first.kind === "interrupted") return { kind: "interrupted" };
-  if (first.kind === "connect-refused") {
-    return {
-      kind: "connect-refused",
-      host: first.host,
-      port: first.port,
-      code: first.code,
-    };
-  }
-  if (first.kind === "failed") return { kind: "failed", detail: first.detail };
-  if (first.kind === "authenticated") {
-    return { kind: "failed", detail: "the Gateway authenticated but the probe stopped early" };
-  }
-
-  // The Gateway refused the credential. Under the Lease contract the username is
-  // the Lease id, so a username that is not the id is testable on its own: if
-  // the id still authenticates, the username was the failure.
-  if (lease.username !== lease.id) {
-    const retry = await socksAttempt(lease, echo, {
-      username: lease.id,
-      timeoutMs: options.timeoutMs,
-      signal: options.signal,
-      stopAfterAuth: true,
-    });
-    if (retry.kind === "authenticated") {
-      return { kind: "wrong-username", username: lease.username };
-    }
-    if (retry.kind === "interrupted") return { kind: "interrupted" };
-    if (retry.kind === "failed") return { kind: "failed", detail: retry.detail };
-  }
-  return { kind: "wrong-password" };
-}
-
 function replyLabel(code: number): string {
   const text = REPLY_TEXT[code] ?? "unknown reply";
   return `0x${code.toString(16).padStart(2, "0")} ${text}`;
 }
+
+/* --- the proof ------------------------------------------------------------ */
 
 async function runProof(options: LiveProofOptions): Promise<number> {
   const env = options.env ?? process.env;
@@ -548,7 +167,8 @@ async function runProof(options: LiveProofOptions): Promise<number> {
     err("cannot-start: set TUXPOOL_POOL_URL and TUXPOOL_POOL_TOKEN in the environment");
     return EXIT_CANNOT_START;
   }
-  const echo = parseProbeEndpoint(env.EXIT_PROBE_URL ?? DEFAULT_ECHO_URL);
+  const echoUrl = env.EXIT_PROBE_URL ?? DEFAULT_ECHO_URL;
+  const echo = parseProbeEndpoint(echoUrl);
   if (echo === null) {
     err("cannot-start: EXIT_PROBE_URL must be an http:// URL; https:// needs a TLS client");
     return EXIT_CANNOT_START;
@@ -561,6 +181,7 @@ async function runProof(options: LiveProofOptions): Promise<number> {
 
   let feed: LeaseFeed | null = null;
   let lease: ProbeLease | null = null;
+  let session: LeaseSession | null = null;
   try {
     try {
       feed = await raceAbort(connectFeed({ url, token, parallel: 1 }), signal);
@@ -574,6 +195,7 @@ async function runProof(options: LiveProofOptions): Promise<number> {
         return EXIT_NO_SUPPLY;
       }
       lease = next.lease;
+      session = next.session;
     } catch (error) {
       if (error instanceof Interrupted || isAborted(signal)) {
         err("interrupted: SIGINT before the proof finished");
@@ -583,18 +205,23 @@ async function runProof(options: LiveProofOptions): Promise<number> {
       return EXIT_CANNOT_START;
     }
 
-    const verdict = await probeLease(lease, echo, { timeoutMs: probeTimeout, signal });
+    const verdict: LeaseProbeResult = await session.probe({
+      endpoint: echoUrl,
+      timeoutMs: probeTimeout,
+      signal,
+    });
+    if (verdict.ok) {
+      out(formatEvidence(lease, verdict.observedIp, echo));
+      return EXIT_OK;
+    }
     switch (verdict.kind) {
-      case "ok": {
+      case "mismatch": {
         out(formatEvidence(lease, verdict.observedIp, echo));
-        if (verdict.observedIp !== lease.exitIp) {
-          err(
-            `probe-failed: the echo returned ${verdict.observedIp}, ` +
-              `not the Lease exit ${lease.exitIp}`,
-          );
-          return EXIT_PROBE_FAILED;
-        }
-        return EXIT_OK;
+        err(
+          `probe-failed: the echo returned ${verdict.observedIp}, ` +
+            `not the Lease exit ${verdict.expectedIp}`,
+        );
+        return EXIT_PROBE_FAILED;
       }
       case "wrong-username": {
         err(
@@ -618,6 +245,14 @@ async function runProof(options: LiveProofOptions): Promise<number> {
       case "interrupted": {
         err("interrupted: SIGINT before the proof finished");
         return EXIT_INTERRUPTED;
+      }
+      case "expired": {
+        err("probe-failed: the Lease expired before the probe could run");
+        return EXIT_PROBE_FAILED;
+      }
+      case "timeout": {
+        err(`probe-failed: ${verdict.detail}`);
+        return EXIT_PROBE_FAILED;
       }
       case "failed": {
         err(`probe-failed: ${verdict.detail}`);
