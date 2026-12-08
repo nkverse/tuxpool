@@ -83,6 +83,17 @@ export interface SlotOptions {
    */
   leaseSecret?: string;
   /**
+   * How often the Gateway re-checks open leased sockets for expiry, a lost Exit
+   * and the per-Lease cap; defaults to 3 s. `TUXPOOL_GATEWAY_SWEEP_MS` overrides
+   * it in the script.
+   */
+  gatewaySweepMs?: number;
+  /**
+   * Concurrent sockets the Gateway serves for one Lease id; defaults to 128 and
+   * must be from 1 to 1024. `TUXPOOL_GATEWAY_LEASE_SOCKET_CAP` overrides it.
+   */
+  gatewayLeaseSocketCap?: number;
+  /**
    * The outbound tunnel that publishes the Gateway on the relay host. A blank
    * host or user means no tunnel: the Gateway may still listen, but the Slot
    * publishes no address.
@@ -350,7 +361,18 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     const secret = options.leaseSecret ?? "";
     if (gateway !== null || secret === "") return;
     try {
-      gateway = await startGateway({ secret, slot: slotName, dials: heldDials });
+      gateway = await startGateway({
+        secret,
+        slot: slotName,
+        dials: heldDials,
+        log,
+        ...(options.gatewaySweepMs === undefined
+          ? {}
+          : { sweepIntervalMs: options.gatewaySweepMs }),
+        ...(options.gatewayLeaseSocketCap === undefined
+          ? {}
+          : { maxSocketsPerLease: options.gatewayLeaseSocketCap }),
+      });
       log(`gateway: listening on ${gateway.host}:${gateway.port}`);
     } catch (error) {
       log(`gateway: failed to start (${(error as Error).message})`);

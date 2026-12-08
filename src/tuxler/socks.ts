@@ -28,13 +28,22 @@ export type { SocksTarget } from "./socks-frames";
 /** Opens an exit tunnel for one destination: connect, send the header, stay open. */
 export type TunnelDialer = (target: SocksTarget) => Promise<Duplex>;
 
+/** The socket an authentication exchange belongs to. */
+interface SocksAuthContext {
+  /** The client being authenticated; a Gateway ties one Lease's claims to it. */
+  socket: net.Socket;
+}
+
 /**
  * Checks one SOCKS5 username/password pair. `null` refuses the client; a dialer
- * serves that client's tunnels, which is how one listener serves many exits.
+ * serves that client's tunnels, which is how one listener serves many exits. The
+ * context lets a caller that keeps per-client state (the Gateway's Lease
+ * bookkeeping) attach it to the right socket.
  */
 export type SocksAuthenticator = (
   username: string,
   password: string,
+  context: SocksAuthContext,
 ) => Promise<TunnelDialer | null> | TunnelDialer | null;
 
 export interface SocksServerOptions {
@@ -160,7 +169,7 @@ export async function startSocksServer(options: SocksServerOptions): Promise<Soc
       let chosen: TunnelDialer | null = null;
       if (authenticate !== null) {
         try {
-          chosen = await authenticate(username, password);
+          chosen = await authenticate(username, password, { socket: client });
         } catch {
           chosen = null;
         }
