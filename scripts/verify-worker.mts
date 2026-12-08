@@ -124,10 +124,6 @@ async function startWorker(): Promise<string> {
       "GITHUB_REPO:nkverse/tuxpool",
       "--var",
       "POOL_DEADLINE_SCALE:0.02",
-      // One-shot pause after a Lease is persisted, so `edge-check` can read the
-      // stored Lease before it reaches the consumer. Never set in production.
-      "--var",
-      "POOL_TEST_LEASE_PAUSE_MS:2500",
       "--show-interactive-dev-session=false",
       "--log-level",
       "error",

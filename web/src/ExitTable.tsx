@@ -301,7 +301,7 @@ function columnsFor(): Record<ExitColumnKey, TableColumn<ExitRow>> {
     lease: {
       key: "lease",
       header: "Lease",
-      width: proportional(2, { minWidth: 200 }),
+      width: pixel(120),
       sortable: { sortKey: "leaseLabel" },
       renderCell: row => (
         <Text

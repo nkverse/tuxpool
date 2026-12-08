@@ -3162,6 +3162,65 @@ test("a shorter hold moves each Lease's expiry earlier and ends it as expired at
   assert.deepEqual(pool.snapshot().leases, [], "a finished hold issues no replacement");
 });
 
+test("a later report with a longer hold restores the expiry up to its issued expiry", async () => {
+  const consumer = consumerSocket("consumer-1");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {
+    "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
+  });
+  const pool = new PoolObject(fake.ctx, env as never, 10 * MINUTE);
+  await settle();
+
+  const gateway = { host: "127.0.0.1", port: 41_000 };
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({ type: "report", report: report("slot-a", { gateway }) }),
+  );
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  const [lease] = sentLeases(consumer);
+  assert.ok(lease !== undefined);
+  const issuedExpiry = lease.expiresAt;
+
+  const shorter = Date.now() + 2 * MINUTE;
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({ type: "report", report: report("slot-a", { gateway, holdUntil: shorter }) }),
+  );
+  assert.equal(
+    pool.snapshot().leases.find((entry) => entry.id === lease.id)?.expiresAt,
+    shorter,
+    "the shorter hold moves the expiry earlier",
+  );
+
+  const longer = Date.now() + 6 * MINUTE;
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({ type: "report", report: report("slot-a", { gateway, holdUntil: longer }) }),
+  );
+  assert.equal(
+    pool.snapshot().leases.find((entry) => entry.id === lease.id)?.expiresAt,
+    longer,
+    "a later longer hold restores the expiry it was issued with",
+  );
+
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", { gateway, holdUntil: Date.now() + 60 * MINUTE }),
+    }),
+  );
+  assert.equal(
+    pool.snapshot().leases.find((entry) => entry.id === lease.id)?.expiresAt,
+    issuedExpiry,
+    "a hold beyond the issued expiry never extends the Lease past it",
+  );
+  assert.deepEqual(sentLosses(consumer), [], "a restored Lease is not ended");
+});
+
 test("a hold beyond the Lease ceiling does not extend a Lease", async () => {
   const consumer = consumerSocket("consumer-1");
   const runner = runnerSocket("slot-a");

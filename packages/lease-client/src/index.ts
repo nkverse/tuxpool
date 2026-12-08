@@ -459,6 +459,7 @@ export async function connectLeaseClient(options: LeaseClientOptions): Promise<L
 }
 
 export {
+  parseProbeEndpoint,
   probeLease,
   type LeaseProbeResult,
   type LeaseProbeTarget,

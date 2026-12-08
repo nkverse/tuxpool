@@ -106,11 +106,6 @@ export interface PoolEnv {
   POOL_DEADLINE_SCALE?: string;
   /** Most Leases one consumer may hold at once; default 64, clamped to 1..1000. */
   MAX_CONSUMER_PARALLEL?: string;
-  /**
-   * Test-only pause after a Lease is persisted and before it is sent, so the
-   * local Worker check can read storage in between. Absent in production.
-   */
-  POOL_TEST_LEASE_PAUSE_MS?: string;
 }
 
 /** What the operator asked for; kept apart from the runtime view so it outlives it. */
@@ -156,6 +151,11 @@ interface StoredLease extends Lease {
   exit: string;
   consumer: string;
   socketId: string;
+  /**
+   * The expiry the token was signed with. A shorter hold may move the effective
+   * expiry earlier, and a later longer hold restores it only up to this bound.
+   */
+  issuedExpiresAt: number;
 }
 
 /** One connected consumer's open demand; dropping it frees nothing on its own. */
@@ -256,9 +256,6 @@ export class PoolObject implements DurableObject {
   private leaseErrors = 0;
   /** One configuration-error line per object, not one per allocation pass. */
   private leaseSecretMissingLogged = false;
-  /** Test-only pause after a persist, so the local Worker check can read it. */
-  private readonly leaseSendPauseMs: number;
-  private leaseSendPauseUsed = false;
 
   constructor(
     private readonly ctx: DurableObjectState,
@@ -268,7 +265,6 @@ export class PoolObject implements DurableObject {
     this.deadlineScale = readDeadlineScale(env.POOL_DEADLINE_SCALE);
     this.leaseMaxMs = leaseMaxMs;
     this.maxConsumerParallel = readMaxConsumerParallel(env.MAX_CONSUMER_PARALLEL);
-    this.leaseSendPauseMs = readPauseMs(env.POOL_TEST_LEASE_PAUSE_MS);
     this.ctx.blockConcurrencyWhile(async () => {
       this.state = await this.load();
       // Storage may outlive an earlier actor; rebuild every slot actor lazily
@@ -480,24 +476,6 @@ export class PoolObject implements DurableObject {
 
     if (path === "/snapshot" && request.method === "GET") {
       return json(this.snapshot());
-    }
-
-    // Test-only: the local Worker check reads what was written before a pause
-    // releases the Lease onto the wire. It is absent unless the test env names
-    // a pause, so a deployment exposes no storage reader.
-    if (
-      path === "/test/stored-leases" &&
-      request.method === "GET" &&
-      this.leaseSendPauseMs > 0
-    ) {
-      const stored = await this.ctx.storage.get<StoredState>("pool");
-      return json({
-        leases: (stored?.leases ?? []).map((lease) => ({
-          id: lease.id,
-          slot: lease.slot,
-          exit: lease.exit,
-        })),
-      });
     }
 
     if (path === "/list" && request.method === "GET") {
@@ -1691,6 +1669,7 @@ export class PoolObject implements DurableObject {
             exit,
             consumer: assignment.consumer,
             socketId: demand.socketId,
+            issuedExpiresAt: expiresAt,
           },
           socket,
         });
@@ -1715,8 +1694,6 @@ export class PoolObject implements DurableObject {
         console.error(`lease-persist-failed count=${ids.size}: ${detail}`);
         return changed;
       }
-
-      await this.pauseBeforeLeaseSend();
 
       for (const { lease, socket } of ready) {
         // An eviction during the storage write may already have ended it. Never
@@ -1773,15 +1750,6 @@ export class PoolObject implements DurableObject {
     return !this.state.leases.some(
       (lease) => lease.exit === exit && lease.expiresAt > now,
     );
-  }
-
-  /** Test-only pause between persisting a Lease and sending it. */
-  private async pauseBeforeLeaseSend(): Promise<void> {
-    if (this.leaseSendPauseMs <= 0 || this.leaseSendPauseUsed) return;
-    this.leaseSendPauseUsed = true;
-    await new Promise<void>((resolve) => {
-      setTimeout(resolve, this.leaseSendPauseMs);
-    });
   }
 
   /**
@@ -1846,15 +1814,18 @@ export class PoolObject implements DurableObject {
   }
 
   /**
-   * A shorter hold moves each Lease's effective expiry earlier. The signed token
-   * keeps the expiry it was minted with; the consumer hears `expired` at the
-   * Pool's deadline, and the Slot drops the Exit at the same moment.
+   * Recompute each Lease's effective expiry from its issued expiry and the new
+   * hold deadline. A shorter hold moves it earlier; a later, longer hold restores
+   * it, but never past what the token was signed with. The signed token keeps its
+   * own expiry; the consumer hears `expired` at the Pool's deadline, and the Slot
+   * drops the Exit at the same moment.
    */
   private shrinkLeases(slot: string, holdUntil: number | null, now: number): void {
-    if (holdUntil === null) return;
     for (const lease of this.state.leases.filter((entry) => entry.slot === slot)) {
-      if (lease.expiresAt <= holdUntil) continue;
-      lease.expiresAt = holdUntil;
+      lease.expiresAt =
+        holdUntil === null
+          ? lease.issuedExpiresAt
+          : Math.min(lease.issuedExpiresAt, holdUntil);
       if (lease.expiresAt <= now) this.loseLease(lease, "expired");
     }
   }
@@ -2151,14 +2122,6 @@ function readDeadlineScale(value: string | undefined): number {
   return normaliseDeadlineScale(Number(value));
 }
 
-/** A bounded test-only pause, or zero when it is unset or not a positive number. */
-function readPauseMs(value: string | undefined): number {
-  if (value === undefined || value.trim() === "") return 0;
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed) || parsed <= 0) return 0;
-  return Math.min(Math.trunc(parsed), 10_000);
-}
-
 /** Keep the wire `CommandRecord` shape and order; drop pool bookkeeping. */
 function toWireCommand(command: StoredCommand): CommandRecord {
   return {
@@ -2227,6 +2190,12 @@ function readStoredLease(value: unknown): StoredLease | null {
   if (record.username !== id) return null;
   if (typeof record.issuedAt !== "number" || !Number.isFinite(record.issuedAt)) return null;
   if (typeof record.expiresAt !== "number" || !Number.isFinite(record.expiresAt)) return null;
+  // A record written before `issuedExpiresAt` existed can only be treated as
+  // issued at its current expiry: it never restores past what it already has.
+  const issuedExpiresAt =
+    typeof record.issuedExpiresAt === "number" && Number.isFinite(record.issuedExpiresAt)
+      ? record.issuedExpiresAt
+      : record.expiresAt;
   const country = typeof record.country === "string" ? record.country : null;
   return {
     id,
@@ -2239,6 +2208,7 @@ function readStoredLease(value: unknown): StoredLease | null {
     country,
     issuedAt: record.issuedAt,
     expiresAt: record.expiresAt,
+    issuedExpiresAt,
     consumer,
     socketId,
   };

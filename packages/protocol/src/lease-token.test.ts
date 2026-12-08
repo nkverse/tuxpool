@@ -11,6 +11,7 @@ import test from "node:test";
 import {
   LEASE_TOKEN_VERSION,
   MAX_LEASE_TOKEN_BYTES,
+  readLeaseTokenClaims,
   signLeaseToken,
   verifyLeaseToken,
   type LeaseClaims,
@@ -37,6 +38,41 @@ test("a signed token round-trips with the lease, slot, exit and expiry it names"
   const issued = claims();
   const token = await signLeaseToken(SECRET, issued);
   assert.deepEqual(await verifyLeaseToken(SECRET, token, expected), issued);
+});
+
+test("the payload reader returns the claims without verifying the signature", async () => {
+  const issued = claims();
+  const token = await signLeaseToken(SECRET, issued);
+  assert.deepEqual(readLeaseTokenClaims(token), issued, "the Router reads the same shape");
+
+  const [encoded] = token.split(".");
+  assert.deepEqual(
+    readLeaseTokenClaims(`${encoded}.not-a-real-signature`),
+    issued,
+    "a forged signature does not stop the payload reader",
+  );
+});
+
+test("the payload reader refuses a token the verifier would not parse", async () => {
+  assert.equal(readLeaseTokenClaims("not-a-token"), null);
+  assert.equal(readLeaseTokenClaims(""), null);
+  assert.equal(readLeaseTokenClaims(".signature"), null);
+  assert.equal(readLeaseTokenClaims("payload."), null);
+  const [encoded] = (await signLeaseToken(SECRET, claims())).split(".");
+  assert.equal(readLeaseTokenClaims(`${encoded}!.abc`), null, "non-base64url is refused");
+  const badPayload = Buffer.from(JSON.stringify({ v: 1, l: "lease-1", s: "slot-1" })).toString(
+    "base64url",
+  );
+  assert.equal(
+    readLeaseTokenClaims(`${badPayload}.abc`),
+    null,
+    "a payload without every field is refused",
+  );
+  assert.equal(
+    readLeaseTokenClaims(`${encoded}.${"a".repeat(MAX_LEASE_TOKEN_BYTES)}`),
+    null,
+    "an oversized token is refused",
+  );
 });
 
 test("a token signed with another secret is refused", async () => {

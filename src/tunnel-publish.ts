@@ -2,18 +2,22 @@
  * The Slot's published route.
  *
  * One outbound SSH child carries the reverse forward to the Gateway relay's
- * loopback and a local forward to the relay's admin listener. The runner
+ * loopback and a local forward to the Gateway relay's admin listener. The runner
  * registers the loopback port ssh allocated or accepted, then reports the stable
- * consumer endpoint to the Pool; the relay port itself never leaves this module.
+ * consumer endpoint to the Pool; the loopback port itself never leaves this
+ * module.
  *
  * The route is refreshed on every heartbeat. A failed refresh is retried once in
  * the same pass, and once the last success is older than the route deadline the
  * Slot reports no endpoint so the Pool stops issuing Leases it cannot route. A
  * tunnel that exits is an event: the endpoint clears, the child is replaced with
- * capped jittered backoff, and each new open registers again.
+ * capped jittered backoff, and each new open registers again. A failed first
+ * registration is retried in place with bounded backoff while the child is alive,
+ * because the admin forward can take a moment to come up after ssh accepts the
+ * reverse forward.
  *
- * Local mode has no stable endpoint and no relay to register with: it opens the
- * one tunnel and reports the loopback port, exactly as before.
+ * Local mode has no stable endpoint and no Gateway relay to register with: it
+ * opens the one tunnel and reports the loopback port, exactly as before.
  */
 import net from "node:net";
 
@@ -21,24 +25,24 @@ import type { GatewayAddress } from "./pool/protocol.ts";
 import { openTunnel, type Tunnel, type TunnelConfig } from "./tunnel.ts";
 
 /** The runner's stable endpoint host; blank means local mode. */
-export const RELAY_STABLE_HOST_ENV = "TUXPOOL_RELAY_STABLE_HOST";
-/** The stable endpoint port; defaults to the relay's SOCKS port, 1080. */
-export const RELAY_STABLE_PORT_ENV = "TUXPOOL_RELAY_STABLE_PORT";
+export const RUNNER_RELAY_STABLE_HOST_ENV = "TUXPOOL_RELAY_STABLE_HOST";
+/** The stable endpoint port; defaults to the Gateway relay's SOCKS port, 1080. */
+export const RUNNER_RELAY_STABLE_PORT_ENV = "TUXPOOL_RELAY_STABLE_PORT";
 /** The route token; `Authorization: Bearer` on `POST /v1/route`. */
-export const RELAY_TOKEN_ENV = "TUXPOOL_RELAY_TOKEN";
-/** The relay's admin port, reached through the loopback local forward. */
-export const RELAY_ADMIN_PORT_ENV = "TUXPOOL_RELAY_ADMIN_PORT";
-/** The first relay port to request; blank picks one inside the range. */
-export const RELAY_ROUTE_PORT_ENV = "TUXPOOL_RELAY_ROUTE_PORT";
-/** The relay's route port range. */
-export const RELAY_ROUTE_PORT_MIN_ENV = "TUXPOOL_RELAY_ROUTE_PORT_MIN";
-export const RELAY_ROUTE_PORT_MAX_ENV = "TUXPOOL_RELAY_ROUTE_PORT_MAX";
+export const RUNNER_RELAY_TOKEN_ENV = "TUXPOOL_RELAY_TOKEN";
+/** The Gateway relay's admin port, reached through the loopback local forward. */
+export const RUNNER_RELAY_ADMIN_PORT_ENV = "TUXPOOL_RELAY_ADMIN_PORT";
+/** The first Gateway relay port to request; blank picks one inside the range. */
+export const RUNNER_RELAY_ROUTE_PORT_ENV = "TUXPOOL_RELAY_ROUTE_PORT";
+/** The Gateway relay's route port range. */
+export const RUNNER_RELAY_ROUTE_PORT_MIN_ENV = "TUXPOOL_RELAY_ROUTE_PORT_MIN";
+export const RUNNER_RELAY_ROUTE_PORT_MAX_ENV = "TUXPOOL_RELAY_ROUTE_PORT_MAX";
 /** The route deadline; a success older than this reports no endpoint. */
-export const RELAY_ROUTE_DEADLINE_ENV = "TUXPOOL_RELAY_ROUTE_DEADLINE_SECONDS";
-/** The relay-side bind address of the reverse forward. */
-export const TUNNEL_BIND_HOST_ENV = "TUXPOOL_TUNNEL_BIND_HOST";
-/** The host the relay dials on the runner; the Gateway's loopback. */
-export const TUNNEL_PUBLISHED_HOST_ENV = "TUXPOOL_TUNNEL_PUBLISHED_HOST";
+export const RUNNER_RELAY_ROUTE_DEADLINE_ENV = "TUXPOOL_RELAY_ROUTE_DEADLINE_SECONDS";
+/** The Gateway relay-side bind address of the reverse forward. */
+export const RUNNER_TUNNEL_BIND_HOST_ENV = "TUXPOOL_TUNNEL_BIND_HOST";
+/** The host the Gateway relay dials on the runner; the Gateway's loopback. */
+export const RUNNER_TUNNEL_PUBLISHED_HOST_ENV = "TUXPOOL_TUNNEL_PUBLISHED_HOST";
 
 const DEFAULT_ADMIN_PORT = 8_787;
 const DEFAULT_ROUTE_PORT_MIN = 39_000;
@@ -48,23 +52,25 @@ const DEFAULT_BACKOFF_BASE_MS = 1_000;
 const DEFAULT_BACKOFF_MAX_MS = 30_000;
 const DEFAULT_STABLE_PERIOD_MS = 60_000;
 const DEFAULT_REFRESH_RETRY_MS = 5_000;
-/** The relay listens for the reverse forward on loopback in every mode. */
-const RELAY_BIND_HOST = "127.0.0.1";
+const DEFAULT_REGISTER_RETRY_BASE_MS = 250;
+const DEFAULT_REGISTER_RETRY_MAX_MS = 2_000;
+/** The Gateway relay listens for the reverse forward on loopback in every mode. */
+const RUNNER_RELAY_BIND_HOST = "127.0.0.1";
 
 export interface PublishOptions {
-  /** The relay SSH settings, including the test spawn seam. */
+  /** The Gateway relay SSH settings, including the test spawn seam. */
   tunnel: TunnelConfig;
   /** The loopback port the Slot's Gateway listens on. */
   gatewayPort: number;
-  /** The Slot name registered with the relay. */
+  /** The Slot name registered with the Gateway relay. */
   slot: string;
   /** The stable consumer endpoint; absent or blank means local mode. */
   stable?: GatewayAddress;
-  /** The route token. A blank token fails closed and retries. */
+  /** The route token. A blank token fails closed. */
   token?: string;
-  /** The relay's admin port; defaults to 8787. */
+  /** The Gateway relay's admin port; defaults to 8787. */
   adminPort?: number;
-  /** The relay's route port range; defaults to 39000-39999. */
+  /** The Gateway relay's route port range; defaults to 39000-39999. */
   portMin?: number;
   portMax?: number;
   /** A success older than this reports no endpoint; defaults to 90 s. */
@@ -76,6 +82,10 @@ export interface PublishOptions {
   stablePeriodMs?: number;
   /** The wait before a failed refresh is retried; defaults to 5 s. */
   refreshRetryMs?: number;
+  /** The first wait before a failed initial registration; defaults to 250 ms. */
+  registerRetryBaseMs?: number;
+  /** The cap on that wait; defaults to 2 s. */
+  registerRetryMaxMs?: number;
   /** How long an explicitly requested port may run before it is accepted. */
   acceptTimeoutMs?: number;
   /** Test seams. */
@@ -90,7 +100,7 @@ export interface PublishOptions {
   log?: (line: string) => void;
 }
 
-/** The relay fields the runner entry point forwards from its environment. */
+/** The Gateway relay fields the runner entry point forwards from its environment. */
 export type RelayPublishOptions = Omit<
   PublishOptions,
   "tunnel" | "gatewayPort" | "slot" | "onChange" | "log"
@@ -167,7 +177,7 @@ export async function startPublisher(options: PublishOptions): Promise<Publisher
   const config = options.tunnel;
   const host = config.host.trim();
   const user = config.user.trim();
-  if (host === "" || user === "") throw new Error("the tunnel needs a relay host and user");
+  if (host === "" || user === "") throw new Error("the tunnel needs a Gateway relay host and user");
 
   const log = options.log ?? (() => {});
   const now = options.now ?? Date.now;
@@ -194,7 +204,7 @@ export async function startPublisher(options: PublishOptions): Promise<Publisher
       if (!running) return;
       running = false;
       current = null;
-      log("tunnel: exited — publishing no gateway");
+      log("tunnel: exited; publishing no gateway");
       onChange(null);
     });
     return {
@@ -209,7 +219,7 @@ export async function startPublisher(options: PublishOptions): Promise<Publisher
     };
   }
 
-  const relay = stable;
+  const stableEndpoint = stable;
   const token = options.token?.trim() ?? "";
   const adminPort = options.adminPort ?? DEFAULT_ADMIN_PORT;
   const portMin = options.portMin ?? DEFAULT_ROUTE_PORT_MIN;
@@ -219,6 +229,11 @@ export async function startPublisher(options: PublishOptions): Promise<Publisher
   const backoffMax = Math.max(backoffBase, options.backoffMaxMs ?? DEFAULT_BACKOFF_MAX_MS);
   const stablePeriodMs = options.stablePeriodMs ?? DEFAULT_STABLE_PERIOD_MS;
   const refreshRetryMs = options.refreshRetryMs ?? DEFAULT_REFRESH_RETRY_MS;
+  const registerRetryBase = options.registerRetryBaseMs ?? DEFAULT_REGISTER_RETRY_BASE_MS;
+  const registerRetryMax = Math.max(
+    registerRetryBase,
+    options.registerRetryMaxMs ?? DEFAULT_REGISTER_RETRY_MAX_MS,
+  );
   const pickLocalPort = options.pickLocalPort ?? freeLoopbackPort;
   const fetchImpl =
     options.fetch ?? ((input: string | URL | Request, init?: RequestInit) => fetch(input, init));
@@ -265,13 +280,19 @@ export async function startPublisher(options: PublishOptions): Promise<Publisher
     onChange(next);
   };
 
-  const register = async (port: number, localPort: number): Promise<boolean> => {
+  /**
+   * Register one route. `failed` is a transport error: the child may still be
+   * healthy and the admin forward may not be up yet. `refused` is the Gateway
+   * relay answering no (a bad token, or a port it will not accept), which a retry
+   * on the same port cannot fix.
+   */
+  const register = async (port: number, localPort: number): Promise<"ok" | "refused" | "failed"> => {
     if (token === "") {
       if (!warnedToken) {
         warnedToken = true;
-        log(`tunnel: ${RELAY_TOKEN_ENV} is blank; the route cannot be registered`);
+        log(`tunnel: ${RUNNER_RELAY_TOKEN_ENV} is blank; the route cannot be registered`);
       }
-      return false;
+      return "refused";
     }
     try {
       const response = await fetchImpl(`http://127.0.0.1:${localPort}/v1/route`, {
@@ -283,13 +304,48 @@ export async function startPublisher(options: PublishOptions): Promise<Publisher
         body: JSON.stringify({ slot: options.slot, port }),
       });
       if (!response.ok) {
-        log(`tunnel: route registration refused (${response.status})`);
-        return false;
+        log(`tunnel: Gateway relay route registration refused (${response.status})`);
+        return "refused";
       }
-      return true;
+      return "ok";
     } catch (error) {
-      log(`tunnel: route registration failed (${(error as Error).message})`);
-      return false;
+      const cause = (error as { cause?: unknown }).cause;
+      const causeText =
+        cause === undefined
+          ? ""
+          : ` (cause: ${cause instanceof Error ? cause.message : String(cause)})`;
+      log(`tunnel: Gateway relay route registration failed${causeText}: ${(error as Error).message}`);
+      return "failed";
+    }
+  };
+
+  /**
+   * Register the first route for a freshly opened child. ssh can accept the
+   * reverse forward before the `-L` admin forward is up, so the first fetch can
+   * fail on a healthy tunnel. Retry a transport failure with bounded backoff
+   * until it succeeds, or stop retrying when the child exits or the publisher is
+   * stopped: a transient fetch failure must not close a tunnel that is working.
+   * A Gateway relay refusal is returned at once so the caller can try another port.
+   */
+  const registerOnOpen = async (
+    port: number,
+    localPort: number,
+    opened: Tunnel,
+  ): Promise<boolean> => {
+    let exited = false;
+    void opened.exited.then(() => {
+      exited = true;
+    });
+    let delay = registerRetryBase;
+    for (;;) {
+      if (stopped || exited) return false;
+      const result = await register(port, localPort);
+      if (result === "ok") return true;
+      if (result === "refused") return false;
+      if (stopped || exited) return false;
+      log(`tunnel: Gateway relay route registration retrying in ${delay} ms`);
+      await wait(delay);
+      delay = Math.min(registerRetryMax, delay * 2);
     }
   };
 
@@ -297,10 +353,10 @@ export async function startPublisher(options: PublishOptions): Promise<Publisher
     if (stopped || !up || routePort === null || localAdminPort === null) return;
     const port = routePort;
     const localPort = localAdminPort;
-    let ok = await register(port, localPort);
+    let ok = (await register(port, localPort)) === "ok";
     if (!ok && !stopped) {
       await wait(refreshRetryMs);
-      if (!stopped) ok = await register(port, localPort);
+      if (!stopped) ok = (await register(port, localPort)) === "ok";
     }
     if (ok) lastRegisteredAt = now();
     if (!stopped) notify();
@@ -330,7 +386,7 @@ export async function startPublisher(options: PublishOptions): Promise<Publisher
         opened = await openTunnel({
           ...config,
           gatewayPort: options.gatewayPort,
-          bindHost: config.bindHost?.trim() || RELAY_BIND_HOST,
+          bindHost: config.bindHost?.trim() || RUNNER_RELAY_BIND_HOST,
           requestedPort: requested,
           adminPort,
           localAdminPort: localPort,
@@ -349,7 +405,7 @@ export async function startPublisher(options: PublishOptions): Promise<Publisher
         await opened.close();
         break;
       }
-      const registered = await register(opened.address.port, localPort);
+      const registered = await registerOnOpen(opened.address.port, localPort, opened);
       if (!registered) {
         log("tunnel: the route was not registered; retrying");
         await opened.close();
@@ -361,9 +417,9 @@ export async function startPublisher(options: PublishOptions): Promise<Publisher
       localAdminPort = localPort;
       lastRegisteredAt = now();
       const openedAt = now();
-      value = relay;
+      value = stableEndpoint;
       up = true;
-      log(`tunnel: routed port ${routePort} as ${relay.host}:${relay.port}`);
+      log(`tunnel: routed port ${routePort} as ${stableEndpoint.host}:${stableEndpoint.port}`);
       notify();
       await opened.exited;
       if (child === opened) child = null;
@@ -371,7 +427,7 @@ export async function startPublisher(options: PublishOptions): Promise<Publisher
       value = null;
       routePort = null;
       localAdminPort = null;
-      log("tunnel: exited — publishing no gateway");
+      log("tunnel: exited; publishing no gateway");
       notify();
       if (stopped) break;
       if (now() - openedAt >= stablePeriodMs) attempt = 0;

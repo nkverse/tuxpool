@@ -31,8 +31,10 @@ export interface ProbeEndpoint {
 /**
  * Parse an echo URL. Only plain `http:` is supported: the tunnel is raw TCP, so
  * `https:` would need a TLS client layered over it, which the probe does not do.
+ * It is exported so the live-proof harness validates an endpoint with the same
+ * rule the probe applies, instead of a second parser that could drift.
  */
-function parseProbeEndpoint(raw: string): ProbeEndpoint | null {
+export function parseProbeEndpoint(raw: string): ProbeEndpoint | null {
   let url: URL;
   try {
     url = new URL(raw);

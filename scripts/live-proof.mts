@@ -31,12 +31,13 @@
 import { pathToFileURL } from "node:url";
 import {
   connectLeaseClient,
+  parseProbeEndpoint,
   type LeaseClientOptions,
   type LeaseNextResult,
   type LeaseProbeResult,
   type LeaseSession,
+  type ProbeEndpoint,
 } from "@tuxpool/lease-client";
-import { parseProbeEndpoint, type ProbeEndpoint } from "../src/tree.ts";
 
 export const EXIT_OK = 0;
 export const EXIT_CANNOT_START = 2;

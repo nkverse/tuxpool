@@ -335,7 +335,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         lastProductiveAt: health.lastProductiveAt,
         runId: options.runId ?? null,
         // The endpoint the Slot's publisher reports; null until the tunnel is
-        // open and, in relay mode, its route is registered.
+        // open and, in Gateway relay mode, its route is registered.
         gateway: publisher?.gateway() ?? null,
         // The same deadline the hold loop uses; a Lease must not outlive it.
         holdUntil,
@@ -970,7 +970,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       }
       // The route lives as long as the heartbeat that refreshes it: a failed
       // refresh is retried, and past the route deadline the report stops
-      // naming an endpoint the relay would refuse.
+      // naming an endpoint the Gateway relay would refuse.
       await refreshTunnel();
       // A cross-Slot duplicate found at the heartbeat is a death detected outside
       // the probe cadence: replace it before the next heartbeat, not a minute later.

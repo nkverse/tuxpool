@@ -506,6 +506,13 @@ test("the admin listener is loopback only and reports routes and counters", asyn
     assert.match(metrics, /tuxpool_relay_connections_total [1-9]\d*/);
     assert.match(metrics, /tuxpool_relay_connections_active 0/);
     assert.match(metrics, /tuxpool_relay_routes_live 1/);
+    assert.deepEqual(
+      router.metrics().slotBytes["slot-live"],
+      { bytesIn: 5, bytesOut: 5 },
+      "bytes are attributed to the Slot the token named",
+    );
+    assert.match(metrics, /tuxpool_relay_slot_bytes_in_total\{slot="slot-live"\} 5/);
+    assert.match(metrics, /tuxpool_relay_slot_bytes_out_total\{slot="slot-live"\} 5/);
   } finally {
     await router.close();
     await gateway.close();

@@ -90,6 +90,7 @@ export {
   type Router,
   type RouterMetrics,
   type RouterOptions,
+  type SlotByteCount,
 } from "./router";
 export {
   RouterConfigError,

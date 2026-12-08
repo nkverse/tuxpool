@@ -70,8 +70,6 @@ const PROXY_ROUTES: Record<string, string> = {
   "/v1/list": "/list",
   "/v1/snapshot": "/snapshot",
   "/v1/config": "/config",
-  // Gated by a test-only Durable Object env; without it the object answers 404.
-  "/v1/test/stored-leases": "/test/stored-leases",
 };
 
 export default {

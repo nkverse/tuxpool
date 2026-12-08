@@ -32,20 +32,20 @@ export type TunnelSpawn = (
 export interface TunnelConfig {
   /** The relay host the runner connects out to. */
   host: string;
-  /** The relay host account that owns the forward. */
+  /** The account on the Gateway relay that owns the forward. */
   user: string;
-  /** The relay host's SSH port; omitted means the ssh default, 22. */
+  /** The Gateway relay's SSH port; omitted means the ssh default, 22. */
   port?: number;
   /** Identity file; pinned with `IdentitiesOnly=yes` when set. */
   keyPath?: string;
   /**
-   * The relay-side bind address. Omitted keeps today's `0:<host>:<port>` form,
-   * which sshd binds on loopback because `GatewayPorts=no` is always set.
+   * The Gateway relay-side bind address. Omitted keeps today's `0:<host>:<port>`
+   * form, which sshd binds on loopback because `GatewayPorts=no` is always set.
    */
   bindHost?: string;
-  /** The host the relay dials on this runner; the Gateway's loopback by default. */
+  /** The host the Gateway relay dials on this runner; the Gateway's loopback by default. */
   publishedHost?: string;
-  /** A relay port to ask for; `0` or omitted lets ssh allocate one. */
+  /** A Gateway relay port to ask for; `0` or omitted lets ssh allocate one. */
   requestedPort?: number;
   /** Test seam; defaults to `child_process.spawn`. */
   spawn?: TunnelSpawn;
@@ -56,7 +56,7 @@ export interface TunnelConfig {
 export interface TunnelOptions extends TunnelConfig {
   /** The loopback port the Slot's Gateway listens on. */
   gatewayPort: number;
-  /** The relay admin port to reach through a loopback local forward. */
+  /** The Gateway relay admin port to reach through a loopback local forward. */
   adminPort?: number;
   /** The local loopback port for that forward; required with `adminPort`. */
   localAdminPort?: number;
@@ -66,7 +66,7 @@ export interface TunnelOptions extends TunnelConfig {
 }
 
 export interface Tunnel {
-  /** The relay loopback address the reverse forward published. */
+  /** The Gateway relay loopback address the reverse forward published. */
   address: GatewayAddress;
   /** Resolves when the ssh child exits, for any reason. */
   exited: Promise<void>;
@@ -78,8 +78,8 @@ function sshArgs(options: TunnelOptions): string[] {
   const bindHost = options.bindHost?.trim() ?? "";
   const publishedHost = options.publishedHost?.trim() || PUBLISHED_HOST;
   // The v1 form `0:host:port` stays untouched so local tests keep their contract;
-  // relay mode names the loopback bind explicitly, which is what the relay
-  // runbook's PermitListen rule checks.
+  // Gateway relay mode names the loopback bind explicitly, which is what the
+  // Gateway relay runbook's PermitListen rule checks.
   const bind =
     bindHost === "" && options.requestedPort === undefined
       ? "0"
@@ -98,8 +98,8 @@ function sshArgs(options: TunnelOptions): string[] {
     "ServerAliveInterval=15",
     "-o",
     "ServerAliveCountMax=3",
-    // The forward is for this consumer alone: the relay must not open it to the
-    // world, so a stranger can never reach the Gateway.
+    // The forward is for this consumer alone: the Gateway relay must not open it
+    // to the world, so a stranger can never reach the Gateway.
     "-o",
     "GatewayPorts=no",
   ];
@@ -132,11 +132,11 @@ async function stop(child: ChildProcess, exited: Promise<void>): Promise<void> {
 }
 
 /**
- * Open one reverse tunnel and wait until ssh publishes the relay port.
+ * Open one reverse tunnel and wait until ssh publishes the Gateway relay port.
  *
  * A blank host or user is a configuration answer, not a crash: it is refused
  * before any process starts. Once the child is running, any exit before the port
- * is known is a refusal too, so a bad key or unreachable relay shows as no
+ * is known is a refusal too, so a bad key or unreachable Gateway relay shows as no
  * supply.
  *
  * An explicit requested port is not reported by ssh on success, so it counts as
@@ -202,7 +202,7 @@ export function openTunnel(options: TunnelOptions): Promise<Tunnel> {
       if (settled) return;
       settled = true;
       clear();
-      options.log?.(`relay port ${port} accepted`);
+      options.log?.(`Gateway relay port ${port} accepted`);
       resolve({
         address: { host: options.bindHost?.trim() || PUBLISHED_HOST, port },
         exited,
@@ -217,7 +217,7 @@ export function openTunnel(options: TunnelOptions): Promise<Tunnel> {
       timer.unref?.();
     } else {
       timer = setTimeout(() => {
-        fail(new Error(`ssh did not allocate a relay port within ${timeoutMs} ms`));
+        fail(new Error(`ssh did not allocate a Gateway relay port within ${timeoutMs} ms`));
       }, timeoutMs);
       timer.unref?.();
     }
@@ -246,8 +246,8 @@ export function openTunnel(options: TunnelOptions): Promise<Tunnel> {
       fail(
         new Error(
           requestedPort > 0
-            ? `ssh exited before accepting the requested relay port (${signal ?? "code"})`
-            : `ssh exited before allocating a relay port (${signal ?? "code"})`,
+            ? `ssh exited before accepting the requested Gateway relay port (${signal ?? "code"})`
+            : `ssh exited before allocating a Gateway relay port (${signal ?? "code"})`,
         ),
       );
     });

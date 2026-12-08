@@ -20,6 +20,7 @@ import type net from "node:net";
 
 import {
   LEASE_TOKEN_VERSION,
+  readLeaseTokenClaims,
   verifyLeaseToken,
   type LeaseClaims,
 } from "@tuxpool/protocol";
@@ -70,47 +71,6 @@ export interface GatewayOptions {
 interface LeaseSession {
   readonly socket: net.Socket;
   readonly claims: LeaseClaims;
-}
-
-/** A token payload read without verifying it, only to name the Lease in a log. */
-interface UnverifiedClaim {
-  version: number;
-  lease: string;
-  slot: string;
-  exit: string;
-  expiresAt: number;
-}
-
-/**
- * Read the token payload the Router already reads: base64url JSON, no signature
- * check. It exists only so a failed authentication can name the Lease it came
- * from, and its fields are re-verified before anything is logged.
- */
-function readUnverifiedClaim(token: string): UnverifiedClaim | null {
-  const separator = token.indexOf(".");
-  if (separator <= 0) return null;
-  const encoded = token.slice(0, separator);
-  if (!/^[A-Za-z0-9_-]+$/.test(encoded) || encoded.length % 4 === 1) return null;
-  let raw: unknown;
-  try {
-    raw = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
-  } catch {
-    return null;
-  }
-  if (typeof raw !== "object" || raw === null) return null;
-  const value = raw as Record<string, unknown>;
-  if (typeof value.v !== "number" || !Number.isSafeInteger(value.v)) return null;
-  if (typeof value.l !== "string" || value.l === "") return null;
-  if (typeof value.s !== "string" || value.s === "") return null;
-  if (typeof value.e !== "string" || value.e === "") return null;
-  if (typeof value.x !== "number" || !Number.isSafeInteger(value.x)) return null;
-  return {
-    version: value.v,
-    lease: value.l,
-    slot: value.s,
-    exit: value.e,
-    expiresAt: value.x,
-  };
 }
 
 export async function startGateway(options: GatewayOptions): Promise<SocksServer> {
@@ -174,7 +134,7 @@ export async function startGateway(options: GatewayOptions): Promise<SocksServer
    */
   const isSignatureFailure = async (
     token: string,
-    unverified: UnverifiedClaim,
+    unverified: LeaseClaims,
   ): Promise<boolean> => {
     if (unverified.version !== LEASE_TOKEN_VERSION) return false;
     if (unverified.expiresAt <= Date.now()) return false;
@@ -194,7 +154,7 @@ export async function startGateway(options: GatewayOptions): Promise<SocksServer
       username,
     });
     if (claims === null) {
-      const unverified = readUnverifiedClaim(password);
+      const unverified = readLeaseTokenClaims(password);
       if (
         unverified !== null &&
         !signatureRefused.has(unverified.lease) &&

@@ -166,6 +166,75 @@ test("a refused registration reports no endpoint and retries another route port"
   }
 });
 
+test("a first fetch failure does not close a healthy tunnel; the registration is retried", async () => {
+  const ssh = fakeSsh(() => ({ FAKE_SSH_EXIT_AFTER_MS: "5000" }));
+  const logs: string[] = [];
+  const calls: RouteCall[] = [];
+  const failTwice = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const index = calls.length;
+    calls.push({ url: String(input), init });
+    if (index < 2) {
+      throw new TypeError("fetch failed", {
+        cause: new Error("connect ECONNREFUSED 127.0.0.1:18787"),
+      });
+    }
+    return new Response("{}", { status: 200 });
+  };
+  const publisher = await startPublisher({
+    ...base,
+    ...quiet({ log: (line) => logs.push(line) }),
+    tunnel: { ...base.tunnel, requestedPort: 39100, spawn: ssh.spawn },
+    fetch: failTwice as typeof fetch,
+  });
+  try {
+    await until(() => publisher.gateway() !== null, "the retried registration");
+    assert.equal(calls.length, 3, "the failed fetch is retried in place");
+    assert.equal(
+      ssh.calls.length,
+      1,
+      "a first fetch failure never closes and reopens the healthy ssh child",
+    );
+    assert.deepEqual(publisher.gateway(), STABLE);
+    assert.ok(
+      logs.some((line) => line.includes("registration failed") && line.includes("cause:")),
+      "the fetch failure cause is logged",
+    );
+  } finally {
+    await publisher.stop();
+  }
+});
+
+test("a child that exits during the registration retry is reported as a tunnel failure", async () => {
+  const logs: string[] = [];
+  const seen: (GatewayAddress | null)[] = [];
+  const ssh = fakeSsh(() => ({ FAKE_SSH_EXIT_AFTER_MS: "80" }));
+  const net = fakeNet(() => "fail");
+  const publisher = await startPublisher({
+    ...base,
+    ...quiet({
+      acceptTimeoutMs: 10,
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 5))),
+      log: (line) => logs.push(line),
+      onChange: (gateway) => seen.push(gateway),
+    }),
+    tunnel: { ...base.tunnel, requestedPort: 39100, spawn: ssh.spawn },
+    fetch: net.fetch,
+  });
+  try {
+    await until(
+      () => logs.some((line) => line.includes("the route was not registered")),
+      "the tunnel failure",
+    );
+    assert.equal(publisher.gateway(), null, "a dead child reports no endpoint");
+    assert.ok(
+      seen.every((gateway) => gateway === null),
+      "the endpoint is never reported on a child that has gone",
+    );
+  } finally {
+    await publisher.stop();
+  }
+});
+
 test("a reconnect replaces the route and keeps the reported endpoint", async () => {
   const ssh = fakeSsh((call) =>
     call === 0

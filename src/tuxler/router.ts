@@ -22,6 +22,7 @@ import http from "node:http";
 import net from "node:net";
 import { timingSafeEqual } from "node:crypto";
 
+import { readLeaseTokenClaims } from "@tuxpool/protocol";
 import {
   METHOD_USERNAME_PASSWORD,
   SOCKS_VERSION,
@@ -120,9 +121,16 @@ export class RouteTable {
   }
 }
 
+export interface SlotByteCount {
+  bytesIn: number;
+  bytesOut: number;
+}
+
 export interface RouterMetrics {
   bytesIn: number;
   bytesOut: number;
+  /** Payload bytes attributed to the Slot the token named, by Slot name. */
+  slotBytes: Record<string, SlotByteCount>;
   connections: number;
   refusals: number;
   active: number;
@@ -160,21 +168,9 @@ interface RouteTokenClaims {
  * refused there.
  */
 export function readRouteTokenClaims(token: string): RouteTokenClaims | null {
-  const separator = token.indexOf(".");
-  if (separator <= 0 || separator === token.length - 1) return null;
-  const encoded = token.slice(0, separator);
-  if (!/^[A-Za-z0-9_-]+$/.test(encoded) || encoded.length % 4 === 1) return null;
-  let raw: unknown;
-  try {
-    raw = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
-  } catch {
-    return null;
-  }
-  if (typeof raw !== "object" || raw === null) return null;
-  const value = raw as Record<string, unknown>;
-  if (typeof value.s !== "string" || value.s === "") return null;
-  if (typeof value.l !== "string" || value.l === "") return null;
-  return { slot: value.s, lease: value.l };
+  const claims = readLeaseTokenClaims(token);
+  if (claims === null) return null;
+  return { slot: claims.slot, lease: claims.lease };
 }
 
 const GREETING_FAILURE = [SOCKS_VERSION, 0xff] as const;
@@ -266,6 +262,7 @@ export async function startRouter(
     ...(options.now === undefined ? {} : { now: options.now }),
   });
   const stats = { bytesIn: 0, bytesOut: 0, connections: 0, refusals: 0, active: 0 };
+  const slotBytes = new Map<string, SlotByteCount>();
   const perSource = new Map<string, number>();
   const socksSockets = new Set<net.Socket>();
   const adminSockets = new Set<net.Socket>();
@@ -326,7 +323,13 @@ export async function startRouter(
     adminPort,
     adminUrl: `http://${config.adminHost}:${adminPort}`,
     routes: () => routes.list(),
-    metrics: () => ({ ...stats, liveRoutes: routes.list().length }),
+    metrics: () => ({
+      ...stats,
+      slotBytes: Object.fromEntries(
+        [...slotBytes].map(([slot, entry]) => [slot, { ...entry }]),
+      ),
+      liveRoutes: routes.list().length,
+    }),
     close: async () => {
       if (closed) return;
       closed = true;
@@ -366,6 +369,25 @@ export async function startRouter(
     let bytesOut = 0;
     let failed = false;
     let loggedRoute = false;
+
+    /** Attribute payload bytes to the Slot the token named, once it is known. */
+    const countIn = (count: number): void => {
+      bytesIn += count;
+      stats.bytesIn += count;
+      if (claims === null) return;
+      const entry = slotBytes.get(claims.slot) ?? { bytesIn: 0, bytesOut: 0 };
+      entry.bytesIn += count;
+      slotBytes.set(claims.slot, entry);
+    };
+
+    const countOut = (count: number): void => {
+      bytesOut += count;
+      stats.bytesOut += count;
+      if (claims === null) return;
+      const entry = slotBytes.get(claims.slot) ?? { bytesIn: 0, bytesOut: 0 };
+      entry.bytesOut += count;
+      slotBytes.set(claims.slot, entry);
+    };
 
     const routeLine = (): void => {
       if (claims === null || loggedRoute) return;
@@ -431,8 +453,7 @@ export async function startRouter(
 
     const onGatewayData = (chunk: Buffer): void => {
       if (phase === "open") {
-        bytesOut += chunk.length;
-        stats.bytesOut += chunk.length;
+        countOut(chunk.length);
         if (!client.destroyed) client.write(chunk);
         return;
       }
@@ -477,24 +498,20 @@ export async function startRouter(
       client.off("data", onClientData);
       socket.off("data", onGatewayData);
       socket.on("data", (chunk: Buffer) => {
-        bytesOut += chunk.length;
-        stats.bytesOut += chunk.length;
+        countOut(chunk.length);
         if (!client.destroyed) client.write(chunk);
       });
       if (gatewayRest.length > 0) {
-        bytesOut += gatewayRest.length;
-        stats.bytesOut += gatewayRest.length;
+        countOut(gatewayRest.length);
         client.write(gatewayRest);
       }
       if (pending.length > 0) {
-        bytesIn += pending.length;
-        stats.bytesIn += pending.length;
+        countIn(pending.length);
         socket.write(pending);
         pending = Buffer.alloc(0);
       }
       client.on("data", (chunk: Buffer) => {
-        bytesIn += chunk.length;
-        stats.bytesIn += chunk.length;
+        countIn(chunk.length);
         if (!socket.destroyed) socket.write(chunk);
       });
       client.on("end", () => socket.end());
@@ -618,6 +635,14 @@ export async function startRouter(
 
     if (method === "GET" && path === "/metrics") {
       const live = routes.list().length;
+      const slotLines = [...slotBytes.keys()].sort().flatMap((slot) => {
+        const entry = slotBytes.get(slot) ?? { bytesIn: 0, bytesOut: 0 };
+        const label = slot.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+        return [
+          `tuxpool_relay_slot_bytes_in_total{slot="${label}"} ${entry.bytesIn}`,
+          `tuxpool_relay_slot_bytes_out_total{slot="${label}"} ${entry.bytesOut}`,
+        ];
+      });
       const text = [
         "# HELP tuxpool_relay_bytes_in_total Bytes received from SOCKS clients.",
         "# TYPE tuxpool_relay_bytes_in_total counter",
@@ -625,6 +650,15 @@ export async function startRouter(
         "# HELP tuxpool_relay_bytes_out_total Bytes sent to SOCKS clients.",
         "# TYPE tuxpool_relay_bytes_out_total counter",
         `tuxpool_relay_bytes_out_total ${stats.bytesOut}`,
+        ...(slotLines.length === 0
+          ? []
+          : [
+              "# HELP tuxpool_relay_slot_bytes_in_total Bytes received from SOCKS clients per Slot.",
+              "# TYPE tuxpool_relay_slot_bytes_in_total counter",
+              "# HELP tuxpool_relay_slot_bytes_out_total Bytes sent to SOCKS clients per Slot.",
+              "# TYPE tuxpool_relay_slot_bytes_out_total counter",
+            ]),
+        ...slotLines,
         "# TYPE tuxpool_relay_connections_total counter",
         `tuxpool_relay_connections_total ${stats.connections}`,
         "# TYPE tuxpool_relay_connections_active gauge",

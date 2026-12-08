@@ -37,6 +37,7 @@ export {
 export {
   LEASE_TOKEN_VERSION,
   MAX_LEASE_TOKEN_BYTES,
+  readLeaseTokenClaims,
   signLeaseToken,
   verifyLeaseToken,
   type LeaseClaims,

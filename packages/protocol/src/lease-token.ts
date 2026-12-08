@@ -114,6 +114,30 @@ function parseClaims(raw: unknown): LeaseClaims | null {
   return { version: value.v, lease: value.l, slot: value.s, exit: value.e, expiresAt: value.x };
 }
 
+/**
+ * Read the claims from a token payload without verifying the signature.
+ *
+ * The Router uses this to choose a route and the Gateway uses it only to name a
+ * Lease in a refusal line. Neither may treat the result as authenticated: the
+ * HMAC check stays in `verifyLeaseToken`. The shape rule is the same one the
+ * verifier applies, so a payload this reader accepts is never one the verifier
+ * would reject for its shape alone.
+ */
+export function readLeaseTokenClaims(token: string): LeaseClaims | null {
+  if (token.length === 0 || token.length > MAX_LEASE_TOKEN_BYTES) return null;
+  const separator = token.indexOf(".");
+  if (separator <= 0 || separator === token.length - 1) return null;
+  const payloadBytes = fromBase64Url(token.slice(0, separator));
+  if (payloadBytes === null) return null;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(decoder.decode(payloadBytes));
+  } catch {
+    return null;
+  }
+  return parseClaims(raw);
+}
+
 export async function signLeaseToken(secret: string, claims: LeaseClaims): Promise<string> {
   const payload: LeasePayload = {
     v: claims.version,

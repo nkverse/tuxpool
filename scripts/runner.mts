@@ -24,16 +24,16 @@ import {
   GATEWAY_SWEEP_MS_ENV,
 } from "../src/tuxler/gateway.ts";
 import {
-  RELAY_ADMIN_PORT_ENV,
-  RELAY_ROUTE_DEADLINE_ENV,
-  RELAY_ROUTE_PORT_ENV,
-  RELAY_ROUTE_PORT_MAX_ENV,
-  RELAY_ROUTE_PORT_MIN_ENV,
-  RELAY_STABLE_HOST_ENV,
-  RELAY_STABLE_PORT_ENV,
-  RELAY_TOKEN_ENV,
-  TUNNEL_BIND_HOST_ENV,
-  TUNNEL_PUBLISHED_HOST_ENV,
+  RUNNER_RELAY_ADMIN_PORT_ENV,
+  RUNNER_RELAY_ROUTE_DEADLINE_ENV,
+  RUNNER_RELAY_ROUTE_PORT_ENV,
+  RUNNER_RELAY_ROUTE_PORT_MAX_ENV,
+  RUNNER_RELAY_ROUTE_PORT_MIN_ENV,
+  RUNNER_RELAY_STABLE_HOST_ENV,
+  RUNNER_RELAY_STABLE_PORT_ENV,
+  RUNNER_RELAY_TOKEN_ENV,
+  RUNNER_TUNNEL_BIND_HOST_ENV,
+  RUNNER_TUNNEL_PUBLISHED_HOST_ENV,
   type RelayPublishOptions,
 } from "../src/tunnel-publish.ts";
 
@@ -74,9 +74,9 @@ const relayPort = /^\d+$/.test(relayPortRaw) ? Number.parseInt(relayPortRaw, 10)
 // The reverse forward binds loopback on the relay and dials the Gateway's
 // loopback here. The requested port is normally set with the stable endpoint;
 // without one ssh allocates a port and the published address is local.
-const tunnelBindHost = (process.env[TUNNEL_BIND_HOST_ENV] ?? "").trim();
-const tunnelPublishedHost = (process.env[TUNNEL_PUBLISHED_HOST_ENV] ?? "").trim();
-const envRoutePort = envNumber(RELAY_ROUTE_PORT_ENV);
+const tunnelBindHost = (process.env[RUNNER_TUNNEL_BIND_HOST_ENV] ?? "").trim();
+const tunnelPublishedHost = (process.env[RUNNER_TUNNEL_PUBLISHED_HOST_ENV] ?? "").trim();
+const envRoutePort = envNumber(RUNNER_RELAY_ROUTE_PORT_ENV);
 const tunnel =
   relayHost.trim() === "" || relayUser.trim() === ""
     ? undefined
@@ -94,12 +94,12 @@ const tunnel =
 
 // The Gateway relay's stable endpoint and route token. A blank host means local
 // mode: the slot publishes the tunnel's own loopback port and registers nothing.
-const stableHost = (process.env[RELAY_STABLE_HOST_ENV] ?? "").trim();
-const stablePort = envNumber(RELAY_STABLE_PORT_ENV);
-const envAdminPort = envNumber(RELAY_ADMIN_PORT_ENV);
-const envPortMin = envNumber(RELAY_ROUTE_PORT_MIN_ENV);
-const envPortMax = envNumber(RELAY_ROUTE_PORT_MAX_ENV);
-const envDeadlineSeconds = envNumber(RELAY_ROUTE_DEADLINE_ENV);
+const stableHost = (process.env[RUNNER_RELAY_STABLE_HOST_ENV] ?? "").trim();
+const stablePort = envNumber(RUNNER_RELAY_STABLE_PORT_ENV);
+const envAdminPort = envNumber(RUNNER_RELAY_ADMIN_PORT_ENV);
+const envPortMin = envNumber(RUNNER_RELAY_ROUTE_PORT_MIN_ENV);
+const envPortMax = envNumber(RUNNER_RELAY_ROUTE_PORT_MAX_ENV);
+const envDeadlineSeconds = envNumber(RUNNER_RELAY_ROUTE_DEADLINE_ENV);
 const relayOptions: RelayPublishOptions | undefined =
   stableHost === ""
     ? undefined
@@ -108,7 +108,7 @@ const relayOptions: RelayPublishOptions | undefined =
           host: stableHost,
           port: Number.isFinite(stablePort) && stablePort > 0 ? stablePort : 1080,
         },
-        token: (process.env[RELAY_TOKEN_ENV] ?? "").trim(),
+        token: (process.env[RUNNER_RELAY_TOKEN_ENV] ?? "").trim(),
         ...(Number.isFinite(envAdminPort) && envAdminPort > 0 ? { adminPort: envAdminPort } : {}),
         ...(Number.isFinite(envPortMin) ? { portMin: envPortMin } : {}),
         ...(Number.isFinite(envPortMax) ? { portMax: envPortMax } : {}),

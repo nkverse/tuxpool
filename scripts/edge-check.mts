@@ -1690,57 +1690,30 @@ async function main(): Promise<void> {
     assert.equal(runnerDemandRefusal.message, "demand is only for a consumer socket");
     ok("an operator socket and a runner socket cannot declare demand");
 
-    // The local Worker pauses once after persisting a Lease and before sending
-    // it. Reading storage in that window proves the order, not just the result.
-    const storedProbe = await fetch(`${url}/v1/test/stored-leases`, {
-      headers: { authorization: `Bearer ${token}` },
+    // The unit-level storage fake proves the persist happens before the send. Over
+    // the local Worker the observable half is that a Lease a consumer received is
+    // already in the stored snapshot the same Durable Object serves.
+    const orderedConsumer = await consumerSocket();
+    await waitFor(orderedConsumer.state, (m) => m.type === "hello", "ordered consumer hello");
+    orderedConsumer.ws.send(JSON.stringify({ type: "demand", parallel: 1, country: leaseCountry }));
+    await delay(200);
+    const orderedExit = leaseExit(0);
+    await api<RegisterResult>("/v1/register", { record: orderedExit });
+    const [orderedLease] = await waitForLeases(orderedConsumer.state, 1, "the ordered Lease");
+    const storedSnapshot = await api<{ leases: Array<{ id: string }> }>("/v1/snapshot");
+    assert.ok(
+      storedSnapshot.leases.some((lease) => lease.id === orderedLease.id),
+      "the Lease the consumer received is in the stored snapshot",
+    );
+    orderedConsumer.ws.send(JSON.stringify({ type: "release", id: orderedLease.id }));
+    await delay(200);
+    await api("/v1/unregister", {
+      ip: orderedExit.ip,
+      port: orderedExit.port,
+      slot: leaseSlot,
     });
-    if (!storedProbe.ok) {
-      console.log("  --  lease order check skipped: POOL_TEST_LEASE_PAUSE_MS is not set");
-    } else {
-      const orderedConsumer = await consumerSocket();
-      await waitFor(orderedConsumer.state, (m) => m.type === "hello", "ordered consumer hello");
-      orderedConsumer.ws.send(
-        JSON.stringify({ type: "demand", parallel: 1, country: leaseCountry }),
-      );
-      await delay(200);
-      const orderedExit = leaseExit(0);
-      const registering = api<RegisterResult>("/v1/register", { record: orderedExit });
-      let storedLease: { id: string; exit: string } | undefined;
-      const storedDeadline = Date.now() + 1_500;
-      while (Date.now() < storedDeadline) {
-        const stored = await api<{ leases: Array<{ id: string; exit: string }> }>(
-          "/v1/test/stored-leases",
-        );
-        storedLease = stored.leases.find(
-          (lease) => lease.exit === `${orderedExit.ip}:${orderedExit.port}`,
-        );
-        if (storedLease !== undefined) break;
-        await delay(50);
-      }
-      assert.ok(storedLease !== undefined, "the Lease is in storage before it is sent");
-      assert.deepEqual(
-        leasesOf(orderedConsumer.state),
-        [],
-        "the consumer has not received the stored Lease yet",
-      );
-      await registering;
-      const [orderedLease] = await waitForLeases(
-        orderedConsumer.state,
-        1,
-        "the ordered Lease",
-      );
-      assert.equal(orderedLease.id, storedLease.id, "the stored Lease is the one that is sent");
-      orderedConsumer.ws.send(JSON.stringify({ type: "release", id: orderedLease.id }));
-      await delay(200);
-      await api("/v1/unregister", {
-        ip: orderedExit.ip,
-        port: orderedExit.port,
-        slot: leaseSlot,
-      });
-      orderedConsumer.ws.close();
-      ok("a Lease is persisted before it is sent");
-    }
+    orderedConsumer.ws.close();
+    ok("a Lease the consumer receives is in the stored snapshot");
 
     const consumerOne = await consumerSocket();
     const consumerHello = (await waitFor(
