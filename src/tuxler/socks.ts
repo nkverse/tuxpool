@@ -25,12 +25,23 @@ export interface SocksTarget {
 /** Opens an exit tunnel for one destination: connect, send the header, stay open. */
 export type TunnelDialer = (target: SocksTarget) => Promise<Duplex>;
 
+/**
+ * Checks one SOCKS5 username/password pair. `null` refuses the client; a dialer
+ * serves that client's tunnels, which is how one listener serves many exits.
+ */
+export type SocksAuthenticator = (
+  username: string,
+  password: string,
+) => Promise<TunnelDialer | null> | TunnelDialer | null;
+
 export interface SocksServerOptions {
   /** Loopback only; any other host is refused. Defaults to `127.0.0.1`. */
   host?: string;
   /** `0` picks a free port. */
   port?: number;
   dial: TunnelDialer;
+  /** When set, the client must authenticate and its own dialer serves the tunnel. */
+  auth?: SocksAuthenticator;
   /** How long to wait for the destination's first sign of life. Defaults to 150 ms. */
   refusalWindowMs?: number;
   /** How the exit behind this listener is named in log lines. Defaults to `null`. */
@@ -63,6 +74,10 @@ const REPLY = {
 } as const;
 
 const NO_ACCEPTABLE_METHODS = [0x05, 0xff] as const;
+const METHOD_NO_AUTH = 0x00;
+const METHOD_USERNAME_PASSWORD = 0x02;
+const AUTH_SUCCEEDED = [0x01, 0x00] as const;
+const AUTH_REJECTED = [0x01, 0x01] as const;
 
 /** A peer address is loopback or it is not; IPv4-mapped IPv6 counts. */
 export function isLoopbackPeer(address: string | undefined): boolean {
@@ -137,6 +152,7 @@ export async function startSocksServer(options: SocksServerOptions): Promise<Soc
   let requests = 0;
   let refused = 0;
   const sockets = new Set<net.Socket>();
+  const authenticate = options.auth ?? null;
 
   const server = net.createServer((client) => {
     sockets.add(client);
@@ -152,7 +168,8 @@ export async function startSocksServer(options: SocksServerOptions): Promise<Soc
     client.setKeepAlive(true, 60_000);
 
     let buffer = Buffer.alloc(0);
-    let stage: "greeting" | "request" | "open" = "greeting";
+    let stage: "greeting" | "auth" | "authenticating" | "request" | "open" = "greeting";
+    let dialer: TunnelDialer = options.dial;
 
     const send = (bytes: readonly number[], end = false): void => {
       if (client.destroyed) return;
@@ -160,28 +177,7 @@ export async function startSocksServer(options: SocksServerOptions): Promise<Soc
       if (end) client.end();
     };
 
-    const onData = (chunk: Buffer): void => {
-      if (stage === "open") return;
-      buffer = Buffer.concat([buffer, chunk]);
-      if (stage === "greeting") {
-        if (buffer.length < 2) return;
-        if (buffer[0] !== 0x05) {
-          client.destroy();
-          return;
-        }
-        const methodCount = buffer[1];
-        if (buffer.length < 2 + methodCount) return;
-        const methods = buffer.subarray(2, 2 + methodCount);
-        buffer = buffer.subarray(2 + methodCount);
-        if (!methods.includes(0x00)) {
-          send(NO_ACCEPTABLE_METHODS, true);
-          return;
-        }
-        client.write(Buffer.from([0x05, 0x00]));
-        stage = "request";
-      }
-      if (stage !== "request") return;
-
+    const processRequest = (): void => {
       const parsed = parseRequest(buffer);
       if (parsed === null) return;
       client.off("data", onData);
@@ -199,10 +195,81 @@ export async function startSocksServer(options: SocksServerOptions): Promise<Soc
       void openTunnel(parsed.target, parsed.rest);
     };
 
+    /**
+     * The username/password exchange (RFC 1929) is the only method negotiated when
+     * a hook exists. A refused pair is answered on the wire before the close, so a
+     * client sees a rejection rather than a hang-up it cannot explain.
+     */
+    const acceptCredentials = async (username: string, password: string): Promise<void> => {
+      let chosen: TunnelDialer | null = null;
+      if (authenticate !== null) {
+        try {
+          chosen = await authenticate(username, password);
+        } catch {
+          chosen = null;
+        }
+      }
+      if (chosen === null) {
+        stage = "open";
+        send(AUTH_REJECTED, true);
+        return;
+      }
+      dialer = chosen;
+      client.write(Buffer.from(AUTH_SUCCEEDED));
+      stage = "request";
+      if (buffer.length > 0) processRequest();
+    };
+
+    const onData = (chunk: Buffer): void => {
+      if (stage === "open") return;
+      buffer = Buffer.concat([buffer, chunk]);
+      if (stage === "greeting") {
+        if (buffer.length < 2) return;
+        if (buffer[0] !== 0x05) {
+          client.destroy();
+          return;
+        }
+        const methodCount = buffer[1];
+        if (buffer.length < 2 + methodCount) return;
+        const methods = buffer.subarray(2, 2 + methodCount);
+        buffer = buffer.subarray(2 + methodCount);
+        const wanted = authenticate === null ? METHOD_NO_AUTH : METHOD_USERNAME_PASSWORD;
+        if (!methods.includes(wanted)) {
+          send(NO_ACCEPTABLE_METHODS, true);
+          return;
+        }
+        client.write(Buffer.from([0x05, wanted]));
+        stage = authenticate === null ? "request" : "auth";
+      }
+      if (stage === "auth") {
+        if (buffer.length < 2) return;
+        if (buffer[0] !== 0x01) {
+          stage = "open";
+          send(AUTH_REJECTED, true);
+          return;
+        }
+        const usernameLength = buffer[1];
+        if (buffer.length < 2 + usernameLength + 1) return;
+        const passwordLength = buffer[2 + usernameLength];
+        if (buffer.length < 3 + usernameLength + passwordLength) return;
+        const username = buffer.subarray(2, 2 + usernameLength).toString("latin1");
+        const passwordStart = 3 + usernameLength;
+        const password = buffer
+          .subarray(passwordStart, passwordStart + passwordLength)
+          .toString("latin1");
+        buffer = buffer.subarray(passwordStart + passwordLength);
+        stage = "authenticating";
+        void acceptCredentials(username, password);
+        return;
+      }
+      if (stage !== "request") return;
+      processRequest();
+    };
+
     const openTunnel = async (target: SocksTarget, rest: Buffer): Promise<void> => {
       let tunnel: Duplex;
       try {
-        tunnel = await options.dial(target);
+        tunnel = await dialer(target);
       } catch (error) {
         stage = "open";
         refused += 1;

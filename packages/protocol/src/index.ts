@@ -34,6 +34,14 @@ export {
   normaliseDeadlineScale,
   runtimeDeadlineMs,
 } from "./deadlines.ts";
+export {
+  LEASE_TOKEN_VERSION,
+  MAX_LEASE_TOKEN_BYTES,
+  signLeaseToken,
+  verifyLeaseToken,
+  type LeaseClaims,
+  type LeaseTokenExpectation,
+} from "./lease-token.ts";
 export { runtimePresentation, type RuntimePresentation } from "./presentation.ts";
 
 /** What a runner reports it is doing; the runner-facing protocol does not change. */
