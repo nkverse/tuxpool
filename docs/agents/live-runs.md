@@ -6,27 +6,57 @@ ticket must satisfy are in `spec-contracts.md`.
 
 ## When to use it
 
-A ticket needs live evidence: a claim about what the real relay, a real egress Bucket or a
-real probe sweep does, which the local seams (`npm run verify:worker`, `npm run e2e:browser`,
-`npm test`) cannot prove. §14 and §15 of `docs/measurements.md` are what this produces.
+A ticket needs live evidence: a claim about what the real Tuxler relay host, a real egress Bucket
+or a real probe sweep does, which the local seams (`npm run verify:worker`,
+`npm run e2e:browser`, `npm test`) cannot prove. §14 and §15 of `docs/measurements.md` are what
+this produces.
 
-## Publish host settings
+## Gateway relay settings
 
-The Slot publishes its Gateway by opening an outbound SSH reverse tunnel to the publish host.
-`cpaa` runs on that host, because the forward binds to its loopback. Settings:
+The Slot publishes its Gateway by opening an outbound SSH reverse tunnel to the Gateway relay.
+The consumer dials the Gateway relay's stable endpoint, not the runner, and does not run on the
+Gateway relay. The host is built from `deploy/gateway-relay/runbook.md`.
 
 | Setting | Kind | Meaning |
 |---|---|---|
-| `TUXPOOL_RELAY_HOST` | variable | The publish host a runner can reach. Blank means no tunnel. |
-| `TUXPOOL_RELAY_USER` | variable | The account that owns the reverse forward. |
+| `TUXPOOL_RELAY_HOST` | variable | The Gateway relay's SSH host, a public address or DNS name a runner can reach. Blank means no tunnel. |
+| `TUXPOOL_RELAY_USER` | variable | The Gateway relay SSH account, `tunnel` in the runbook. |
 | `TUXPOOL_RELAY_PORT` | variable | That account's SSH port. Blank means 22. |
-| `TUXPOOL_RELAY_SSH_KEY` | secret | The private key, whose public half is in that account's `authorized_keys`. |
-| `TUXPOOL_RELAY_TOKEN` | secret | Route registration at the Gateway relay. It is not a Lease or Pool credential. |
+| `TUXPOOL_RELAY_SSH_KEY` | secret | The private key for `tunnel@<gateway-relay>`; its public half is in that account's `authorized_keys`. |
+| `TUXPOOL_RELAY_STABLE_HOST` | variable | The stable endpoint host the consumer dials. Blank keeps local mode. |
+| `TUXPOOL_RELAY_STABLE_PORT` | variable | The stable endpoint port. Blank means 1080. |
+| `TUXPOOL_RELAY_ADMIN_PORT` | variable | The Gateway relay admin port, reached through the runner's loopback `-L`. Blank means 8787. |
+| `TUXPOOL_RELAY_TOKEN` | secret | Route registration at `POST /v1/route`. Not a Lease or Pool credential. The Gateway relay reads the same value as `RELAY_TOKEN`. |
 | `TUXPOOL_LEASE_SECRET` | secret | The Lease signing key. Blank starts no Gateway and publishes no address. |
 
-The host needs `AllowTcpForwarding remote`, and the key should carry `no-pty` at least. The
-runner asks for a loopback forward with `GatewayPorts=no`, so the published port is never
-reachable from another machine.
+The Gateway relay side names the same values differently: `RELAY_BIND_HOST:RELAY_SOCKS_PORT` is
+the stable endpoint (`1080` by default), `RELAY_ADMIN_PORT` is the admin port, and `RELAY_TOKEN`
+is the route token. Runners do not join the private network; they only need public SSH. The
+consumer joins the private network for the default bind.
+
+### New secrets
+
+`POOL_TOKEN`, `LEASE_SECRET`, `TICKET_SECRET` and `RELAY_TOKEN` replace the one overworked token.
+The runner reads `TUXPOOL_POOL_TOKEN`, `TUXPOOL_LEASE_SECRET` and `TUXPOOL_RELAY_TOKEN`. The
+Worker holds `POOL_TOKEN`, `LEASE_SECRET` and `TICKET_SECRET`. The Gateway relay holds only
+`RELAY_TOKEN`. A live run that starts a Gateway needs `TUXPOOL_LEASE_SECRET`, and one that
+registers a route needs `TUXPOOL_RELAY_TOKEN`. A deployment that provides neither starts no
+Gateway and publishes no address. The full deploy order and per-secret rotation are in runbook
+section 13.
+
+### Bind mode and risk
+
+The Gateway relay binds its private network address by default (`RELAY_BIND_MODE=private`,
+`RELAY_PUBLIC_BIND=0`). That keeps the bearer token and the proxied bytes on the private network;
+the recommended private network is a WireGuard mesh such as Tailscale. A public bind is an
+explicit opt-in (`RELAY_BIND_MODE=public`, `RELAY_PUBLIC_BIND=1`, firewall opened for 1080). Risk:
+the SOCKS5 bearer token crosses the internet in plaintext, so anyone on the path can use a Lease
+for its remaining lifetime. The firewall, the socket caps and the 30 minute TTL bound that risk;
+they do not remove it. Never enable public mode on a throwaway proof host.
+
+The host needs `AllowTcpForwarding remote` and `PermitListen` restricted to loopback. The runner
+asks for `-R 127.0.0.1:...` with `GatewayPorts=no`, and reaches the admin listener through the
+loopback `-L`, never a public port.
 
 ## Dispatch
 
@@ -56,8 +86,10 @@ feature branch.
 
 - One Slot on `ubuntu-latest`, one real egress Bucket, **no pool connection**: it sets no
   `TUXPOOL_POOL_URL` / `TUXPOOL_POOL_TOKEN`, so there is no shared dedupe, no cockpit channel
-  and no production state touched. It also sets no `TUXPOOL_LEASE_SECRET`, so no Gateway
-  starts and the run proves only the forest, not the data plane.
+  and no production state touched. It also sets none of the Gateway relay settings and no
+  `TUXPOOL_LEASE_SECRET`, so no Gateway starts, no route registers, and the run proves only the
+  forest, not the data plane. A run that needs the data plane adds the settings above to the
+  workflow in the pull request that needs the evidence.
 - The runner writes `recycle`, `reason`, `egress_ip`, `unique_ips`, `leasable` and
   `changes_spent` to the step output; the `Run outputs` step echoes them even when the run
   step failed, so the log always states the outcome.

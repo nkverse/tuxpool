@@ -48,14 +48,17 @@ npm run lint                                 # typecheck, test-config typecheck,
 npm test                                     # protocol + tree tests
 npm run check:issues                         # validate .scratch ticket status lines
 npm run e2e:browser                          # real browser cockpit scenario
-npm run deploy                               # preflight, build, Astryx doctor, wrangler
-npm run prod:check                           # read-only post-deploy check
+npm run deploy                               # preflight, build, Astryx doctor, immediate wrangler update
+npm run prod:check                           # read-only post-deploy schema and shape check
 npm run worktree:new -- --ticket <name>      # isolated worktree under .worktrees/
 ```
 
-`prod:check` reads `TUXPOOL_POOL_URL` and `TUXPOOL_POOL_TOKEN` from the
-environment, or from a repo-root `.env`, and never prints the token or cookie.
-It exits non-zero with a named failed check. Run it immediately after
+`npm run deploy` forces `--durable-objects-code-update-mode immediate`, so a
+deploy cannot leave the Durable Object on its previous class. `prod:check` reads
+`TUXPOOL_POOL_URL` and `TUXPOOL_POOL_TOKEN` from the environment, or from a
+repo-root `.env`, and never prints the token or cookie. It asserts the live
+snapshot is schema 6, so an object still on old code fails the release gate
+instead of passing. It exits non-zero with a named failed check. Run it after
 `npm run deploy`; it does not deploy anything.
 
 ## Runner model
