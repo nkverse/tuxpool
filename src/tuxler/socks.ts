@@ -16,11 +16,14 @@
 import net from "node:net";
 import { Duplex } from "node:stream";
 import { once } from "node:events";
+import {
+  METHOD_NO_AUTH,
+  METHOD_USERNAME_PASSWORD,
+  parseSocksFrame,
+  type SocksTarget,
+} from "./socks-frames";
 
-export interface SocksTarget {
-  host: string;
-  port: number;
-}
+export type { SocksTarget } from "./socks-frames";
 
 /** Opens an exit tunnel for one destination: connect, send the header, stay open. */
 export type TunnelDialer = (target: SocksTarget) => Promise<Duplex>;
@@ -74,8 +77,6 @@ const REPLY = {
 } as const;
 
 const NO_ACCEPTABLE_METHODS = [0x05, 0xff] as const;
-const METHOD_NO_AUTH = 0x00;
-const METHOD_USERNAME_PASSWORD = 0x02;
 const AUTH_SUCCEEDED = [0x01, 0x00] as const;
 const AUTH_REJECTED = [0x01, 0x01] as const;
 
@@ -86,51 +87,6 @@ export function isLoopbackPeer(address: string | undefined): boolean {
   if (value === "::1") return true;
   if (value.startsWith("::ffff:")) return isLoopbackPeer(value.slice("::ffff:".length));
   return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(value);
-}
-
-function formatIPv6(bytes: Buffer): string {
-  const groups: string[] = [];
-  for (let index = 0; index < 16; index += 2) {
-    groups.push(bytes.readUInt16BE(index).toString(16));
-  }
-  return groups.join(":");
-}
-
-interface ParsedRequest {
-  command: number;
-  target: SocksTarget;
-  /** Bytes the client sent after the request; they belong to the tunnel. */
-  rest: Buffer;
-}
-
-/** Returns `null` while the request is still incomplete. */
-function parseRequest(buffer: Buffer): ParsedRequest | null | "malformed" {
-  if (buffer.length < 4) return null;
-  const command = buffer[1];
-  const addressType = buffer[3];
-  let offset = 4;
-  let host: string;
-  if (addressType === 0x01) {
-    if (buffer.length < offset + 4 + 2) return null;
-    host = `${buffer[offset]}.${buffer[offset + 1]}.${buffer[offset + 2]}.${buffer[offset + 3]}`;
-    offset += 4;
-  } else if (addressType === 0x04) {
-    if (buffer.length < offset + 16 + 2) return null;
-    host = formatIPv6(buffer.subarray(offset, offset + 16));
-    offset += 16;
-  } else if (addressType === 0x03) {
-    if (buffer.length < offset + 1) return null;
-    const length = buffer[offset];
-    offset += 1;
-    if (buffer.length < offset + length + 2) return null;
-    host = buffer.subarray(offset, offset + length).toString("latin1").toLowerCase();
-    offset += length;
-  } else {
-    return "malformed";
-  }
-  const port = buffer.readUInt16BE(offset);
-  offset += 2;
-  return { command, target: { host, port }, rest: buffer.subarray(offset) };
 }
 
 export async function startSocksServer(options: SocksServerOptions): Promise<SocksServer> {
@@ -178,10 +134,10 @@ export async function startSocksServer(options: SocksServerOptions): Promise<Soc
     };
 
     const processRequest = (): void => {
-      const parsed = parseRequest(buffer);
-      if (parsed === null) return;
+      const parsed = parseSocksFrame({ stage: "connect" }, buffer);
+      if (parsed.kind === "incomplete") return;
       client.off("data", onData);
-      if (parsed === "malformed") {
+      if (parsed.kind === "malformed") {
         refused += 1;
         send(REPLY.hostUnreachable, true);
         return;
@@ -224,42 +180,31 @@ export async function startSocksServer(options: SocksServerOptions): Promise<Soc
       if (stage === "open") return;
       buffer = Buffer.concat([buffer, chunk]);
       if (stage === "greeting") {
-        if (buffer.length < 2) return;
-        if (buffer[0] !== 0x05) {
-          client.destroy();
-          return;
-        }
-        const methodCount = buffer[1];
-        if (buffer.length < 2 + methodCount) return;
-        const methods = buffer.subarray(2, 2 + methodCount);
-        buffer = buffer.subarray(2 + methodCount);
         const wanted = authenticate === null ? METHOD_NO_AUTH : METHOD_USERNAME_PASSWORD;
-        if (!methods.includes(wanted)) {
-          send(NO_ACCEPTABLE_METHODS, true);
+        const parsed = parseSocksFrame({ stage: "greeting", methods: [wanted] }, buffer);
+        if (parsed.kind === "incomplete") return;
+        if (parsed.kind === "malformed") {
+          // An unreadable greeting is dropped; one that offers no method this
+          // listener speaks gets the SOCKS `no acceptable methods` reply.
+          if (parsed.reason === "method") send(NO_ACCEPTABLE_METHODS, true);
+          else client.destroy();
           return;
         }
-        client.write(Buffer.from([0x05, wanted]));
-        stage = authenticate === null ? "request" : "auth";
+        buffer = buffer.subarray(parsed.consumed);
+        client.write(Buffer.from([0x05, parsed.method]));
+        stage = parsed.method === METHOD_NO_AUTH ? "request" : "auth";
       }
       if (stage === "auth") {
-        if (buffer.length < 2) return;
-        if (buffer[0] !== 0x01) {
+        const parsed = parseSocksFrame({ stage: "auth" }, buffer);
+        if (parsed.kind === "incomplete") return;
+        if (parsed.kind === "malformed") {
           stage = "open";
           send(AUTH_REJECTED, true);
           return;
         }
-        const usernameLength = buffer[1];
-        if (buffer.length < 2 + usernameLength + 1) return;
-        const passwordLength = buffer[2 + usernameLength];
-        if (buffer.length < 3 + usernameLength + passwordLength) return;
-        const username = buffer.subarray(2, 2 + usernameLength).toString("latin1");
-        const passwordStart = 3 + usernameLength;
-        const password = buffer
-          .subarray(passwordStart, passwordStart + passwordLength)
-          .toString("latin1");
-        buffer = buffer.subarray(passwordStart + passwordLength);
+        buffer = buffer.subarray(parsed.consumed);
         stage = "authenticating";
-        void acceptCredentials(username, password);
+        void acceptCredentials(parsed.username, parsed.password);
         return;
       }
       if (stage !== "request") return;
