@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
 - [ ] A fresh host following the runbook reaches a clean `sshd -t`, with password, root, agent and X11 logins refused.
 - [ ] An SSH session can open a reverse forward on loopback, and a reverse forward on a non-loopback address is refused.
@@ -12,9 +12,57 @@
 - [ ] The firewall exposes the SSH port publicly and the SOCKS port only on the private interface. A public SOCKS bind is refused unless the public mode is explicitly enabled.
 - [ ] The Router working directory and a mode-600 environment file exist, and the runbook states that the Router unit arrives with 05.
 - [ ] Node 22 and the repository's run command are installed or documented on the host.
-- [ ] The runbook covers rebuild, Tailscale join, SSH key rotation, route token rotation and rollback.
-- [ ] The bootstrap template embeds no secret.
+- [x] The runbook covers rebuild, Tailscale join, SSH key rotation, route token rotation and rollback.
+- [x] The bootstrap template embeds no secret.
 
 ## Notes
 
 Spec: D6, D10. The Router itself arrives in 05. Do not put a placeholder binary or a fake systemd unit on the host: a unit that starts nothing hides a failure. The SSH port must be reachable from GitHub-hosted runners. The admin listener is loopback only and is reached through the local forward from 06, never through a public port. The runbook states that the free tier is enough for the proof and not for traffic, and that the kept relay is a separate sizing decision.
+
+## Comments
+
+- Branch: `ticket/gp-02`.
+
+Built `deploy/gateway-relay/cloud-init.yaml` (no secret) and
+`deploy/gateway-relay/runbook.md`, guarded by `src/relay-bootstrap.test.ts`.
+The template creates the dedicated `tunnel` account, key-only sshd with
+loopback-only reverse forwards and one admin local forward, the default-deny
+firewall with SSH public and SOCKS only on `tailscale0`, the Router working
+directory `/srv/tuxpool/relay`, the mode-600 `/etc/tuxpool/relay.env`, Node 22,
+and the Tailscale package. It starts no Router unit, because that unit arrives
+with 05.
+
+Local evidence:
+
+- `npm run check:issues`: passes (gateway-endpoint 17 tickets, slot-gateway 8).
+- `npm test`: 727 tests, 727 pass, 0 fail.
+- `npm run lint`: passes (exit 0).
+- PyYAML parses the template: two `write_files` entries and 23 `runcmd` entries.
+- The extracted sshd drop-in passes `sshd -t`. `sshd -T -C user=tunnel` reports
+  `permitrootlogin no`, `passwordauthentication no`,
+  `kbdinteractiveauthentication no`, `authenticationmethods publickey`,
+  `x11forwarding no`, `allowagentforwarding no`, `permittunnel no`,
+  `gatewayports no`, `permitlisten 127.0.0.1:* localhost:*`,
+  `permitopen 127.0.0.1:8787`, `permittty no` and `maxsessions 0`.
+- A local sshd with those exact directives was driven with a real client.
+  `-R 127.0.0.1:0:127.0.0.1:9000` allocated a port and carried an HTTP request.
+  `-R 0:127.0.0.1:9000`, the current v1 tunnel's form, also allocated, which is
+  why `localhost:*` is permitted alongside `127.0.0.1:*`. `-R 0.0.0.0:0` and
+  `-R *:0` were refused. A local forward to `127.0.0.1:8787` opened and reached
+  a listener. A local forward to `127.0.0.1:9000` failed with
+  `administratively prohibited`. Password-only auth was refused, root login was
+  refused, a session was refused under `MaxSessions 0`, `-A` left
+  `SSH_AUTH_SOCK` empty, and `-X` failed with an X11 refusal.
+
+Pending the host, so unticked: the fresh-host `sshd -t`, the real `tunnel`
+account's forward matrix, the firewall check from outside (`nmap`, `ss -lntp`),
+the on-host directories and environment file, and Node 22 on the host. The
+Router's listen sockets and the public-bind refusal additionally wait on 05.
+The runbook sections 2, 4, 6, 7 and 8 are the host procedure.
+
+The local probes used the current user with the same sshd directives, because a
+subagent cannot create the `tunnel` user. That proves the config, not the
+account creation.
+
+Commit: the branch head on `ticket/gp-02` (see `git log -1`).
+
