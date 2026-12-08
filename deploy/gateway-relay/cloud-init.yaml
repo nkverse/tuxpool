@@ -1,0 +1,122 @@
+#cloud-config
+# Gateway relay bootstrap for tuxpool.
+#
+# This file contains no secret: no private key, no runner public key, no route
+# token and no Tailscale auth key. The runner key, the Tailscale login and
+# RELAY_TOKEN are added on the host by deploy/gateway-relay/runbook.md.
+#
+# The Router's systemd unit and start command arrive with ticket 05. This
+# bootstrap creates the Router working directory and the environment file that
+# unit will read, and deliberately starts no Router. A unit that starts nothing
+# would hide a failure.
+
+package_update: true
+
+ssh_pwauth: false
+disable_root: true
+
+packages:
+  - openssh-server
+  - ufw
+  - tailscale
+  - curl
+  - ca-certificates
+  - gnupg
+  - git
+
+write_files:
+  - path: /etc/ssh/sshd_config.d/10-tuxpool-relay.conf
+    owner: root:root
+    permissions: '0644'
+    content: |
+      # Managed by tuxpool deploy/gateway-relay/cloud-init.yaml.
+      # Ubuntu includes this directory before its own defaults and the first
+      # value wins, so these directives override the image's settings.
+
+      PermitRootLogin no
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PubkeyAuthentication yes
+      PermitEmptyPasswords no
+      AuthenticationMethods publickey
+
+      X11Forwarding no
+      AllowAgentForwarding no
+      PermitTunnel no
+
+      # Runners connect out and get forwarding, but only the two loopback
+      # forwards described below.
+      AllowTcpForwarding yes
+      GatewayPorts no
+
+      # Ticket 06 asks for an explicit 127.0.0.1 bind. The current v1 tunnel
+      # requests no listen host, which OpenSSH treats as localhost. Both stay
+      # on loopback; a request for 0.0.0.0 or * matches neither and is refused.
+      PermitListen 127.0.0.1:* localhost:*
+
+      # One local forward: the relay's loopback admin listener (ticket 06).
+      PermitOpen 127.0.0.1:8787
+
+      Match User tunnel
+          AllowTcpForwarding yes
+          GatewayPorts no
+          PermitListen 127.0.0.1:* localhost:*
+          PermitOpen 127.0.0.1:8787
+          PermitTTY no
+          MaxSessions 0
+          AllowAgentForwarding no
+          X11Forwarding no
+          PermitTunnel no
+
+  - path: /etc/tuxpool/relay.env
+    owner: root:root
+    permissions: '0600'
+    content: |
+      # Read by the Router unit that arrives with ticket 05. Mode 0600, root
+      # owned. This file is the only place RELAY_TOKEN lives on the relay.
+      #
+      # Set RELAY_BIND_HOST to the tailscale0 IPv4 in the runbook, and
+      # RELAY_TOKEN to a fresh random value on the host. Never commit either.
+      RELAY_BIND_MODE=private
+      RELAY_BIND_HOST=
+      RELAY_SOCKS_PORT=1080
+      RELAY_ADMIN_HOST=127.0.0.1
+      RELAY_ADMIN_PORT=8787
+      RELAY_ROUTE_PORT_MIN=39000
+      RELAY_ROUTE_PORT_MAX=39999
+      RELAY_PUBLIC_BIND=0
+      RELAY_TOKEN=
+
+runcmd:
+  # The dedicated tunnel account has no shell and no password.
+  - id -u tunnel >/dev/null 2>&1 || useradd --create-home --shell /usr/sbin/nologin tunnel
+  # The Router service account owns no secret and cannot log in.
+  - id -u relay >/dev/null 2>&1 || useradd --system --user-group --home-dir /srv/tuxpool/relay --no-create-home --shell /usr/sbin/nologin relay
+  - install -d -m 0755 -o root -g root /etc/tuxpool
+  - chown root:root /etc/tuxpool/relay.env
+  - chmod 600 /etc/tuxpool/relay.env
+  - install -d -m 0750 -o root -g relay /srv/tuxpool/relay
+  - chown root:relay /srv/tuxpool/relay
+  - install -d -m 0700 -o tunnel -g tunnel /home/tunnel/.ssh
+  - install -m 0600 -o tunnel -g tunnel /dev/null /home/tunnel/.ssh/authorized_keys
+  # Validate the drop-in before sshd serves the next connection.
+  - sshd -t
+  - systemctl reload-or-restart ssh
+  - systemctl enable --now tailscaled
+  # Node 22 from NodeSource; Ubuntu 24.04's own nodejs is 18.
+  - install -d -m 0755 /etc/apt/keyrings
+  - curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key -o /etc/apt/keyrings/nodesource.asc
+  - 'echo "deb [signed-by=/etc/apt/keyrings/nodesource.asc] https://deb.nodesource.com/node_22.x nodistro main" > /etc/apt/sources.list.d/nodesource.list'
+  - apt-get update
+  - DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs
+  - "node -e \"process.exit(Number(process.versions.node.split('.')[0]) === 22 ? 0 : 1)\""
+  # Default deny in. SSH is public because GitHub-hosted runners cannot be
+  # pinned to a range. SOCKS is reachable only on the private interface; the
+  # public bind is a separate opt-in in the runbook.
+  - ufw default deny incoming
+  - ufw default allow outgoing
+  - "ufw allow 22/tcp comment 'tuxpool runner ssh'"
+  - "ufw allow in on tailscale0 to any port 1080 proto tcp comment 'tuxpool socks private'"
+  - ufw --force enable
+
+final_message: "tuxpool Gateway relay base is ready. Run deploy/gateway-relay/runbook.md before it can serve."
