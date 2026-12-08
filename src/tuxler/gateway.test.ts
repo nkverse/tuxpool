@@ -12,7 +12,7 @@ import { once } from "node:events";
 import test from "node:test";
 
 import { LEASE_TOKEN_VERSION, signLeaseToken, type LeaseClaims } from "@tuxpool/protocol";
-import { GATEWAY_USERNAME, startGateway } from "./gateway";
+import { startGateway } from "./gateway";
 import type { SocksTarget, TunnelDialer } from "./socks";
 
 const SECRET = "slot-lease-secret";
@@ -50,6 +50,7 @@ async function take(socket: net.Socket, size: number): Promise<Buffer> {
 /** Authenticate and CONNECT through one gateway; the socket is closed on return. */
 async function leaseConnect(
   port: number,
+  username: string,
   token: string,
   target: SocksTarget,
 ): Promise<{ granted: boolean; result: number }> {
@@ -61,7 +62,7 @@ async function leaseConnect(
     const method = await take(socket, 2);
     assert.deepEqual([...method], [0x05, 0x02]);
 
-    const user = Buffer.from(GATEWAY_USERNAME, "latin1");
+    const user = Buffer.from(username, "latin1");
     const password = Buffer.from(token, "latin1");
     socket.write(
       Buffer.concat([
@@ -104,7 +105,7 @@ test("a gateway reads the current dial map on every authentication", async () =>
 
   try {
     const firstToken = await signLeaseToken(SECRET, leaseClaims(firstExit));
-    const first = await leaseConnect(server.port, firstToken, {
+    const first = await leaseConnect(server.port, "lease-0001", firstToken, {
       host: "first.example.test",
       port: 80,
     });
@@ -113,19 +114,27 @@ test("a gateway reads the current dial map on every authentication", async () =>
 
     dials = new Map([[secondExit, recordingDialer(secondTargets)]]);
     const secondToken = await signLeaseToken(SECRET, leaseClaims(secondExit));
-    const second = await leaseConnect(server.port, secondToken, {
+    const second = await leaseConnect(server.port, "lease-0001", secondToken, {
       host: "healed.example.test",
       port: 80,
     });
     assert.equal(second.granted, true, "a healed exit is served without a restart");
     assert.equal(secondTargets.length, 1, "the current map picked the healed exit's dialer");
 
-    const stale = await leaseConnect(server.port, firstToken, {
+    const stale = await leaseConnect(server.port, "lease-0001", firstToken, {
       host: "gone.example.test",
       port: 80,
     });
     assert.equal(stale.granted, false, "an exit the slot no longer holds is refused");
     assert.equal(stale.result, 0x01, "the refusal is the auth rejection, not a dial failure");
+
+    const wrongName = await leaseConnect(server.port, "another-lease", secondToken, {
+      host: "wrong-name.example.test",
+      port: 80,
+    });
+    assert.equal(wrongName.granted, false, "a token presented under another username is refused");
+    assert.equal(wrongName.result, 0x01, "the username mismatch is a readable auth rejection");
+    assert.equal(secondTargets.length, 1, "a refused username never opens a tunnel");
   } finally {
     await server.close();
   }

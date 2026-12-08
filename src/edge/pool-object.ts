@@ -1575,7 +1575,14 @@ export class PoolObject implements DurableObject {
             exit,
             expiresAt,
           });
-        } catch {
+        } catch (error) {
+          // A Slot name long enough to overflow the SOCKS5 password field is a
+          // real supply error: the Lease cannot be issued, so log it with the
+          // Slot and the candidate id instead of failing the whole pass.
+          const detail = error instanceof Error ? error.message : String(error);
+          console.error(
+            `lease-token-refused slot=${assignment.exit.slot} lease=${id}: ${detail}`,
+          );
           continue;
         }
         // The demand or the socket may have gone while the token was signed.
@@ -1587,7 +1594,7 @@ export class PoolObject implements DurableObject {
           slot: assignment.exit.slot,
           exitIp: assignment.exit.ip,
           gateway: assignment.gateway,
-          username: "lease",
+          username: id,
           password,
           country: assignment.exit.country,
           issuedAt: now,
@@ -2001,7 +2008,10 @@ function readStoredLease(value: unknown): StoredLease | null {
   if (typeof password !== "string" || password === "") return null;
   if (typeof consumer !== "string" || consumer === "") return null;
   if (typeof socketId !== "string" || socketId === "") return null;
-  if (record.username !== "lease") return null;
+  // The SOCKS5 username is the Lease id. A record written before schema 6 names
+  // the constant and is dropped rather than served under a username the Gateway
+  // would refuse.
+  if (record.username !== id) return null;
   if (typeof record.issuedAt !== "number" || !Number.isFinite(record.issuedAt)) return null;
   if (typeof record.expiresAt !== "number" || !Number.isFinite(record.expiresAt)) return null;
   const country = typeof record.country === "string" ? record.country : null;
@@ -2011,7 +2021,7 @@ function readStoredLease(value: unknown): StoredLease | null {
     exit,
     exitIp,
     gateway,
-    username: "lease",
+    username: id,
     password,
     country,
     issuedAt: record.issuedAt,

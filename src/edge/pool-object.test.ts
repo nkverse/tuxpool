@@ -1425,10 +1425,10 @@ test("an old record with no probe fields loads unverified", async () => {
   assert.equal((await pool.list())[0]?.live, false);
 });
 
-test("the snapshot reports schema 5", () => {
+test("the snapshot reports schema 6", () => {
   const fake = fakeContext(undefined);
   const pool = new PoolObject(fake.ctx, env as never);
-  assert.equal(pool.snapshot().schema, 5);
+  assert.equal(pool.snapshot().schema, 6);
 });
 
 test("register refuses a record without a relay host and stores nothing", async () => {
@@ -1815,7 +1815,7 @@ test("a consumer demand receives one signed Lease per live Exit and the snapshot
   assert.equal(leases.length, 2, "one Lease per live Exit, up to the demand");
   const snapshot = pool.snapshot();
   for (const lease of leases) {
-    assert.equal(lease.username, "lease");
+    assert.equal(lease.username, lease.id, "the SOCKS5 username is the Lease id");
     assert.equal(lease.slot, "slot-a");
     assert.deepEqual(lease.gateway, { host: "127.0.0.1", port: 41_000 });
     assert.equal(lease.country, "United States");
@@ -1832,18 +1832,116 @@ test("a consumer demand receives one signed Lease per live Exit and the snapshot
     const claims = await verifyLeaseToken(env.POOL_TOKEN, lease.password, {
       slot: "slot-a",
       exits: new Set([held?.exit ?? ""]),
+      username: lease.username,
     });
     assert.equal(claims?.lease, lease.id, "the token names its Lease");
   }
 
-  assert.equal(snapshot.schema, 5);
+  const unique = new Set(
+    leases.map((lease) => `${lease.gateway.host}:${lease.gateway.port}:${lease.username}`),
+  );
+  assert.equal(
+    unique.size,
+    leases.length,
+    "two Leases from one Slot are unique under (host, port, username)",
+  );
+
+  assert.equal(snapshot.schema, 6);
   assert.equal(snapshot.leases.length, 2);
   assert.equal(snapshot.counts.leased, 2);
   assert.deepEqual(
     snapshot.leases.map((lease) => lease.consumer),
     ["consumer-1", "consumer-1"],
   );
+  assert.deepEqual(
+    new Set(snapshot.leases.map((lease) => lease.username)),
+    new Set(leases.map((lease) => lease.id)),
+    "the snapshot keeps each Lease's username",
+  );
   assert.equal("password" in (snapshot.leases[0] ?? {}), false, "the token never reaches the snapshot");
+});
+
+test("a Lease whose token would exceed the SOCKS5 password limit is not issued and does not crash the pass", async () => {
+  const consumer = consumerSocket("consumer-overflow");
+  const slot = `slot-${"x".repeat(140)}`;
+  const fake = fakeContext(
+    storedState({
+      exits: {
+        "198.51.100.9:30009": liveRecord({ ip: "198.51.100.9", port: 30_009, slot }),
+      },
+      slots: {
+        [slot]: storedView(slot, {
+          gateway: { host: "127.0.0.1", port: 41_000 },
+          ownerSocketId: `socket-${slot}`,
+        }),
+      },
+      desired: { [slot]: { state: "running", updatedAt: NOW } },
+    }),
+    [consumer, runnerSocket(slot)],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const logged: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map((value) => String(value)).join(" "));
+  };
+  try {
+    await pool.webSocketMessage(
+      consumer as unknown as WebSocket,
+      JSON.stringify({ type: "demand", parallel: 1 }),
+    );
+  } finally {
+    console.error = original;
+  }
+
+  assert.deepEqual(sentLeases(consumer), [], "an oversized token is never sent");
+  assert.equal(pool.snapshot().counts.leased, 0);
+  assert.equal(
+    logged.some((line) => line.includes(slot) && /lease=[0-9a-f-]{36}/.test(line)),
+    true,
+    `the pass logs the Slot and the candidate Lease id: ${logged.join("\n")}`,
+  );
+});
+
+test("a persisted Lease whose username is not its id is dropped instead of served", async () => {
+  const exit = liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" });
+  const fake = fakeContext(
+    storedState({
+      exits: { "198.51.100.1:30001": exit },
+      slots: {
+        "slot-a": storedView("slot-a", {
+          gateway: { host: "127.0.0.1", port: 41_000 },
+        }),
+      },
+      leases: [
+        {
+          id: "lease-old",
+          slot: "slot-a",
+          exit: "198.51.100.1:30001",
+          exitIp: "198.51.100.1",
+          gateway: { host: "127.0.0.1", port: 41_000 },
+          username: "lease",
+          password: "old-signed-token",
+          country: "United States",
+          issuedAt: NOW,
+          expiresAt: NOW + MINUTE,
+          consumer: "consumer-1",
+          socketId: "socket-consumer-1",
+        },
+      ],
+    }),
+    [runnerSocket("slot-a")],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  assert.deepEqual(
+    pool.snapshot().leases,
+    [],
+    "there is no dual-accept window for a Lease whose username is the old constant",
+  );
 });
 
 function sentSnapshots(socket: FakeSocket): PoolSnapshot[] {

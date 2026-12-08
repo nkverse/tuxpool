@@ -1670,7 +1670,7 @@ async function main(): Promise<void> {
       "consumer hello",
     )) as Extract<ServerMessage, { type: "hello" }>;
     assert.equal(consumerHello.role, "consumer");
-    assert.equal(consumerHello.snapshot.schema, 5);
+    assert.equal(consumerHello.snapshot.schema, 6);
     assert.deepEqual(consumerHello.snapshot.exits, [], "a consumer never sees a relay port");
     assert.deepEqual(consumerHello.snapshot.leases, []);
     assert.equal(consumerHello.snapshot.counts.leased, 0);
@@ -1700,7 +1700,7 @@ async function main(): Promise<void> {
     ok("a consumer that declares parallel 3 receives at most three Leases");
 
     for (const lease of heldOne) {
-      assert.equal(lease.username, "lease");
+      assert.equal(lease.username, lease.id, "the SOCKS5 username is the Lease id");
       assert.deepEqual(lease.gateway, leaseGateway);
       assert.equal(lease.country, leaseCountry);
       assert.ok(lease.exitIp.length > 0);
@@ -1709,10 +1709,11 @@ async function main(): Promise<void> {
       const claims = await verifyLeaseToken(token, lease.password, {
         slot: leaseSlot,
         exits: new Set([keyOf(lease.exitIp)]),
+        username: lease.username,
       });
       assert.equal(claims?.lease, lease.id, "the signed token names its Lease");
     }
-    ok("each Lease names the Gateway, the lease username, a signed token, the Exit IP, country and expiry");
+    ok("each Lease names the Gateway, its Lease-id username, a signed token, the Exit IP, country and expiry");
 
     const consumerTwo = await consumerSocket();
     await waitFor(consumerTwo.state, (m) => m.type === "hello", "consumer two hello");
@@ -1733,7 +1734,7 @@ async function main(): Promise<void> {
     ok("two consumers never hold the same Exit at once");
 
     const withLeases = await api<PoolSnapshot>("/v1/snapshot");
-    assert.equal(withLeases.schema, 5);
+    assert.equal(withLeases.schema, 6);
     assert.equal(withLeases.counts.leased, withLeases.leases.length);
     assert.ok(withLeases.leases.length >= 4);
     assert.ok(
@@ -1741,11 +1742,12 @@ async function main(): Promise<void> {
         (lease) =>
           !("password" in lease) &&
           typeof lease.consumer === "string" &&
+          lease.username === lease.id &&
           lease.gateway !== null,
       ),
-      "the snapshot carries Leases without their tokens",
+      "the snapshot carries Leases with their usernames and without their tokens",
     );
-    ok("the snapshot carries the Lease list and a leased count at schema 5");
+    ok("the snapshot carries the Lease list, each username and a leased count at schema 6");
 
     await api<RegisterResult>("/v1/register", { record: leaseExit(5) });
     const fullTwo = await waitForLeases(consumerTwo.state, 2, "consumer two's second Lease");
@@ -1874,10 +1876,11 @@ async function main(): Promise<void> {
       const firstLease = first.lease;
       assert.equal(firstLease.gateway.host, leaseGateway.host);
       assert.equal(firstLease.gateway.port, leaseGateway.port);
-      assert.equal(firstLease.username, "lease");
+      assert.equal(firstLease.username, firstLease.id);
       const claims = await verifyLeaseToken(token, firstLease.password, {
         slot: leaseSlot,
         exits: new Set([keyOf(firstLease.exitIp)]),
+        username: firstLease.username,
       });
       assert.equal(claims?.lease, firstLease.id, "the password is the Lease's signed token");
 

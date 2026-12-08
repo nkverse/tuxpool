@@ -4,10 +4,12 @@
  *
  * A Slot signs a token naming one Lease, itself, and one Exit it holds. The gateway
  * verifies it with the shared secret, so learning the gateway address is not enough
- * to use the Pool. The payload is compact JSON and the signature is HMAC-SHA256 over
- * the base64url payload; both halves are base64url, so the whole token stays inside
- * the 255-byte SOCKS5 password field. WebCrypto keeps one implementation working in
- * workerd and Node 22.
+ * to use the Pool. The client's SOCKS5 username is the Lease id, which the gateway
+ * cross-checks against the token's `lease` claim; the username itself is not signed
+ * because the token already names the Lease. The payload is compact JSON and the
+ * signature is HMAC-SHA256 over the base64url payload; both halves are base64url,
+ * so the whole token stays inside the 255-byte SOCKS5 password field. WebCrypto
+ * keeps one implementation working in workerd and Node 22.
  */
 
 export const LEASE_TOKEN_VERSION = 1;
@@ -29,6 +31,11 @@ export interface LeaseClaims {
 export interface LeaseTokenExpectation {
   slot: string;
   exits: ReadonlySet<string>;
+  /**
+   * The SOCKS5 username the client presented. It is not inside the token; the
+   * gateway cross-checks it against the Lease id the token already carries.
+   */
+  username: string;
 }
 
 /** The wire shape: one letter per field, because every byte counts. */
@@ -155,6 +162,7 @@ export async function verifyLeaseToken(
   if (claims.version !== LEASE_TOKEN_VERSION) return null;
   if (claims.expiresAt <= Date.now()) return null;
   if (claims.slot !== expected.slot) return null;
+  if (claims.lease !== expected.username) return null;
   if (!expected.exits.has(claims.exit)) return null;
   return claims;
 }

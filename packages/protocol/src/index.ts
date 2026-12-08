@@ -26,7 +26,7 @@ export const PROTOCOL_VERSION = 1;
  * release can prove the live object is running the code just deployed, instead
  * of an old instance kept alive by its sockets.
  */
-export const SNAPSHOT_SCHEMA = 5;
+export const SNAPSHOT_SCHEMA = 6;
 
 export type { RuntimeState, SlotIntent } from "./deadlines.ts";
 export {
@@ -80,8 +80,8 @@ export interface Lease {
   exitIp: string;
   /** The address the consumer dials; published by the Slot's tunnel. */
   gateway: GatewayAddress;
-  /** SOCKS5 username. Constant, so a proxy row is easy to build. */
-  username: "lease";
+  /** SOCKS5 username. The Lease id, so a proxy row is keyed by a non-secret identity. */
+  username: string;
   /** SOCKS5 password. The signed token. */
   password: string;
   /** The Exit's country, or null when the Slot did not say. */
@@ -98,7 +98,13 @@ export interface Lease {
 export type LeaseView = Omit<Lease, "password"> & { consumer: string; exit: string };
 
 /** Why the Pool ended a Lease; the consumer hears exactly one per Lease. */
-export type LeaseLostReason = "dead" | "expired" | "unregistered" | "slot-gone";
+export type LeaseLostReason =
+  | "dead"
+  | "expired"
+  | "unregistered"
+  | "slot-gone"
+  | "gateway-changed"
+  | "demand-reduced";
 
 /** One hop in the chain a child exit is dialled through, root first. */
 export interface RelayHop {

@@ -1,10 +1,12 @@
 /**
  * One Slot's many Exits behind a single SOCKS5 port.
  *
- * The username is a constant, `lease`, so a consumer's proxy row is easy to build;
- * the password is the signed lease token, which names the Exit. Verification is
- * offline with the Slot's shared secret, so a token for another Slot, an expired
- * token, or an Exit this Slot no longer holds is answered on the wire and closed.
+ * The username is the Lease id the token already names, so a consumer's proxy row
+ * is keyed by a non-secret identity; the password is the signed lease token, which
+ * names the Exit. Verification is offline with the Slot's shared secret, and the
+ * Gateway refuses a username that does not equal the token's Lease claim, a token
+ * for another Slot, an expired token, or an Exit this Slot no longer holds. Every
+ * refusal is answered on the wire and closed.
  */
 import { verifyLeaseToken } from "@tuxpool/protocol";
 import {
@@ -13,9 +15,6 @@ import {
   type SocksServer,
   type TunnelDialer,
 } from "./socks";
-
-/** The one SOCKS5 username a gateway accepts. */
-export const GATEWAY_USERNAME = "lease";
 
 export interface GatewayOptions {
   secret: string;
@@ -33,12 +32,12 @@ export interface GatewayOptions {
 
 export function startGateway(options: GatewayOptions): Promise<SocksServer> {
   const auth: SocksAuthenticator = async (username, password) => {
-    if (username !== GATEWAY_USERNAME) return null;
     const dials =
       typeof options.dials === "function" ? options.dials() : options.dials;
     const claims = await verifyLeaseToken(options.secret, password, {
       slot: options.slot,
       exits: new Set(dials.keys()),
+      username,
     });
     return claims === null ? null : (dials.get(claims.exit) ?? null);
   };

@@ -206,7 +206,7 @@ async function leaseEcho(
     socket.write(Buffer.from([0x05, 0x01, 0x02]));
     assert.deepEqual([...(await readBytes(socket, 2))], [0x05, 0x02]);
 
-    const username = Buffer.from("lease", "latin1");
+    const username = Buffer.from("lease-child", "latin1");
     const password = Buffer.from(token, "latin1");
     socket.write(
       Buffer.concat([

@@ -124,7 +124,7 @@ function lease(over: Partial<Lease> = {}): Lease {
     slot: "slot-0",
     exitIp: "198.51.100.1",
     gateway: { host: "127.0.0.1", port: 45000 },
-    username: "lease",
+    username: "lease-1",
     password: "signed-token",
     country: "US",
     issuedAt: 1_000,

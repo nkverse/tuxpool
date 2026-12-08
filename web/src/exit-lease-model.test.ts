@@ -13,7 +13,7 @@ function lease(overrides: Partial<LeaseView>): LeaseView {
     exit: "198.51.100.10:31001",
     exitIp: "198.51.100.10",
     gateway: { host: "127.0.0.1", port: 45_000 },
-    username: "lease",
+    username: "lease-1",
     country: "US",
     issuedAt: NOW,
     expiresAt: NOW + 60_000,
