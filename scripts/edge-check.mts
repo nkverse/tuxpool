@@ -13,6 +13,8 @@
  */
 import assert from "node:assert/strict";
 
+import { connectLeaseClient } from "@tuxpool/lease-client";
+
 import type {
   CommandRecord,
   Lease,
@@ -1843,9 +1845,57 @@ async function main(): Promise<void> {
         slot: record.slot,
       });
     }
-    leaseRunner.ws.close();
     leaseUi.ws.close();
     consumerTwo.ws.close();
+
+    // The consumer package against the real feed: a Lease arrives unchanged, a
+    // release returns it, and an unregistered Exit arrives as a loss.
+    const clientRecord = leaseExit(20);
+    await api<RegisterResult>("/v1/register", { record: clientRecord });
+    const leaseClient = await connectLeaseClient({
+      url,
+      token: consumerToken,
+      parallel: 1,
+      country: leaseCountry,
+      timeoutMs: 10_000,
+    });
+    try {
+      const first = await leaseClient.next();
+      assert.ok(first.kind === "lease", "the client receives a Lease");
+      const firstLease = first.lease;
+      assert.equal(firstLease.gateway.host, leaseGateway.host);
+      assert.equal(firstLease.gateway.port, leaseGateway.port);
+      assert.equal(firstLease.username, "lease");
+      const claims = await verifyLeaseToken(token, firstLease.password, {
+        slot: leaseSlot,
+        exits: new Set([firstLease.exit]),
+      });
+      assert.equal(claims?.lease, firstLease.id, "the password is the Lease's signed token");
+
+      leaseClient.release(firstLease.id);
+      const replacement = await leaseClient.next();
+      assert.ok(replacement.kind === "lease", "a release makes room for another Lease");
+      assert.notEqual(
+        replacement.lease.id,
+        firstLease.id,
+        "a released Lease is never yielded again",
+      );
+
+      await api("/v1/unregister", {
+        ip: clientRecord.ip,
+        port: clientRecord.port,
+        slot: leaseSlot,
+      });
+      const lost = await leaseClient.next();
+      assert.ok(lost.kind === "lost", "an unregistered Exit reaches the client as a loss");
+      assert.equal(lost.id, replacement.lease.id);
+      assert.equal(lost.reason, "unregistered");
+    } finally {
+      leaseClient.close();
+    }
+    ok("the lease client yields, releases and loses a Lease over the real feed");
+
+    leaseRunner.ws.close();
     noGatewayRunner.ws.close();
     ok("the lease checks clean up after themselves");
   }
