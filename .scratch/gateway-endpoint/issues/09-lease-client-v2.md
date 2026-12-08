@@ -31,3 +31,5 @@ Evidence lives in `packages/lease-client/src/index.test.ts` (fake socket, fake c
 
 Session API for ticket 10: `next()` resolves `{ kind: "lease", lease, session }`; `session.proxyUrl`, `session.probe({ endpoint?, timeoutMs?, signal? })`, `session.release()`. `client.setDemand(parallel, country?)` sends a second `demand` message. The client options gain `expirySkewMs` (default 30000), `clock` and `probeDial`.
 
+After merging `feat/gateway-endpoint` at `81d1ef8d` (ticket 11 changes, no conflicts): `npm test` 798 tests, 798 pass, 0 fail; `npm run lint` exit 0; `npm run check:issues` exit 0.
+
