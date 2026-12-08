@@ -25,6 +25,7 @@
     "verify:worker": "node --import tsx scripts/verify-worker.mts",
     "prepare": "git config core.hooksPath .githooks || true",
     "preflight": "node --import tsx scripts/preflight.mts",
+    "router": "node --env-file-if-exists=.env --import tsx scripts/router.mts",
     "worktree:new": "node --import tsx scripts/worktree.mts",
     "prelint": "npm run preflight",
     "lint": "npm run typecheck && npm run web:typecheck && tsc -p tsconfig.test.json --noEmit && knip",
