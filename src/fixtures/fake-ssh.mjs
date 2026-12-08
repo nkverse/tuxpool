@@ -1,15 +1,19 @@
 // A stand-in for OpenSSH's reverse-forward client, so the tunnel reporter can be
 // driven with a real child process instead of a mocked stream.
 //
-// It reads the `0:127.0.0.1:<port>` argument exactly like ssh would, prints the
-// allocated-port line on stderr, then waits until it is killed. Tests shorten
-// the wait with FAKE_SSH_EXIT_AFTER_MS and suppress the line with FAKE_SSH_SILENT.
+// It reads the reverse argument exactly like ssh would: `0:<host>:<port>` or
+// `<bind>:<port>:<host>:<port>`. OpenSSH prints the allocated-port line only when
+// it picked the port itself, so the fixture stays silent for an explicit port
+// and exits unless FAKE_SSH_SILENT suppresses the line for the allocating form.
+// FAKE_SSH_EXIT_AFTER_MS shortens the wait.
 
-const forwarded = process.argv.find((arg) => /^0:127\.0\.0\.1:\d+$/.test(arg));
-const gatewayPort = forwarded === undefined ? 0 : Number(forwarded.split(":").at(-1));
+const reverse = process.argv.find((arg) => /^(?:[^:]+:)?\d+:[^:]*:\d+$/.test(arg));
+const parts = reverse === undefined ? [] : reverse.split(":");
+const requested = parts.length >= 3 ? Number(parts[parts.length - 3]) : 0;
+const gatewayPort = parts.length >= 3 ? Number(parts[parts.length - 1]) : 0;
 const silent = process.env.FAKE_SSH_SILENT === "1";
 
-if (forwarded !== undefined && !silent) {
+if (parts.length >= 3 && requested === 0 && !silent) {
   const explicit = process.env.FAKE_SSH_PORT;
   const allocated =
     explicit !== undefined

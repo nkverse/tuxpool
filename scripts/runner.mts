@@ -17,6 +17,19 @@ import type { PoolRegistry } from "../src/pool/registry.ts";
 import { RemoteRegistry } from "../src/pool/remote-registry.ts";
 import { SlotChannel } from "../src/pool/slot-channel.ts";
 import { runSlot } from "../src/runner.ts";
+import {
+  RELAY_ADMIN_PORT_ENV,
+  RELAY_ROUTE_DEADLINE_ENV,
+  RELAY_ROUTE_PORT_ENV,
+  RELAY_ROUTE_PORT_MAX_ENV,
+  RELAY_ROUTE_PORT_MIN_ENV,
+  RELAY_STABLE_HOST_ENV,
+  RELAY_STABLE_PORT_ENV,
+  RELAY_TOKEN_ENV,
+  TUNNEL_BIND_HOST_ENV,
+  TUNNEL_PUBLISHED_HOST_ENV,
+  type RelayPublishOptions,
+} from "../src/tunnel-publish.ts";
 
 function arg(name: string, fallback: string): string {
   const index = process.argv.indexOf(name);
@@ -52,6 +65,12 @@ const relayKeyPath = process.env.TUXPOOL_RELAY_KEY_PATH ?? "";
 // setting too. A blank or out-of-range value means the ssh default.
 const relayPortRaw = (process.env.TUXPOOL_RELAY_PORT ?? "").trim();
 const relayPort = /^\d+$/.test(relayPortRaw) ? Number.parseInt(relayPortRaw, 10) : NaN;
+// The reverse forward binds loopback on the relay and dials the Gateway's
+// loopback here. The requested port is normally set with the stable endpoint;
+// without one ssh allocates a port and the published address is local.
+const tunnelBindHost = (process.env[TUNNEL_BIND_HOST_ENV] ?? "").trim();
+const tunnelPublishedHost = (process.env[TUNNEL_PUBLISHED_HOST_ENV] ?? "").trim();
+const envRoutePort = envNumber(RELAY_ROUTE_PORT_ENV);
 const tunnel =
   relayHost.trim() === "" || relayUser.trim() === ""
     ? undefined
@@ -60,6 +79,36 @@ const tunnel =
         user: relayUser,
         ...(relayKeyPath === "" ? {} : { keyPath: relayKeyPath }),
         ...(relayPort > 0 && relayPort <= 65535 ? { port: relayPort } : {}),
+        ...(tunnelBindHost === "" ? {} : { bindHost: tunnelBindHost }),
+        ...(tunnelPublishedHost === "" ? {} : { publishedHost: tunnelPublishedHost }),
+        ...(Number.isInteger(envRoutePort) && envRoutePort > 0 && envRoutePort <= 65535
+          ? { requestedPort: envRoutePort }
+          : {}),
+      };
+
+// The Gateway relay's stable endpoint and route token. A blank host means local
+// mode: the slot publishes the tunnel's own loopback port and registers nothing.
+const stableHost = (process.env[RELAY_STABLE_HOST_ENV] ?? "").trim();
+const stablePort = envNumber(RELAY_STABLE_PORT_ENV);
+const envAdminPort = envNumber(RELAY_ADMIN_PORT_ENV);
+const envPortMin = envNumber(RELAY_ROUTE_PORT_MIN_ENV);
+const envPortMax = envNumber(RELAY_ROUTE_PORT_MAX_ENV);
+const envDeadlineSeconds = envNumber(RELAY_ROUTE_DEADLINE_ENV);
+const relayOptions: RelayPublishOptions | undefined =
+  stableHost === ""
+    ? undefined
+    : {
+        stable: {
+          host: stableHost,
+          port: Number.isFinite(stablePort) && stablePort > 0 ? stablePort : 1080,
+        },
+        token: (process.env[RELAY_TOKEN_ENV] ?? "").trim(),
+        ...(Number.isFinite(envAdminPort) && envAdminPort > 0 ? { adminPort: envAdminPort } : {}),
+        ...(Number.isFinite(envPortMin) ? { portMin: envPortMin } : {}),
+        ...(Number.isFinite(envPortMax) ? { portMax: envPortMax } : {}),
+        ...(Number.isFinite(envDeadlineSeconds) && envDeadlineSeconds > 0
+          ? { routeDeadlineMs: envDeadlineSeconds * 1_000 }
+          : {}),
       };
 
 // Shared state is the Durable Object now. The GitHub-state branch is retired.
@@ -127,6 +176,7 @@ const result = await runSlot({
   ...(registry === undefined ? {} : { registry }),
   ...(channel === undefined ? {} : { report: (report) => channel.report(report) }),
   ...(tunnel === undefined ? {} : { tunnel }),
+  ...(relayOptions === undefined ? {} : { relay: relayOptions }),
   inbox,
   runId,
   slot,

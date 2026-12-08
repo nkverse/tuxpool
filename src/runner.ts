@@ -20,8 +20,9 @@ import {
 import { TuxlerSessionError } from "./tuxler/control.ts";
 import { IpLedger } from "./ip-ledger.ts";
 import type { CommandInbox } from "./pool/command-inbox.ts";
-import type { GatewayAddress, RunnerReport } from "./pool/protocol.ts";
-import { openTunnel, type Tunnel, type TunnelConfig } from "./tunnel.ts";
+import type { RunnerReport } from "./pool/protocol.ts";
+import { startPublisher, type Publisher, type RelayPublishOptions } from "./tunnel-publish.ts";
+import type { TunnelConfig } from "./tunnel.ts";
 import type { PoolRegistry } from "./pool/registry.ts";
 import type { EndpointResolver } from "./tuxler/transport.ts";
 import { startGateway } from "./tuxler/gateway.ts";
@@ -70,6 +71,8 @@ export interface SlotOptions {
    * the cadence that makes `stop` feel immediate.
    */
   tickMs?: number;
+  /** The commands and registry heartbeat cadence; defaults to 30 s. */
+  heartbeatMs?: number;
   /** The shared registry that settles duplicate exits across runners. */
   registry?: PoolRegistry;
   /** This runner's identity in the registry; defaults to `local`. */
@@ -85,6 +88,12 @@ export interface SlotOptions {
    * publishes no address.
    */
   tunnel?: TunnelConfig;
+  /**
+   * Publish through the Gateway relay: register the allocated loopback port and
+   * report the stable endpoint. Absent means local mode, which reports the
+   * tunnel's own loopback port and registers nothing.
+   */
+  relay?: RelayPublishOptions;
   /** A record not refreshed within this window is pruned. Defaults to 180 s. */
   registryTtlMs?: number;
   /** Commands from the cockpit arrive here and are applied at loop boundaries. */
@@ -261,8 +270,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   let holding = false;
   let holdUntil: number | null = null;
   let gateway: SocksServer | null = null;
-  let tunnel: Tunnel | null = null;
-  let tunnelAddress: GatewayAddress | null = null;
+  let publisher: Publisher | null = null;
 
   const totals = () => {
     const snapshots = builders.map((builder) => builder.snapshot());
@@ -314,8 +322,9 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         emptyChanges: health.emptyChanges,
         lastProductiveAt: health.lastProductiveAt,
         runId: options.runId ?? null,
-        // The address the Slot's tunnel published; null until one is running.
-        gateway: tunnelAddress,
+        // The endpoint the Slot's publisher reports; null until the tunnel is
+        // open and, in relay mode, its route is registered.
+        gateway: publisher?.gateway() ?? null,
         // The same deadline the hold loop uses; a Lease must not outlive it.
         holdUntil,
       });
@@ -362,42 +371,57 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
 
   /**
    * Publish the local Gateway through the relay. Missing config is no supply,
-   * not an error: the Slot keeps holding and reports no address. A tunnel that
-   * exits later clears the address at once, so the Pool can drop its Leases.
+   * not an error: the Slot keeps holding and reports no address. The publisher
+   * reconnects on its own, re-registers every open and refreshes the route on
+   * each heartbeat; an exit clears the address at once, so the Pool can drop
+   * the Leases it can no longer route.
    */
   const startSlotTunnel = async (): Promise<void> => {
     const running = gateway;
     const config = options.tunnel;
-    if (running === null || tunnel !== null || config === undefined) return;
+    if (running === null || publisher !== null || config === undefined) return;
     if (config.host.trim() === "" || config.user.trim() === "") return;
     try {
-      const opened = await openTunnel({ ...config, gatewayPort: running.port, log });
-      tunnel = opened;
-      tunnelAddress = opened.address;
-      log(`tunnel: published ${opened.address.host}:${opened.address.port}`);
-      void opened.exited.then(() => {
-        if (tunnel !== opened) return;
-        tunnel = null;
-        tunnelAddress = null;
-        log("tunnel: exited — publishing no gateway");
-        publish();
+      publisher = await startPublisher({
+        tunnel: config,
+        gatewayPort: running.port,
+        slot: slotName,
+        ...(options.relay === undefined ? {} : options.relay),
+        onChange: (address) => {
+          // A change after teardown is stale: the final report must stay clear.
+          if (publisher === null) return;
+          log(
+            address === null
+              ? "tunnel: publishing no gateway"
+              : `tunnel: published ${address.host}:${address.port}`,
+          );
+          publish();
+        },
+        log,
       });
+      const address = publisher.gateway();
+      if (address !== null) log(`tunnel: published ${address.host}:${address.port}`);
     } catch (error) {
       log(`tunnel: unavailable (${(error as Error).message})`);
     }
   };
 
   const stopSlotTunnel = async (): Promise<void> => {
-    const running = tunnel;
-    tunnel = null;
-    tunnelAddress = null;
+    const running = publisher;
+    publisher = null;
     if (running === null) return;
     try {
-      await running.close();
+      await running.stop();
       log("tunnel: stopped");
     } catch (error) {
       log(`tunnel: stop failed (${(error as Error).message})`);
     }
+  };
+
+  /** Refresh whatever publisher is live at this heartbeat, if any. */
+  const refreshTunnel = async (): Promise<void> => {
+    const running = publisher;
+    if (running !== null) await running.refresh();
   };
 
   /** Replace one held exit with a fresh one; used by the cockpit's `rotate`. */
@@ -884,6 +908,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   publish();
   await applyCommands();
   const tickMs = options.tickMs ?? HOLD_TICK_MS;
+  const heartbeatMs = options.heartbeatMs ?? 30_000;
   let lastLog = 0;
   let lastBeat = Date.now();
   let lastProbe = Date.now();
@@ -907,7 +932,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       lastProbe = Date.now();
     }
 
-    if (Date.now() - lastBeat >= 30_000) {
+    if (Date.now() - lastBeat >= heartbeatMs) {
       const dropped = await settle();
       if (options.registry !== undefined) {
         try {
@@ -916,6 +941,10 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
           log(`registry: heartbeat failed (${(error as Error).message})`);
         }
       }
+      // The route lives as long as the heartbeat that refreshes it: a failed
+      // refresh is retried, and past the route deadline the report stops
+      // naming an endpoint the relay would refuse.
+      await refreshTunnel();
       // A cross-Slot duplicate found at the heartbeat is a death detected outside
       // the probe cadence: replace it before the next heartbeat, not a minute later.
       if (dropped > 0) await refill();

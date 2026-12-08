@@ -4,7 +4,7 @@
 
 **Blocked by:** 05
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] The SSH arguments pin `-R 127.0.0.1:<requested or 0>:127.0.0.1:<gateway-port>`, `GatewayPorts=no`, `ExitOnForwardFailure=yes`, and a loopback `-L` to the relay admin port.
 - [ ] A successful open sends `POST /v1/route` before the Slot reports a gateway; a failed registration leaves the gateway null and retries.
