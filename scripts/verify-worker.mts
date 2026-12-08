@@ -23,6 +23,7 @@ const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const wranglerPath = path.join(root, "node_modules/.bin/wrangler");
 const edgeCheckPath = path.join(root, "scripts/edge-check.mts");
 const token = "dev-token";
+const consumerToken = "dev-consumer-token";
 const healthTimeoutMs = 90_000;
 const logLimit = 200_000;
 
@@ -112,6 +113,8 @@ async function startWorker(): Promise<string> {
       "--var",
       `POOL_TOKEN:${token}`,
       "--var",
+      `CONSUMER_TOKEN:${consumerToken}`,
+      "--var",
       "GITHUB_REPO:nkverse/tuxpool",
       "--var",
       "POOL_DEADLINE_SCALE:0.02",
@@ -174,7 +177,7 @@ function runEdgeCheck(base: string): Promise<number> {
   return new Promise((resolve, reject) => {
     const child = spawn(
       process.execPath,
-      ["--import", "tsx", edgeCheckPath, "--url", base, "--token", token],
+      ["--import", "tsx", edgeCheckPath, "--url", base, "--token", token, "--consumer-token", consumerToken],
       { cwd: root, stdio: "inherit", env: process.env },
     );
     edgeCheck = child;

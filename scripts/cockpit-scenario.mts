@@ -110,6 +110,11 @@ const DISPATCH_TIMEOUT_MS = 30_000;
 
 let base = production ? (process.env.TUXPOOL_URL ?? "").replace(/\/+$/, "") : "";
 let token = production ? (process.env.TUXPOOL_POOL_TOKEN ?? "") : crypto.randomUUID();
+// The consumer is a third role with its own bearer. The local run mints one so
+// a real consumer socket can hold a Lease while the browser watches it.
+const consumerToken = production
+  ? (process.env.TUXPOOL_CONSUMER_TOKEN ?? "")
+  : crypto.randomUUID();
 
 /* --- run state ----------------------------------------------------------- */
 
@@ -119,6 +124,9 @@ let wranglerExit: { code: number | null; signal: string | null } | null = null;
 let wranglerLog = "";
 let stubDispatches = 0;
 let runner: WebSocket | null = null;
+let consumer: WebSocket | null = null;
+/** The Lease the consumer socket holds, so the browser step can release it. */
+let consumerLease: { id: string; exit: string } | null = null;
 let persistDir: string | null = null;
 let workerPorts: number[] = [];
 const cleanups: { label: string; run: () => Promise<void> }[] = [];
@@ -461,6 +469,8 @@ async function startWrangler(stubBase: string): Promise<void> {
       "--var",
       `POOL_TOKEN:${token}`,
       "--var",
+      `CONSUMER_TOKEN:${consumerToken}`,
+      "--var",
       "GITHUB_REPO:nkverse/tuxpool",
       "--var",
       "GITHUB_DISPATCH_TOKEN:scenario-dispatch-token",
@@ -515,6 +525,11 @@ async function stopWrangler(): Promise<void> {
 interface SeedSnapshot {
   slots: { slot: string; runtime: string; connected: boolean; desired: string }[];
   exits: { ip: string; port: number }[];
+}
+
+interface SeedLeaseSnapshot {
+  counts: { leased: number };
+  leases: { id: string; exit: string; consumer: string }[];
 }
 
 async function seedPool(): Promise<void> {
@@ -578,6 +593,8 @@ async function seedPool(): Promise<void> {
         changesSpent: 1,
         allowance: 50,
         runId: RUN_ID,
+        // The allocator issues a Lease only for a Slot that published a Gateway.
+        gateway: { host: "127.0.0.1", port: await freePort() },
       },
     }),
   );
@@ -628,6 +645,66 @@ async function seedPool(): Promise<void> {
   }
   throw new Error(
     `seeded slot ${SLOT} and exits ${EXIT.ip}:${EXIT.port}, ${CHILD_EXIT.ip}:${CHILD_EXIT.port} did not appear`,
+  );
+}
+
+/**
+ * A consumer, not the operator, opens its own feed and asks for one Lease.
+ * The only live Exit is the seeded root, so the allocator must hand it over;
+ * the browser step then sees a real Lease in the snapshot and releases it.
+ */
+async function seedLease(): Promise<void> {
+  const response = await fetch(`${base}/v1/ticket`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${consumerToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ role: "consumer" }),
+  });
+  const text = await response.text();
+  assert.equal(
+    response.status,
+    200,
+    `consumer ticket returned ${response.status}: ${tail(text, 300)}`,
+  );
+  const { ticket } = JSON.parse(text) as { ticket: string };
+
+  const socket = new WebSocket(
+    `${base.replace(/^http/, "ws")}/v1/socket?ticket=${encodeURIComponent(ticket)}`,
+  );
+  consumer = socket;
+  await new Promise<void>((resolve, reject) => {
+    socket.addEventListener("open", () => resolve(), { once: true });
+    socket.addEventListener("error", () => reject(new Error("consumer socket failed")), {
+      once: true,
+    });
+  });
+
+  socket.send(JSON.stringify({ type: "demand", parallel: 1 }));
+
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    const snapshot = await api<SeedLeaseSnapshot>("/v1/snapshot");
+    const lease = snapshot.leases[0];
+    if (lease !== undefined && snapshot.counts.leased === 1) {
+      assert.equal(
+        lease.consumer,
+        "consumer-1",
+        `the first consumer was labelled ${JSON.stringify(lease.consumer)}`,
+      );
+      assert.equal(
+        lease.exit,
+        `${EXIT.ip}:${EXIT.port}`,
+        "the only live Exit is the one the consumer holds",
+      );
+      consumerLease = { id: lease.id, exit: lease.exit };
+      return;
+    }
+    await delay(200);
+  }
+  throw new Error(
+    `consumer demand did not lease ${EXIT.ip}:${EXIT.port}; snapshot counts.leased stayed at 0`,
   );
 }
 
@@ -789,6 +866,146 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       "Child",
       `the child exit row's Role cell is ${JSON.stringify(childRoleCell)}, not Child`,
     );
+  }
+
+  // The consumer is a third role: the seeded root Exit is leased, so its row
+  // names the holder and the leased total counts it. Sorting and the existing
+  // exit total must keep reading the same rows. Then the consumer gives the
+  // Lease back and the next snapshot returns the row to the offered view.
+  if (!production) {
+    const leaseStart = Date.now();
+    const rootAddress = `${EXIT.ip}:${EXIT.port}`;
+    const childAddress = `${CHILD_EXIT.ip}:${CHILD_EXIT.port}`;
+    const rootLeaseCell = `[data-testid="exit-lease-${rootAddress}"]`;
+    const childLeaseCell = `[data-testid="exit-lease-${childAddress}"]`;
+    const rootRowId = `exit-row-${rootAddress}`;
+    const childRowId = `exit-row-${childAddress}`;
+
+    await browserWait(
+      rootLeaseCell,
+      "the Exits table did not render the lease column",
+      20_000,
+    );
+    assert.equal(
+      (await browserText(rootLeaseCell)).trim(),
+      "consumer-1",
+      "the leased row does not name the consumer holding its Exit",
+    );
+    assert.equal(
+      (await browserText(childLeaseCell)).trim(),
+      "Unleased",
+      "the unleased child Exit does not read as offered",
+    );
+    assert.equal(
+      (await browserText('[data-testid="totals-leased"]')).trim(),
+      "1",
+      "the leased total does not match the snapshot's one Lease",
+    );
+    assert.ok(
+      (await browserText('[data-testid="exit-count"]')).includes("2 exits"),
+      "the existing exit total stopped counting rows while a Lease is shown",
+    );
+
+    const rowOrder = async (): Promise<string[]> =>
+      JSON.parse(
+        JSON.parse(
+          await ab([
+            "eval",
+            `JSON.stringify(Array.from(document.querySelectorAll('[data-testid^="exit-row-"]'), row => row.getAttribute("data-testid")))`,
+          ]),
+        ) as string,
+      ) as string[];
+    const clickExitHeader = async (): Promise<void> => {
+      await ab([
+        "eval",
+        `(() => {
+          const table = document.querySelector('table[aria-label="Exits"]');
+          if (table === null) throw new Error("Exits table missing");
+          const header = Array.from(table.querySelectorAll("button")).find(
+            button => (button.textContent ?? "").trim().startsWith("Exit"),
+          );
+          if (header === undefined) throw new Error("Exit sort control missing");
+          header.click();
+          return true;
+        })()`,
+      ]);
+    };
+    const waitForRowOrder = async (
+      expected: string[],
+      label: string,
+    ): Promise<void> => {
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        const order = await rowOrder();
+        if (
+          order.length === expected.length &&
+          order.every((id, index) => id === expected[index])
+        ) {
+          return;
+        }
+        await delay(100);
+      }
+      assert.deepEqual(await rowOrder(), expected, label);
+    };
+
+    // Sorting by Exit still reorders the rows, and the holder travels with its
+    // row rather than staying at a fixed position. The default sort already
+    // names the address, so the first press reverses it and the second clears
+    // the sort, restoring the list's own slot/address order.
+    await clickExitHeader();
+    await waitForRowOrder(
+      [childRowId, rootRowId],
+      "sorting by Exit did not reverse the rows while a Lease is shown",
+    );
+    assert.equal(
+      (await browserText(rootLeaseCell)).trim(),
+      "consumer-1",
+      "the holder left its row after sorting by Exit",
+    );
+    await clickExitHeader();
+    await waitForRowOrder(
+      [rootRowId, childRowId],
+      "clearing the Exit sort did not restore the default order",
+    );
+
+    const held = consumerLease;
+    assert.ok(held !== null, "the scenario did not record the Lease to release");
+    consumer?.send(JSON.stringify({ type: "demand", parallel: 0 }));
+    consumer?.send(JSON.stringify({ type: "release", id: held.id }));
+    await browserWaitFn(
+      `document.querySelector('[data-testid="totals-leased"]')?.textContent?.trim() === '0'`,
+      15_000,
+      "the leased total did not return to zero after the release",
+    );
+    assert.equal(
+      (await browserText(rootLeaseCell)).trim(),
+      "Unleased",
+      "the released Exit did not return to the offered view",
+    );
+    assert.equal(
+      (await ab(["get", "count", `[data-testid="${rootRowId}"]`])).trim(),
+      "1",
+      "the released Exit lost its row instead of returning to offered",
+    );
+    const settled = await api<SeedLeaseSnapshot>("/v1/snapshot");
+    assert.equal(
+      settled.counts.leased,
+      0,
+      "the snapshot still counts the released Lease",
+    );
+    // Following the feed must not reload the document: one navigation entry.
+    const navigations = JSON.parse(
+      await ab([
+        "eval",
+        "String(performance.getEntriesByType('navigation').length)",
+      ]),
+    ) as string;
+    assert.equal(
+      navigations,
+      "1",
+      "the release reloaded the page instead of following the next snapshot",
+    );
+    stamp("leased Exit names its consumer and returns to offered", leaseStart);
   }
   await ab(["screenshot", EXITS_DESKTOP_SCREENSHOT]);
   assertScreenshotHasPixels(EXITS_DESKTOP_SCREENSHOT);
@@ -1542,6 +1759,11 @@ async function cleanupAll(): Promise<string[]> {
     runner = null;
   }
 
+  if (consumer !== null) {
+    consumer.close();
+    consumer = null;
+  }
+
   for (const port of workerPorts) {
     if (!(await portIsFree(port))) problems.push(`port ${port} is still in use`);
   }
@@ -1601,6 +1823,9 @@ async function main(): Promise<void> {
     const seedStart = Date.now();
     await seedPool();
     stamp("seed pool and runner", seedStart);
+    const leaseSeedStart = Date.now();
+    await seedLease();
+    stamp("consumer holds the root exit", leaseSeedStart);
   }
 
   const outcome = await driveBrowser();

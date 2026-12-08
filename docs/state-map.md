@@ -50,6 +50,8 @@ rewritten whole on every persist (`:146-148`). One instance named `pool`
 | Leasable / unique IPs | `slots[slot]` | `:655-656, :784-785`, zeroed on close `:743-744` | A capability report; zeroed when the socket goes. |
 | Changes spent / allowance | `slots[slot]` | `:657-658, :786-787` | `allowance: null` means unmetered (`src/pool/protocol.ts:36`). Gates rotate (`:539`). |
 | Bucket / country / run id / connectedAt | `slots[slot]` | `:651-652, :659-660`, report `:780-789` | Identity of the runner; from headers at connect, from the report after. |
+| Gateway | `slots[slot].gateway` | report `:1621` | The address the Slot's tunnel published. A Lease is issued only while it is set; a report without one loses the Slot's Leases. |
+| Hold deadline | `slots[slot].holdUntil` | report `:1622` | Epoch ms the Slot's hold ends. Bounds every Lease on the Slot from above; `null` before the hold and after it. |
 | Last seen | `slots[slot].lastSeen` | `:661, :247, :512, :745, :790` | Drives the 30-minute view prune (`:274`). The cause of `stopped → offline`. |
 | Slot view TTL | — | `prune` `:274-279`, alarm `:887-890` | Views older than `max(ttl*2, 30 min)` are dropped. Intent survives. |
 
@@ -62,7 +64,16 @@ rewritten whole on every persist (`:146-148`). One instance named `pool`
 | Command log | `commands[]` | `recordCommand` `:485-487`, status updates `:439, :514, :560, :611-621, :711` | Last 50 (`:84`). `issuedBy` is `"ui"`, `"runner"` or `"alarm"` (the pool's own replacement). |
 | Duplicates removed | `duplicatesRemoved` | register `:224` | Monotonic counter; never corrected when an evicted exit returns. |
 
-### 1.4 Events into the machine
+### 1.4 Leases and the consumer feed
+
+| Atom | Field | Written by | Invariant |
+|---|---|---|---|
+| Lease registry | `leases[]` (`id`, `slot`, `exit`, `exitIp`, `gateway`, `username`, `password`, `country`, `issuedAt`, `expiresAt`, `consumer`, `socketId`) | `fulfillDemands` `:1539`, removed by release, close, loss or expiry | Persisted. One Exit key per Lease; a lost Lease is never revived under its id. The token never reaches the snapshot or a cockpit socket. |
+| Consumer demand | `demands` (in-memory `Map<socketId, LeaseDemand>`) | `demand` message `:1279`; rebuilt on load by `restoreDemands` `:405` | Lives with the socket. Not persisted; a close drops it and releases every Lease that socket held. |
+| Attachment identity | `SocketAttachment.consumer`, `.demand` | `openSocket` `:1183`, `demand` `:1279` | Persisted on the socket so a hibernated feed keeps its label and demand. A read compares the fields, never the object identity. |
+| In-flight reservation | `reservedExits` (in-memory `Set<exitKey>`) | `fulfillDemands` `:1561`, released in `finally` | Lives only across one token signature. Keeps a concurrent allocator pass off an Exit already promised. |
+
+### 1.5 Events into the machine
 
 These are inputs, not writes. Each currently mutates the document directly; after the
 refactor each becomes a transition request that the machine accepts or rejects.

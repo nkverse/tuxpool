@@ -19,7 +19,13 @@ import { once } from "node:events";
 import type { Duplex } from "node:stream";
 
 import { startSession, type TuxlerSession } from "./tuxler/control.ts";
-import { XorSocket, tunneledTransport, type EndpointResolver } from "./tuxler/transport.ts";
+import {
+  XorSocket,
+  exitTunnelDialer,
+  tunneledTransport,
+  type EndpointResolver,
+} from "./tuxler/transport.ts";
+import type { TunnelDialer } from "./tuxler/socks.ts";
 import { cymruLookup, validateExit } from "./tuxler/validate.ts";
 import { changesRemaining } from "./tuxler/account.ts";
 import type { ChangeRequest } from "./tuxler/change.ts";
@@ -729,6 +735,33 @@ export class TreeBuilder {
       cursor = node.parent;
     }
     return chain;
+  }
+
+  /**
+   * One dialer per ready held Exit, keyed by the Exit's registry key `ip:port`.
+   * A child is dialled through its ancestors, exactly as its session was opened,
+   * because its relay port answers only from the machine that holds the chain.
+   */
+  gatewayDials(): Map<string, TunnelDialer> {
+    const resolve = this.options.resolveEndpoint;
+    const dials = new Map<string, TunnelDialer>();
+    for (const node of this.nodes.values()) {
+      const exit = this.exits.get(node.id);
+      if (node.status !== "ready" || node.ip === null || exit === undefined) continue;
+      const chain = node.parent === null ? [] : this.lineage(node.parent);
+      const path =
+        resolve === undefined ? chain : chain.map((hop) => resolve(hop.host, hop.port));
+      dials.set(
+        `${node.ip}:${exit.port}`,
+        exitTunnelDialer({
+          relayHosts: [exit.host],
+          exitPort: exit.port,
+          ...(resolve === undefined ? {} : { resolve }),
+          ...(node.parent === null ? {} : { dial: (target) => dialThrough(path, target) }),
+        }),
+      );
+    }
+    return dials;
   }
 
   /**

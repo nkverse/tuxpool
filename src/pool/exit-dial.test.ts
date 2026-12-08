@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import { judgeEcho, selectDialableExit } from "./exit-dial.ts";
+import { SNAPSHOT_SCHEMA } from "./protocol.ts";
 
 const SCRIPT = fileURLToPath(new URL("../../scripts/probe-exit-dial.mts", import.meta.url));
 const TOKEN = "test-pool-token";
@@ -24,7 +25,7 @@ const TOKEN = "test-pool-token";
 function snapshot(exits: unknown[]): unknown {
   return {
     version: 1,
-    schema: 4,
+    schema: SNAPSHOT_SCHEMA,
     now: 1_000,
     exits,
     slots: [],

@@ -69,6 +69,18 @@ jobs:
           cache: npm
       - run: npm ci
 
+      - name: Write relay SSH key
+        env:
+          TUXPOOL_RELAY_SSH_KEY: ${{ secrets.TUXPOOL_RELAY_SSH_KEY }}
+        run: |
+          if [ -z "$TUXPOOL_RELAY_SSH_KEY" ]; then
+            echo "no relay key configured; this slot runs without a tunnel"
+            exit 0
+          fi
+          umask 077
+          printf '%s\n' "$TUXPOOL_RELAY_SSH_KEY" > "$RUNNER_TEMP/tuxpool_relay_key"
+          chmod 600 "$RUNNER_TEMP/tuxpool_relay_key"
+
       - id: run
         env:
           TUXLER_USERNAME: ${{ secrets.TUXLER_USERNAME }}
@@ -77,10 +89,17 @@ jobs:
           TUXPOOL_POOL_URL: ${{ vars.TUXPOOL_POOL_URL }}
           TUXPOOL_POOL_TOKEN: ${{ secrets.TUXPOOL_POOL_TOKEN }}
           TUXPOOL_SLOT: slot-${{ inputs.slot }}
+          # The outbound tunnel that publishes the Gateway on the relay host. A
+          # blank host or user means no tunnel, and the slot publishes no address.
+          TUXPOOL_RELAY_HOST: ${{ vars.TUXPOOL_RELAY_HOST }}
+          TUXPOOL_RELAY_USER: ${{ vars.TUXPOOL_RELAY_USER }}
           # Probe held exits every 30 s (ADR-0001 §6); the code default stays 60 s
           # for library callers and the test suite.
           EXIT_PROBE_INTERVAL_MS: "30000"
         run: |
+          if [ -f "$RUNNER_TEMP/tuxpool_relay_key" ]; then
+            export TUXPOOL_RELAY_KEY_PATH="$RUNNER_TEMP/tuxpool_relay_key"
+          fi
           node --import tsx scripts/runner.mts \
             --roots "${{ inputs.roots }}" \
             --branch "${{ inputs.branch }}" \

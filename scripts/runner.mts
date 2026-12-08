@@ -43,6 +43,20 @@ const runId = process.env.GITHUB_RUN_ID ?? null;
 const slot = process.env.TUXPOOL_SLOT ?? "local";
 const country = arg("--country", "US");
 
+// The relay-side tunnel. A blank host or user is no tunnel, not an error: the
+// slot keeps holding its exits and simply publishes no Gateway address.
+const relayHost = process.env.TUXPOOL_RELAY_HOST ?? "";
+const relayUser = process.env.TUXPOOL_RELAY_USER ?? "";
+const relayKeyPath = process.env.TUXPOOL_RELAY_KEY_PATH ?? "";
+const tunnel =
+  relayHost.trim() === "" || relayUser.trim() === ""
+    ? undefined
+    : {
+        host: relayHost,
+        user: relayUser,
+        ...(relayKeyPath === "" ? {} : { keyPath: relayKeyPath }),
+      };
+
 // Shared state is the Durable Object now. The GitHub-state branch is retired.
 let registry: PoolRegistry | undefined;
 if (poolReady) registry = new RemoteRegistry({ url: poolUrl, token: poolToken });
@@ -107,9 +121,11 @@ const result = await runSlot({
   ...(Number.isFinite(rotateBelow) ? { rotateBelow } : {}),
   ...(registry === undefined ? {} : { registry }),
   ...(channel === undefined ? {} : { report: (report) => channel.report(report) }),
+  ...(tunnel === undefined ? {} : { tunnel }),
   inbox,
   runId,
   slot,
+  leaseSecret: poolToken,
   log,
 });
 

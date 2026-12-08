@@ -26,8 +26,7 @@ One held `ip:port` relay tunnel, supplied by a **slot**.
 _Avoid_: proxy, node, tunnel
 
 **Root**:
-The depth-0 **exit** a **runner** buys from its own **bucket**. It is a tunnel for its children
-and, while the runner holds the session, also a **lease**.
+The depth-0 **exit** a **runner** buys from its own **bucket**. It is a tunnel for its children.
 _Avoid_: parent, gateway
 
 **Child**:
@@ -35,19 +34,39 @@ An **exit** bought from a **root**'s bucket. It is reachable only through its ro
 it.
 _Avoid_: leaf, node
 
+**Consumer**:
+The app that asks the **pool** for **leases** and dials each **gateway**. `cpaa` is the first one.
+_Avoid_: client, user, tenant
+
+**Demand**:
+How many **leases** a **consumer** wants at once, plus an optional country. The **pool** never
+issues more than that.
+_Avoid_: capacity, concurrency, quota
+
 **Lease**:
-A usable **exit** handed to a consumer while its **runner** still holds the session. A lease never
-outlives its session.
-_Avoid_: rental, assignment
+One **exit** reserved for one **consumer** until release, loss or expiry. It names a **gateway**
+and carries the SOCKS5 username `lease` and a signed token. The **pool** sends `lease-lost` when
+it ends, and never re-points a lost lease at another **exit**.
+_Avoid_: rental, assignment, allocation
 
 **Gateway**:
-The one stable public `ip:port` a consumer dials. It turns whatever **exits** are live into
-**leases**, and it is the only authenticated door into the **pool**.
+The one SOCKS5 door a **slot** runs next to its **exits**. It serves only that slot's **exits**,
+is published on the **publish host** through an outbound **tunnel**, and is reached through a
+**lease**.
 _Avoid_: edge relay, endpoint, proxy server
 
+**Publish host**:
+The operator's host that receives each **slot**'s reverse **tunnel** and holds the published
+**gateway** port. The **consumer** runs here in `v1`.
+_Avoid_: relay host, bastion, jump box
+
+**Tunnel**:
+The outbound SSH reverse forward a **slot** opens to the **publish host**, which gives its
+**gateway** the published port. Nothing listens inbound on the runner.
+_Avoid_: forward, proxy
+
 **Relay host**:
-The `serverN` relay server that serves an **exit**'s port. `(relay host, port)` is the address a
-consumer dials; the **exit**'s IP is only its egress identity.
+The Tuxler `serverN` server that serves an **exit**'s port. It is not the **publish host**.
 _Avoid_: server, endpoint
 
 **Allowance**:

@@ -1,0 +1,86 @@
+/**
+ * The lease token, without a gateway or a relay.
+ *
+ * A token has to survive exactly one reader: the Slot's gateway. These cases pin
+ * the two halves that matter — a signature only the secret holder can produce, and
+ * an offline check that the Lease is still this Slot's and still live.
+ */
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  LEASE_TOKEN_VERSION,
+  MAX_LEASE_TOKEN_BYTES,
+  signLeaseToken,
+  verifyLeaseToken,
+  type LeaseClaims,
+} from "./lease-token.ts";
+
+const SECRET = "the-shared-slot-secret";
+const SLOT = "slot-1";
+const EXIT = "198.51.100.7:32516";
+
+function claims(overrides: Partial<LeaseClaims> = {}): LeaseClaims {
+  return {
+    version: LEASE_TOKEN_VERSION,
+    lease: "lease-0001",
+    slot: SLOT,
+    exit: EXIT,
+    expiresAt: Date.now() + 60_000,
+    ...overrides,
+  };
+}
+
+const expected = { slot: SLOT, exits: new Set([EXIT]) };
+
+test("a signed token round-trips with the lease, slot, exit and expiry it names", async () => {
+  const issued = claims();
+  const token = await signLeaseToken(SECRET, issued);
+  assert.deepEqual(await verifyLeaseToken(SECRET, token, expected), issued);
+});
+
+test("a token signed with another secret is refused", async () => {
+  const token = await signLeaseToken("a-different-secret", claims());
+  assert.equal(await verifyLeaseToken(SECRET, token, expected), null);
+});
+
+test("a token whose signature was changed is refused", async () => {
+  const token = await signLeaseToken(SECRET, claims());
+  const separator = token.indexOf(".");
+  const first = token[separator + 1];
+  const changed = first === "A" ? "B" : "A";
+  const tampered = `${token.slice(0, separator + 1)}${changed}${token.slice(separator + 2)}`;
+  assert.equal(await verifyLeaseToken(SECRET, tampered, expected), null);
+});
+
+test("a malformed payload is refused even with a valid signature", async () => {
+  const incomplete = await signLeaseToken(SECRET, { version: LEASE_TOKEN_VERSION } as LeaseClaims);
+  assert.equal(await verifyLeaseToken(SECRET, incomplete, expected), null);
+  assert.equal(await verifyLeaseToken(SECRET, "not-a-token", expected), null);
+});
+
+test("an unknown token version is refused", async () => {
+  const token = await signLeaseToken(SECRET, claims({ version: LEASE_TOKEN_VERSION + 1 }));
+  assert.equal(await verifyLeaseToken(SECRET, token, expected), null);
+});
+
+test("an expired token is refused", async () => {
+  const token = await signLeaseToken(SECRET, claims({ expiresAt: Date.now() - 1 }));
+  assert.equal(await verifyLeaseToken(SECRET, token, expected), null);
+});
+
+test("a token for another slot is refused", async () => {
+  const token = await signLeaseToken(SECRET, claims({ slot: "slot-2" }));
+  assert.equal(await verifyLeaseToken(SECRET, token, expected), null);
+});
+
+test("a token for an exit the slot no longer holds is refused", async () => {
+  const token = await signLeaseToken(SECRET, claims({ exit: "198.51.100.7:1" }));
+  assert.equal(await verifyLeaseToken(SECRET, token, expected), null);
+});
+
+test("a token fits inside the SOCKS5 password field", async () => {
+  const token = await signLeaseToken(SECRET, claims({ lease: "lease-".padEnd(48, "x") }));
+  assert.ok(token.length <= MAX_LEASE_TOKEN_BYTES, `${token.length} bytes`);
+  assert.ok(token.length <= 255, "the SOCKS5 password limit is one length byte");
+});

@@ -26,7 +26,7 @@ export const PROTOCOL_VERSION = 1;
  * release can prove the live object is running the code just deployed, instead
  * of an old instance kept alive by its sockets.
  */
-export const SNAPSHOT_SCHEMA = 4;
+export const SNAPSHOT_SCHEMA = 5;
 
 export type { RuntimeState, SlotIntent } from "./deadlines.ts";
 export {
@@ -34,6 +34,14 @@ export {
   normaliseDeadlineScale,
   runtimeDeadlineMs,
 } from "./deadlines.ts";
+export {
+  LEASE_TOKEN_VERSION,
+  MAX_LEASE_TOKEN_BYTES,
+  signLeaseToken,
+  verifyLeaseToken,
+  type LeaseClaims,
+  type LeaseTokenExpectation,
+} from "./lease-token.ts";
 export { runtimePresentation, type RuntimePresentation } from "./presentation.ts";
 
 /** What a runner reports it is doing; the runner-facing protocol does not change. */
@@ -50,6 +58,47 @@ export interface SlotActionView {
   /** Non-null exactly when `enabled` is false. */
   reason: string | null;
 }
+
+/** The address a consumer dials for one Slot's Gateway. */
+export interface GatewayAddress {
+  host: string;
+  port: number;
+}
+
+/**
+ * One Exit reserved for one consumer until release, loss, or expiry. The Pool
+ * never re-points an active Lease at a different Exit.
+ *
+ * A Lease never names its relay port: that address is a bearer credential while
+ * the Exit is alive, and the signed token carries it to the Gateway instead.
+ */
+export interface Lease {
+  id: string;
+  /** The Slot that holds the Exit and runs the Gateway. */
+  slot: string;
+  /** The Exit's egress identity, for the consumer's records. */
+  exitIp: string;
+  /** The address the consumer dials; published by the Slot's tunnel. */
+  gateway: GatewayAddress;
+  /** SOCKS5 username. Constant, so a proxy row is easy to build. */
+  username: "lease";
+  /** SOCKS5 password. The signed token. */
+  password: string;
+  /** The Exit's country, or null when the Slot did not say. */
+  country: string | null;
+  issuedAt: number;
+  /** The earlier of the Exit's rotation deadline and the lease ceiling. */
+  expiresAt: number;
+}
+
+/**
+ * A Lease as the snapshot publishes it: no credential, plus its consumer and the
+ * private registry key `ip:port` the cockpit joins its rows on.
+ */
+export type LeaseView = Omit<Lease, "password"> & { consumer: string; exit: string };
+
+/** Why the Pool ended a Lease; the consumer hears exactly one per Lease. */
+export type LeaseLostReason = "dead" | "expired" | "unregistered" | "slot-gone";
 
 /** One hop in the chain a child exit is dialled through, root first. */
 export interface RelayHop {
@@ -130,6 +179,13 @@ export interface SlotView {
   allowance: number | null;
   /** GitHub Actions run id, when the runner was started by the workflow. */
   runId: string | null;
+  /** The Gateway this Slot published, or null while it runs none. */
+  gateway: GatewayAddress | null;
+  /**
+   * Epoch ms when the runner's hold ends, set from the same deadline its hold
+   * loop uses. A Lease never outlives it; null before the hold and after it.
+   */
+  holdUntil: number | null;
   connectedAt: number | null;
   lastSeen: number;
   /** What the slot is actually doing now; independent of `desired`. */
@@ -153,6 +209,8 @@ export interface PoolCounts {
   leasable: number;
   slots: number;
   connectedSlots: number;
+  /** Exits currently held by an active Lease. */
+  leased: number;
   /** Duplicates evicted since this pool document was created. */
   duplicatesRemoved: number;
 }
@@ -181,6 +239,8 @@ export interface PoolSnapshot {
   now: number;
   exits: ExitRecord[];
   slots: SlotView[];
+  /** Active Leases, without their signed tokens. */
+  leases: LeaseView[];
   counts: PoolCounts;
   /** Most recent commands, newest last. Bounded by the Durable Object. */
   commands: CommandRecord[];
@@ -242,6 +302,16 @@ export interface RunnerReport {
   allowance: number | null;
   runId: string | null;
   /**
+   * The Gateway the Slot published, or null when it runs none. Optional so a
+   * report from a runner that predates the Gateway is still accepted.
+   */
+  gateway?: GatewayAddress | null;
+  /**
+   * Epoch ms when the hold ends; null before it starts and in the final report.
+   * The same deadline the hold loop uses, so a Lease can never outlive it.
+   */
+  holdUntil?: number | null;
+  /**
    * Supply state, optional so a stored report from before the saturation rule
    * still loads. `filling` still has Changes to spend, `saturated` is waiting out
    * a measured empty streak, `exhausted` was refused by the relay itself.
@@ -256,15 +326,24 @@ export interface RunnerReport {
 }
 
 export type ClientMessage =
-  | { type: "hello"; role: "runner" | "ui" }
+  | { type: "hello"; role: "runner" | "ui" | "consumer" }
   | { type: "report"; report: RunnerReport }
   | { type: "ack"; id: string; ok: boolean; result?: string }
+  | { type: "demand"; parallel: number; country?: string | null }
+  | { type: "release"; id: string }
   | { type: "ping" };
 
 export type ServerMessage =
-  | { type: "hello"; role: "runner" | "ui"; slot: string | null; snapshot: PoolSnapshot }
+  | {
+      type: "hello";
+      role: "runner" | "ui" | "consumer";
+      slot: string | null;
+      snapshot: PoolSnapshot;
+    }
   | { type: "snapshot"; snapshot: PoolSnapshot }
   | { type: "command"; command: CommandRecord }
+  | { type: "lease"; lease: Lease }
+  | { type: "lease-lost"; id: string; reason: LeaseLostReason }
   | { type: "pong"; at: number }
   | { type: "error"; message: string };
 
@@ -275,7 +354,7 @@ export interface TicketResponse {
 
 /** The role and slot a verified ticket grants, forwarded to the Durable Object. */
 export interface TicketClaims {
-  role: "runner" | "ui";
+  role: "runner" | "ui" | "consumer";
   slot: string | null;
   /** `runId` and `bucket` ride along so the cockpit knows the workflow run. */
   runId: string | null;
