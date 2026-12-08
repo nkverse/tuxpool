@@ -17,3 +17,12 @@
 ## Notes
 
 Spec: Order of work step 2; user stories 1 to 5, 12, 13. This proof still uses the v1 Lease (username `lease`), so it proves the stable endpoint before the credential change. The laptop must join the private network for the default bind. The measured rate is an input to the relay sizing decision, not a production guarantee; the production-sizing run is 17.
+
+## Comments
+
+Deploy and relay state, 2026-12-08:
+
+- `tuxpool-edge` version `cb53e199-96fd-4402-9116-37efa9523224` is live; `npm run prod:check` passes 11 checks at protocol 1, schema 6.
+- The Router runs on the relay at `100.107.164.17:1080` with admin `127.0.0.1:8787`. `POST /v1/route`, `GET /v1/routes` and `GET /metrics` were proven from the relay host and through the runner's `-L` forward.
+- The first stable-endpoint attempt (`slot-9`, branch `proof/stable-endpoint`) accepted relay ports 39403 to 39419 but every `POST /v1/route` failed with `fetch failed`, because the requested-port tunnel was declared open after 500 ms and posted before ssh established the local forward. Fixed in `73a51d42` (retry the initial registration in place) and deployed in `a128bad4`.
+- The off-host run is blocked on the laptop joining the tailnet. The running kernel is `6.12.112-1-MANJARO`; the `tun` module on disk is for `6.12.117-1`, so `tailscaled` cannot create `tailscale0` until the pending reboot. The operator chose the reboot and private-bind path.

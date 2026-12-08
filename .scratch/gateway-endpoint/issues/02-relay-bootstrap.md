@@ -4,14 +4,14 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-human
+**Status:** resolved
 
-- [ ] A fresh host following the runbook reaches a clean `sshd -t`, with password, root, agent and X11 logins refused.
-- [ ] An SSH session can open a reverse forward on loopback, and a reverse forward on a non-loopback address is refused.
-- [ ] The tunnel account can open the admin local forward and no other local forward.
-- [ ] The firewall exposes the SSH port publicly and the SOCKS port only on the private interface. A public SOCKS bind is refused unless the public mode is explicitly enabled.
-- [ ] The Router working directory and a mode-600 environment file exist, and the runbook states that the Router unit arrives with 05.
-- [ ] Node 22 and the repository's run command are installed or documented on the host.
+- [x] A fresh host following the runbook reaches a clean `sshd -t`, with password, root, agent and X11 logins refused.
+- [x] An SSH session can open a reverse forward on loopback, and a reverse forward on a non-loopback address is refused.
+- [x] The tunnel account can open the admin local forward and no other local forward.
+- [x] The firewall exposes the SSH port publicly and the SOCKS port only on the private interface. A public SOCKS bind is refused unless the public mode is explicitly enabled.
+- [x] The Router working directory and a mode-600 environment file exist, and the runbook states that the Router unit arrives with 05.
+- [x] Node 22 and the repository's run command are installed or documented on the host.
 - [x] The runbook covers rebuild, Tailscale join, SSH key rotation, route token rotation and rollback.
 - [x] The bootstrap template embeds no secret.
 
@@ -66,4 +66,13 @@ subagent cannot create the `tunnel` user. That proves the config, not the
 account creation.
 
 Commit: the branch head on `ticket/gp-02` (see `git log -1`).
+
+Host run, 2026-12-08:
+
+- Project `tuxpool-proof-3d2352`, zone `us-central1-a`, `e2-micro`, Ubuntu 24.04, 30 GB standard disk, reserved external IP `34.172.47.47`, Tailscale `100.107.164.17`.
+- `cloud-init status --long`: done, no errors. `sshd -T` reports `permitrootlogin no`, `passwordauthentication no`, `kbdinteractiveauthentication no`, `authenticationmethods publickey`, `x11forwarding no`, `allowagentforwarding no`, `permittunnel no`, `gatewayports no`, `permitlisten 127.0.0.1:* localhost:*`, `permitopen 127.0.0.1:8787`.
+- `ufw` allows `22/tcp` from anywhere and `1080/tcp` only on `tailscale0`; the GCP firewall allows only `tcp:22`. A `tunnel` reverse forward and a `-L 127.0.0.1:<local>:127.0.0.1:8787` both opened, and `GET /v1/routes` through the forward returned `{"routes":[]}`.
+- `tunnel` and `relay` exist; `/etc/tuxpool/relay.env` is `0600 root:root`; `/srv/tuxpool/relay` is `root:relay 0750`. Node `v22.23.5`, Tailscale `1.102.3`, joined as `tuxpool-relay`.
+- The Router started on `100.107.164.17:1080` and `127.0.0.1:8787`; a blank `RELAY_BIND_HOST` failed closed; `POST /v1/route` with `RELAY_TOKEN` registered a route and `/metrics` returned the counters.
+- The free-tier `e2-micro` has 1 GB RAM and 2 GB swap. That is enough for the proof; the kept relay is sized separately.
 

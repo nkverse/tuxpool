@@ -18,3 +18,12 @@
 ## Notes
 
 Spec: D11, D12, user stories 16 to 30, 59. This is the final acceptance of the spec and the only run that proves `cpaa` off-host. Deploy tuxpool and cpaa in the same wave because the wire break has no compatibility window. Run `npm run prod:check` against schema 6 before the cpaa run. If an Exit cannot be killed on demand, stop the Slot and let the next Slot's Exit prove the fresh-Lease path; record exactly which event was used.
+
+## Comments
+
+Deploy and consumer state, 2026-12-08:
+
+- tuxpool `main` is `a128bad4`; `tuxpool-edge` `cb53e199-96fd-4402-9116-37efa9523224` is live; `npm run prod:check` passes 11 checks at schema 6.
+- cpaa `main` is `dceb8d3b`, pushed to `cipherlogs/cpaa`. The vendored client is the ticket-09 version, the adapter stores the Lease id as the username, probes before insert, and handles the new reasons. The local dev database already has the `(host, port, username)` key and no `tuxpool:` rows; the Prisma client was regenerated.
+- Pre-run checks: `npm test` 831 pass, `npm run lint` pass, `npm run verify:worker` 100 checks, `npm run e2e:browser` pass, `npm run check:issues` pass, `npm run prod:check` 11 checks.
+- The live run awaits the laptop joining the tailnet (reboot for the `tun` module) and a Slot started on `main` with a short hold. The token-absence and row-lifecycle boxes stay unticked until that run.

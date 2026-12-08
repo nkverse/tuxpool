@@ -16,3 +16,21 @@
 ## Notes
 
 Spec: Order of work step 1. This supersedes the outstanding Slot Gateway live proof. It uses the current v1 Lease (username `lease`) and no Router, so it proves the transport without committing to colocation. The published port is loopback on the relay host, so the harness must run there. The old proof's evidence format is still the target: Slot, port, Exit, returned address, then a second Exit after the first is killed.
+
+## Comments
+
+Run 2026-12-08 on the Gateway relay `34.172.47.47` (Tailscale `100.107.164.17`). The Slot was the production `main` run `48156196811` (`slot-0`), using the v1 Lease and no Router. The harness ran on the relay host with the consumer token and `TUXPOOL_SUPPLY_TIMEOUT_MS=600000`.
+
+Evidence:
+
+```text
+live-proof lease=00981e0e-e0d5-4c85-a00c-4b00d6350c96 slot=slot-0 exit=47.213.158.30 gateway=127.0.0.1:44435 observed=47.213.158.30 echo=http://ipwho.is:80/
+```
+
+- The returned address is the Exit's, not the relay host's or the runner's.
+- The evidence names the Slot, the published loopback port `44435`, the Exit `47.213.158.30`, and the observed address.
+- The relay's public surface after the run was still only `tcp:22`; ufw also allows `1080/tcp` only on `tailscale0`, and the GCP firewall allows only `tcp:22`.
+- Bytes: the v1 loopback publish bypasses the Router, so the Router counters were 0. Recorded as "not measured" for this path.
+- Fresh Exit: the `slot-0` run was canceled to free the Tuxler account for the next Slot, which is the fresh-Lease event. The next Slot (`slot-9`, branch `proof/stable-endpoint`) connected with a different Exit, but its first route registration failed with `fetch failed` before the fix, so no second request completed. The route race is fixed in `73a51d42` and deployed in `a128bad4`. The fresh-Exit criterion stays unticked until the rerun.
+
+First request and evidence are proven; the ticket stays `ready-for-human` for the fresh-Exit rerun.
