@@ -6,8 +6,10 @@
  * before the last report says the Cycle is over.
  */
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import net from "node:net";
 import { once } from "node:events";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import type { BucketState } from "./bucket.ts";
@@ -21,11 +23,13 @@ import {
 } from "./pool/registry.ts";
 import { runSlot, type SlotOptions } from "./runner.ts";
 import type { ProbeResult } from "./tree.ts";
+import type { TunnelSpawn } from "./tunnel.ts";
 import { FakeRelay, type FakeChange } from "./tuxler/fake-relay.ts";
 
 const EMAIL = "operator@example.test";
 const PASSWORD = "correct-horse-battery";
 const LEASE_SECRET = "slot-lease-secret";
+const TUNNEL_FIXTURE = fileURLToPath(new URL("./fixtures/fake-ssh.mjs", import.meta.url));
 
 const probeOk = async (input: { ip: string }): Promise<ProbeResult> => ({
   kind: "ok",
@@ -55,6 +59,30 @@ function distinctChanges(count: number): FakeChange[] {
   }));
 }
 
+interface TunnelSeam {
+  spawn: TunnelSpawn;
+  calls: string[][];
+}
+
+/**
+ * A real fixture child in place of ssh. By default it allocates the Gateway's
+ * own port, so a report's address is reachable from the test process and the
+ * reporter proves a published address rather than a loopback short cut.
+ */
+function tunnelSeam(env: Record<string, string> = {}): TunnelSeam {
+  const calls: string[][] = [];
+  return {
+    calls,
+    spawn: (_command, args, options) => {
+      calls.push([...args]);
+      return spawn(process.execPath, [TUNNEL_FIXTURE, ...args], {
+        ...options,
+        env: { ...process.env, FAKE_SSH_ALLOCATED: "gateway", ...env },
+      });
+    },
+  };
+}
+
 /** Slot defaults for the gateway tests; the hold is milliseconds, not minutes. */
 function options(relay: FakeRelay, extra: Partial<SlotOptions> = {}): SlotOptions {
   return {
@@ -71,6 +99,7 @@ function options(relay: FakeRelay, extra: Partial<SlotOptions> = {}): SlotOption
     resolveEndpoint: relay.resolve,
     probe: probeOk,
     bucketReader: async () => idleBucket(),
+    tunnel: { host: "relay.example.test", user: "operator", spawn: tunnelSeam().spawn },
     log: () => {},
     ...extra,
   };
@@ -306,6 +335,92 @@ test("a blank lease secret starts no gateway and reports no address", async () =
       reports.every((report) => report.gateway === null),
       "no lease key means no address",
     );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a tunnel that dies publishes no gateway and the slot keeps holding", async () => {
+  const relay = await refillRelay();
+  const seam = tunnelSeam({ FAKE_SSH_EXIT_AFTER_MS: "150" });
+  const reports: RunnerReport[] = [];
+  try {
+    const result = await runSlot({
+      ...options(relay, {
+        holdMinutes: 0.02,
+        tickMs: 10,
+        tunnel: { host: "relay.example.test", user: "operator", spawn: seam.spawn },
+      }),
+      slot: "local",
+      leaseSecret: LEASE_SECRET,
+      report: (report) => reports.push(report),
+    });
+
+    const first = reports.findIndex((report) => report.gateway !== null);
+    assert.ok(first >= 0, "the tunnel published an address");
+    const died = reports.findIndex(
+      (report, index) => index > first && report.gateway === null,
+    );
+    assert.ok(died > first, "the tunnel's death published no address");
+    assert.equal(reports[died]?.phase, "holding", "the slot was still in its hold");
+    assert.ok(
+      reports.slice(died).every((report) => report.gateway === null),
+      "no address is published after the tunnel died",
+    );
+    assert.ok(result.leasable > 0, "the slot still holds its exits");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("blank relay config leaves the local gateway unpublished", async () => {
+  const relay = await refillRelay();
+  const seam = tunnelSeam();
+  const reports: RunnerReport[] = [];
+  try {
+    const result = await runSlot({
+      ...options(relay, {
+        holdMinutes: 0.002,
+        tunnel: { host: " ", user: "", spawn: seam.spawn },
+      }),
+      slot: "local",
+      leaseSecret: LEASE_SECRET,
+      report: (report) => reports.push(report),
+    });
+
+    assert.equal(seam.calls.length, 0, "no ssh process is started");
+    assert.ok(reports.length > 0, "the slot reported its hold");
+    assert.ok(
+      reports.every((report) => report.gateway === null),
+      "no tunnel config means no published address",
+    );
+    assert.ok(result.leasable > 0, "the slot still holds its exits");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("an invalid tunnel is no supply without ending the cycle", async () => {
+  const relay = await refillRelay();
+  const seam = tunnelSeam({ FAKE_SSH_SILENT: "1", FAKE_SSH_EXIT_AFTER_MS: "10" });
+  const reports: RunnerReport[] = [];
+  try {
+    const result = await runSlot({
+      ...options(relay, {
+        holdMinutes: 0.002,
+        tunnel: { host: "relay.example.test", user: "operator", spawn: seam.spawn },
+      }),
+      slot: "local",
+      leaseSecret: LEASE_SECRET,
+      report: (report) => reports.push(report),
+    });
+
+    assert.equal(seam.calls.length, 1, "one attempt, never a retry loop");
+    assert.ok(
+      reports.every((report) => report.gateway === null),
+      "a refused tunnel publishes no address",
+    );
+    assert.ok(result.leasable > 0, "the cycle continues with its exits");
   } finally {
     await relay.close();
   }
