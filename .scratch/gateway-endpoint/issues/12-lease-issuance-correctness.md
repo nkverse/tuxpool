@@ -26,7 +26,8 @@ Spec: D8, user stories 44, 45, 46, 48. The persist order is about the Durable Ob
 - Terminal events: `loseLease` is idempotent by Lease id, so expiry followed by a Slot loss emits one `lease-lost`.
 - Snapshot shape: `PoolSnapshot.counts.leaseErrors` is the new `number` field. It increments when `signLeaseToken` refuses an oversized token, is monotonic for the Durable Object's life, and is deliberately not part of the stored document, so a recreation starts at zero.
 - Test-only seam: `POOL_TEST_LEASE_PAUSE_MS` makes the object pause once after the persist and before the send, and `GET /v1/test/stored-leases` (authenticated, 404 unless the pause is set) returns the stored Lease ids. `verify-worker` sets the pause; production never does, so the extra route is not exposed.
-- `npm test`: pass, 786 tests, 0 fail.
+- Merged `feat/gateway-endpoint` at `816029ca` before resolving; no conflicts.
+- `npm test`: pass, 786 tests at `f0b5ea6a`, 0 fail; 791 tests, 0 fail after merging ticket 11 at `816029ca`.
 - `npm run lint`: pass (typecheck, worker typecheck, web typecheck, test typecheck, knip).
 - `npm run verify:worker`: pass, 93 checks, including "a Lease is persisted before it is sent" and "an oversized token is counted as leaseErrors and issues no Lease".
 - `npm run check:issues`: pass (`gateway-endpoint: 17 tickets`, `slot-gateway: 8 tickets`).
