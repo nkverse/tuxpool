@@ -331,6 +331,59 @@ test("a mismatched echo is a failed probe, not evidence", async () => {
   });
 });
 
+test("a keep-alive echo with Content-Length completes promptly without waiting for close", async () => {
+  const sockets = new Set<net.Socket>();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("data", (chunk) => {
+      if (!chunk.toString("latin1").includes("\r\n\r\n")) return;
+      const body = JSON.stringify({ ip: EXIT_IP });
+      socket.write(
+        "HTTP/1.1 200 OK\r\n" +
+          "Content-Type: application/json\r\n" +
+          `Content-Length: ${Buffer.byteLength(body)}\r\n` +
+          "Connection: keep-alive\r\n\r\n" +
+          body,
+      );
+      // Deliberately no end: the client must stop at Content-Length.
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address !== null && typeof address === "object");
+  const echo: Echo = {
+    url: `http://127.0.0.1:${address.port}/`,
+    close: () =>
+      new Promise((resolve) => {
+        for (const socket of sockets) socket.destroy();
+        server.close(() => resolve());
+      }),
+  };
+
+  const gatewayLease = lease({ password: TOKEN });
+  let gateway: FakeGateway | null = null;
+  try {
+    gateway = await startFakeGateway({ lease: gatewayLease, echo, mode: "ok" });
+    const feed = fakeFeed([
+      { ...gatewayLease, gateway: { host: "127.0.0.1", port: gateway.server.port } },
+    ]);
+    const started = Date.now();
+    const result = await run({
+      feed,
+      env: { ...baseEnv(echo), TUXPOOL_PROBE_TIMEOUT_MS: "1000" },
+    });
+    assert.equal(result.code, 0);
+    assert.ok(Date.now() - started < 900, "the body length ends the read, not the timeout");
+    assert.match(result.stdout[0]!, new RegExp(`observed=${EXIT_IP.replace(/\./g, "\\.")}`));
+    assertNoToken(result);
+  } finally {
+    await gateway?.server.close();
+    await echo.close();
+  }
+});
+
 test("SIGINT during the probe exits non-zero, names the interruption and still releases", async () => {
   const controller = new AbortController();
   await withStack({ mode: "hang" }, async ({ echo, gateway, feed }) => {

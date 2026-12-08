@@ -237,6 +237,52 @@ class SocketBuffer {
     this.#buffer = Buffer.alloc(0);
     return taken;
   }
+
+  /** The bytes through `marker`, so the header block ends the read, not the close. */
+  async takeUntil(marker: Buffer, limit = 1_048_576): Promise<Buffer> {
+    let index = this.#buffer.indexOf(marker);
+    while (index === -1) {
+      if (this.#failure !== null) throw this.#failure;
+      if (this.#ended) throw new Error("the endpoint closed before its HTTP headers ended");
+      if (this.#buffer.length >= limit) throw new Error("the HTTP headers exceeded the limit");
+      await this.#park();
+      index = this.#buffer.indexOf(marker);
+    }
+    const end = index + marker.length;
+    const taken = this.#buffer.subarray(0, end);
+    this.#buffer = this.#buffer.subarray(end);
+    return taken;
+  }
+
+  /** A chunked body ends at its zero chunk, so a keep-alive socket is not waited on. */
+  async takeChunked(limit = 1_048_576): Promise<Buffer> {
+    while (!this.#chunkedComplete()) {
+      if (this.#failure !== null) throw this.#failure;
+      if (this.#ended) break;
+      if (this.#buffer.length >= limit) throw new Error("the HTTP body exceeded the limit");
+      await this.#park();
+    }
+    const taken = this.#buffer;
+    this.#buffer = Buffer.alloc(0);
+    return taken;
+  }
+
+  #chunkedComplete(): boolean {
+    let index = 0;
+    for (;;) {
+      const lineEnd = this.#buffer.indexOf("\r\n", index);
+      if (lineEnd === -1) return false;
+      const size = Number.parseInt(
+        this.#buffer.subarray(index, lineEnd).toString("latin1").split(";")[0]!.trim(),
+        16,
+      );
+      if (!Number.isInteger(size)) return false;
+      index = lineEnd + 2;
+      if (size === 0) return this.#buffer.length >= index + 2;
+      if (this.#buffer.length < index + size + 2) return false;
+      index += size + 2;
+    }
+  }
 }
 
 interface AttemptOptions {
@@ -338,12 +384,8 @@ async function socksAttempt(
         "Connection: close\r\n\r\n",
     );
 
-    const response = await reader.rest();
-    const headerEnd = response.indexOf("\r\n\r\n");
-    if (headerEnd === -1) {
-      return { kind: "failed", detail: "the echo response had no HTTP header block" };
-    }
-    const headerText = response.subarray(0, headerEnd).toString("latin1");
+    const headerBlock = await reader.takeUntil(Buffer.from("\r\n\r\n"));
+    const headerText = headerBlock.subarray(0, headerBlock.length - 4).toString("latin1");
     const status = /^HTTP\/\d(?:\.\d)? (\d{3})/.exec(headerText);
     if (status === null) {
       return { kind: "failed", detail: "the echo response had no HTTP status" };
@@ -352,9 +394,14 @@ async function socksAttempt(
       return { kind: "failed", detail: `the echo endpoint answered HTTP ${status[1]}` };
     }
 
-    let bodyBytes = response.subarray(headerEnd + 4);
-    if (/transfer-encoding:\s*chunked/i.test(headerText)) {
-      bodyBytes = decodeChunked(bodyBytes);
+    let bodyBytes: Buffer;
+    const lengthHeader = /content-length:\s*(\d+)/i.exec(headerText);
+    if (lengthHeader !== null) {
+      bodyBytes = await reader.take(Number(lengthHeader[1]));
+    } else if (/transfer-encoding:\s*chunked/i.test(headerText)) {
+      bodyBytes = decodeChunked(await reader.takeChunked());
+    } else {
+      bodyBytes = await reader.rest();
     }
     let body: unknown;
     try {
