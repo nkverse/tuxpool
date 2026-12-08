@@ -10,6 +10,22 @@ A ticket needs live evidence: a claim about what the real relay, a real egress B
 real probe sweep does, which the local seams (`npm run verify:worker`, `npm run e2e:browser`,
 `npm test`) cannot prove. §14 and §15 of `docs/measurements.md` are what this produces.
 
+## Publish host settings
+
+The Slot publishes its Gateway by opening an outbound SSH reverse tunnel to the publish host.
+`cpaa` runs on that host, because the forward binds to its loopback. Settings:
+
+| Setting | Kind | Meaning |
+|---|---|---|
+| `TUXPOOL_RELAY_HOST` | variable | The publish host a runner can reach. Blank means no tunnel. |
+| `TUXPOOL_RELAY_USER` | variable | The account that owns the reverse forward. |
+| `TUXPOOL_RELAY_PORT` | variable | That account's SSH port. Blank means 22. |
+| `TUXPOOL_RELAY_SSH_KEY` | secret | The private key, whose public half is in that account's `authorized_keys`. |
+
+The host needs `AllowTcpForwarding remote`, and the key should carry `no-pty` at least. The
+runner asks for a loopback forward with `GatewayPorts=no`, so the published port is never
+reachable from another machine.
+
 ## Dispatch
 
 ```bash

@@ -31,6 +31,8 @@ export interface TunnelConfig {
   host: string;
   /** The relay host account that owns the reverse forward. */
   user: string;
+  /** The relay host's SSH port; omitted means the ssh default, 22. */
+  port?: number;
   /** Identity file; pinned with `IdentitiesOnly=yes` when set. */
   keyPath?: string;
   /** Test seam; defaults to `child_process.spawn`. */
@@ -76,6 +78,9 @@ function sshArgs(options: TunnelOptions): string[] {
   ];
   const keyPath = options.keyPath?.trim() ?? "";
   if (keyPath !== "") args.push("-o", "IdentitiesOnly=yes", "-i", keyPath);
+  if (typeof options.port === "number" && Number.isInteger(options.port) && options.port > 0) {
+    args.push("-p", String(options.port));
+  }
   args.push(`${options.user.trim()}@${options.host.trim()}`);
   return args;
 }

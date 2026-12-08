@@ -48,6 +48,10 @@ const country = arg("--country", "US");
 const relayHost = process.env.TUXPOOL_RELAY_HOST ?? "";
 const relayUser = process.env.TUXPOOL_RELAY_USER ?? "";
 const relayKeyPath = process.env.TUXPOOL_RELAY_KEY_PATH ?? "";
+// A publish host behind a router often cannot use port 22, so the port is a
+// setting too. A blank or out-of-range value means the ssh default.
+const relayPortRaw = (process.env.TUXPOOL_RELAY_PORT ?? "").trim();
+const relayPort = /^\d+$/.test(relayPortRaw) ? Number.parseInt(relayPortRaw, 10) : NaN;
 const tunnel =
   relayHost.trim() === "" || relayUser.trim() === ""
     ? undefined
@@ -55,6 +59,7 @@ const tunnel =
         host: relayHost,
         user: relayUser,
         ...(relayKeyPath === "" ? {} : { keyPath: relayKeyPath }),
+        ...(relayPort > 0 && relayPort <= 65535 ? { port: relayPort } : {}),
       };
 
 // Shared state is the Durable Object now. The GitHub-state branch is retired.

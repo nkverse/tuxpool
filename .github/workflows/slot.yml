@@ -93,6 +93,8 @@ jobs:
           # blank host or user means no tunnel, and the slot publishes no address.
           TUXPOOL_RELAY_HOST: ${{ vars.TUXPOOL_RELAY_HOST }}
           TUXPOOL_RELAY_USER: ${{ vars.TUXPOOL_RELAY_USER }}
+          # Publish hosts behind a router often listen on a high port.
+          TUXPOOL_RELAY_PORT: ${{ vars.TUXPOOL_RELAY_PORT }}
           # Probe held exits every 30 s (ADR-0001 §6); the code default stays 60 s
           # for library callers and the test suite.
           EXIT_PROBE_INTERVAL_MS: "30000"

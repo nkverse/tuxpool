@@ -80,6 +80,24 @@ test("a key path is pinned with IdentitiesOnly so no agent key is tried", async 
   }
 });
 
+test("a relay port is passed to ssh, and no port leaves ssh's default", async () => {
+  const seam = fixture({ FAKE_SSH_PORT: "40224" });
+  const tunnel = await openTunnel({ ...base, port: 2222, spawn: seam.spawn });
+  try {
+    const args = seam.calls[0] ?? [];
+    assert.equal(args[args.indexOf("-p") + 1], "2222");
+  } finally {
+    await tunnel.close();
+  }
+  const plain = fixture({ FAKE_SSH_PORT: "40225" });
+  const defaultPort = await openTunnel({ ...base, spawn: plain.spawn });
+  try {
+    assert.ok(!(plain.calls[0] ?? []).includes("-p"), "no -p means ssh's own default");
+  } finally {
+    await defaultPort.close();
+  }
+});
+
 test("the tunnel forwards outbound and opens no inbound port on the runner", async () => {
   const seam = fixture({ FAKE_SSH_PORT: "40223" });
   const tunnel = await openTunnel({ ...base, spawn: seam.spawn });
