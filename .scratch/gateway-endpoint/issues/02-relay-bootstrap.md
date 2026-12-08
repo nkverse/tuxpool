@@ -35,7 +35,8 @@ with 05.
 Local evidence:
 
 - `npm run check:issues`: passes (gateway-endpoint 17 tickets, slot-gateway 8).
-- `npm test`: 727 tests, 727 pass, 0 fail.
+- `npm test`: 727 tests pass on this commit, and 736 pass after merging
+  `feat/gateway-endpoint` at `0e794886`; 0 fail either time.
 - `npm run lint`: passes (exit 0).
 - PyYAML parses the template: two `write_files` entries and 23 `runcmd` entries.
 - The extracted sshd drop-in passes `sshd -t`. `sshd -T -C user=tunnel` reports
