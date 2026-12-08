@@ -4,16 +4,16 @@
 
 **Blocked by:** 08
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] A fake socket and clock prove that no new connection is opened after the skew, that exactly one release is sent, and that a local `expired` event is delivered once.
-- [ ] A Lease lost by the Pool before the skew does not also produce a local `expired`.
-- [ ] The session exposes the proxy URL, a probe and an idempotent release; release after a loss is harmless.
-- [ ] The probe passes when the fake Gateway echoes the Lease's Exit address and fails on a wrong username, a refused CONNECT, a timeout or a different address.
-- [ ] `gateway-changed` and `demand-reduced` are delivered unchanged; an unknown reason string is delivered or ignored without throwing.
-- [ ] A lower demand sends a second `demand` message and does not mark existing Leases done.
-- [ ] Closing the client clears every expiry timer and releases nothing twice.
-- [ ] The published client is self-contained; the cpaa vendored copy is replaced in 10 and the equality test passes there.
+- [x] A fake socket and clock prove that no new connection is opened after the skew, that exactly one release is sent, and that a local `expired` event is delivered once.
+- [x] A Lease lost by the Pool before the skew does not also produce a local `expired`.
+- [x] The session exposes the proxy URL, a probe and an idempotent release; release after a loss is harmless.
+- [x] The probe passes when the fake Gateway echoes the Lease's Exit address and fails on a wrong username, a refused CONNECT, a timeout or a different address.
+- [x] `gateway-changed` and `demand-reduced` are delivered unchanged; an unknown reason string is delivered or ignored without throwing.
+- [x] A lower demand sends a second `demand` message and does not mark existing Leases done.
+- [x] Closing the client clears every expiry timer and releases nothing twice.
+- [x] The published client is self-contained; the cpaa vendored copy is replaced in 10 and the equality test passes there.
 
 ## Notes
 
