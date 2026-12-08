@@ -78,6 +78,7 @@ import {
   countLeasable,
   exitKey,
   readMaxConsumerParallel,
+  surplusLeaseIds,
   type LeaseAssignment,
   type LeaseDemand,
 } from "./leases.ts";
@@ -1328,6 +1329,17 @@ export class PoolObject implements DurableObject {
         } catch {
           /* a closed socket will release its Leases anyway */
         }
+        // A lower demand ends the newest surplus, so the oldest identities
+        // survive. The freed Exits then take part in this same allocation pass.
+        for (const id of surplusLeaseIds({
+          leases: this.state.leases,
+          consumer: attachment.consumer,
+          parallel,
+          now: Date.now(),
+        })) {
+          const lease = this.state.leases.find((entry) => entry.id === id);
+          if (lease !== undefined) this.loseLease(lease, "demand-reduced");
+        }
         await this.fulfillDemands();
         await this.persist();
         this.broadcast();
@@ -1365,8 +1377,8 @@ export class PoolObject implements DurableObject {
           });
           return;
         }
-        this.applyReport(parsed.report);
-        await this.fulfillDemands();
+        const skipSlots = this.applyReport(parsed.report);
+        await this.fulfillDemands(skipSlots);
         await this.persist();
         this.broadcast();
         return;
@@ -1590,7 +1602,7 @@ export class PoolObject implements DurableObject {
    * reserved before the first await. Two overlapping calls therefore cannot
    * promise the same Exit, and a consumer that leaves mid-sign leaves no orphan.
    */
-  private async fulfillDemands(): Promise<boolean> {
+  private async fulfillDemands(skipSlots?: ReadonlySet<string>): Promise<boolean> {
     const secret = (this.env.LEASE_SECRET ?? "").trim();
     const now = Date.now();
     let changed = this.expireLeases(now);
@@ -1603,10 +1615,12 @@ export class PoolObject implements DurableObject {
     const demands = [...this.demands.values()];
     const assignments = allocateLeases({
       leases: this.state.leases,
-      exits: Object.values(this.state.exits).map((record) => ({
-        ...record,
-        live: isEffectivelyLive(record, now),
-      })),
+      exits: Object.values(this.state.exits)
+        .filter((record) => skipSlots === undefined || !skipSlots.has(record.slot))
+        .map((record) => ({
+          ...record,
+          live: isEffectivelyLive(record, now),
+        })),
       slots: Object.values(this.state.slots).map((view) => this.slotView(view.slot, now)),
       demands,
       reserved: [...this.reservedExits],
@@ -1770,9 +1784,17 @@ export class PoolObject implements DurableObject {
     });
   }
 
-  private applyReport(report: RunnerReport): void {
+  /**
+   * Apply one runner report. A report can end Leases (a moved or missing
+   * endpoint, or a shorter hold), and the caller must not re-offer the Exits of
+   * a Slot that just moved or vanished in the same allocation pass. The returned
+   * set is exactly that one-pass fence.
+   */
+  private applyReport(report: RunnerReport): ReadonlySet<string> {
     const now = Date.now();
     const view = this.ensureView(report.slot, now);
+    const previousGateway = view.gateway;
+    const nextGateway = readGateway(report.gateway);
     view.bucket = report.bucket;
     view.country = report.country;
     view.leasable = report.leasable;
@@ -1780,19 +1802,31 @@ export class PoolObject implements DurableObject {
     view.changesSpent = report.changesSpent;
     view.allowance = report.allowance;
     view.runId = report.runId ?? view.runId ?? null;
-    view.gateway = readGateway(report.gateway);
+    view.gateway = nextGateway;
     view.holdUntil = typeof report.holdUntil === "number" ? report.holdUntil : null;
     view.connected = true;
     view.connectedAt = view.connectedAt ?? now;
     view.lastSeen = now;
-    // A Slot that publishes no address cannot serve the Leases it handed out,
-    // and nothing re-points them at another Exit.
-    if (view.gateway === null) this.loseSlotLeases(report.slot, "slot-gone");
+
+    // Every Lease names the endpoint it was issued on. A different endpoint
+    // moves it; a missing one leaves nothing to dial. Either way the Lease ends
+    // now, and its Exit is not offered again in this pass.
+    const skipSlots = new Set<string>();
+    if (nextGateway === null) {
+      this.loseSlotLeases(report.slot, "slot-gone");
+      skipSlots.add(report.slot);
+    } else if (previousGateway !== null && !sameGateway(previousGateway, nextGateway)) {
+      this.loseSlotLeases(report.slot, "gateway-changed");
+      skipSlots.add(report.slot);
+    } else {
+      // A shorter hold shortens every Lease on the Slot to the same deadline.
+      this.shrinkLeases(report.slot, view.holdUntil, now);
+    }
 
     // A report is an input, never a write: a stopped intent leaves the runtime
     // alone, and a non-holding report only refreshes the facts.
     const intent = this.state.desired[report.slot]?.state ?? "running";
-    if (intent !== "running") return;
+    if (intent !== "running") return skipSlots;
     if (canAcceptRunnerConnection(view.runtime)) {
       this.applySlotTransition(report.slot, { type: "RUNNER_CONNECTED", at: now }, now, { touch: false });
     }
@@ -1807,6 +1841,21 @@ export class PoolObject implements DurableObject {
         now,
         { touch: false },
       );
+    }
+    return skipSlots;
+  }
+
+  /**
+   * A shorter hold moves each Lease's effective expiry earlier. The signed token
+   * keeps the expiry it was minted with; the consumer hears `expired` at the
+   * Pool's deadline, and the Slot drops the Exit at the same moment.
+   */
+  private shrinkLeases(slot: string, holdUntil: number | null, now: number): void {
+    if (holdUntil === null) return;
+    for (const lease of this.state.leases.filter((entry) => entry.slot === slot)) {
+      if (lease.expiresAt <= holdUntil) continue;
+      lease.expiresAt = holdUntil;
+      if (lease.expiresAt <= now) this.loseLease(lease, "expired");
     }
   }
 
@@ -2457,6 +2506,11 @@ function readGateway(value: unknown): GatewayAddress | null {
     return null;
   }
   return { host: address.host, port: address.port };
+}
+
+/** Two reports name the same endpoint; a different loopback port is a move. */
+function sameGateway(left: GatewayAddress, right: GatewayAddress): boolean {
+  return left.host === right.host && left.port === right.port;
 }
 
 /** One hop of a child's parent chain, or null when any hop is not dialable. */
