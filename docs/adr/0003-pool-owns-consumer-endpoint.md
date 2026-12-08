@@ -3,8 +3,9 @@
 - **Status:** Accepted
 - **Date:** 2026-12-08
 - **Supersedes:** the topology choice in `docs/slot-gateway-review.md` (option H, colocation with
-  the receiver host) and section 4.3 of `.scratch/slot-gateway/spec.md`. Both are kept as history;
-  this ADR records the supersession.
+  the receiver host) and the `v1` colocation assumption in `.scratch/slot-gateway/spec.md` under
+  "The Gateway is per Slot, not global". Both are kept as history; this ADR records the
+  supersession.
 - **Related:** `.scratch/gateway-endpoint/spec.md` D1, D2, D10 and D12; ADR 0001 (the pool exists
   over Tuxler); ADR 0002 (one authoritative state machine).
 
@@ -46,9 +47,9 @@ Slot's Gateway. The Router answers the greeting itself, replays the client's gre
 bytes unchanged, discards the Gateway's duplicate method selection, forwards the verdict, and
 then copies raw bytes.
 
-The endpoint is stable across Slot reconnects, Cycles and runners. It binds the Gateway relay's
-private network address by default. A public bind is an explicit opt-in with a documented risk: the
-bearer token crosses the internet in plaintext for the Lease's remaining lifetime.
+The endpoint is stable across Slot reconnects, Cycles and runners. The Gateway relay binds its
+private network address by default. A public bind is an explicit opt-in with a documented risk:
+the bearer token crosses the internet in plaintext for the Lease's remaining lifetime.
 
 The Gateway relay holds only `RELAY_TOKEN`, which authorises route registration. It never reads
 `LEASE_SECRET`, so a Gateway relay compromise yields denial, not forged Leases.
