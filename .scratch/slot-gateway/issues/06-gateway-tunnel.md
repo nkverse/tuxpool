@@ -4,7 +4,7 @@
 
 **Blocked by:** 02, 03
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] A Slot with tunnel configuration opens an outbound SSH reverse tunnel on start and reports the published host and port.
 - [ ] A Lease carries the published address, and a connection from the relay host reaches the Slot's Gateway through the tunnel.

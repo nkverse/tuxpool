@@ -4,7 +4,7 @@
 
 **Blocked by:** 04
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] A consumer app connects with a consumer token, declares demand, and receives Leases without polling.
 - [ ] Each Lease reaches the caller unchanged, with host, port, username and password.
