@@ -17,6 +17,7 @@
     "probe:api": "node --env-file-if-exists=.env.local --import tsx scripts/probe-api.mts",
     "probe:change": "node --env-file-if-exists=.env.local --import tsx scripts/probe-change.mts",
     "probe:dupes": "node --env-file-if-exists=.env.local --import tsx scripts/probe-dupes.mts",
+    "live:proof": "node --env-file-if-exists=.env.local --import tsx scripts/live-proof.mts",
     "web:dev": "npm --prefix web run dev",
     "web:build": "npm --prefix web run build",
     "web:typecheck": "npm --prefix web run typecheck",
@@ -33,7 +34,7 @@
     "deploy": "node --env-file-if-exists=.env --import tsx scripts/deploy.mts",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
     "pretest": "npm run preflight",
-    "test": "node --import tsx --test --test-timeout=60000 'src/**/*.test.ts' 'web/src/**/*.test.ts' 'packages/**/*.test.ts'"
+    "test": "node --import tsx --test --test-timeout=60000 'src/**/*.test.ts' 'web/src/**/*.test.ts' 'packages/**/*.test.ts' 'scripts/**/*.test.ts'"
   },
   "dependencies": {
     "xstate": "^5.33.4"
