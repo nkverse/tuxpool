@@ -18,5 +18,9 @@
     "types": ["@cloudflare/workers-types"]
   },
   "include": ["src/edge/**/*.ts", "packages/**/*.ts"],
-  "exclude": ["src/edge/**/*.test.ts", "packages/**/*.test.ts"]
+  "exclude": [
+    "src/edge/**/*.test.ts",
+    "packages/**/*.test.ts",
+    "packages/lease-client/**"
+  ]
 }
