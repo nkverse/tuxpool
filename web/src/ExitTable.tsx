@@ -54,7 +54,13 @@ import {
   latestSlotCommand,
 } from "./slot-controls-model.ts";
 import { requestErrorText, requestProgressText } from "./request-model.ts";
-import type { ExitRecord, PoolSnapshot, SlotView } from "@tuxpool/protocol";
+import type {
+  ExitRecord,
+  LeaseView,
+  PoolSnapshot,
+  SlotView,
+} from "@tuxpool/protocol";
+import { leaseByExit, leaseHolder } from "./exit-lease-model.ts";
 import { useRequest } from "./use-request.ts";
 import {
   COMPACT_SURFACE_QUERY,
@@ -90,6 +96,10 @@ type ExitRow = {
   /** The country the slot asked for: ISO-2, `any`, or null when unsaid. */
   requestedCountry: string | null;
   registryCountry: string | null;
+  /** The active Lease holding this Exit, or null when it is offered. */
+  lease: LeaseView | null;
+  /** The holder label, or null when offered; sorts without comparing objects. */
+  leaseConsumer: string | null;
   /** The geo endpoint's country on the last probe. */
   probedCountry: string;
   rawProbedCountry: string | null;
@@ -107,6 +117,7 @@ type ExitColumnKey =
   | "role"
   | "city"
   | "country"
+  | "lease"
   | "probe"
   | "verified"
   | "slot"
@@ -121,6 +132,7 @@ const EXIT_COLUMNS: ReadonlyArray<{
   { key: "role", label: "Role" },
   { key: "city", label: "City" },
   { key: "country", label: "Country" },
+  { key: "lease", label: "Lease" },
   { key: "probe", label: "Probe" },
   { key: "verified", label: "Verified" },
   { key: "slot", label: "Slot" },
@@ -136,6 +148,7 @@ const DEFAULT_COLUMNS: ExitColumnKey[] = [
   "role",
   "city",
   "country",
+  "lease",
   "probe",
   "verified",
   "live",
@@ -180,7 +193,11 @@ const styles = stylex.create({
   },
 });
 
-function rowFrom(exit: ExitRecord, now: number): ExitRow {
+function rowFrom(
+  exit: ExitRecord,
+  now: number,
+  lease: LeaseView | null,
+): ExitRow {
   const country = exit.country === "" ? null : exit.country;
   const city = exit.city === "" ? null : exit.city;
   const probedCountry =
@@ -226,6 +243,8 @@ function rowFrom(exit: ExitRecord, now: number): ExitRow {
     live: exit.live,
     requestedCountry: exit.requestedCountry ?? null,
     registryCountry: exit.registryCountry ?? null,
+    lease,
+    leaseConsumer: leaseHolder(lease ?? undefined),
     probedCountry: probedCountry ?? DASH,
     rawProbedCountry: probedCountry,
     lastProbeAt,
@@ -275,6 +294,19 @@ function columnsFor(): Record<ExitColumnKey, TableColumn<ExitRow>> {
       renderCell: row => (
         <Text color={row.country === DASH ? "secondary" : undefined}>
           {row.country}
+        </Text>
+      ),
+    },
+    lease: {
+      key: "lease",
+      header: "Lease",
+      width: pixel(120),
+      sortable: { sortKey: "leaseConsumer" },
+      renderCell: row => (
+        <Text
+          color={row.leaseConsumer === null ? "secondary" : undefined}
+          data-testid={`exit-lease-${row.address}`}>
+          {row.leaseConsumer ?? "Unleased"}
         </Text>
       ),
     },
@@ -394,14 +426,22 @@ export function ExitTable({
   }, [snapshot.slots]);
 
   const rows = useMemo(
-    () =>
-      snapshot.exits
-        .map(exit => rowFrom(exit, snapshot.now))
+    () => {
+      const leased = leaseByExit(snapshot.leases);
+      return snapshot.exits
+        .map(exit =>
+          rowFrom(
+            exit,
+            snapshot.now,
+            leased.get(`${exit.ip}:${exit.port}`) ?? null,
+          ),
+        )
         .sort(
           (a, b) =>
             a.slot.localeCompare(b.slot) || a.address.localeCompare(b.address),
-        ),
-    [snapshot.exits, snapshot.now],
+        );
+    },
+    [snapshot.exits, snapshot.leases, snapshot.now],
   );
 
   const slotOptions = useMemo(() => {
@@ -653,6 +693,18 @@ export function ExitTable({
           ? `${filtered.length} of ${rows.length} ${rows.length === 1 ? "exit" : "exits"}`
           : `${rows.length} ${rows.length === 1 ? "exit" : "exits"}`}
       </Text>
+      <HStack gap={1} vAlign="center">
+        <Text type="supporting" color="secondary">
+          Leased
+        </Text>
+        <Text
+          type="supporting"
+          weight="semibold"
+          hasTabularNumbers
+          data-testid="totals-leased">
+          {snapshot.counts.leased}
+        </Text>
+      </HStack>
     </HStack>
   );
 
@@ -865,6 +917,19 @@ export function ExitTable({
                 label={active.live ? "leasable" : "held"}
               />
               <Text type="body">{active.live ? "leasable" : "held"}</Text>
+            </HStack>
+          </MetadataListItem>
+          <MetadataListItem label="Lease">
+            <HStack gap={2} vAlign="center">
+              <StatusDot
+                variant={active.leaseConsumer === null ? "neutral" : "success"}
+                label={active.leaseConsumer === null ? "unleased" : "leased"}
+              />
+              <Text
+                type="body"
+                color={active.leaseConsumer === null ? "secondary" : undefined}>
+                {active.leaseConsumer ?? "Unleased"}
+              </Text>
             </HStack>
           </MetadataListItem>
         </MetadataList>
