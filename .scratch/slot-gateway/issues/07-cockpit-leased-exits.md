@@ -7,7 +7,7 @@
 **Status:** resolved
 
 - [x] The Exits destination shows a lease column for each row, and the row keeps its existing `data-testid` of `exit-row-<address>`.
-- [x] The lease column names the holding consumer, and the cockpit shows a leased count that matches the snapshot.
+- [x] The lease column names the holding consumer in `data-testid="exit-lease-<address>"`, and `data-testid="totals-leased"` matches `counts.leased`.
 - [x] An Exit whose Lease ends returns to the unleased view on the next snapshot, with no reload.
 - [x] Existing filters, sorting and totals keep working.
 - [x] `npm run e2e:browser` proves the leased view.
