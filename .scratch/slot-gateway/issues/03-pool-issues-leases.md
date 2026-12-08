@@ -4,7 +4,7 @@
 
 **Blocked by:** 01, 02
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] A consumer ticket is accepted on the feed, and an operator token and a runner token are both refused when they try to declare demand.
 - [ ] A consumer that declares `parallel: 3` receives at most three Leases.
