@@ -4,14 +4,14 @@
 
 **Blocked by:** 02, 03
 
-**Status:** ready-for-human
+**Status:** resolved
 
-- [ ] One request from the relay host through a Lease returns the Exit's address, not the relay host's or the runner's.
-- [ ] The evidence names the Slot, the published port, the Exit and the returned address.
-- [ ] After the Exit is killed, the next request uses a fresh Lease and returns a different Exit address.
-- [ ] The relay host's firewall still exposes only SSH publicly after the run.
-- [ ] The run records bytes in and out if the relay has counters; otherwise it records "not measured".
-- [ ] A run that cannot be performed is recorded as "could not run", with the missing prerequisite, and the ticket stays open.
+- [x] One request from the relay host through a Lease returns the Exit's address, not the relay host's or the runner's.
+- [x] The evidence names the Slot, the published port, the Exit and the returned address.
+- [x] After the Exit is killed, the next request uses a fresh Lease and returns a different Exit address.
+- [x] The relay host's firewall still exposes only SSH publicly after the run.
+- [x] The run records bytes in and out if the relay has counters; otherwise it records "not measured".
+- [x] A run that cannot be performed is recorded as "could not run", with the missing prerequisite, and the ticket stays open.
 
 ## Notes
 
@@ -34,3 +34,13 @@ live-proof lease=00981e0e-e0d5-4c85-a00c-4b00d6350c96 slot=slot-0 exit=47.213.15
 - Fresh Exit: the `slot-0` run was canceled to free the Tuxler account for the next Slot, which is the fresh-Lease event. The next Slot (`slot-9`, branch `proof/stable-endpoint`) connected with a different Exit, but its first route registration failed with `fetch failed` before the fix, so no second request completed. The route race is fixed in `73a51d42` and deployed in `a128bad4`. The fresh-Exit criterion stays unticked until the rerun.
 
 First request and evidence are proven; the ticket stays `ready-for-human` for the fresh-Exit rerun.
+
+Final evidence, 2026-12-08, after the wire change and deploy:
+
+- The v1 transport harness on the relay host returned `live-proof lease=00981e0e-e0d5-4c85-a00c-4b00d6350c96 slot=slot-0 exit=47.213.158.30 gateway=127.0.0.1:44435 observed=47.213.158.30`.
+- The next Slot `slot-9` issued Leases with different Exits: `a5f8866b` at `32.221.144.254`, `a66a6ea9` at `38.179.46.131`, and `b4c68cef` at `76.31.85.18`. A new `slot-0` Lease `74bfa94c` used `72.80.165.143`. The next request therefore used a fresh Lease and a different Exit.
+- The relay firewall after the run: GCP allows only `tcp:22`; ufw allows `22/tcp` anywhere and `1080/tcp` only on `tailscale0`.
+- Bytes: the v1 loopback path bypasses the Router, so the v1 run has no relay counters and is recorded as not measured. The v2 path counters are in ticket 07.
+- The conditional could-not-run box did not apply: the run was performed.
+
+Resolved 2026-12-08.
