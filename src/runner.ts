@@ -20,7 +20,8 @@ import {
 import { TuxlerSessionError } from "./tuxler/control.ts";
 import { IpLedger } from "./ip-ledger.ts";
 import type { CommandInbox } from "./pool/command-inbox.ts";
-import type { RunnerReport } from "./pool/protocol.ts";
+import type { GatewayAddress, RunnerReport } from "./pool/protocol.ts";
+import { openTunnel, type Tunnel, type TunnelConfig } from "./tunnel.ts";
 import type { PoolRegistry } from "./pool/registry.ts";
 import type { EndpointResolver } from "./tuxler/transport.ts";
 import { startGateway } from "./tuxler/gateway.ts";
@@ -78,6 +79,12 @@ export interface SlotOptions {
    * still holds its Exits but publishes no address.
    */
   leaseSecret?: string;
+  /**
+   * The outbound tunnel that publishes the Gateway on the relay host. A blank
+   * host or user means no tunnel: the Gateway may still listen, but the Slot
+   * publishes no address.
+   */
+  tunnel?: TunnelConfig;
   /** A record not refreshed within this window is pruned. Defaults to 180 s. */
   registryTtlMs?: number;
   /** Commands from the cockpit arrive here and are applied at loop boundaries. */
@@ -254,6 +261,8 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   let holding = false;
   let holdUntil: number | null = null;
   let gateway: SocksServer | null = null;
+  let tunnel: Tunnel | null = null;
+  let tunnelAddress: GatewayAddress | null = null;
 
   const totals = () => {
     const snapshots = builders.map((builder) => builder.snapshot());
@@ -306,7 +315,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         lastProductiveAt: health.lastProductiveAt,
         runId: options.runId ?? null,
         // The address the Slot's tunnel published; null until one is running.
-        gateway: gateway === null ? null : { host: gateway.host, port: gateway.port },
+        gateway: tunnelAddress,
         // The same deadline the hold loop uses; a Lease must not outlive it.
         holdUntil,
       });
@@ -348,6 +357,46 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       log("gateway: stopped");
     } catch (error) {
       log(`gateway: stop failed (${(error as Error).message})`);
+    }
+  };
+
+  /**
+   * Publish the local Gateway through the relay. Missing config is no supply,
+   * not an error: the Slot keeps holding and reports no address. A tunnel that
+   * exits later clears the address at once, so the Pool can drop its Leases.
+   */
+  const startSlotTunnel = async (): Promise<void> => {
+    const running = gateway;
+    const config = options.tunnel;
+    if (running === null || tunnel !== null || config === undefined) return;
+    if (config.host.trim() === "" || config.user.trim() === "") return;
+    try {
+      const opened = await openTunnel({ ...config, gatewayPort: running.port, log });
+      tunnel = opened;
+      tunnelAddress = opened.address;
+      log(`tunnel: published ${opened.address.host}:${opened.address.port}`);
+      void opened.exited.then(() => {
+        if (tunnel !== opened) return;
+        tunnel = null;
+        tunnelAddress = null;
+        log("tunnel: exited — publishing no gateway");
+        publish();
+      });
+    } catch (error) {
+      log(`tunnel: unavailable (${(error as Error).message})`);
+    }
+  };
+
+  const stopSlotTunnel = async (): Promise<void> => {
+    const running = tunnel;
+    tunnel = null;
+    tunnelAddress = null;
+    if (running === null) return;
+    try {
+      await running.close();
+      log("tunnel: stopped");
+    } catch (error) {
+      log(`tunnel: stop failed (${(error as Error).message})`);
     }
   };
 
@@ -830,6 +879,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   const until = Date.now() + (options.holdMinutes ?? 30) * 60_000;
   holdUntil = until;
   await startSlotGateway();
+  await startSlotTunnel();
   holding = true;
   publish();
   await applyCommands();
@@ -915,8 +965,9 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   // The cockpit's last word: every path out of the loop above (hold-complete,
   // rotation, drain, stop) ends without another heartbeat, so publish the forest
   // the Slot actually held before the builders are stopped. Without this the
-  // report would be the last tick's, not the end of the Cycle. The Gateway is
-  // stopped first, so the last report carries no address.
+  // report would be the last tick's, not the end of the Cycle. The tunnel is
+  // closed before the Gateway, so the last report carries no address.
+  await stopSlotTunnel();
   await stopSlotGateway();
   holdUntil = null;
   publish();
