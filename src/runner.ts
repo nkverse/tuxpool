@@ -23,6 +23,8 @@ import type { CommandInbox } from "./pool/command-inbox.ts";
 import type { RunnerReport } from "./pool/protocol.ts";
 import type { PoolRegistry } from "./pool/registry.ts";
 import type { EndpointResolver } from "./tuxler/transport.ts";
+import { startGateway } from "./tuxler/gateway.ts";
+import type { SocksServer, TunnelDialer } from "./tuxler/socks.ts";
 import {
   ChangeLedger,
   TreeBuilder,
@@ -71,6 +73,11 @@ export interface SlotOptions {
   registry?: PoolRegistry;
   /** This runner's identity in the registry; defaults to `local`. */
   slot?: string;
+  /**
+   * The Pool token, used as the lease HMAC key. Blank means no Gateway: the Slot
+   * still holds its Exits but publishes no address.
+   */
+  leaseSecret?: string;
   /** A record not refreshed within this window is pruned. Defaults to 180 s. */
   registryTtlMs?: number;
   /** Commands from the cockpit arrive here and are applied at loop boundaries. */
@@ -245,6 +252,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   let stopRequested = false;
   let draining = false;
   let holding = false;
+  let gateway: SocksServer | null = null;
 
   const totals = () => {
     const snapshots = builders.map((builder) => builder.snapshot());
@@ -296,9 +304,47 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         emptyChanges: health.emptyChanges,
         lastProductiveAt: health.lastProductiveAt,
         runId: options.runId ?? null,
+        // The address the Slot's tunnel published; null until one is running.
+        gateway: gateway === null ? null : { host: gateway.host, port: gateway.port },
       });
     } catch (error) {
       log(`report failed (${(error as Error).message})`);
+    }
+  };
+
+  /** Every held Exit in the Slot, dialled the way its own session was opened. */
+  const heldDials = (): Map<string, TunnelDialer> => {
+    const dials = new Map<string, TunnelDialer>();
+    for (const builder of builders) {
+      for (const [key, dial] of builder.gatewayDials()) dials.set(key, dial);
+    }
+    return dials;
+  };
+
+  /**
+   * Start the Slot's one Gateway once it holds an Exit. A blank secret leaves the
+   * lease key unset, so the Slot serves no address rather than an open door.
+   */
+  const startSlotGateway = async (): Promise<void> => {
+    const secret = options.leaseSecret ?? "";
+    if (gateway !== null || secret === "") return;
+    try {
+      gateway = await startGateway({ secret, slot: slotName, dials: heldDials });
+      log(`gateway: listening on ${gateway.host}:${gateway.port}`);
+    } catch (error) {
+      log(`gateway: failed to start (${(error as Error).message})`);
+    }
+  };
+
+  const stopSlotGateway = async (): Promise<void> => {
+    const running = gateway;
+    gateway = null;
+    if (running === null) return;
+    try {
+      await running.close();
+      log("gateway: stopped");
+    } catch (error) {
+      log(`gateway: stop failed (${(error as Error).message})`);
     }
   };
 
@@ -779,6 +825,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   }
 
   const until = Date.now() + (options.holdMinutes ?? 30) * 60_000;
+  await startSlotGateway();
   holding = true;
   publish();
   await applyCommands();
@@ -864,7 +911,9 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   // The cockpit's last word: every path out of the loop above (hold-complete,
   // rotation, drain, stop) ends without another heartbeat, so publish the forest
   // the Slot actually held before the builders are stopped. Without this the
-  // report would be the last tick's, not the end of the Cycle.
+  // report would be the last tick's, not the end of the Cycle. The Gateway is
+  // stopped first, so the last report carries no address.
+  await stopSlotGateway();
   publish();
   for (const builder of builders) builder.stop();
   await releaseRegistry();

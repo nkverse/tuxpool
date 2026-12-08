@@ -20,22 +20,27 @@ export const GATEWAY_USERNAME = "lease";
 export interface GatewayOptions {
   secret: string;
   slot: string;
-  /** exit key (`ip:port`) to the dialer that opens that exit's tunnel. */
-  dials: ReadonlyMap<string, TunnelDialer>;
+  /**
+   * exit key (`ip:port`) to the dialer that opens that exit's tunnel. A function
+   * is read on every authentication, so an Exit healed after start is usable
+   * without restarting the listener.
+   */
+  dials: ReadonlyMap<string, TunnelDialer> | (() => ReadonlyMap<string, TunnelDialer>);
   host?: string;
   port?: number;
   refusalWindowMs?: number;
 }
 
 export function startGateway(options: GatewayOptions): Promise<SocksServer> {
-  const exits = new Set(options.dials.keys());
   const auth: SocksAuthenticator = async (username, password) => {
     if (username !== GATEWAY_USERNAME) return null;
+    const dials =
+      typeof options.dials === "function" ? options.dials() : options.dials;
     const claims = await verifyLeaseToken(options.secret, password, {
       slot: options.slot,
-      exits,
+      exits: new Set(dials.keys()),
     });
-    return claims === null ? null : (options.dials.get(claims.exit) ?? null);
+    return claims === null ? null : (dials.get(claims.exit) ?? null);
   };
   return startSocksServer({
     host: options.host,

@@ -48,6 +48,7 @@ import type {
   CommandAction,
   CommandRecord,
   CommandRequest,
+  GatewayAddress,
   PoolSnapshot,
   RunnerReport,
   RuntimeState,
@@ -100,6 +101,8 @@ interface RuntimeSlotView {
   changesSpent: number;
   allowance: number | null;
   runId: string | null;
+  /** The Gateway the Slot last published, or null when it runs none. */
+  gateway: GatewayAddress | null;
   connectedAt: number | null;
   lastSeen: number;
   runtime: RuntimeState;
@@ -833,6 +836,7 @@ export class PoolObject implements DurableObject {
       changesSpent: 0,
       allowance: null,
       runId: null,
+      gateway: null,
       connectedAt: null,
       lastSeen: now,
       runtime: intent === "stopped" ? "stopped" : "awaiting-supervisor",
@@ -1274,6 +1278,7 @@ export class PoolObject implements DurableObject {
     view.changesSpent = report.changesSpent;
     view.allowance = report.allowance;
     view.runId = report.runId ?? view.runId ?? null;
+    view.gateway = readGateway(report.gateway);
     view.connected = true;
     view.connectedAt = view.connectedAt ?? now;
     view.lastSeen = now;
@@ -1361,6 +1366,7 @@ export class PoolObject implements DurableObject {
         changesSpent: 0,
         allowance: null,
         runId: null,
+        gateway: null,
         connectedAt: null,
         lastSeen: intent?.updatedAt ?? now,
         runtime,
@@ -1388,6 +1394,7 @@ export class PoolObject implements DurableObject {
       changesSpent: view.changesSpent,
       allowance: view.allowance,
       runId: view.runId,
+      gateway: view.gateway,
       connectedAt: view.connectedAt,
       lastSeen: view.lastSeen,
       runtime: view.runtime,
@@ -1590,6 +1597,7 @@ function migrateSlot(
     changesSpent: typeof record.changesSpent === "number" ? record.changesSpent : 0,
     allowance: typeof record.allowance === "number" ? record.allowance : null,
     runId: typeof record.runId === "string" ? record.runId : null,
+    gateway: readGateway(record.gateway),
     connectedAt: typeof record.connectedAt === "number" ? record.connectedAt : null,
     lastSeen: typeof record.lastSeen === "number" ? record.lastSeen : now,
     runtime,
@@ -1787,6 +1795,21 @@ function storedRelayHost(value: string | null | undefined): string | null {
 /** A stored depth is the record's role: 0 for a root, 1 for a child. */
 function storedDepth(value: number | null | undefined): number | null {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
+}
+
+/** A published Gateway is kept only when its address is dialable. */
+function readGateway(value: unknown): GatewayAddress | null {
+  if (value === null || typeof value !== "object") return null;
+  const address = value as Record<string, unknown>;
+  if (typeof address.host !== "string" || address.host.trim() === "") return null;
+  if (
+    typeof address.port !== "number" ||
+    !Number.isInteger(address.port) ||
+    address.port <= 0
+  ) {
+    return null;
+  }
+  return { host: address.host, port: address.port };
 }
 
 /** One hop of a child's parent chain, or null when any hop is not dialable. */

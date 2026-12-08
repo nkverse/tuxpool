@@ -110,6 +110,7 @@ const result = await runSlot({
   inbox,
   runId,
   slot,
+  leaseSecret: poolToken,
   log,
 });
 

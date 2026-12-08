@@ -1598,3 +1598,102 @@ test("a fresh depth-0 probe record is live and keeps its relay host and depth", 
   assert.equal(stored?.relayHost, "server53.ipsharkk.com");
   assert.equal(stored?.depth, 0);
 });
+
+// ---------------------------------------------------------------------------
+// The Gateway address (ticket 02).
+// ---------------------------------------------------------------------------
+
+function runnerSocket(slot: string): FakeSocket {
+  return fakeSocket({ role: "runner", slot, runId: null, socketId: `socket-${slot}` });
+}
+
+function report(slot: string, over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    slot,
+    bucket: "203.0.113.9",
+    country: "US",
+    phase: "holding",
+    leasable: 2,
+    uniqueIps: 2,
+    changesSpent: 1,
+    allowance: 50,
+    runId: "run-1",
+    ...over,
+  };
+}
+
+test("a report carries the gateway onto the slot and into the snapshot", async () => {
+  const runner = runnerSocket("slot-a");
+  const fake = fakeContext(
+    storedState({
+      slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-slot-a" }) },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", { gateway: { host: "127.0.0.1", port: 41_000 } }),
+    }),
+  );
+
+  assert.deepEqual(pool.snapshot().slots.find((slot) => slot.slot === "slot-a")?.gateway, {
+    host: "127.0.0.1",
+    port: 41_000,
+  });
+  assert.equal(
+    runner.sent.some((raw) => (JSON.parse(raw) as { type: string }).type === "error"),
+    false,
+    "a report with a gateway is accepted",
+  );
+});
+
+test("a report without a gateway is accepted and leaves the address empty", async () => {
+  const runner = runnerSocket("slot-a");
+  const fake = fakeContext(
+    storedState({
+      slots: {
+        "slot-a": storedView("slot-a", {
+          ownerSocketId: "socket-slot-a",
+          gateway: { host: "127.0.0.1", port: 41_000 },
+        }),
+      },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({ type: "report", report: report("slot-a") }),
+  );
+
+  assert.equal(pool.snapshot().slots.find((slot) => slot.slot === "slot-a")?.gateway, null);
+  const stored = (fake.state().slots as Record<string, Record<string, unknown>>)["slot-a"];
+  assert.equal(stored?.gateway, null);
+  assert.equal(
+    runner.sent.some((raw) => (JSON.parse(raw) as { type: string }).type === "error"),
+    false,
+    "the Pool still accepts a report with no gateway",
+  );
+});
+
+test("a stored runtime view from before the gateway reads no address", async () => {
+  const fake = fakeContext(
+    storedState({
+      slots: { "slot-a": storedView("slot-a") },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  assert.equal(pool.snapshot().slots.find((slot) => slot.slot === "slot-a")?.gateway, null);
+});

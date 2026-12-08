@@ -59,6 +59,12 @@ export interface SlotActionView {
   reason: string | null;
 }
 
+/** The address a consumer dials for one Slot's Gateway. */
+export interface GatewayAddress {
+  host: string;
+  port: number;
+}
+
 /** One hop in the chain a child exit is dialled through, root first. */
 export interface RelayHop {
   /** The relay server serving this hop's port. */
@@ -138,6 +144,8 @@ export interface SlotView {
   allowance: number | null;
   /** GitHub Actions run id, when the runner was started by the workflow. */
   runId: string | null;
+  /** The Gateway this Slot published, or null while it runs none. */
+  gateway: GatewayAddress | null;
   connectedAt: number | null;
   lastSeen: number;
   /** What the slot is actually doing now; independent of `desired`. */
@@ -249,6 +257,11 @@ export interface RunnerReport {
   changesSpent: number;
   allowance: number | null;
   runId: string | null;
+  /**
+   * The Gateway the Slot published, or null when it runs none. Optional so a
+   * report from a runner that predates the Gateway is still accepted.
+   */
+  gateway?: GatewayAddress | null;
   /**
    * Supply state, optional so a stored report from before the saturation rule
    * still loads. `filling` still has Changes to spend, `saturated` is waiting out
