@@ -19,7 +19,7 @@ import {
   signLeaseToken,
   type LeaseClaims,
 } from "@tuxpool/protocol";
-import { startGateway, GATEWAY_USERNAME, type GatewayOptions } from "./gateway";
+import { startGateway, type GatewayOptions } from "./gateway";
 import {
   isLoopbackPeer,
   startSocksServer,
@@ -423,7 +423,7 @@ class SocksPeer {
 async function assertRefused(
   port: number,
   token: string,
-  username = GATEWAY_USERNAME,
+  username = "lease-0001",
 ): Promise<void> {
   const peer = await SocksPeer.open(port);
   try {
@@ -442,7 +442,7 @@ test("a lease token reaches the target through the exit it names", async () => {
       const peer = await SocksPeer.open(server.port);
       try {
         assert.equal(await peer.greet([0x00, 0x02]), 0x02, "the auth method is selected");
-        assert.deepEqual([...(await peer.authenticate("lease", token))], [0x01, 0x00]);
+        assert.deepEqual([...(await peer.authenticate("lease-0001", token))], [0x01, 0x00]);
         const reply = await peer.connect("echo.example.test", 80);
         assert.equal(reply[1], 0x00, "the token's exit must be granted");
         const body = await peer.drain();
@@ -512,7 +512,7 @@ test("a host name arrives at the exit unresolved", async () => {
       const peer = await SocksPeer.open(server.port);
       try {
         assert.equal(await peer.greet([0x02]), 0x02);
-        assert.deepEqual([...(await peer.authenticate("lease", token))], [0x01, 0x00]);
+        assert.deepEqual([...(await peer.authenticate("lease-0001", token))], [0x01, 0x00]);
         const reply = await peer.connect("echo.example.test", 80);
         assert.equal(reply[1], 0x00);
         await peer.drain();

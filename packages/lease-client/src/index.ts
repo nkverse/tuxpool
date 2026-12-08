@@ -3,11 +3,23 @@
  *
  * A consumer app trades its token for a `consumer` ticket, joins the feed, and
  * declares how much work it wants. The Pool pushes Leases; this client hands
- * each one to the caller unchanged, remembers it until release or loss, and
+ * each one to the caller as a session, remembers it until release or loss, and
  * never polls. An empty Pool is a wait, not an error: `next()` resolves a
- * timeout after the caller's limit. The socket is the whole state, so a close
- * ends every Lease the client held.
+ * timeout after the caller's limit.
+ *
+ * A Lease is a credential with a deadline. The client stops offering a session
+ * at `expiresAt` minus a skew, sends one release and reports a local `expired`
+ * loss, so a consumer sees a terminal event even when the Pool's message is
+ * lost. A Lease the Pool has already ended is not released again and does not
+ * also expire locally. The socket is the whole feed state, so a close ends the
+ * feed and clears every timer.
  */
+import {
+  probeLease,
+  type LeaseProbeOptions,
+  type LeaseProbeResult,
+  type ProbeDial,
+} from "./probe.ts";
 import type {
   ClientMessage,
   Lease,
@@ -15,6 +27,22 @@ import type {
   ServerMessage,
   TicketResponse,
 } from "./types.ts";
+
+/** The 30 second default: stop dialling this long before the token's expiry. */
+export const DEFAULT_EXPIRY_SKEW_MS = 30_000;
+
+/** The clock and timers this client uses; injectable so tests control time. */
+export interface LeaseClock {
+  now(): number;
+  setTimeout(callback: () => void, delayMs: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+const systemClock: LeaseClock = {
+  now: () => Date.now(),
+  setTimeout: (callback, delayMs) => setTimeout(callback, Math.max(0, delayMs)),
+  clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
 
 export interface LeaseClientOptions {
   /** Base URL, e.g. https://tuxpool-edge.vonii.workers.dev */
@@ -27,6 +55,12 @@ export interface LeaseClientOptions {
   country?: string | null;
   /** Default limit for `next()`; omitted means wait indefinitely. */
   timeoutMs?: number;
+  /** Stop offering a Lease this long before `expiresAt`. Default 30 seconds. */
+  expirySkewMs?: number;
+  /** Injectable clock and timers for tests. Default: the system clock. */
+  clock?: LeaseClock;
+  /** Injectable TCP dial for the session probe. Default: `net.connect`. */
+  probeDial?: ProbeDial;
   /** Injectable for tests. Default: (url) => new WebSocket(url). */
   socketFactory?: (url: string) => WebSocketLike;
   /** Injectable for tests. Default: the global fetch. */
@@ -40,8 +74,23 @@ export interface WebSocketLike {
   addEventListener(type: string, listener: (event: any) => void): void;
 }
 
+/** One held Lease as the caller acts on it: dial it, probe it, give it back. */
+export interface LeaseSession {
+  readonly lease: Lease;
+  /** `socks5://username:password@host:port`, ready for a SOCKS5 proxy client. */
+  readonly proxyUrl: string;
+  /**
+   * Open the Lease as a SOCKS5 client, fetch the echo endpoint and pass only
+   * when the echo reports the Lease's `exitIp`. A probe after the expiry skew
+   * refuses without opening a connection.
+   */
+  probe(options?: LeaseProbeOptions): Promise<LeaseProbeResult>;
+  /** Give the Lease back. Idempotent, and harmless after a loss or expiry. */
+  release(): void;
+}
+
 export type LeaseNextResult =
-  | { kind: "lease"; lease: Lease }
+  | { kind: "lease"; lease: Lease; session: LeaseSession }
   | { kind: "lost"; id: string; reason: LeaseLostReason }
   | { kind: "timeout" };
 
@@ -75,6 +124,12 @@ function socketUrl(base: string, ticket: string): string {
   return `${protocol}//${url.host}/v1/socket?ticket=${encodeURIComponent(ticket)}`;
 }
 
+function proxyUrlFor(lease: Lease): string {
+  const username = encodeURIComponent(lease.username);
+  const password = encodeURIComponent(lease.password);
+  return `socks5://${username}:${password}@${lease.gateway.host}:${lease.gateway.port}`;
+}
+
 async function fetchTicket(base: string, options: LeaseClientOptions): Promise<string> {
   const request =
     options.fetch ??
@@ -97,31 +152,79 @@ async function fetchTicket(base: string, options: LeaseClientOptions): Promise<s
   return body.ticket;
 }
 
+type ClientConfig = Pick<
+  LeaseClientOptions,
+  "parallel" | "country" | "timeoutMs" | "expirySkewMs" | "clock" | "probeDial"
+>;
+
+class Session implements LeaseSession {
+  readonly lease: Lease;
+  readonly proxyUrl: string;
+  readonly #client: LeaseClient;
+  readonly #clock: LeaseClock;
+  readonly #skewMs: number;
+  readonly #dial: ProbeDial | undefined;
+
+  constructor(
+    lease: Lease,
+    client: LeaseClient,
+    clock: LeaseClock,
+    skewMs: number,
+    dial: ProbeDial | undefined,
+  ) {
+    this.lease = lease;
+    this.proxyUrl = proxyUrlFor(lease);
+    this.#client = client;
+    this.#clock = clock;
+    this.#skewMs = skewMs;
+    this.#dial = dial;
+  }
+
+  probe(options: LeaseProbeOptions = {}): Promise<LeaseProbeResult> {
+    if (this.#clock.now() >= this.lease.expiresAt - this.#skewMs) {
+      return Promise.resolve({
+        ok: false,
+        kind: "expired",
+        expiresAt: this.lease.expiresAt,
+      });
+    }
+    return probeLease(this.lease, options, this.#dial);
+  }
+
+  release(): void {
+    this.#client.release(this.lease.id);
+  }
+}
+
 export class LeaseClient {
   readonly #socket: WebSocketLike;
-  readonly #parallel: number;
-  readonly #country: string | null;
+  #country: string | null;
   readonly #timeoutMs: number | undefined;
+  readonly #clock: LeaseClock;
+  readonly #skewMs: number;
+  readonly #dial: ProbeDial | undefined;
   readonly #closedError = new LeaseFeedClosedError();
   readonly #results: FeedEvent[] = [];
   readonly #waiters: Waiter[] = [];
   readonly #seen = new Set<string>();
   readonly #done = new Set<string>();
+  readonly #timers = new Map<string, unknown>();
   readonly ready: Promise<void>;
 
+  #parallel: number;
   #phase: Phase = "connecting";
   #demanded = false;
   #resolveReady!: () => void;
   #rejectReady!: (error: Error) => void;
 
-  constructor(
-    socket: WebSocketLike,
-    options: Pick<LeaseClientOptions, "parallel" | "country" | "timeoutMs">,
-  ) {
+  constructor(socket: WebSocketLike, options: ClientConfig) {
     this.#socket = socket;
     this.#parallel = options.parallel;
     this.#country = options.country ?? null;
     this.#timeoutMs = options.timeoutMs;
+    this.#clock = options.clock ?? systemClock;
+    this.#skewMs = Math.max(0, options.expirySkewMs ?? DEFAULT_EXPIRY_SKEW_MS);
+    this.#dial = options.probeDial;
     this.ready = new Promise<void>((resolve, reject) => {
       this.#resolveReady = resolve;
       this.#rejectReady = reject;
@@ -136,8 +239,8 @@ export class LeaseClient {
   }
 
   /**
-   * The next event: a Lease, one loss, or a timeout. A Lease id is yielded at
-   * most once, and a loss is matched to the Lease by that id.
+   * The next event: a Lease session, one loss, or a timeout. A Lease id is
+   * yielded at most once, and a loss is matched to the Lease by that id.
    */
   next(timeoutMs?: number): Promise<LeaseNextResult> {
     const immediate = this.#popResult();
@@ -159,25 +262,32 @@ export class LeaseClient {
     });
   }
 
+  /**
+   * Change how much work the consumer wants. The Pool ends the surplus with
+   * `demand-reduced`; this client does not end a Lease on its own.
+   */
+  setDemand(parallel: number, country?: string | null): void {
+    this.#parallel = parallel;
+    if (country !== undefined) this.#country = country;
+    if (!this.#demanded || this.#phase !== "open") return;
+    this.#send({ type: "demand", parallel: this.#parallel, country: this.#country });
+  }
+
   /** Report a Lease finished. The Pool returns its Exit; this client forgets it. */
   release(id: string): void {
-    if (!this.#seen.has(id) || this.#done.has(id)) return;
-    this.#done.add(id);
-    const index = this.#results.findIndex(
-      (result) => result.kind === "lease" && result.lease.id === id,
-    );
-    if (index !== -1) this.#results.splice(index, 1);
+    if (!this.#finish(id)) return;
     this.#send({ type: "release", id });
   }
 
   /**
-   * Stop the feed. The Pool releases every Lease with the socket. This is quiet
-   * and idempotent, and a pending `next()` resolves as a timeout.
+   * Stop the feed. The Pool releases every Lease with the socket, so this sends
+   * nothing, and it clears every expiry timer. A pending `next()` is a timeout.
    */
   close(): void {
     if (this.#phase === "caller-closed") return;
     const wasDropped = this.#phase === "dropped";
     this.#phase = "caller-closed";
+    this.#clearTimers();
     this.#results.length = 0;
     for (const waiter of this.#waiters.splice(0)) {
       if (waiter.timer !== null) clearTimeout(waiter.timer);
@@ -217,11 +327,7 @@ export class LeaseClient {
       }
       case "lease": {
         if (this.#phase !== "open") return;
-        const lease = message.lease;
-        if (lease === null || typeof lease !== "object" || typeof lease.id !== "string") return;
-        if (this.#seen.has(lease.id) || this.#done.has(lease.id)) return;
-        this.#seen.add(lease.id);
-        this.#enqueue({ kind: "lease", lease });
+        this.#acceptLease(message.lease);
         return;
       }
       case "lease-lost": {
@@ -234,14 +340,68 @@ export class LeaseClient {
     }
   }
 
+  #acceptLease(lease: Lease): void {
+    if (lease === null || typeof lease !== "object" || typeof lease.id !== "string") return;
+    if (this.#seen.has(lease.id) || this.#done.has(lease.id)) return;
+    this.#seen.add(lease.id);
+
+    const deadline = lease.expiresAt - this.#skewMs;
+    const remaining = deadline - this.#clock.now();
+    if (remaining <= 0) {
+      // Already inside the skew: never offer a credential the Pool is about to
+      // withdraw. Release it and report the local expiry as the terminal event.
+      this.#finish(lease.id);
+      this.#send({ type: "release", id: lease.id });
+      this.#enqueue({ kind: "lost", id: lease.id, reason: "expired" });
+      return;
+    }
+
+    this.#timers.set(
+      lease.id,
+      this.#clock.setTimeout(() => this.#expire(lease.id), remaining),
+    );
+    this.#enqueue({
+      kind: "lease",
+      lease,
+      session: new Session(lease, this, this.#clock, this.#skewMs, this.#dial),
+    });
+  }
+
+  #expire(id: string): void {
+    this.#timers.delete(id);
+    if (!this.#finish(id)) return;
+    this.#send({ type: "release", id });
+    this.#enqueue({ kind: "lost", id, reason: "expired" });
+  }
+
   #onLost(id: string, reason: LeaseLostReason): void {
-    if (!this.#seen.has(id) || this.#done.has(id)) return;
+    this.#clearTimer(id);
+    if (!this.#finish(id)) return;
+    this.#enqueue({ kind: "lost", id, reason });
+  }
+
+  /** Mark a Lease terminal and drop it from the queue. True only the first time. */
+  #finish(id: string): boolean {
+    this.#clearTimer(id);
+    if (!this.#seen.has(id) || this.#done.has(id)) return false;
     this.#done.add(id);
     const index = this.#results.findIndex(
       (result) => result.kind === "lease" && result.lease.id === id,
     );
     if (index !== -1) this.#results.splice(index, 1);
-    this.#enqueue({ kind: "lost", id, reason });
+    return true;
+  }
+
+  #clearTimer(id: string): void {
+    const handle = this.#timers.get(id);
+    if (handle === undefined) return;
+    this.#timers.delete(id);
+    this.#clock.clearTimeout(handle);
+  }
+
+  #clearTimers(): void {
+    for (const handle of this.#timers.values()) this.#clock.clearTimeout(handle);
+    this.#timers.clear();
   }
 
   #enqueue(result: FeedEvent): void {
@@ -270,6 +430,7 @@ export class LeaseClient {
   #fail(error: Error): void {
     const wasConnecting = this.#phase === "connecting";
     this.#phase = "dropped";
+    this.#clearTimers();
     this.#results.length = 0;
     for (const waiter of this.#waiters.splice(0)) {
       if (waiter.timer !== null) clearTimeout(waiter.timer);
@@ -296,3 +457,12 @@ export async function connectLeaseClient(options: LeaseClientOptions): Promise<L
   await client.ready;
   return client;
 }
+
+export {
+  parseProbeEndpoint,
+  probeLease,
+  type LeaseProbeResult,
+  type LeaseProbeTarget,
+  type ProbeDial,
+  type ProbeEndpoint,
+} from "./probe.ts";

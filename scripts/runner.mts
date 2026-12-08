@@ -8,7 +8,8 @@
  *
  * The pool Durable Object is optional, not required: without `TUXPOOL_POOL_URL`
  * and `TUXPOOL_POOL_TOKEN` the runner still builds and holds, just with no shared
- * dedupe and no cockpit commands.
+ * dedupe and no cockpit commands. `TUXPOOL_LEASE_SECRET` is separate: without it
+ * the Slot starts no Gateway and publishes no address.
  */
 import { appendFileSync } from "node:fs";
 
@@ -17,6 +18,24 @@ import type { PoolRegistry } from "../src/pool/registry.ts";
 import { RemoteRegistry } from "../src/pool/remote-registry.ts";
 import { SlotChannel } from "../src/pool/slot-channel.ts";
 import { runSlot } from "../src/runner.ts";
+import { readRunnerSecrets } from "../src/runner-secrets.ts";
+import {
+  GATEWAY_LEASE_SOCKET_CAP_ENV,
+  GATEWAY_SWEEP_MS_ENV,
+} from "../src/tuxler/gateway.ts";
+import {
+  RUNNER_RELAY_ADMIN_PORT_ENV,
+  RUNNER_RELAY_ROUTE_DEADLINE_ENV,
+  RUNNER_RELAY_ROUTE_PORT_ENV,
+  RUNNER_RELAY_ROUTE_PORT_MAX_ENV,
+  RUNNER_RELAY_ROUTE_PORT_MIN_ENV,
+  RUNNER_RELAY_STABLE_HOST_ENV,
+  RUNNER_RELAY_STABLE_PORT_ENV,
+  RUNNER_RELAY_TOKEN_ENV,
+  RUNNER_TUNNEL_BIND_HOST_ENV,
+  RUNNER_TUNNEL_PUBLISHED_HOST_ENV,
+  type RelayPublishOptions,
+} from "../src/tunnel-publish.ts";
 
 function arg(name: string, fallback: string): string {
   const index = process.argv.indexOf(name);
@@ -37,7 +56,7 @@ function output(key: string, value: string) {
 const log = (line: string) => console.log(line);
 
 const poolUrl = process.env.TUXPOOL_POOL_URL ?? "";
-const poolToken = process.env.TUXPOOL_POOL_TOKEN ?? "";
+const { poolToken, leaseSecret } = readRunnerSecrets();
 const poolReady = poolUrl !== "" && poolToken !== "";
 const runId = process.env.GITHUB_RUN_ID ?? null;
 const slot = process.env.TUXPOOL_SLOT ?? "local";
@@ -52,6 +71,12 @@ const relayKeyPath = process.env.TUXPOOL_RELAY_KEY_PATH ?? "";
 // setting too. A blank or out-of-range value means the ssh default.
 const relayPortRaw = (process.env.TUXPOOL_RELAY_PORT ?? "").trim();
 const relayPort = /^\d+$/.test(relayPortRaw) ? Number.parseInt(relayPortRaw, 10) : NaN;
+// The reverse forward binds loopback on the relay and dials the Gateway's
+// loopback here. The requested port is normally set with the stable endpoint;
+// without one ssh allocates a port and the published address is local.
+const tunnelBindHost = (process.env[RUNNER_TUNNEL_BIND_HOST_ENV] ?? "").trim();
+const tunnelPublishedHost = (process.env[RUNNER_TUNNEL_PUBLISHED_HOST_ENV] ?? "").trim();
+const envRoutePort = envNumber(RUNNER_RELAY_ROUTE_PORT_ENV);
 const tunnel =
   relayHost.trim() === "" || relayUser.trim() === ""
     ? undefined
@@ -60,6 +85,36 @@ const tunnel =
         user: relayUser,
         ...(relayKeyPath === "" ? {} : { keyPath: relayKeyPath }),
         ...(relayPort > 0 && relayPort <= 65535 ? { port: relayPort } : {}),
+        ...(tunnelBindHost === "" ? {} : { bindHost: tunnelBindHost }),
+        ...(tunnelPublishedHost === "" ? {} : { publishedHost: tunnelPublishedHost }),
+        ...(Number.isInteger(envRoutePort) && envRoutePort > 0 && envRoutePort <= 65535
+          ? { requestedPort: envRoutePort }
+          : {}),
+      };
+
+// The Gateway relay's stable endpoint and route token. A blank host means local
+// mode: the slot publishes the tunnel's own loopback port and registers nothing.
+const stableHost = (process.env[RUNNER_RELAY_STABLE_HOST_ENV] ?? "").trim();
+const stablePort = envNumber(RUNNER_RELAY_STABLE_PORT_ENV);
+const envAdminPort = envNumber(RUNNER_RELAY_ADMIN_PORT_ENV);
+const envPortMin = envNumber(RUNNER_RELAY_ROUTE_PORT_MIN_ENV);
+const envPortMax = envNumber(RUNNER_RELAY_ROUTE_PORT_MAX_ENV);
+const envDeadlineSeconds = envNumber(RUNNER_RELAY_ROUTE_DEADLINE_ENV);
+const relayOptions: RelayPublishOptions | undefined =
+  stableHost === ""
+    ? undefined
+    : {
+        stable: {
+          host: stableHost,
+          port: Number.isFinite(stablePort) && stablePort > 0 ? stablePort : 1080,
+        },
+        token: (process.env[RUNNER_RELAY_TOKEN_ENV] ?? "").trim(),
+        ...(Number.isFinite(envAdminPort) && envAdminPort > 0 ? { adminPort: envAdminPort } : {}),
+        ...(Number.isFinite(envPortMin) ? { portMin: envPortMin } : {}),
+        ...(Number.isFinite(envPortMax) ? { portMax: envPortMax } : {}),
+        ...(Number.isFinite(envDeadlineSeconds) && envDeadlineSeconds > 0
+          ? { routeDeadlineMs: envDeadlineSeconds * 1_000 }
+          : {}),
       };
 
 // Shared state is the Durable Object now. The GitHub-state branch is retired.
@@ -101,6 +156,10 @@ function envNumber(name: string): number {
 }
 
 const probeIntervalMs = envNumber("EXIT_PROBE_INTERVAL_MS");
+// The Gateway's credential guards: how often an open socket is re-checked, and
+// how many sockets one Lease may hold. Both have library defaults.
+const gatewaySweepMs = envNumber(GATEWAY_SWEEP_MS_ENV);
+const gatewayLeaseSocketCap = envNumber(GATEWAY_LEASE_SOCKET_CAP_ENV);
 // Saturation tuning: K metered-empty purchases and the cooldown. The defaults
 // live in `src/supply.ts`; these two overrides let a measured duplicate rate tune
 // them without a protocol change.
@@ -119,6 +178,8 @@ const result = await runSlot({
   holdMinutes: Number(arg("--hold", "30")),
   pacingMs: Number(arg("--pacing", "5000")),
   ...(Number.isFinite(probeIntervalMs) && probeIntervalMs > 0 ? { probeIntervalMs } : {}),
+  ...(Number.isFinite(gatewaySweepMs) && gatewaySweepMs > 0 ? { gatewaySweepMs } : {}),
+  ...(Number.isFinite(gatewayLeaseSocketCap) ? { gatewayLeaseSocketCap } : {}),
   ...(Number.isFinite(saturationStrikes) && saturationStrikes > 0 ? { saturationStrikes } : {}),
   ...(Number.isFinite(saturationCooldownMs) && saturationCooldownMs > 0
     ? { saturationCooldownMs }
@@ -127,10 +188,11 @@ const result = await runSlot({
   ...(registry === undefined ? {} : { registry }),
   ...(channel === undefined ? {} : { report: (report) => channel.report(report) }),
   ...(tunnel === undefined ? {} : { tunnel }),
+  ...(relayOptions === undefined ? {} : { relay: relayOptions }),
   inbox,
   runId,
   slot,
-  leaseSecret: poolToken,
+  leaseSecret,
   log,
 });
 

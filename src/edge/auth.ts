@@ -5,8 +5,9 @@
  * A WebSocket handshake from a browser cannot set an `Authorization` header, so
  * the worker trades a bearer token for a signed ticket that travels as a query
  * parameter. The ticket names the role and slot the Durable Object should trust,
- * is signed with HMAC-SHA-256, and expires quickly so a leaked URL is not a
- * standing credential.
+ * is signed with `TICKET_SECRET` using HMAC-SHA-256, and expires quickly so a
+ * leaked URL is not a standing credential. The operator bearer and the lease
+ * signing key are different secrets and cannot stand in for it.
  */
 
 export interface TicketClaims {
@@ -105,7 +106,7 @@ export function tokenMatches(provided: string, expected: string): boolean {
 
 /**
  * Issue the browser's session value: the existing ticket format with the `ui`
- * role, signed with the pool token so a token rotation revokes every session.
+ * role, signed with `TICKET_SECRET` so rotating it revokes every session.
  */
 export async function issueSession(
   secret: string,

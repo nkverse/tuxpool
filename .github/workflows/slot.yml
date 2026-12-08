@@ -88,6 +88,9 @@ jobs:
           # The pool Durable Object: shared dedupe and the cockpit command channel.
           TUXPOOL_POOL_URL: ${{ vars.TUXPOOL_POOL_URL }}
           TUXPOOL_POOL_TOKEN: ${{ secrets.TUXPOOL_POOL_TOKEN }}
+          # The Lease signing key. It is never the pool token: a deployment that
+          # omits it publishes no Gateway and fails closed.
+          TUXPOOL_LEASE_SECRET: ${{ secrets.TUXPOOL_LEASE_SECRET }}
           TUXPOOL_SLOT: slot-${{ inputs.slot }}
           # The outbound tunnel that publishes the Gateway on the relay host. A
           # blank host or user means no tunnel, and the slot publishes no address.
@@ -95,6 +98,13 @@ jobs:
           TUXPOOL_RELAY_USER: ${{ vars.TUXPOOL_RELAY_USER }}
           # Publish hosts behind a router often listen on a high port.
           TUXPOOL_RELAY_PORT: ${{ vars.TUXPOOL_RELAY_PORT }}
+          # The Gateway relay's stable consumer endpoint and its loopback admin
+          # listener. A blank stable host keeps local mode.
+          TUXPOOL_RELAY_STABLE_HOST: ${{ vars.TUXPOOL_RELAY_STABLE_HOST }}
+          TUXPOOL_RELAY_STABLE_PORT: ${{ vars.TUXPOOL_RELAY_STABLE_PORT }}
+          TUXPOOL_RELAY_ADMIN_PORT: ${{ vars.TUXPOOL_RELAY_ADMIN_PORT }}
+          # Route registration only. The relay verifies this, never a Lease.
+          TUXPOOL_RELAY_TOKEN: ${{ secrets.TUXPOOL_RELAY_TOKEN }}
           # Probe held exits every 30 s (ADR-0001 §6); the code default stays 60 s
           # for library callers and the test suite.
           EXIT_PROBE_INTERVAL_MS: "30000"

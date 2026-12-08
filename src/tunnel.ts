@@ -17,6 +17,9 @@ const PUBLISHED_HOST = "127.0.0.1";
 /** How long OpenSSH gets to connect and allocate the relay port. */
 const ALLOCATE_TIMEOUT_MS = 15_000;
 
+/** How long an explicitly requested port gets to prove ssh did not refuse it. */
+const ACCEPT_TIMEOUT_MS = 500;
+
 /** How long a SIGTERM gets before the child is killed outright. */
 const STOP_TIMEOUT_MS = 2_000;
 
@@ -29,12 +32,21 @@ export type TunnelSpawn = (
 export interface TunnelConfig {
   /** The relay host the runner connects out to. */
   host: string;
-  /** The relay host account that owns the reverse forward. */
+  /** The account on the Gateway relay that owns the forward. */
   user: string;
-  /** The relay host's SSH port; omitted means the ssh default, 22. */
+  /** The Gateway relay's SSH port; omitted means the ssh default, 22. */
   port?: number;
   /** Identity file; pinned with `IdentitiesOnly=yes` when set. */
   keyPath?: string;
+  /**
+   * The Gateway relay-side bind address. Omitted keeps today's `0:<host>:<port>`
+   * form, which sshd binds on loopback because `GatewayPorts=no` is always set.
+   */
+  bindHost?: string;
+  /** The host the Gateway relay dials on this runner; the Gateway's loopback by default. */
+  publishedHost?: string;
+  /** A Gateway relay port to ask for; `0` or omitted lets ssh allocate one. */
+  requestedPort?: number;
   /** Test seam; defaults to `child_process.spawn`. */
   spawn?: TunnelSpawn;
   /** How long to wait for the allocated-port line; defaults to 15 s. */
@@ -44,23 +56,38 @@ export interface TunnelConfig {
 export interface TunnelOptions extends TunnelConfig {
   /** The loopback port the Slot's Gateway listens on. */
   gatewayPort: number;
+  /** The Gateway relay admin port to reach through a loopback local forward. */
+  adminPort?: number;
+  /** The local loopback port for that forward; required with `adminPort`. */
+  localAdminPort?: number;
+  /** How long a requested port may run before it counts as accepted; 500 ms. */
+  acceptTimeoutMs?: number;
   log?: (line: string) => void;
 }
 
 export interface Tunnel {
-  /** The address the consumer dials: loopback on the relay host. */
+  /** The Gateway relay loopback address the reverse forward published. */
   address: GatewayAddress;
   /** Resolves when the ssh child exits, for any reason. */
   exited: Promise<void>;
-  /** Ask ssh to stop and wait for it. */
+  /** Ask ssh to stop and wait for it. Both forwards close with the one child. */
   close: () => Promise<void>;
 }
 
 function sshArgs(options: TunnelOptions): string[] {
+  const bindHost = options.bindHost?.trim() ?? "";
+  const publishedHost = options.publishedHost?.trim() || PUBLISHED_HOST;
+  // The v1 form `0:host:port` stays untouched so local tests keep their contract;
+  // Gateway relay mode names the loopback bind explicitly, which is what the
+  // Gateway relay runbook's PermitListen rule checks.
+  const bind =
+    bindHost === "" && options.requestedPort === undefined
+      ? "0"
+      : `${bindHost === "" ? PUBLISHED_HOST : bindHost}:${options.requestedPort ?? 0}`;
   const args = [
     "-N",
     "-R",
-    `0:${PUBLISHED_HOST}:${options.gatewayPort}`,
+    `${bind}:${publishedHost}:${options.gatewayPort}`,
     "-o",
     "ExitOnForwardFailure=yes",
     "-o",
@@ -71,8 +98,8 @@ function sshArgs(options: TunnelOptions): string[] {
     "ServerAliveInterval=15",
     "-o",
     "ServerAliveCountMax=3",
-    // The forward is for this consumer alone: the relay must not open it to the
-    // world, so a stranger can never reach the Gateway.
+    // The forward is for this consumer alone: the Gateway relay must not open it
+    // to the world, so a stranger can never reach the Gateway.
     "-o",
     "GatewayPorts=no",
   ];
@@ -81,7 +108,6 @@ function sshArgs(options: TunnelOptions): string[] {
   if (typeof options.port === "number" && Number.isInteger(options.port) && options.port > 0) {
     args.push("-p", String(options.port));
   }
-  args.push(`${options.user.trim()}@${options.host.trim()}`);
   return args;
 }
 
@@ -106,12 +132,16 @@ async function stop(child: ChildProcess, exited: Promise<void>): Promise<void> {
 }
 
 /**
- * Open one reverse tunnel and wait until ssh names the relay port it allocated.
+ * Open one reverse tunnel and wait until ssh publishes the Gateway relay port.
  *
  * A blank host or user is a configuration answer, not a crash: it is refused
- * before any process starts. Once the child is running, any exit before the
- * allocated-port line is a refusal too, so a bad key or unreachable relay shows
- * as no supply.
+ * before any process starts. Once the child is running, any exit before the port
+ * is known is a refusal too, so a bad key or unreachable Gateway relay shows as no
+ * supply.
+ *
+ * An explicit requested port is not reported by ssh on success, so it counts as
+ * accepted once the child has stayed up for `acceptTimeoutMs`; `ExitOnForwardFailure`
+ * makes a collision exit at once, which is the retry signal.
  */
 export function openTunnel(options: TunnelOptions): Promise<Tunnel> {
   const host = options.host.trim();
@@ -119,11 +149,20 @@ export function openTunnel(options: TunnelOptions): Promise<Tunnel> {
   if (host === "" || user === "") {
     return Promise.reject(new Error("the tunnel needs a relay host and user"));
   }
+  if (options.adminPort !== undefined && options.localAdminPort === undefined) {
+    return Promise.reject(new Error("the admin forward needs a local loopback port"));
+  }
 
   const spawn = options.spawn ?? nodeSpawn;
   const gatewayPort = options.gatewayPort;
   const timeoutMs = options.allocateTimeoutMs ?? ALLOCATE_TIMEOUT_MS;
+  const acceptMs = options.acceptTimeoutMs ?? ACCEPT_TIMEOUT_MS;
+  const requestedPort = options.requestedPort ?? 0;
   const args = sshArgs(options);
+  if (options.adminPort !== undefined) {
+    args.push("-L", `127.0.0.1:${options.localAdminPort}:127.0.0.1:${options.adminPort}`);
+  }
+  args.push(`${user}@${host}`);
 
   let child: ChildProcess;
   try {
@@ -146,35 +185,50 @@ export function openTunnel(options: TunnelOptions): Promise<Tunnel> {
   child.once("error", finish);
 
   return new Promise<Tunnel>((resolve, reject) => {
-    let allocated = false;
-    let timer: NodeJS.Timeout;
+    let settled = false;
+    let timer: NodeJS.Timeout | null = null;
+    const clear = (): void => {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+    };
     const fail = (error: Error): void => {
-      if (allocated) return;
-      allocated = true;
-      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      clear();
       child.kill("SIGKILL");
       reject(error);
     };
-
-    timer = setTimeout(() => {
-      fail(new Error(`ssh did not allocate a relay port within ${timeoutMs} ms`));
-    }, timeoutMs);
-    timer.unref?.();
-
-    const onLine = (line: string): void => {
-      if (allocated) return;
-      const match = line.match(
-        /Allocated port (\d+) for remote forward to 127\.0\.0\.1:(\d+)/,
-      );
-      if (match === null || Number(match[2]) !== gatewayPort) return;
-      allocated = true;
-      clearTimeout(timer);
-      options.log?.(`relay allocated port ${match[1]}`);
+    const accept = (port: number): void => {
+      if (settled) return;
+      settled = true;
+      clear();
+      options.log?.(`Gateway relay port ${port} accepted`);
       resolve({
-        address: { host: PUBLISHED_HOST, port: Number(match[1]) },
+        address: { host: options.bindHost?.trim() || PUBLISHED_HOST, port },
         exited,
         close: () => stop(child, exited),
       });
+    };
+
+    if (requestedPort > 0) {
+      // ssh prints nothing when it was given a port, so a child that stays up
+      // past the settle window is the success signal. A collision exits at once.
+      timer = setTimeout(() => accept(requestedPort), acceptMs);
+      timer.unref?.();
+    } else {
+      timer = setTimeout(() => {
+        fail(new Error(`ssh did not allocate a Gateway relay port within ${timeoutMs} ms`));
+      }, timeoutMs);
+      timer.unref?.();
+    }
+
+    const onLine = (line: string): void => {
+      if (settled) return;
+      const match = line.match(
+        /Allocated port (\d+) for remote forward to [^:]+:(\d+)/,
+      );
+      if (match === null || Number(match[2]) !== gatewayPort) return;
+      accept(Number(match[1]));
     };
 
     let buffer = "";
@@ -189,7 +243,14 @@ export function openTunnel(options: TunnelOptions): Promise<Tunnel> {
       fail(error instanceof Error ? error : new Error(String(error)));
     });
     child.once("close", (_code, signal) => {
-      fail(new Error(`ssh exited before allocating a relay port (${signal ?? "code"})`));
+      fail(
+        new Error(
+          requestedPort > 0
+            ? `ssh exited before accepting the requested Gateway relay port (${signal ?? "code"})`
+            : `ssh exited before allocating a Gateway relay port (${signal ?? "code"})`,
+        ),
+      );
     });
   });
 }
+

@@ -4,10 +4,12 @@
  *
  * A Slot signs a token naming one Lease, itself, and one Exit it holds. The gateway
  * verifies it with the shared secret, so learning the gateway address is not enough
- * to use the Pool. The payload is compact JSON and the signature is HMAC-SHA256 over
- * the base64url payload; both halves are base64url, so the whole token stays inside
- * the 255-byte SOCKS5 password field. WebCrypto keeps one implementation working in
- * workerd and Node 22.
+ * to use the Pool. The client's SOCKS5 username is the Lease id, which the gateway
+ * cross-checks against the token's `lease` claim; the username itself is not signed
+ * because the token already names the Lease. The payload is compact JSON and the
+ * signature is HMAC-SHA256 over the base64url payload; both halves are base64url,
+ * so the whole token stays inside the 255-byte SOCKS5 password field. WebCrypto
+ * keeps one implementation working in workerd and Node 22.
  */
 
 export const LEASE_TOKEN_VERSION = 1;
@@ -29,6 +31,11 @@ export interface LeaseClaims {
 export interface LeaseTokenExpectation {
   slot: string;
   exits: ReadonlySet<string>;
+  /**
+   * The SOCKS5 username the client presented. It is not inside the token; the
+   * gateway cross-checks it against the Lease id the token already carries.
+   */
+  username: string;
 }
 
 /** The wire shape: one letter per field, because every byte counts. */
@@ -107,6 +114,30 @@ function parseClaims(raw: unknown): LeaseClaims | null {
   return { version: value.v, lease: value.l, slot: value.s, exit: value.e, expiresAt: value.x };
 }
 
+/**
+ * Read the claims from a token payload without verifying the signature.
+ *
+ * The Router uses this to choose a route and the Gateway uses it only to name a
+ * Lease in a refusal line. Neither may treat the result as authenticated: the
+ * HMAC check stays in `verifyLeaseToken`. The shape rule is the same one the
+ * verifier applies, so a payload this reader accepts is never one the verifier
+ * would reject for its shape alone.
+ */
+export function readLeaseTokenClaims(token: string): LeaseClaims | null {
+  if (token.length === 0 || token.length > MAX_LEASE_TOKEN_BYTES) return null;
+  const separator = token.indexOf(".");
+  if (separator <= 0 || separator === token.length - 1) return null;
+  const payloadBytes = fromBase64Url(token.slice(0, separator));
+  if (payloadBytes === null) return null;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(decoder.decode(payloadBytes));
+  } catch {
+    return null;
+  }
+  return parseClaims(raw);
+}
+
 export async function signLeaseToken(secret: string, claims: LeaseClaims): Promise<string> {
   const payload: LeasePayload = {
     v: claims.version,
@@ -155,6 +186,7 @@ export async function verifyLeaseToken(
   if (claims.version !== LEASE_TOKEN_VERSION) return null;
   if (claims.expiresAt <= Date.now()) return null;
   if (claims.slot !== expected.slot) return null;
+  if (claims.lease !== expected.username) return null;
   if (!expected.exits.has(claims.exit)) return null;
   return claims;
 }

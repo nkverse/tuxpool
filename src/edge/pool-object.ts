@@ -78,13 +78,20 @@ import {
   countLeasable,
   exitKey,
   readMaxConsumerParallel,
+  surplusLeaseIds,
+  type LeaseAssignment,
   type LeaseDemand,
 } from "./leases.ts";
 
 export interface PoolEnv {
   POOL: DurableObjectNamespace;
-  /** Shared secret for runners and the cockpit. Set with `wrangler secret put`. */
+  /** Shared bearer for runners and the operator. Set with `wrangler secret put`. */
   POOL_TOKEN: string;
+  /**
+   * The Lease signing key shared with every Slot's Gateway. A blank value makes
+   * the Pool issue no Leases; it is never borrowed from `POOL_TOKEN`.
+   */
+  LEASE_SECRET: string;
   /** `owner/repo` that hosts the slot workflow. */
   GITHUB_REPO: string;
   /** Token that may dispatch/cancel workflows; absent means commands stay local. */
@@ -144,6 +151,11 @@ interface StoredLease extends Lease {
   exit: string;
   consumer: string;
   socketId: string;
+  /**
+   * The expiry the token was signed with. A shorter hold may move the effective
+   * expiry earlier, and a later longer hold restores it only up to this bound.
+   */
+  issuedExpiresAt: number;
 }
 
 /** One connected consumer's open demand; dropping it frees nothing on its own. */
@@ -237,6 +249,13 @@ export class PoolObject implements DurableObject {
    * synchronous, the sign is not, so a second allocator pass must see this set.
    */
   private readonly reservedExits = new Set<string>();
+  /**
+   * Lease tokens refused for exceeding the SOCKS5 password field. A diagnostic
+   * for this object's life, deliberately not part of the stored document.
+   */
+  private leaseErrors = 0;
+  /** One configuration-error line per object, not one per allocation pass. */
+  private leaseSecretMissingLogged = false;
 
   constructor(
     private readonly ctx: DurableObjectState,
@@ -1288,6 +1307,17 @@ export class PoolObject implements DurableObject {
         } catch {
           /* a closed socket will release its Leases anyway */
         }
+        // A lower demand ends the newest surplus, so the oldest identities
+        // survive. The freed Exits then take part in this same allocation pass.
+        for (const id of surplusLeaseIds({
+          leases: this.state.leases,
+          consumer: attachment.consumer,
+          parallel,
+          now: Date.now(),
+        })) {
+          const lease = this.state.leases.find((entry) => entry.id === id);
+          if (lease !== undefined) this.loseLease(lease, "demand-reduced");
+        }
         await this.fulfillDemands();
         await this.persist();
         this.broadcast();
@@ -1325,8 +1355,8 @@ export class PoolObject implements DurableObject {
           });
           return;
         }
-        this.applyReport(parsed.report);
-        await this.fulfillDemands();
+        const skipSlots = this.applyReport(parsed.report);
+        await this.fulfillDemands(skipSlots);
         await this.persist();
         this.broadcast();
         return;
@@ -1444,10 +1474,19 @@ export class PoolObject implements DurableObject {
   }
 
   private send(ws: WebSocket, message: ServerMessage): void {
+    this.trySend(ws, message);
+  }
+
+  /**
+   * A send can fail because the socket closed between the guard and the write.
+   * Callers that must reconcile after a failure get a verdict instead of a guess.
+   */
+  private trySend(ws: WebSocket, message: ServerMessage): boolean {
     try {
       ws.send(JSON.stringify(message));
+      return true;
     } catch {
-      /* the close event will clean up */
+      return false;
     }
   }
 
@@ -1501,7 +1540,11 @@ export class PoolObject implements DurableObject {
    * and never revived; its Exit may be offered again as a new Lease.
    */
   private loseLease(lease: StoredLease, reason: LeaseLostReason): void {
-    this.state.leases = this.state.leases.filter((entry) => entry.id !== lease.id);
+    const index = this.state.leases.findIndex((entry) => entry.id === lease.id);
+    // A Lease that has already been ended is not ended again: the consumer must
+    // receive exactly one terminal event for it, however many paths observe it.
+    if (index === -1) return;
+    this.state.leases.splice(index, 1);
     const socket = this.consumerSocket(lease.socketId);
     if (socket !== null) this.send(socket, { type: "lease-lost", id: lease.id, reason });
   }
@@ -1530,25 +1573,32 @@ export class PoolObject implements DurableObject {
   /**
    * Turn the allocator's decision into signed Leases and push them. The
    * allocator never sees a token; this is the only place one is minted. A blank
-   * pool token means no Leases, because the Gateway could not verify them.
+   * `LEASE_SECRET` means no Leases, because the Gateway could not verify them;
+   * the operator bearer is never a substitute.
    *
    * Allocation is synchronous and signing is not, so each chosen Exit is
    * reserved before the first await. Two overlapping calls therefore cannot
    * promise the same Exit, and a consumer that leaves mid-sign leaves no orphan.
    */
-  private async fulfillDemands(): Promise<boolean> {
-    const secret = this.env.POOL_TOKEN;
+  private async fulfillDemands(skipSlots?: ReadonlySet<string>): Promise<boolean> {
+    const secret = (this.env.LEASE_SECRET ?? "").trim();
     const now = Date.now();
     let changed = this.expireLeases(now);
-    if (secret === "" || this.demands.size === 0) return changed;
+    if (secret === "") {
+      this.noteLeaseSecretMissing();
+      return changed;
+    }
+    if (this.demands.size === 0) return changed;
 
     const demands = [...this.demands.values()];
     const assignments = allocateLeases({
       leases: this.state.leases,
-      exits: Object.values(this.state.exits).map((record) => ({
-        ...record,
-        live: isEffectivelyLive(record, now),
-      })),
+      exits: Object.values(this.state.exits)
+        .filter((record) => skipSlots === undefined || !skipSlots.has(record.slot))
+        .map((record) => ({
+          ...record,
+          live: isEffectivelyLive(record, now),
+        })),
       slots: Object.values(this.state.slots).map((view) => this.slotView(view.slot, now)),
       demands,
       reserved: [...this.reservedExits],
@@ -1559,6 +1609,8 @@ export class PoolObject implements DurableObject {
 
     const reserved = assignments.map((assignment) => exitKey(assignment.exit));
     for (const key of reserved) this.reservedExits.add(key);
+
+    const ready: Array<{ lease: Lease; stored: StoredLease; socket: WebSocket }> = [];
     try {
       for (const assignment of assignments) {
         const demand = demands.find((entry) => entry.consumer === assignment.consumer);
@@ -1575,42 +1627,142 @@ export class PoolObject implements DurableObject {
             exit,
             expiresAt,
           });
-        } catch {
+        } catch (error) {
+          // A Slot name long enough to overflow the SOCKS5 password field is a
+          // real supply error: the Lease cannot be issued, so log it with the
+          // Slot and the candidate id, count it, and skip the assignment.
+          this.leaseErrors += 1;
+          const detail = error instanceof Error ? error.message : String(error);
+          console.error(
+            `lease-token-refused slot=${assignment.exit.slot} lease=${id}: ${detail}`,
+          );
+          this.reservedExits.delete(exit);
           continue;
         }
-        // The demand or the socket may have gone while the token was signed.
-        const stillDemanded = this.demands.get(demand.socketId);
+        // Re-read the lease table, the Exit registry and the Slot connectivity
+        // after the await: a race can remove the Exit or disconnect the Slot
+        // while the token is signed, and the demand may have gone with it.
         const socket = this.consumerSocket(demand.socketId);
-        if (stillDemanded === undefined || socket === null) continue;
+        if (
+          socket === null ||
+          this.demands.get(demand.socketId) === undefined ||
+          !this.assignmentIsHeld(assignment, exit, now)
+        ) {
+          this.reservedExits.delete(exit);
+          continue;
+        }
         const lease: Lease = {
           id,
           slot: assignment.exit.slot,
           exitIp: assignment.exit.ip,
           gateway: assignment.gateway,
-          username: "lease",
+          username: id,
           password,
           country: assignment.exit.country,
           issuedAt: now,
           expiresAt,
         };
-        this.state.leases.push({
-          ...lease,
-          exit,
-          consumer: assignment.consumer,
-          socketId: demand.socketId,
+        ready.push({
+          lease,
+          stored: {
+            ...lease,
+            exit,
+            consumer: assignment.consumer,
+            socketId: demand.socketId,
+            issuedExpiresAt: expiresAt,
+          },
+          socket,
         });
-        this.send(socket, { type: "lease", lease });
-        changed = true;
       }
+
+      if (ready.length === 0) return changed;
+
+      // The Lease table is now the promise, so the Exit keys need no reservation
+      // across the storage write. Releasing them first keeps a slow write from
+      // holding supply against another allocation pass.
+      for (const entry of ready) this.state.leases.push(entry.stored);
+      for (const key of reserved) this.reservedExits.delete(key);
+
+      try {
+        await this.persist();
+      } catch (error) {
+        // A failed persist must not send at all: the consumer never saw the
+        // Lease and the Pool must not keep a credential it cannot remember.
+        const ids = new Set(ready.map((entry) => entry.lease.id));
+        this.state.leases = this.state.leases.filter((entry) => !ids.has(entry.id));
+        const detail = error instanceof Error ? error.message : String(error);
+        console.error(`lease-persist-failed count=${ids.size}: ${detail}`);
+        return changed;
+      }
+
+      for (const { lease, socket } of ready) {
+        // An eviction during the storage write may already have ended it. Never
+        // send a credential the Pool has forgotten.
+        if (!this.state.leases.some((entry) => entry.id === lease.id)) continue;
+        if (this.trySend(socket, { type: "lease", lease })) {
+          changed = true;
+          continue;
+        }
+        // The consumer never saw it, so release it and persist the release.
+        this.state.leases = this.state.leases.filter((entry) => entry.id !== lease.id);
+        try {
+          await this.persist();
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          console.error(`lease-release-persist-failed lease=${lease.id}: ${detail}`);
+        }
+      }
+      return changed;
     } finally {
       for (const key of reserved) this.reservedExits.delete(key);
     }
-    return changed;
   }
 
-  private applyReport(report: RunnerReport): void {
+  /**
+   * Say once why no Lease can be issued. A missing signing key is a deployment
+   * error, not an empty pool, so it must be visible in the Worker log and must
+   * not turn into a retry storm on every consumer demand.
+   */
+  private noteLeaseSecretMissing(): void {
+    if (this.leaseSecretMissingLogged) return;
+    this.leaseSecretMissingLogged = true;
+    console.error(
+      "lease-secret-missing: LEASE_SECRET is not set; the Pool issues no Leases",
+    );
+  }
+
+  /**
+   * Whether a signed assignment is still leasable: the Exit is held, live, on
+   * the same Slot; that Slot still has a connected runner and a Gateway; and no
+   * active Lease took the Exit while the token was signed.
+   */
+  private assignmentIsHeld(
+    assignment: LeaseAssignment,
+    exit: string,
+    now: number,
+  ): boolean {
+    const record = this.state.exits[exit];
+    if (record === undefined || record.slot !== assignment.exit.slot) return false;
+    if (!isEffectivelyLive(record, now)) return false;
+    const view = this.state.slots[record.slot];
+    if (view === undefined || view.gateway === null) return false;
+    if (this.runnerSockets(record.slot).length === 0) return false;
+    return !this.state.leases.some(
+      (lease) => lease.exit === exit && lease.expiresAt > now,
+    );
+  }
+
+  /**
+   * Apply one runner report. A report can end Leases (a moved or missing
+   * endpoint, or a shorter hold), and the caller must not re-offer the Exits of
+   * a Slot that just moved or vanished in the same allocation pass. The returned
+   * set is exactly that one-pass fence.
+   */
+  private applyReport(report: RunnerReport): ReadonlySet<string> {
     const now = Date.now();
     const view = this.ensureView(report.slot, now);
+    const previousGateway = view.gateway;
+    const nextGateway = readGateway(report.gateway);
     view.bucket = report.bucket;
     view.country = report.country;
     view.leasable = report.leasable;
@@ -1618,19 +1770,31 @@ export class PoolObject implements DurableObject {
     view.changesSpent = report.changesSpent;
     view.allowance = report.allowance;
     view.runId = report.runId ?? view.runId ?? null;
-    view.gateway = readGateway(report.gateway);
+    view.gateway = nextGateway;
     view.holdUntil = typeof report.holdUntil === "number" ? report.holdUntil : null;
     view.connected = true;
     view.connectedAt = view.connectedAt ?? now;
     view.lastSeen = now;
-    // A Slot that publishes no address cannot serve the Leases it handed out,
-    // and nothing re-points them at another Exit.
-    if (view.gateway === null) this.loseSlotLeases(report.slot, "slot-gone");
+
+    // Every Lease names the endpoint it was issued on. A different endpoint
+    // moves it; a missing one leaves nothing to dial. Either way the Lease ends
+    // now, and its Exit is not offered again in this pass.
+    const skipSlots = new Set<string>();
+    if (nextGateway === null) {
+      this.loseSlotLeases(report.slot, "slot-gone");
+      skipSlots.add(report.slot);
+    } else if (previousGateway !== null && !sameGateway(previousGateway, nextGateway)) {
+      this.loseSlotLeases(report.slot, "gateway-changed");
+      skipSlots.add(report.slot);
+    } else {
+      // A shorter hold shortens every Lease on the Slot to the same deadline.
+      this.shrinkLeases(report.slot, view.holdUntil, now);
+    }
 
     // A report is an input, never a write: a stopped intent leaves the runtime
     // alone, and a non-holding report only refreshes the facts.
     const intent = this.state.desired[report.slot]?.state ?? "running";
-    if (intent !== "running") return;
+    if (intent !== "running") return skipSlots;
     if (canAcceptRunnerConnection(view.runtime)) {
       this.applySlotTransition(report.slot, { type: "RUNNER_CONNECTED", at: now }, now, { touch: false });
     }
@@ -1645,6 +1809,24 @@ export class PoolObject implements DurableObject {
         now,
         { touch: false },
       );
+    }
+    return skipSlots;
+  }
+
+  /**
+   * Recompute each Lease's effective expiry from its issued expiry and the new
+   * hold deadline. A shorter hold moves it earlier; a later, longer hold restores
+   * it, but never past what the token was signed with. The signed token keeps its
+   * own expiry; the consumer hears `expired` at the Pool's deadline, and the Slot
+   * drops the Exit at the same moment.
+   */
+  private shrinkLeases(slot: string, holdUntil: number | null, now: number): void {
+    for (const lease of this.state.leases.filter((entry) => entry.slot === slot)) {
+      lease.expiresAt =
+        holdUntil === null
+          ? lease.issuedExpiresAt
+          : Math.min(lease.issuedExpiresAt, holdUntil);
+      if (lease.expiresAt <= now) this.loseLease(lease, "expired");
     }
   }
 
@@ -1693,6 +1875,7 @@ export class PoolObject implements DurableObject {
         slots: slots.length,
         connectedSlots: connected.length,
         leased: leases.length,
+        leaseErrors: this.leaseErrors,
         duplicatesRemoved: this.state.duplicatesRemoved,
       },
       commands: this.state.commands.map(toWireCommand),
@@ -2001,9 +2184,18 @@ function readStoredLease(value: unknown): StoredLease | null {
   if (typeof password !== "string" || password === "") return null;
   if (typeof consumer !== "string" || consumer === "") return null;
   if (typeof socketId !== "string" || socketId === "") return null;
-  if (record.username !== "lease") return null;
+  // The SOCKS5 username is the Lease id. A record written before schema 6 names
+  // the constant and is dropped rather than served under a username the Gateway
+  // would refuse.
+  if (record.username !== id) return null;
   if (typeof record.issuedAt !== "number" || !Number.isFinite(record.issuedAt)) return null;
   if (typeof record.expiresAt !== "number" || !Number.isFinite(record.expiresAt)) return null;
+  // A record written before `issuedExpiresAt` existed can only be treated as
+  // issued at its current expiry: it never restores past what it already has.
+  const issuedExpiresAt =
+    typeof record.issuedExpiresAt === "number" && Number.isFinite(record.issuedExpiresAt)
+      ? record.issuedExpiresAt
+      : record.expiresAt;
   const country = typeof record.country === "string" ? record.country : null;
   return {
     id,
@@ -2011,11 +2203,12 @@ function readStoredLease(value: unknown): StoredLease | null {
     exit,
     exitIp,
     gateway,
-    username: "lease",
+    username: id,
     password,
     country,
     issuedAt: record.issuedAt,
     expiresAt: record.expiresAt,
+    issuedExpiresAt,
     consumer,
     socketId,
   };
@@ -2283,6 +2476,11 @@ function readGateway(value: unknown): GatewayAddress | null {
     return null;
   }
   return { host: address.host, port: address.port };
+}
+
+/** Two reports name the same endpoint; a different loopback port is a move. */
+function sameGateway(left: GatewayAddress, right: GatewayAddress): boolean {
+  return left.host === right.host && left.port === right.port;
 }
 
 /** One hop of a child's parent chain, or null when any hop is not dialable. */

@@ -206,7 +206,7 @@ async function leaseEcho(
     socket.write(Buffer.from([0x05, 0x01, 0x02]));
     assert.deepEqual([...(await readBytes(socket, 2))], [0x05, 0x02]);
 
-    const username = Buffer.from("lease", "latin1");
+    const username = Buffer.from("lease-child", "latin1");
     const password = Buffer.from(token, "latin1");
     socket.write(
       Buffer.concat([
@@ -421,6 +421,66 @@ test("an invalid tunnel is no supply without ending the cycle", async () => {
       "a refused tunnel publishes no address",
     );
     assert.ok(result.leasable > 0, "the cycle continues with its exits");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a routed slot reports the stable endpoint and never the relay port", async () => {
+  const relay = await refillRelay();
+  const seam = tunnelSeam();
+  const routes: { slot: string; port: number }[] = [];
+  const reports: RunnerReport[] = [];
+  const fetches: string[] = [];
+  try {
+    const result = await runSlot({
+      ...options(relay, {
+        holdMinutes: 0.02,
+        heartbeatMs: 40,
+        tunnel: {
+          host: "relay.example.test",
+          user: "operator",
+          requestedPort: 39100,
+          spawn: seam.spawn,
+        },
+        relay: {
+          stable: { host: "relay.example.test", port: 1080 },
+          token: "route-token",
+          acceptTimeoutMs: 20,
+          pickLocalPort: async () => 18787,
+          fetch: async (input, init) => {
+            fetches.push(String(input));
+            routes.push(JSON.parse(String(init?.body)) as { slot: string; port: number });
+            return new Response("{}", { status: 200 });
+          },
+        },
+      }),
+      slot: "slot-3",
+      leaseSecret: LEASE_SECRET,
+      report: (report) => reports.push(report),
+    });
+
+    const published = reports
+      .map((report) => report.gateway ?? null)
+      .filter((gateway) => gateway !== null);
+    assert.ok(published.length > 0, "the slot reported the stable endpoint");
+    assert.ok(
+      published.every(
+        (gateway) => gateway.host === "relay.example.test" && gateway.port === 1080,
+      ),
+      "every reported gateway is the stable endpoint",
+    );
+    assert.ok(
+      published.every((gateway) => gateway.port !== 39100),
+      "the allocated relay port never reaches a report",
+    );
+    assert.deepEqual(routes[0], { slot: "slot-3", port: 39100 });
+    assert.ok(
+      fetches.every((url) => url === "http://127.0.0.1:18787/v1/route"),
+      "the admin is reached over the loopback local forward",
+    );
+    assert.ok(routes.length > 1, "the route is refreshed on each heartbeat");
+    assert.ok(result.leasable > 0, "the slot still holds its exits");
   } finally {
     await relay.close();
   }

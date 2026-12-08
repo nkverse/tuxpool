@@ -12,6 +12,9 @@ import test from "node:test";
 
 import { defaultPoolConfig, type PoolConfig } from "../pool/config.ts";
 import {
+  LEASE_TOKEN_VERSION,
+  MAX_LEASE_TOKEN_BYTES,
+  signLeaseToken,
   verifyLeaseToken,
   type CommandRecord,
   type Lease,
@@ -30,6 +33,10 @@ interface FakeSocket {
   sent: string[];
   /** How many times the attachment was written, so a no-op read is provable. */
   writes: number;
+  /** When true, `send` throws the way a closed socket does. */
+  failSend?: boolean;
+  /** When true, the platform no longer lists the socket in `getWebSockets`. */
+  closed?: boolean;
   send(data: string): void;
   deserializeAttachment(): unknown;
   serializeAttachment(value: unknown): void;
@@ -41,6 +48,7 @@ function fakeSocket(attachment: unknown): FakeSocket {
     sent: [],
     writes: 0,
     send(data: string) {
+      if (this.failSend === true) throw new Error("socket closed");
       this.sent.push(data);
     },
     deserializeAttachment() {
@@ -56,6 +64,7 @@ function fakeSocket(attachment: unknown): FakeSocket {
 interface FakeEnv {
   POOL: DurableObjectNamespace;
   POOL_TOKEN: string;
+  LEASE_SECRET: string;
   GITHUB_REPO: string;
 }
 
@@ -83,14 +92,21 @@ function storedView(slot: string, over: Record<string, unknown> = {}): Record<st
 function fakeContext(initial: unknown, sockets: FakeSocket[] = []) {
   let stored: unknown = initial;
   let puts = 0;
+  let failNextPut = false;
+  let onPut: ((value: unknown, count: number) => void) | null = null;
   const alarms: number[] = [];
   const ctx = {
     storage: {
       get: async (key: string) => (key === "pool" ? stored : undefined),
       put: async (key: string, value: unknown) => {
         if (key === "pool") {
+          if (failNextPut) {
+            failNextPut = false;
+            throw new Error("storage unavailable");
+          }
           stored = value;
           puts += 1;
+          onPut?.(value, puts);
         }
       },
       getAlarm: async () => null,
@@ -102,7 +118,8 @@ function fakeContext(initial: unknown, sockets: FakeSocket[] = []) {
       await fn();
     },
     acceptWebSocket: () => {},
-    getWebSockets: () => sockets as unknown as WebSocket[],
+    getWebSockets: () =>
+      sockets.filter((socket) => socket.closed !== true) as unknown as WebSocket[],
   };
   return {
     ctx: ctx as unknown as DurableObjectState,
@@ -110,6 +127,14 @@ function fakeContext(initial: unknown, sockets: FakeSocket[] = []) {
     puts: () => puts,
     alarms: () => alarms,
     state: () => stored as Record<string, unknown>,
+    /** Observe every storage write, after `stored` has been replaced. */
+    setOnPut: (fn: ((value: unknown, count: number) => void) | null) => {
+      onPut = fn;
+    },
+    /** Make the next storage write throw, the way a failed persist does. */
+    failNextPersist: () => {
+      failNextPut = true;
+    },
   };
 }
 
@@ -129,6 +154,7 @@ function storedState(over: Record<string, unknown> = {}): Record<string, unknown
 const env: FakeEnv = {
   POOL: {} as DurableObjectNamespace,
   POOL_TOKEN: "test-token",
+  LEASE_SECRET: "test-lease-secret",
   GITHUB_REPO: "owner/repo",
 };
 
@@ -1425,10 +1451,10 @@ test("an old record with no probe fields loads unverified", async () => {
   assert.equal((await pool.list())[0]?.live, false);
 });
 
-test("the snapshot reports schema 5", () => {
+test("the snapshot reports schema 6", () => {
   const fake = fakeContext(undefined);
   const pool = new PoolObject(fake.ctx, env as never);
-  assert.equal(pool.snapshot().schema, 5);
+  assert.equal(pool.snapshot().schema, 6);
 });
 
 test("register refuses a record without a relay host and stores nothing", async () => {
@@ -1815,7 +1841,7 @@ test("a consumer demand receives one signed Lease per live Exit and the snapshot
   assert.equal(leases.length, 2, "one Lease per live Exit, up to the demand");
   const snapshot = pool.snapshot();
   for (const lease of leases) {
-    assert.equal(lease.username, "lease");
+    assert.equal(lease.username, lease.id, "the SOCKS5 username is the Lease id");
     assert.equal(lease.slot, "slot-a");
     assert.deepEqual(lease.gateway, { host: "127.0.0.1", port: 41_000 });
     assert.equal(lease.country, "United States");
@@ -1829,21 +1855,462 @@ test("a consumer demand receives one signed Lease per live Exit and the snapshot
       "the snapshot key names the same egress IP",
     );
     assert.equal(lease.expiresAt - lease.issuedAt, MAX_LEASE_MS);
-    const claims = await verifyLeaseToken(env.POOL_TOKEN, lease.password, {
+    const claims = await verifyLeaseToken(env.LEASE_SECRET, lease.password, {
       slot: "slot-a",
       exits: new Set([held?.exit ?? ""]),
+      username: lease.username,
     });
     assert.equal(claims?.lease, lease.id, "the token names its Lease");
   }
 
-  assert.equal(snapshot.schema, 5);
+  const unique = new Set(
+    leases.map((lease) => `${lease.gateway.host}:${lease.gateway.port}:${lease.username}`),
+  );
+  assert.equal(
+    unique.size,
+    leases.length,
+    "two Leases from one Slot are unique under (host, port, username)",
+  );
+
+  assert.equal(snapshot.schema, 6);
   assert.equal(snapshot.leases.length, 2);
   assert.equal(snapshot.counts.leased, 2);
   assert.deepEqual(
     snapshot.leases.map((lease) => lease.consumer),
     ["consumer-1", "consumer-1"],
   );
+  assert.deepEqual(
+    new Set(snapshot.leases.map((lease) => lease.username)),
+    new Set(leases.map((lease) => lease.id)),
+    "the snapshot keeps each Lease's username",
+  );
   assert.equal("password" in (snapshot.leases[0] ?? {}), false, "the token never reaches the snapshot");
+});
+
+test("a Lease whose token would exceed the SOCKS5 password limit is not issued and does not crash the pass", async () => {
+  const consumer = consumerSocket("consumer-overflow");
+  const slot = `slot-${"x".repeat(140)}`;
+  const fake = fakeContext(
+    storedState({
+      exits: {
+        "198.51.100.9:30009": liveRecord({ ip: "198.51.100.9", port: 30_009, slot }),
+      },
+      slots: {
+        [slot]: storedView(slot, {
+          gateway: { host: "127.0.0.1", port: 41_000 },
+          ownerSocketId: `socket-${slot}`,
+        }),
+      },
+      desired: { [slot]: { state: "running", updatedAt: NOW } },
+    }),
+    [consumer, runnerSocket(slot)],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const logged: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map((value) => String(value)).join(" "));
+  };
+  try {
+    await pool.webSocketMessage(
+      consumer as unknown as WebSocket,
+      JSON.stringify({ type: "demand", parallel: 1 }),
+    );
+  } finally {
+    console.error = original;
+  }
+
+  assert.deepEqual(sentLeases(consumer), [], "an oversized token is never sent");
+  assert.equal(pool.snapshot().counts.leased, 0);
+  assert.equal(pool.snapshot().counts.leaseErrors, 1, "the refusal is counted");
+  assert.equal(
+    logged.some((line) => line.includes(slot) && /lease=[0-9a-f-]{36}/.test(line)),
+    true,
+    `the pass logs the Slot and the candidate Lease id: ${logged.join("\n")}`,
+  );
+});
+
+test("without LEASE_SECRET the Pool issues no Leases and logs a configuration error", async () => {
+  const consumer = consumerSocket("consumer-no-lease-secret");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {
+    "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
+  });
+  const pool = new PoolObject(fake.ctx, { ...env, LEASE_SECRET: "" } as never);
+  await settle();
+
+  const logged: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map((value) => String(value)).join(" "));
+  };
+  try {
+    await pool.webSocketMessage(
+      consumer as unknown as WebSocket,
+      JSON.stringify({ type: "demand", parallel: 1 }),
+    );
+  } finally {
+    console.error = original;
+  }
+
+  assert.deepEqual(sentLeases(consumer), [], "no Lease is issued without a signing secret");
+  assert.equal(pool.snapshot().counts.leased, 0);
+  assert.equal(
+    logged.some((line) => line.includes("LEASE_SECRET")),
+    true,
+    `the configuration error names LEASE_SECRET: ${logged.join("\n")}`,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Lease issuance order and post-sign races (ticket 12).
+// ---------------------------------------------------------------------------
+
+test("a Lease is persisted before it reaches the consumer", async () => {
+  const consumer = consumerSocket("consumer-order");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {
+    "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
+  });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const deliveredAtPersist: number[] = [];
+  fake.setOnPut((value) => {
+    const stored = value as { leases?: unknown[] };
+    if ((stored.leases?.length ?? 0) > 0) {
+      deliveredAtPersist.push(sentLeases(consumer).length);
+    }
+  });
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+
+  assert.ok(deliveredAtPersist.length >= 1, "the Lease was persisted");
+  assert.equal(
+    deliveredAtPersist[0],
+    0,
+    "the storage write that first carries the Lease happens before the send",
+  );
+  assert.equal(sentLeases(consumer).length, 1, "the Lease reaches the consumer after the persist");
+});
+
+test("a failed Lease send releases it and persists the release", async () => {
+  const consumer = consumerSocket("consumer-send-fails");
+  consumer.failSend = true;
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {
+    "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
+  });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const before = fake.puts();
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+
+  assert.deepEqual(sentLeases(consumer), [], "the consumer never saw the Lease");
+  assert.deepEqual(pool.snapshot().leases, [], "a Lease the consumer never saw is released");
+  assert.equal(
+    (fake.state().leases as unknown[]).length,
+    0,
+    "the release is what was stored last",
+  );
+  assert.ok(
+    fake.puts() >= before + 2,
+    "the persist and the release persist are both recorded",
+  );
+});
+
+test("a failed persist sends no Lease at all", async () => {
+  const consumer = consumerSocket("consumer-persist-fails");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {
+    "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
+  });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  fake.failNextPersist();
+
+  const logged: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map((value) => String(value)).join(" "));
+  };
+  try {
+    await pool.webSocketMessage(
+      consumer as unknown as WebSocket,
+      JSON.stringify({ type: "demand", parallel: 1 }),
+    );
+  } finally {
+    console.error = original;
+  }
+
+  assert.deepEqual(sentLeases(consumer), [], "nothing is sent when the persist fails");
+  assert.deepEqual(pool.snapshot().leases, []);
+  assert.equal(
+    logged.some((line) => line.includes("lease-persist-failed")),
+    true,
+    "the failed persist is visible in the run log",
+  );
+});
+
+test("an Exit removed while the token is signed yields no Lease and no stuck reservation", async () => {
+  const consumer = consumerSocket("consumer-exit-race");
+  const runner = runnerSocket("slot-a");
+  const record = liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" });
+  const fake = leaseFixture(consumer, runner, { "198.51.100.1:30001": record });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const pending = pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  const removed = await pool.unregister("198.51.100.1", 30_001, "slot-a");
+  assert.equal(removed, true);
+  await pending;
+
+  assert.deepEqual(sentLeases(consumer), [], "an Exit removed during signing is not leased");
+  assert.deepEqual(pool.snapshot().leases, []);
+  assert.equal(pool.snapshot().counts.leased, 0);
+
+  await pool.register(record as never);
+  await settle();
+  assert.equal(
+    sentLeases(consumer).length,
+    1,
+    "the reservation was released, so the Exit serves the next pass",
+  );
+});
+
+test("a Slot disconnected while the token is signed yields no Lease and no stuck reservation", async () => {
+  const consumer = consumerSocket("consumer-slot-race");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {
+    "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
+  });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const pending = pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  const closing = pool.webSocketClose(runner as unknown as WebSocket);
+  // The platform stops listing the socket as soon as its close begins; the
+  // handler's own exclusion only covers the handler's own awaits.
+  runner.closed = true;
+  await closing;
+  await pending;
+
+  assert.deepEqual(sentLeases(consumer), [], "a disconnected Slot issues no Lease");
+  assert.deepEqual(pool.snapshot().leases, []);
+
+  const reconnected = runnerSocket("slot-a");
+  fake.sockets.push(reconnected);
+  await pool.webSocketMessage(
+    reconnected as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", { gateway: { host: "127.0.0.1", port: 41_000 } }),
+    }),
+  );
+  await settle();
+  assert.equal(
+    sentLeases(consumer).length,
+    1,
+    "the reservation was released, so the next pass issues the Lease",
+  );
+});
+
+test("a Lease that expires and then loses its Slot sends exactly one terminal event", async () => {
+  const consumer = consumerSocket("consumer-expire-close");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {
+    "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
+  });
+  const pool = new PoolObject(fake.ctx, env as never, 40);
+  await settle();
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  const [first] = sentLeases(consumer);
+  assert.ok(first !== undefined);
+  await pause(60);
+  await pool.alarm();
+  await pool.webSocketClose(runner as unknown as WebSocket);
+
+  const losses = sentLosses(consumer).filter((loss) => loss.id === first.id);
+  assert.deepEqual(losses, [{ id: first.id, reason: "expired" }]);
+});
+
+async function largestFittingSlot(
+  secret: string,
+  lease: string,
+  exit: string,
+  expiresAt: number,
+): Promise<number> {
+  let last = -1;
+  for (let length = 0; length <= MAX_LEASE_TOKEN_BYTES + 1; length += 1) {
+    try {
+      await signLeaseToken(secret, {
+        version: LEASE_TOKEN_VERSION,
+        lease,
+        slot: "s".repeat(length),
+        exit,
+        expiresAt,
+      });
+      last = length;
+    } catch {
+      return last;
+    }
+  }
+  return last;
+}
+
+function slotIssuanceFixture(slotName: string, consumer: FakeSocket, gatewayPort: number) {
+  const exitIp = "198.51.100.20";
+  const exitPort = 30_020;
+  return fakeContext(
+    storedState({
+      exits: {
+        [`${exitIp}:${exitPort}`]: liveRecord({ ip: exitIp, port: exitPort, slot: slotName }),
+      },
+      slots: {
+        [slotName]: storedView(slotName, {
+          gateway: { host: "127.0.0.1", port: gatewayPort },
+          ownerSocketId: `socket-${slotName}`,
+        }),
+      },
+      desired: { [slotName]: { state: "running", updatedAt: NOW } },
+    }),
+    [consumer, runnerSocket(slotName)],
+  );
+}
+
+test("a Slot name at the SOCKS password boundary fits and one character more is counted", async () => {
+  const exit = "198.51.100.20:30020";
+  const expiresAt = Date.now() + MAX_LEASE_MS;
+  const boundary = await largestFittingSlot(
+    env.LEASE_SECRET,
+    "00000000-0000-4000-8000-000000000000",
+    exit,
+    expiresAt,
+  );
+  assert.ok(boundary > 0, "the token has a fitting Slot name");
+
+  const fitConsumer = consumerSocket("consumer-boundary-fit");
+  const fit = slotIssuanceFixture("s".repeat(boundary), fitConsumer, 41_100);
+  const fitPool = new PoolObject(fit.ctx, env as never);
+  await settle();
+  await fitPool.webSocketMessage(
+    fitConsumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  assert.equal(sentLeases(fitConsumer).length, 1, "the boundary Slot name still issues a Lease");
+  assert.equal(fitPool.snapshot().counts.leaseErrors, 0);
+
+  const overConsumer = consumerSocket("consumer-boundary-over");
+  const overSlot = "s".repeat(boundary + 1);
+  const over = slotIssuanceFixture(overSlot, overConsumer, 41_101);
+  const overPool = new PoolObject(over.ctx, env as never);
+  await settle();
+  const logged: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map((value) => String(value)).join(" "));
+  };
+  try {
+    await overPool.webSocketMessage(
+      overConsumer as unknown as WebSocket,
+      JSON.stringify({ type: "demand", parallel: 1 }),
+    );
+  } finally {
+    console.error = original;
+  }
+  assert.deepEqual(sentLeases(overConsumer), [], "one character more is never issued");
+  assert.equal(overPool.snapshot().counts.leaseErrors, 1);
+  assert.equal(
+    logged.some((line) => line.includes(overSlot) && /lease=[0-9a-f-]{36}/.test(line)),
+    true,
+    "the refusal names the Slot and the candidate Lease id",
+  );
+});
+
+test("leaseErrors is monotonic for the object and does not survive recreation", async () => {
+  const consumer = consumerSocket("consumer-count");
+  const overflowSlot = "s".repeat(MAX_LEASE_TOKEN_BYTES);
+  const fake = slotIssuanceFixture(overflowSlot, consumer, 41_102);
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  assert.equal(pool.snapshot().counts.leaseErrors, 1);
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  assert.equal(pool.snapshot().counts.leaseErrors, 2, "a second refusal increments the count");
+
+  const recreated = new PoolObject(fake.ctx, env as never);
+  await settle();
+  assert.equal(
+    recreated.snapshot().counts.leaseErrors,
+    0,
+    "the count is a diagnostic and is not durable",
+  );
+});
+
+test("a persisted Lease whose username is not its id is dropped instead of served", async () => {
+  const exit = liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" });
+  const fake = fakeContext(
+    storedState({
+      exits: { "198.51.100.1:30001": exit },
+      slots: {
+        "slot-a": storedView("slot-a", {
+          gateway: { host: "127.0.0.1", port: 41_000 },
+        }),
+      },
+      leases: [
+        {
+          id: "lease-old",
+          slot: "slot-a",
+          exit: "198.51.100.1:30001",
+          exitIp: "198.51.100.1",
+          gateway: { host: "127.0.0.1", port: 41_000 },
+          username: "lease",
+          password: "old-signed-token",
+          country: "United States",
+          issuedAt: NOW,
+          expiresAt: NOW + MINUTE,
+          consumer: "consumer-1",
+          socketId: "socket-consumer-1",
+        },
+      ],
+    }),
+    [runnerSocket("slot-a")],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  assert.deepEqual(
+    pool.snapshot().leases,
+    [],
+    "there is no dual-accept window for a Lease whose username is the old constant",
+  );
 });
 
 function sentSnapshots(socket: FakeSocket): PoolSnapshot[] {
@@ -2252,6 +2719,11 @@ test("a Lease on an unregistered Exit reaches its consumer as unregistered", asy
 
   assert.deepEqual(sentLosses(consumer), [{ id: lease.id, reason: "unregistered" }]);
   assert.equal(
+    sentLeases(consumer).length,
+    1,
+    "an unregistered Exit is not offered again in the same pass",
+  );
+  assert.equal(
     pool.snapshot().leases.some((entry) => entry.id === lease.id),
     false,
     "the lost Lease leaves the snapshot",
@@ -2287,6 +2759,11 @@ test("a probe failure that retires an Exit loses its Lease as dead", async () =>
   await pool.unregister("198.51.100.1", 30_001, "slot-a");
 
   assert.deepEqual(sentLosses(consumer), [{ id: lease.id, reason: "dead" }]);
+  assert.equal(
+    sentLeases(consumer).length,
+    1,
+    "a dead Exit is not offered again in the same pass",
+  );
 });
 
 test("a duplicate eviction loses the shadowed Exit's Lease as unregistered", async () => {
@@ -2561,5 +3038,332 @@ test("a report carries the hold deadline onto the Slot", async () => {
   assert.equal(
     pool.snapshot().slots.find((slot) => slot.slot === "slot-a")?.holdUntil,
     NOW + 60_000,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Slot report rules: move, shrink, demand (ticket 13).
+// ---------------------------------------------------------------------------
+
+test("a report whose gateway moves ends its Leases as gateway-changed and the next allocation uses the new endpoint", async () => {
+  const consumer = consumerSocket("consumer-1");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {
+    "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
+  });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  const [lease] = sentLeases(consumer);
+  assert.ok(lease !== undefined);
+  assert.deepEqual(lease.gateway, { host: "127.0.0.1", port: 41_000 });
+
+  const moved = { host: "127.0.0.1", port: 41_001 };
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({ type: "report", report: report("slot-a", { gateway: moved }) }),
+  );
+
+  assert.deepEqual(sentLosses(consumer), [{ id: lease.id, reason: "gateway-changed" }]);
+  assert.equal(
+    sentLeases(consumer).length,
+    1,
+    "the moved Exit is not offered again in the pass that ended its Lease",
+  );
+  assert.deepEqual(pool.snapshot().leases, []);
+
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({ type: "report", report: report("slot-a", { gateway: moved }) }),
+  );
+
+  const replacement = sentLeases(consumer).find((entry) => entry.id !== lease.id);
+  assert.ok(replacement !== undefined, "a new Lease follows on the new endpoint");
+  assert.deepEqual(replacement.gateway, moved);
+  assert.equal(replacement.id === lease.id, false, "a moved Lease is never revived");
+});
+
+test("a report with the same endpoint after a reconnect keeps its Leases and sends no terminal event", async () => {
+  const consumer = consumerSocket("consumer-1");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {
+    "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
+  });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  const [lease] = sentLeases(consumer);
+  assert.ok(lease !== undefined);
+
+  const stable = { host: "127.0.0.1", port: 41_000 };
+  for (let index = 0; index < 2; index += 1) {
+    await pool.webSocketMessage(
+      runner as unknown as WebSocket,
+      JSON.stringify({ type: "report", report: report("slot-a", { gateway: stable }) }),
+    );
+  }
+
+  assert.deepEqual(sentLosses(consumer), [], "a stable endpoint sends no terminal event");
+  assert.deepEqual(pool.snapshot().leases.map((entry) => entry.id), [lease.id]);
+});
+
+test("a shorter hold moves each Lease's expiry earlier and ends it as expired at that deadline", async () => {
+  const consumer = consumerSocket("consumer-1");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {
+    "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
+  });
+  const pool = new PoolObject(fake.ctx, env as never, 10 * MINUTE);
+  await settle();
+
+  const stableGateway = { host: "127.0.0.1", port: 41_000 };
+  const holdAhead = Date.now() + 5 * MINUTE;
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", { gateway: stableGateway, holdUntil: holdAhead }),
+    }),
+  );
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  const [lease] = sentLeases(consumer);
+  assert.ok(lease !== undefined);
+  assert.equal(lease.expiresAt, holdAhead);
+
+  const shorter = Date.now() + 150;
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", { gateway: stableGateway, holdUntil: shorter }),
+    }),
+  );
+  assert.equal(
+    pool.snapshot().leases.find((entry) => entry.id === lease.id)?.expiresAt,
+    shorter,
+    "the shorter hold moves the effective expiry earlier",
+  );
+
+  await pause(250);
+  await pool.alarm();
+
+  assert.deepEqual(sentLosses(consumer), [{ id: lease.id, reason: "expired" }]);
+  assert.deepEqual(pool.snapshot().leases, [], "a finished hold issues no replacement");
+});
+
+test("a later report with a longer hold restores the expiry up to its issued expiry", async () => {
+  const consumer = consumerSocket("consumer-1");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {
+    "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
+  });
+  const pool = new PoolObject(fake.ctx, env as never, 10 * MINUTE);
+  await settle();
+
+  const gateway = { host: "127.0.0.1", port: 41_000 };
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({ type: "report", report: report("slot-a", { gateway }) }),
+  );
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  const [lease] = sentLeases(consumer);
+  assert.ok(lease !== undefined);
+  const issuedExpiry = lease.expiresAt;
+
+  const shorter = Date.now() + 2 * MINUTE;
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({ type: "report", report: report("slot-a", { gateway, holdUntil: shorter }) }),
+  );
+  assert.equal(
+    pool.snapshot().leases.find((entry) => entry.id === lease.id)?.expiresAt,
+    shorter,
+    "the shorter hold moves the expiry earlier",
+  );
+
+  const longer = Date.now() + 6 * MINUTE;
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({ type: "report", report: report("slot-a", { gateway, holdUntil: longer }) }),
+  );
+  assert.equal(
+    pool.snapshot().leases.find((entry) => entry.id === lease.id)?.expiresAt,
+    longer,
+    "a later longer hold restores the expiry it was issued with",
+  );
+
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", { gateway, holdUntil: Date.now() + 60 * MINUTE }),
+    }),
+  );
+  assert.equal(
+    pool.snapshot().leases.find((entry) => entry.id === lease.id)?.expiresAt,
+    issuedExpiry,
+    "a hold beyond the issued expiry never extends the Lease past it",
+  );
+  assert.deepEqual(sentLosses(consumer), [], "a restored Lease is not ended");
+});
+
+test("a hold beyond the Lease ceiling does not extend a Lease", async () => {
+  const consumer = consumerSocket("consumer-1");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {
+    "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
+  });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  const [lease] = sentLeases(consumer);
+  assert.ok(lease !== undefined);
+  assert.equal(lease.expiresAt - lease.issuedAt, MAX_LEASE_MS);
+
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", {
+        gateway: { host: "127.0.0.1", port: 41_000 },
+        holdUntil: Date.now() + 60 * MINUTE,
+      }),
+    }),
+  );
+
+  const held = pool.snapshot().leases.find((entry) => entry.id === lease.id);
+  assert.equal(held?.expiresAt, lease.expiresAt, "a longer hold never extends the Lease");
+  assert.ok(
+    (held?.expiresAt ?? 0) - lease.issuedAt <= MAX_LEASE_MS,
+    "a Lease never lives beyond the 30 minute ceiling",
+  );
+});
+
+test("a null gateway ends its Leases as slot-gone and issues none until the tunnel returns", async () => {
+  const consumer = consumerSocket("consumer-1");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {
+    "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
+  });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  const [lease] = sentLeases(consumer);
+  assert.ok(lease !== undefined);
+
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({ type: "report", report: report("slot-a", { gateway: null }) }),
+  );
+  assert.deepEqual(sentLosses(consumer), [{ id: lease.id, reason: "slot-gone" }]);
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  assert.equal(sentLeases(consumer).length, 1, "no Lease is issued while the tunnel is down");
+  assert.deepEqual(pool.snapshot().leases, []);
+
+  const back = { host: "127.0.0.1", port: 41_002 };
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({ type: "report", report: report("slot-a", { gateway: back }) }),
+  );
+  const replacement = sentLeases(consumer).find((entry) => entry.id !== lease.id);
+  assert.ok(replacement !== undefined, "the returning tunnel allows a new Lease");
+  assert.deepEqual(replacement.gateway, back);
+});
+
+test("a lower demand ends the newest surplus as demand-reduced and leaves the oldest", async () => {
+  const consumer = consumerSocket("consumer-1");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {
+    "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
+    "198.51.100.2:30002": liveRecord({ ip: "198.51.100.2", port: 30_002, slot: "slot-a" }),
+  });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 2 }),
+  );
+  const held = sentLeases(consumer);
+  assert.equal(held.length, 2);
+  const [oldest, newest] = held;
+  assert.ok(oldest !== undefined && newest !== undefined);
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+
+  assert.deepEqual(sentLosses(consumer), [{ id: newest.id, reason: "demand-reduced" }]);
+  assert.deepEqual(
+    pool.snapshot().leases.map((entry) => entry.id),
+    [oldest.id],
+    "the oldest identity survives a lower demand",
+  );
+});
+
+test("a demand-reduced Exit is offered to another consumer in the same pass", async () => {
+  const consumerOne = consumerSocket("consumer-1");
+  const consumerTwo = consumerSocket("consumer-2");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumerOne, runner, {
+    "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
+    "198.51.100.2:30002": liveRecord({ ip: "198.51.100.2", port: 30_002, slot: "slot-a" }),
+  });
+  fake.sockets.push(consumerTwo);
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.webSocketMessage(
+    consumerOne as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 2 }),
+  );
+  const [oldest, newest] = sentLeases(consumerOne);
+  assert.ok(oldest !== undefined && newest !== undefined);
+
+  await pool.webSocketMessage(
+    consumerTwo as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  assert.equal(sentLeases(consumerTwo).length, 0, "there is no supply for the second consumer yet");
+
+  await pool.webSocketMessage(
+    consumerOne as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+
+  assert.deepEqual(sentLosses(consumerOne), [{ id: newest.id, reason: "demand-reduced" }]);
+  const [offered] = sentLeases(consumerTwo);
+  assert.ok(offered !== undefined, "the freed Exit is offered again in the same pass");
+  assert.equal(offered.exitIp, newest.exitIp);
+  assert.deepEqual(
+    pool.snapshot().leases.map((entry) => entry.id).sort(),
+    [oldest.id, offered.id].sort(),
   );
 });

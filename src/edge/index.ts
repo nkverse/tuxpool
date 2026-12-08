@@ -24,7 +24,10 @@ import {
 import type { PoolEnv } from "./pool-object.ts";
 
 export interface Env extends PoolEnv {
-  /** Ticket-signing secret. Falls back to `POOL_TOKEN` when absent. */
+  /**
+   * Signs consumer, runner and operator tickets, including the UI session
+   * cookie. There is no fallback: a blank value refuses to mint or verify any.
+   */
   TICKET_SECRET?: string;
   /**
    * The consumer's standing credential. It may mint only a `consumer` ticket:
@@ -139,8 +142,9 @@ async function authenticate(request: Request, env: Env): Promise<Auth | null> {
   }
 
   const value = readCookie(request.headers.get("cookie"), SESSION_COOKIE);
-  if (value === null || env.POOL_TOKEN === "") return null;
-  const claims = await verifySession(env.POOL_TOKEN, value);
+  const secret = ticketSecret(env);
+  if (value === null || secret === "") return null;
+  const claims = await verifySession(secret, value);
   return claims === null ? null : { viaCookie: true };
 }
 
@@ -159,17 +163,18 @@ async function createSession(request: Request, env: Env): Promise<Response> {
     return json({ error: "unauthorized" }, 401);
   }
 
-  const value = await issueSession(env.POOL_TOKEN);
+  const secret = ticketSecret(env);
+  if (secret === "") return json({ error: "internal error" }, 500);
+  const value = await issueSession(secret);
   return jsonWithCookie({ ok: true }, sessionCookie(value));
 }
 
 /** Report whether the browser currently holds a valid session. */
 async function readSession(request: Request, env: Env): Promise<Response> {
   const value = readCookie(request.headers.get("cookie"), SESSION_COOKIE);
+  const secret = ticketSecret(env);
   const claims =
-    value === null || env.POOL_TOKEN === ""
-      ? null
-      : await verifySession(env.POOL_TOKEN, value);
+    value === null || secret === "" ? null : await verifySession(secret, value);
   return json({ valid: claims !== null });
 }
 
@@ -192,7 +197,7 @@ async function issue(request: Request, env: Env): Promise<Response> {
     return json({ error: "forbidden" }, 403);
   }
 
-  const secret = env.TICKET_SECRET ?? env.POOL_TOKEN;
+  const secret = ticketSecret(env);
   if (secret === "") return json({ error: "internal error" }, 500);
 
   let body: unknown;
@@ -250,6 +255,11 @@ async function issue(request: Request, env: Env): Promise<Response> {
   return json(ticket);
 }
 
+/** The ticket key, trimmed; blank means ticketing is misconfigured. */
+function ticketSecret(env: Env): string {
+  return (env.TICKET_SECRET ?? "").trim();
+}
+
 /** A consumer bearer is a separate credential from the operator's pool token. */
 function consumerMatches(header: string | null, env: Env): boolean {
   const token = env.CONSUMER_TOKEN;
@@ -260,7 +270,7 @@ async function socket(request: Request, url: URL, env: Env): Promise<Response> {
   const ticket = url.searchParams.get("ticket");
   if (ticket === null) return json({ error: "unauthorized" }, 401);
 
-  const secret = env.TICKET_SECRET ?? env.POOL_TOKEN;
+  const secret = ticketSecret(env);
   const claims = secret === "" ? null : await verifyTicket(secret, ticket);
   if (claims === null) return json({ error: "unauthorized" }, 401);
 

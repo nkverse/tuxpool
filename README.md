@@ -48,14 +48,17 @@ npm run lint                                 # typecheck, test-config typecheck,
 npm test                                     # protocol + tree tests
 npm run check:issues                         # validate .scratch ticket status lines
 npm run e2e:browser                          # real browser cockpit scenario
-npm run deploy                               # preflight, build, Astryx doctor, wrangler
-npm run prod:check                           # read-only post-deploy check
+npm run deploy                               # preflight, build, Astryx doctor, immediate wrangler update
+npm run prod:check                           # read-only post-deploy schema and shape check
 npm run worktree:new -- --ticket <name>      # isolated worktree under .worktrees/
 ```
 
-`prod:check` reads `TUXPOOL_POOL_URL` and `TUXPOOL_POOL_TOKEN` from the
-environment, or from a repo-root `.env`, and never prints the token or cookie.
-It exits non-zero with a named failed check. Run it immediately after
+`npm run deploy` forces `--durable-objects-code-update-mode immediate`, so a
+deploy cannot leave the Durable Object on its previous class. `prod:check` reads
+`TUXPOOL_POOL_URL` and `TUXPOOL_POOL_TOKEN` from the environment, or from a
+repo-root `.env`, and never prints the token or cookie. It asserts the live
+snapshot is schema 6, so an object still on old code fails the release gate
+instead of passing. It exits non-zero with a named failed check. Run it after
 `npm run deploy`; it does not deploy anything.
 
 ## Runner model
@@ -101,14 +104,19 @@ not an input.
 - **Live feed:** `POST /v1/ticket`, then `wss://<worker>/v1/socket?ticket=…`. UI
   sockets receive a full snapshot on every change; runner sockets receive commands.
 - **Auth:** `POST /v1/session` exchanges `POOL_TOKEN` for a 7-day `HttpOnly`
-  cookie; `GET` reports it, `DELETE` clears it. Every HTTP route accepts either
-  that cookie or `POOL_TOKEN` bearer; sockets use a 120 s HMAC ticket. A
-  cookie-authenticated mutation with a foreign `Origin` is refused. The token
-  never appears in a URL or a log line.
+  cookie signed with `TICKET_SECRET`; `GET` reports it, `DELETE` clears it. Every
+  HTTP route accepts either that cookie or `POOL_TOKEN` bearer; sockets use a
+  120 s HMAC ticket signed with the same `TICKET_SECRET`. A cookie-authenticated
+  mutation with a foreign `Origin` is refused. No credential appears in a URL or
+  a log line.
 
 ```bash
-npx wrangler dev --var POOL_TOKEN:dev-token
-node --import tsx scripts/edge-check.mts --url http://127.0.0.1:8787 --token dev-token
+npx wrangler dev \
+  --var POOL_TOKEN:dev-token \
+  --var LEASE_SECRET:dev-lease-secret \
+  --var TICKET_SECRET:dev-ticket-secret
+node --import tsx scripts/edge-check.mts \
+  --url http://127.0.0.1:8787 --token dev-token --lease-secret dev-lease-secret
 npx wrangler deploy
 ```
 
@@ -152,9 +160,36 @@ A screenshot of the passing local run is written to
 `/tmp/opencode/cockpit-run/t15-scenario.png` (production:
 `t15-scenario-production.png`).
 
-Worker secrets: `POOL_TOKEN`, `GITHUB_DISPATCH_TOKEN`. Runner config: repo variable
-`TUXPOOL_POOL_URL` and secret `TUXPOOL_POOL_TOKEN`. Without them a runner still
-builds and holds, just with no shared dedupe and no cockpit commands.
+### Secrets, deploy order and rotation
+
+One bearer no longer does every job. Each credential has one owner and one effect:
+
+| Secret | Where it lives | What it authorises |
+|---|---|---|
+| `POOL_TOKEN` | Worker secret; runner `TUXPOOL_POOL_TOKEN`; operator bearer | Runner and operator HTTP and WebSocket access. It cannot sign a Lease or a ticket. |
+| `LEASE_SECRET` | Worker secret; runner `TUXPOOL_LEASE_SECRET` | Signs Lease tokens in the Pool and verifies them in each Slot's Gateway. A blank value makes the Pool issue no Leases and the Gateway serve nothing. |
+| `TICKET_SECRET` | Worker secret | Signs and verifies consumer, runner and operator tickets, including the UI session cookie. |
+| `RELAY_TOKEN` | Gateway relay environment; runner `TUXPOOL_RELAY_TOKEN` | `POST /v1/route` at the Gateway relay only. The relay holds no signing secret. |
+
+Deploy order:
+
+1. Set `LEASE_SECRET` and `TICKET_SECRET` as Worker secrets, and the new
+   `TUXPOOL_LEASE_SECRET` and `TUXPOOL_RELAY_TOKEN` GitHub secrets. Set the same
+   `RELAY_TOKEN` in the relay's mode-600 environment file.
+2. Deploy the Worker and the slot workflow together. The workflow passes the new
+   runner secrets; a Worker alone issues Leases that no Gateway can verify.
+3. Confirm a Slot registers with the relay and a consumer ticket still mints.
+   A partial deploy fails closed rather than borrowing another secret.
+
+Rotation is per secret. Rotating `POOL_TOKEN` invalidates only bearer use;
+rotating `TICKET_SECRET` invalidates only tickets and sessions; rotating
+`RELAY_TOKEN` invalidates only route registrations; rotating `LEASE_SECRET`
+invalidates only outstanding Lease tokens and must move the Worker and every
+runner together. The full procedure is in
+[`deploy/gateway-relay/runbook.md`](deploy/gateway-relay/runbook.md).
+
+`GITHUB_DISPATCH_TOKEN` remains the optional workflow-dispatch credential, and
+`CONSUMER_TOKEN` remains the optional consumer bearer.
 
 ## Non-negotiables
 

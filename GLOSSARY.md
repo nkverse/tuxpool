@@ -35,7 +35,7 @@ it.
 _Avoid_: leaf, node
 
 **Consumer**:
-The app that asks the **pool** for **leases** and dials each **gateway**. `cpaa` is the first one.
+The app that asks the **pool** for **leases** and dials the **stable endpoint**. `cpaa` is the first one.
 _Avoid_: client, user, tenant
 
 **Demand**:
@@ -44,29 +44,42 @@ issues more than that.
 _Avoid_: capacity, concurrency, quota
 
 **Lease**:
-One **exit** reserved for one **consumer** until release, loss or expiry. It names a **gateway**
-and carries the SOCKS5 username `lease` and a signed token. The **pool** sends `lease-lost` when
-it ends, and never re-points a lost lease at another **exit**.
+One **exit** reserved for one **consumer** until release, loss or expiry. It names the **stable
+endpoint** and carries the lease id as the SOCKS5 username plus a signed token. The **pool** sends
+`lease-lost` when it ends, and never re-points a lost lease at another **exit**.
 _Avoid_: rental, assignment, allocation
 
 **Gateway**:
 The one SOCKS5 door a **slot** runs next to its **exits**. It serves only that slot's **exits**,
-is published on the **publish host** through an outbound **tunnel**, and is reached through a
-**lease**.
+is published on the **Gateway relay** through an outbound **tunnel**, and verifies every **lease**
+token.
 _Avoid_: edge relay, endpoint, proxy server
 
-**Publish host**:
-The operator's host that receives each **slot**'s reverse **tunnel** and holds the published
-**gateway** port. The **consumer** runs here in `v1`.
-_Avoid_: relay host, bastion, jump box
+**Gateway relay**:
+The pool-operated host that receives each **slot**'s reverse **tunnel** and serves the one
+**stable endpoint**. It holds only the route token, so it cannot mint a **lease**.
+_Avoid_: relay, publish host, bastion, jump box
+
+**Router**:
+The part of the **Gateway relay** that reads a SOCKS5 greeting, picks the **slot** from the token,
+and splices the connection to that slot's **gateway**. It verifies no token.
+_Avoid_: relay, proxy, gateway
+
+**Stable endpoint**:
+The one `host:port` on the **Gateway relay** that every **consumer** dials, and the address every
+**lease** carries. It does not change when a **slot** reconnects on a new loopback port.
+_Avoid_: gateway address, proxy address, relay
+
+Never shorten **Gateway relay** or **Router** to "relay" in prose. **Relay host** is the Tuxler
+server, not either of these.
 
 **Tunnel**:
-The outbound SSH reverse forward a **slot** opens to the **publish host**, which gives its
-**gateway** the published port. Nothing listens inbound on the runner.
+The outbound SSH reverse forward a **slot** opens to the **Gateway relay**, which gives its
+**gateway** the published loopback port. Nothing listens inbound on the runner.
 _Avoid_: forward, proxy
 
 **Relay host**:
-The Tuxler `serverN` server that serves an **exit**'s port. It is not the **publish host**.
+The Tuxler `serverN` server that serves an **exit**'s port. It is not the **Gateway relay**.
 _Avoid_: server, endpoint
 
 **Allowance**:

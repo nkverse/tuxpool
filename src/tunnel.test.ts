@@ -125,6 +125,85 @@ test("a tunnel that exits before allocating a port is refused", async () => {
   await assert.rejects(openTunnel({ ...base, spawn: seam.spawn }), /before allocating/);
 });
 
+test("relay mode binds loopback, asks for the route port and carries the admin forward", async () => {
+  const seam = fixture({ FAKE_SSH_SILENT: "1" });
+  const tunnel = await openTunnel({
+    ...base,
+    bindHost: "127.0.0.1",
+    requestedPort: 39100,
+    adminPort: 8787,
+    localAdminPort: 18787,
+    acceptTimeoutMs: 20,
+    spawn: seam.spawn,
+  });
+  try {
+    const args = seam.calls[0] ?? [];
+    assert.equal(
+      args[args.indexOf("-R") + 1],
+      "127.0.0.1:39100:127.0.0.1:40100",
+      "the relay port is requested on the relay's loopback",
+    );
+    assert.equal(
+      args[args.indexOf("-L") + 1],
+      "127.0.0.1:18787:127.0.0.1:8787",
+      "the admin listener is reached over a loopback local forward",
+    );
+    assert.ok(args.includes("GatewayPorts=no"), "the relay does not open the port publicly");
+    assert.ok(args.includes("ExitOnForwardFailure=yes"), "a refused forward ends the child");
+    assert.deepEqual(tunnel.address, { host: "127.0.0.1", port: 39100 });
+  } finally {
+    await tunnel.close();
+  }
+});
+
+test("relay mode with no requested port still names the loopback bind", async () => {
+  const seam = fixture({ FAKE_SSH_PORT: "39200" });
+  const tunnel = await openTunnel({
+    ...base,
+    bindHost: "127.0.0.1",
+    requestedPort: 0,
+    spawn: seam.spawn,
+  });
+  try {
+    const args = seam.calls[0] ?? [];
+    assert.equal(args[args.indexOf("-R") + 1], "127.0.0.1:0:127.0.0.1:40100");
+    assert.ok(!args.includes("-L"), "no admin forward without an admin port");
+    assert.deepEqual(tunnel.address, { host: "127.0.0.1", port: 39200 });
+  } finally {
+    await tunnel.close();
+  }
+});
+
+test("a requested port that ssh does not report is accepted once the child stays up", async () => {
+  const seam = fixture({ FAKE_SSH_SILENT: "1" });
+  const tunnel = await openTunnel({
+    ...base,
+    bindHost: "127.0.0.1",
+    requestedPort: 39300,
+    acceptTimeoutMs: 10,
+    spawn: seam.spawn,
+  });
+  try {
+    assert.deepEqual(tunnel.address, { host: "127.0.0.1", port: 39300 });
+  } finally {
+    await tunnel.close();
+  }
+});
+
+test("a child that exits before accepting the requested port is refused", async () => {
+  const seam = fixture({ FAKE_SSH_SILENT: "1", FAKE_SSH_EXIT_AFTER_MS: "5" });
+  await assert.rejects(
+    openTunnel({
+      ...base,
+      bindHost: "127.0.0.1",
+      requestedPort: 39400,
+      acceptTimeoutMs: 50,
+      spawn: seam.spawn,
+    }),
+    /before accepting/,
+  );
+});
+
 test("blank relay config opens no tunnel", async () => {
   const seam = fixture();
   await assert.rejects(

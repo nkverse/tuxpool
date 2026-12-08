@@ -129,7 +129,7 @@ function snapshot(): PoolSnapshot {
     exits: [],
     slots: [],
     leases: [],
-    counts: { exits: 0, uniqueIps: 0, leasable: 0, slots: 0, connectedSlots: 0, leased: 0, duplicatesRemoved: 0 },
+    counts: { exits: 0, uniqueIps: 0, leasable: 0, slots: 0, connectedSlots: 0, leased: 0, leaseErrors: 0, duplicatesRemoved: 0 },
     commands: [],
     config: {
       slots: [],

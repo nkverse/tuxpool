@@ -1,0 +1,31 @@
+[Unit]
+Description=Tuxpool Gateway relay Router
+Documentation=file:///srv/tuxpool/relay/deploy/gateway-relay/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=relay
+Group=relay
+WorkingDirectory=/srv/tuxpool/relay
+EnvironmentFile=/etc/tuxpool/relay.env
+ExecStart=/usr/bin/env node --import tsx scripts/router.mts
+Restart=on-failure
+RestartSec=2
+SyslogIdentifier=tuxpool-router
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

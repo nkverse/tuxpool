@@ -15,6 +15,7 @@ import assert from "node:assert/strict";
 
 import { connectLeaseClient } from "@tuxpool/lease-client";
 
+import { issueTicket } from "../src/edge/auth.ts";
 import type {
   CommandRecord,
   Lease,
@@ -39,6 +40,11 @@ const consumerToken = arg(
   "--consumer-token",
   process.env.TUXPOOL_CONSUMER_TOKEN ?? "dev-consumer-token",
 );
+/**
+ * The Lease signing key, when the caller has it. Production runs do not, so the
+ * signature check is skipped there; `verify:worker` always passes it.
+ */
+const leaseSecret = arg("--lease-secret", process.env.TUXPOOL_LEASE_SECRET ?? "");
 /** Mutation checks that leave permanent state only run against a local workerd. */
 const poolHost = new URL(url).hostname;
 const isLoopbackPool =
@@ -221,6 +227,12 @@ function lossesOf(state: Pending): LeaseLoss[] {
   return state.messages.filter((message): message is LeaseLoss => message.type === "lease-lost");
 }
 
+/** Leases a socket still holds: everything it was sent minus every loss. */
+function heldLeases(state: Pending): Lease[] {
+  const lost = new Set(lossesOf(state).map((loss) => loss.id));
+  return leasesOf(state).filter((lease) => !lost.has(lease.id));
+}
+
 function waitForLoss(
   state: Pending,
   id: string,
@@ -337,6 +349,21 @@ async function main(): Promise<void> {
   const badTicket = await fetch(`${url}/v1/ticket`, { method: "POST" });
   assert.equal(badTicket.status, 401);
   ok("unauthenticated reads and ticket requests are refused");
+
+  // A ticket is signed with TICKET_SECRET only. A ticket forged with the
+  // operator bearer must not open a socket, even though the bearer is valid.
+  const poolSigned = await issueTicket(token, {
+    role: "ui",
+    slot: null,
+    runId: null,
+    bucket: null,
+    country: null,
+  });
+  const forgedSocket = await fetch(
+    `${url}/v1/socket?ticket=${encodeURIComponent(poolSigned.ticket)}`,
+  );
+  assert.equal(forgedSocket.status, 401, "a ticket signed with POOL_TOKEN is refused");
+  ok("a ticket signed with the pool token is refused");
 
   const ui = await socket({ role: "ui" });
   const hello = (await waitFor(ui.state, (m) => m.type === "hello", "ui hello")) as Extract<
@@ -1663,6 +1690,31 @@ async function main(): Promise<void> {
     assert.equal(runnerDemandRefusal.message, "demand is only for a consumer socket");
     ok("an operator socket and a runner socket cannot declare demand");
 
+    // The unit-level storage fake proves the persist happens before the send. Over
+    // the local Worker the observable half is that a Lease a consumer received is
+    // already in the stored snapshot the same Durable Object serves.
+    const orderedConsumer = await consumerSocket();
+    await waitFor(orderedConsumer.state, (m) => m.type === "hello", "ordered consumer hello");
+    orderedConsumer.ws.send(JSON.stringify({ type: "demand", parallel: 1, country: leaseCountry }));
+    await delay(200);
+    const orderedExit = leaseExit(0);
+    await api<RegisterResult>("/v1/register", { record: orderedExit });
+    const [orderedLease] = await waitForLeases(orderedConsumer.state, 1, "the ordered Lease");
+    const storedSnapshot = await api<{ leases: Array<{ id: string }> }>("/v1/snapshot");
+    assert.ok(
+      storedSnapshot.leases.some((lease) => lease.id === orderedLease.id),
+      "the Lease the consumer received is in the stored snapshot",
+    );
+    orderedConsumer.ws.send(JSON.stringify({ type: "release", id: orderedLease.id }));
+    await delay(200);
+    await api("/v1/unregister", {
+      ip: orderedExit.ip,
+      port: orderedExit.port,
+      slot: leaseSlot,
+    });
+    orderedConsumer.ws.close();
+    ok("a Lease the consumer receives is in the stored snapshot");
+
     const consumerOne = await consumerSocket();
     const consumerHello = (await waitFor(
       consumerOne.state,
@@ -1670,7 +1722,7 @@ async function main(): Promise<void> {
       "consumer hello",
     )) as Extract<ServerMessage, { type: "hello" }>;
     assert.equal(consumerHello.role, "consumer");
-    assert.equal(consumerHello.snapshot.schema, 5);
+    assert.equal(consumerHello.snapshot.schema, 6);
     assert.deepEqual(consumerHello.snapshot.exits, [], "a consumer never sees a relay port");
     assert.deepEqual(consumerHello.snapshot.leases, []);
     assert.equal(consumerHello.snapshot.counts.leased, 0);
@@ -1700,19 +1752,46 @@ async function main(): Promise<void> {
     ok("a consumer that declares parallel 3 receives at most three Leases");
 
     for (const lease of heldOne) {
-      assert.equal(lease.username, "lease");
+      assert.equal(lease.username, lease.id, "the SOCKS5 username is the Lease id");
       assert.deepEqual(lease.gateway, leaseGateway);
       assert.equal(lease.country, leaseCountry);
       assert.ok(lease.exitIp.length > 0);
       assert.equal("exit" in lease, false, "a Lease never carries the relay port");
       assert.ok(lease.expiresAt > Date.now());
-      const claims = await verifyLeaseToken(token, lease.password, {
-        slot: leaseSlot,
-        exits: new Set([keyOf(lease.exitIp)]),
-      });
-      assert.equal(claims?.lease, lease.id, "the signed token names its Lease");
+      if (leaseSecret !== "") {
+        const claims = await verifyLeaseToken(leaseSecret, lease.password, {
+          slot: leaseSlot,
+          exits: new Set([keyOf(lease.exitIp)]),
+          username: lease.username,
+        });
+        assert.equal(claims?.lease, lease.id, "the signed token names its Lease");
+        assert.equal(
+          await verifyLeaseToken(token, lease.password, {
+            slot: leaseSlot,
+            exits: new Set([keyOf(lease.exitIp)]),
+            username: lease.username,
+          }),
+          null,
+          "the pool token cannot verify a Lease token",
+        );
+      }
     }
-    ok("each Lease names the Gateway, the lease username, a signed token, the Exit IP, country and expiry");
+    if (leaseSecret === "") {
+      console.log("  --  lease signature check skipped: no --lease-secret was supplied");
+    }
+    ok("each Lease names the Gateway, its Lease-id username, a signed token, the Exit IP, country and expiry");
+
+    // A Lease token is a SOCKS password, not a Pool bearer: it cannot mint a ticket.
+    const leaseMint = await fetch(`${url}/v1/ticket`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${heldOne[0]?.password ?? ""}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ role: "consumer" }),
+    });
+    assert.equal(leaseMint.status, 401, "a Lease token cannot mint a ticket");
+    ok("a Lease token cannot mint a ticket");
 
     const consumerTwo = await consumerSocket();
     await waitFor(consumerTwo.state, (m) => m.type === "hello", "consumer two hello");
@@ -1733,7 +1812,7 @@ async function main(): Promise<void> {
     ok("two consumers never hold the same Exit at once");
 
     const withLeases = await api<PoolSnapshot>("/v1/snapshot");
-    assert.equal(withLeases.schema, 5);
+    assert.equal(withLeases.schema, 6);
     assert.equal(withLeases.counts.leased, withLeases.leases.length);
     assert.ok(withLeases.leases.length >= 4);
     assert.ok(
@@ -1741,11 +1820,12 @@ async function main(): Promise<void> {
         (lease) =>
           !("password" in lease) &&
           typeof lease.consumer === "string" &&
+          lease.username === lease.id &&
           lease.gateway !== null,
       ),
-      "the snapshot carries Leases without their tokens",
+      "the snapshot carries Leases with their usernames and without their tokens",
     );
-    ok("the snapshot carries the Lease list and a leased count at schema 5");
+    ok("the snapshot carries the Lease list, each username and a leased count at schema 6");
 
     await api<RegisterResult>("/v1/register", { record: leaseExit(5) });
     const fullTwo = await waitForLeases(consumerTwo.state, 2, "consumer two's second Lease");
@@ -1830,6 +1910,96 @@ async function main(): Promise<void> {
     );
     ok("a Lease is never issued for a Slot that has not reported a Gateway");
 
+    // A Slot name long enough to overflow the SOCKS5 password field never
+    // issues a Lease; the refusal is visible as `counts.leaseErrors`.
+    const overflowCountry = `Z${String.fromCharCode(65 + Math.floor(Math.random() * 26))}`;
+    const overflowSlot = `edge-lease-overflow-${"x".repeat(150)}-${octet()}`;
+    const overflowRunner = await socket({
+      role: "runner",
+      slot: overflowSlot,
+      runId: "run-overflow",
+    });
+    await waitFor(overflowRunner.state, (m) => m.type === "hello", "overflow runner hello");
+    const overflowGateway = {
+      host: "127.0.0.1",
+      port: 43_000 + Math.floor(Math.random() * 500),
+    };
+    overflowRunner.ws.send(
+      JSON.stringify({
+        type: "report",
+        report: {
+          slot: overflowSlot,
+          bucket: "203.0.113.9",
+          country: overflowCountry,
+          phase: "holding",
+          leasable: 1,
+          uniqueIps: 1,
+          changesSpent: 0,
+          allowance: null,
+          runId: "run-overflow",
+          gateway: overflowGateway,
+        },
+      }),
+    );
+    await waitForSnapshot(
+      (snapshot) =>
+        snapshot.slots.some(
+          (slot) => slot.slot === overflowSlot && slot.gateway?.port === overflowGateway.port,
+        ),
+      "the overflow slot's Gateway",
+    );
+    const overflowConsumer = await consumerSocket();
+    await waitFor(overflowConsumer.state, (m) => m.type === "hello", "overflow consumer hello");
+    overflowConsumer.ws.send(
+      JSON.stringify({ type: "demand", parallel: 1, country: overflowCountry }),
+    );
+    await delay(200);
+    const overflowRecord = exit({
+      ip: ip(108),
+      port: leaseBasePort + 30,
+      slot: overflowSlot,
+      requestedCountry: overflowCountry,
+      country: overflowCountry,
+      relayCountryIso: overflowCountry,
+      registryCountry: overflowCountry,
+      probedCountry: overflowCountry,
+      probedIp: ip(108),
+      probeOk: true,
+      lastProbeAt: Date.now(),
+      probeExpiresAt: Date.now() + 2 * 60_000,
+      live: false,
+    });
+    leaseRecords.push(overflowRecord);
+    const beforeErrors = (await api<PoolSnapshot>("/v1/snapshot")).counts.leaseErrors;
+    await api<RegisterResult>("/v1/register", { record: overflowRecord });
+    const counted = await waitForSnapshot(
+      (snapshot) => snapshot.counts.leaseErrors > beforeErrors,
+      "a counted Lease error",
+    );
+    assert.ok(counted.counts.leaseErrors >= 1);
+    assert.equal(
+      counted.leases.some(
+        (lease) => lease.exit === `${overflowRecord.ip}:${overflowRecord.port}`,
+      ),
+      false,
+      "an oversized token issues no Lease",
+    );
+    assert.deepEqual(leasesOf(overflowConsumer.state), []);
+    await delay(200);
+    const afterErrors = await api<PoolSnapshot>("/v1/snapshot");
+    assert.ok(
+      afterErrors.counts.leaseErrors >= counted.counts.leaseErrors,
+      "leaseErrors is monotonic",
+    );
+    ok("an oversized token is counted as leaseErrors and issues no Lease");
+    await api("/v1/unregister", {
+      ip: overflowRecord.ip,
+      port: overflowRecord.port,
+      slot: overflowSlot,
+    });
+    overflowConsumer.ws.close();
+    overflowRunner.ws.close();
+
     const consumerOneLabel = withLeases.leases.find(
       (lease) => lease.exitIp === heldOneNow[0]?.exitIp,
     )?.consumer;
@@ -1874,12 +2044,15 @@ async function main(): Promise<void> {
       const firstLease = first.lease;
       assert.equal(firstLease.gateway.host, leaseGateway.host);
       assert.equal(firstLease.gateway.port, leaseGateway.port);
-      assert.equal(firstLease.username, "lease");
-      const claims = await verifyLeaseToken(token, firstLease.password, {
-        slot: leaseSlot,
-        exits: new Set([keyOf(firstLease.exitIp)]),
-      });
-      assert.equal(claims?.lease, firstLease.id, "the password is the Lease's signed token");
+      assert.equal(firstLease.username, firstLease.id);
+      if (leaseSecret !== "") {
+        const claims = await verifyLeaseToken(leaseSecret, firstLease.password, {
+          slot: leaseSlot,
+          exits: new Set([keyOf(firstLease.exitIp)]),
+          username: firstLease.username,
+        });
+        assert.equal(claims?.lease, firstLease.id, "the password is the Lease's signed token");
+      }
 
       leaseClient.release(firstLease.id);
       const replacement = await leaseClient.next();
@@ -2030,6 +2203,11 @@ async function main(): Promise<void> {
       "the unregistered reason",
     );
     assert.equal(
+      heldLeases(consumerUnregistered.state).length,
+      0,
+      "an unregistered Exit is not offered again in the same pass",
+    );
+    assert.equal(
       (await api<PoolSnapshot>("/v1/snapshot")).leases.some(
         (lease) => lease.id === leaseUnregistered.id,
       ),
@@ -2059,6 +2237,11 @@ async function main(): Promise<void> {
       slot: lossSlot,
     });
     await waitForLoss(consumerDead.state, leaseDead.id, "dead", "the dead reason");
+    assert.equal(
+      heldLeases(consumerDead.state).length,
+      0,
+      "a dead Exit is not offered again in the same pass",
+    );
     consumerDead.ws.close();
     await delay(150);
     ok("a probe failure that retires an Exit reaches its consumer as lease-lost dead");
@@ -2133,6 +2316,11 @@ async function main(): Promise<void> {
     assert.ok(leaseGone !== undefined);
     goneRunner.ws.close();
     await waitForLoss(consumerGone.state, leaseGone.id, "slot-gone", "the disconnect reason");
+    assert.equal(
+      heldLeases(consumerGone.state).length,
+      0,
+      "a slot-gone Exit is not offered again in the same pass",
+    );
     consumerGone.ws.close();
     await delay(150);
     await api("/v1/unregister", { ip: goneRecord.ip, port: goneRecord.port, slot: goneSlot });
@@ -2174,11 +2362,207 @@ async function main(): Promise<void> {
     drainRunner.ws.close();
     ok("a drain keeps its Leases, takes none, and ends them as slot-gone when the Slot is gone");
 
+    // --- Slot report rules: move, shrink, demand ---------------------------
+    // A report is the only input that can move a Slot, shorten its hold, or drop
+    // its tunnel. Each check drives the real feed and asserts what the consumer
+    // sees, never an internal field.
+    const moveSlot = `edge-loss-move-${octet()}`;
+    const moveRunner = await openSlot(moveSlot);
+    const moveRecord = lossExit(9, moveSlot);
+    await api<RegisterResult>("/v1/register", { record: moveRecord });
+    const consumerMove = await attachConsumer();
+    const [leaseMoved] = await waitForLeases(consumerMove.state, 1, "the pre-move Lease");
+    assert.ok(leaseMoved !== undefined);
+    assert.deepEqual(leaseMoved.gateway, lossGateway);
+
+    const movedGateway = { host: "127.0.0.1", port: lossGateway.port + 1 };
+    reportHolding(moveRunner, moveSlot, { gateway: movedGateway });
+    await waitForLoss(consumerMove.state, leaseMoved.id, "gateway-changed", "the move reason");
+    assert.equal(
+      heldLeases(consumerMove.state).length,
+      0,
+      "a gateway-changed Exit is not offered again in the same pass",
+    );
+    assert.equal(
+      (await api<PoolSnapshot>("/v1/snapshot")).leases.some(
+        (lease) => lease.id === leaseMoved.id,
+      ),
+      false,
+      "a moved Lease leaves the snapshot",
+    );
+
+    reportHolding(moveRunner, moveSlot, { gateway: movedGateway });
+    const movedMessage = (await waitFor(
+      consumerMove.state,
+      (message) => message.type === "lease" && message.lease.id !== leaseMoved.id,
+      "the Lease on the new endpoint",
+    )) as Extract<ServerMessage, { type: "lease" }>;
+    assert.notEqual(movedMessage.lease.id, leaseMoved.id, "a moved Lease is never revived");
+    assert.equal(
+      movedMessage.lease.gateway.host,
+      movedGateway.host,
+      "the next allocation uses the new host",
+    );
+    assert.equal(
+      movedMessage.lease.gateway.port,
+      movedGateway.port,
+      "the next allocation uses the new port",
+    );
+
+    const lossesBeforeStable = lossesOf(consumerMove.state).length;
+    reportHolding(moveRunner, moveSlot, { gateway: movedGateway });
+    await delay(400);
+    assert.equal(
+      lossesOf(consumerMove.state).length,
+      lossesBeforeStable,
+      "a stable endpoint after a reconnect sends no terminal event",
+    );
+    assert.equal(
+      heldLeases(consumerMove.state).length,
+      1,
+      "a stable endpoint keeps the healthy Lease",
+    );
+    consumerMove.ws.close();
+    moveRunner.ws.close();
+    await delay(150);
+    ok("a gateway move ends Leases as gateway-changed, then the new endpoint leases again");
+    ok("the same endpoint after a reconnect keeps the Lease and sends no terminal event");
+
+    const shrinkSlot = `edge-loss-shrink-${octet()}`;
+    const shrinkRunner = await openSlot(shrinkSlot);
+    const shrinkRecord = lossExit(10, shrinkSlot);
+    await api<RegisterResult>("/v1/register", { record: shrinkRecord });
+    const longHold = Date.now() + 60 * 60_000;
+    reportHolding(shrinkRunner, shrinkSlot, { holdUntil: longHold });
+    await waitForSnapshot(
+      (snapshot) =>
+        snapshot.slots.find((entry) => entry.slot === shrinkSlot)?.holdUntil === longHold,
+      "the long hold",
+    );
+    const consumerShrink = await attachConsumer();
+    const [leaseShrink] = await waitForLeases(consumerShrink.state, 1, "the long-hold Lease");
+    assert.ok(leaseShrink !== undefined);
+    assert.ok(
+      leaseShrink.expiresAt - leaseShrink.issuedAt <= 30 * 60_000,
+      "a hold beyond 30 minutes still yields an expiry no later than 30 minutes",
+    );
+
+    const shorterHold = Date.now() + 3_000;
+    reportHolding(shrinkRunner, shrinkSlot, { holdUntil: shorterHold });
+    await waitForSnapshot(
+      (snapshot) =>
+        snapshot.leases.find((lease) => lease.id === leaseShrink.id)?.expiresAt ===
+        shorterHold,
+      "the shortened expiry",
+    );
+    await waitForLoss(
+      consumerShrink.state,
+      leaseShrink.id,
+      "expired",
+      "the shortened hold deadline",
+      10_000,
+    );
+    assert.equal(
+      heldLeases(consumerShrink.state).length,
+      0,
+      "a finished hold issues no replacement Lease",
+    );
+    consumerShrink.ws.close();
+    shrinkRunner.ws.close();
+    await delay(150);
+    ok("a shorter hold moves the expiry earlier and the Lease ends as expired");
+
+    const backSlot = `edge-loss-back-${octet()}`;
+    const backRunner = await openSlot(backSlot);
+    const backRecord = lossExit(11, backSlot);
+    await api<RegisterResult>("/v1/register", { record: backRecord });
+    const consumerBack = await attachConsumer();
+    const [leaseBack] = await waitForLeases(consumerBack.state, 1, "the pre-null Lease");
+    assert.ok(leaseBack !== undefined);
+    reportHolding(backRunner, backSlot, { gateway: null });
+    await waitForLoss(consumerBack.state, leaseBack.id, "slot-gone", "the null gateway");
+    consumerBack.ws.send(
+      JSON.stringify({ type: "demand", parallel: 1, country: "US" }),
+    );
+    await delay(500);
+    assert.equal(
+      heldLeases(consumerBack.state).length,
+      0,
+      "no Lease is issued while the tunnel is down",
+    );
+    assert.equal(
+      (await api<PoolSnapshot>("/v1/snapshot")).leases.some(
+        (lease) => lease.slot === backSlot,
+      ),
+      false,
+      "a down tunnel holds no Lease in the snapshot",
+    );
+    reportHolding(backRunner, backSlot);
+    const backMessage = (await waitFor(
+      consumerBack.state,
+      (message) => message.type === "lease" && message.lease.id !== leaseBack.id,
+      "the returning tunnel's Lease",
+    )) as Extract<ServerMessage, { type: "lease" }>;
+    assert.equal(backMessage.lease.gateway.port, lossGateway.port, "the tunnel is back");
+    consumerBack.ws.close();
+    backRunner.ws.close();
+    await delay(150);
+    ok("a null gateway ends Leases as slot-gone and issues none until the tunnel returns");
+
+    const demandSlot = `edge-loss-demand-${octet()}`;
+    const demandRunner = await openSlot(demandSlot);
+    const demandOld = lossExit(12, demandSlot);
+    const demandNew = lossExit(13, demandSlot);
+    await api<RegisterResult>("/v1/register", { record: demandOld });
+    await api<RegisterResult>("/v1/register", { record: demandNew });
+    const consumerLower = await attachConsumer(2);
+    const heldBefore = await waitForLeases(consumerLower.state, 2, "two Leases before the drop");
+    const [oldest, newest] = heldBefore;
+    assert.ok(oldest !== undefined && newest !== undefined);
+
+    const consumerWaiting = await attachConsumer(1);
+    await delay(300);
+    assert.equal(
+      heldLeases(consumerWaiting.state).length,
+      0,
+      "a second consumer waits while the supply is leased",
+    );
+
+    consumerLower.ws.send(JSON.stringify({ type: "demand", parallel: 1, country: "US" }));
+    await waitForLoss(
+      consumerLower.state,
+      newest.id,
+      "demand-reduced",
+      "the lower demand",
+    );
+    assert.deepEqual(
+      heldLeases(consumerLower.state).map((lease) => lease.id),
+      [oldest.id],
+      "the lower demand leaves the oldest identity",
+    );
+    const [reoffered] = await waitForLeases(
+      consumerWaiting.state,
+      1,
+      "the demand-reduced Exit",
+    );
+    assert.ok(reoffered !== undefined);
+    assert.equal(
+      reoffered.exitIp,
+      newest.exitIp,
+      "the demand-reduced Exit is offered again in the same pass",
+    );
+    consumerLower.ws.close();
+    consumerWaiting.ws.close();
+    demandRunner.ws.close();
+    await delay(150);
+    ok("a lower demand ends the newest surplus as demand-reduced and re-offers it at once");
+    // --- end Slot report rules --------------------------------------------
+
     for (const record of lossRecords) {
       await api("/v1/unregister", { ip: record.ip, port: record.port, slot: record.slot });
     }
     lossRunner.ws.close();
-    ok("the lease loss checks clean up after themselves");
+    ok("the lease loss and report checks clean up after themselves");
   }
   // --- end Lease loss and expiry -------------------------------------------
 
