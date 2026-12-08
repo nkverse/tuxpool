@@ -1407,6 +1407,7 @@ export class PoolObject implements DurableObject {
         }
         // The Leases went with the tree, whether or not a view survived.
         this.loseSlotLeases(attachment.slot, "slot-gone");
+        await this.fulfillDemands();
         await this.persist();
         this.broadcast();
       }

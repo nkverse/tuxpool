@@ -2169,6 +2169,64 @@ test("a runner disconnect loses every Lease on its Slot as slot-gone", async () 
   assert.deepEqual(pool.snapshot().leases, []);
 });
 
+test("a Slot disconnect hands the consumer a Lease from another Slot", async () => {
+  const consumer = consumerSocket("consumer-1");
+  const runnerA = runnerSocket("slot-a");
+  const runnerB = runnerSocket("slot-b");
+  const fake = fakeContext(
+    storedState({
+      exits: {
+        "198.51.100.1:30001": liveRecord({
+          ip: "198.51.100.1",
+          port: 30_001,
+          slot: "slot-a",
+          firstSeen: 1,
+        }),
+        "198.51.100.2:30002": liveRecord({
+          ip: "198.51.100.2",
+          port: 30_002,
+          slot: "slot-b",
+          firstSeen: 2,
+        }),
+      },
+      slots: {
+        "slot-a": storedView("slot-a", {
+          gateway: { host: "127.0.0.1", port: 41_000 },
+          ownerSocketId: "socket-slot-a",
+        }),
+        "slot-b": storedView("slot-b", {
+          gateway: { host: "127.0.0.1", port: 41_001 },
+          ownerSocketId: "socket-slot-b",
+        }),
+      },
+      desired: {
+        "slot-a": { state: "running", updatedAt: NOW },
+        "slot-b": { state: "running", updatedAt: NOW },
+      },
+    }),
+    [consumer, runnerA, runnerB],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  const [first] = sentLeases(consumer);
+  assert.ok(first !== undefined);
+  assert.equal(first.slot, "slot-a");
+
+  await pool.webSocketClose(runnerA as unknown as WebSocket);
+
+  assert.deepEqual(sentLosses(consumer), [{ id: first.id, reason: "slot-gone" }]);
+  const replacement = sentLeases(consumer).find((lease) => lease.id !== first.id);
+  assert.ok(replacement !== undefined, "the allocator offers another live Exit at once");
+  assert.equal(replacement.slot, "slot-b");
+  assert.equal(replacement.exit, "198.51.100.2:30002");
+  assert.equal(replacement.id === first.id, false, "the replacement is a new Lease");
+});
+
 test("a report that drops the Gateway loses its Leases as slot-gone", async () => {
   const consumer = consumerSocket("consumer-1");
   const runner = runnerSocket("slot-a");
