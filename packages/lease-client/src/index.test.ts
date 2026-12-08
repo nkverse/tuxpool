@@ -122,7 +122,6 @@ function lease(over: Partial<Lease> = {}): Lease {
   return {
     id: "lease-1",
     slot: "slot-0",
-    exit: "198.51.100.1:30000",
     exitIp: "198.51.100.1",
     gateway: { host: "127.0.0.1", port: 45000 },
     username: "lease",
@@ -163,7 +162,7 @@ test("leases are yielded in the order the feed sends them, unchanged", async () 
   const { client, socket } = await connect();
   try {
     const first = lease({ id: "lease-1" });
-    const second = lease({ id: "lease-2", exit: "198.51.100.2:30001" });
+    const second = lease({ id: "lease-2", exitIp: "198.51.100.2" });
     socket.receive({ type: "lease", lease: first });
     socket.receive({ type: "lease", lease: second });
 

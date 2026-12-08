@@ -9,8 +9,11 @@
  */
 import type { ExitRecord, GatewayAddress, LeaseView, SlotView } from "../pool/protocol.ts";
 
-/** The most work one consumer may ask the Pool to run in parallel. */
+/** The most work one consumer may ask the Pool to run in parallel, by default. */
 export const MAX_CONSUMER_PARALLEL = 64;
+
+/** The largest a configured parallel ceiling may be. */
+export const MAX_CONSUMER_PARALLEL_CEILING = 1_000;
 
 /** A Lease never outlives this ceiling, even when the Slot does not rotate. */
 export const MAX_LEASE_MS = 30 * 60_000;
@@ -37,15 +40,58 @@ export interface LeaseAllocationInput {
   exits: readonly ExitRecord[];
   slots: readonly SlotView[];
   demands: readonly LeaseDemand[];
+  /** Exit keys already promised to an in-flight Lease; never offered twice. */
+  reserved: readonly string[];
   /** The Lease ceiling; the Slot's hold deadline may end a Lease sooner. */
   leaseMaxMs?: number;
+  /** The consumer parallel ceiling; defaults to `MAX_CONSUMER_PARALLEL`. */
+  maxParallel?: number;
   now: number;
 }
 
+/** What supply looks like with no demand attached. */
+export interface LeasableInput {
+  /** Active Leases; an expired Lease no longer holds its Exit. */
+  leases: readonly Pick<LeaseView, "exit" | "expiresAt">[];
+  exits: readonly ExitRecord[];
+  slots: readonly SlotView[];
+  now: number;
+}
+
+/** The Durable Object's configured ceiling, or the default when it is unset. */
+export function readMaxConsumerParallel(value: string | undefined): number {
+  if (value === undefined || value.trim() === "") return MAX_CONSUMER_PARALLEL;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return MAX_CONSUMER_PARALLEL;
+  return Math.max(
+    1,
+    Math.min(MAX_CONSUMER_PARALLEL_CEILING, Math.trunc(parsed)),
+  );
+}
+
 /** Bound a declared demand to the documented range; a bad number is no demand. */
-export function clampParallel(value: number): number {
+export function clampParallel(
+  value: number,
+  max: number = MAX_CONSUMER_PARALLEL,
+): number {
   if (!Number.isFinite(value)) return 0;
-  return Math.max(0, Math.min(MAX_CONSUMER_PARALLEL, Math.trunc(value)));
+  return Math.max(0, Math.min(max, Math.trunc(value)));
+}
+
+/**
+ * How many Exits the allocator could offer if demand were unlimited. This is the
+ * snapshot's `counts.leasable`, so it answers "is the Pool empty?" from the same
+ * rule that decides who gets what, not from a runner's own arithmetic.
+ */
+export function countLeasable(input: LeasableInput): number {
+  const { now } = input;
+  const used = new Set(
+    input.leases.filter((lease) => lease.expiresAt > now).map((lease) => lease.exit),
+  );
+  const slots = new Map(input.slots.map((slot) => [slot.slot, slot]));
+  return input.exits
+    .filter((record) => isOfferable(record, slots, now))
+    .filter((record) => !used.has(exitKey(record))).length;
 }
 
 /**
@@ -60,8 +106,10 @@ export function clampParallel(value: number): number {
 export function allocateLeases(input: LeaseAllocationInput): LeaseAssignment[] {
   const { now } = input;
   const leaseMaxMs = input.leaseMaxMs ?? MAX_LEASE_MS;
+  const maxParallel = input.maxParallel ?? MAX_CONSUMER_PARALLEL;
   const active = input.leases.filter((lease) => lease.expiresAt > now);
   const used = new Set(active.map((lease) => lease.exit));
+  for (const key of input.reserved) used.add(key);
   const held = new Map<string, number>();
   for (const lease of active) {
     held.set(lease.consumer, (held.get(lease.consumer) ?? 0) + 1);
@@ -69,17 +117,7 @@ export function allocateLeases(input: LeaseAllocationInput): LeaseAssignment[] {
 
   const slots = new Map(input.slots.map((slot) => [slot.slot, slot]));
   const exits = input.exits
-    .filter((record) => record.live)
-    .filter((record) => {
-      const slot = slots.get(record.slot);
-      return (
-        slot !== undefined &&
-        slot.connected &&
-        slot.gateway !== null &&
-        slot.runtime !== "draining" &&
-        (slot.holdUntil === null || slot.holdUntil > now)
-      );
-    })
+    .filter((record) => isOfferable(record, slots, now))
     .sort(
       (left, right) =>
         left.firstSeen - right.firstSeen ||
@@ -90,7 +128,8 @@ export function allocateLeases(input: LeaseAllocationInput): LeaseAssignment[] {
   const pending = input.demands
     .map((entry) => ({
       ...entry,
-      remaining: clampParallel(entry.parallel) - (held.get(entry.consumer) ?? 0),
+      remaining:
+        clampParallel(entry.parallel, maxParallel) - (held.get(entry.consumer) ?? 0),
     }))
     .filter((entry) => entry.remaining > 0);
 
@@ -124,6 +163,26 @@ export function allocateLeases(input: LeaseAllocationInput): LeaseAssignment[] {
 /** The registry key for an Exit; one Lease per key. */
 export function exitKey(record: Pick<ExitRecord, "ip" | "port">): string {
   return `${record.ip}:${record.port}`;
+}
+
+/**
+ * Whether the allocator may offer this Exit at all: it is live, its Slot is
+ * connected and published a Gateway, is not draining, and still has hold time.
+ */
+function isOfferable(
+  record: ExitRecord,
+  slots: ReadonlyMap<string, SlotView>,
+  now: number,
+): boolean {
+  if (!record.live) return false;
+  const slot = slots.get(record.slot);
+  return (
+    slot !== undefined &&
+    slot.connected &&
+    slot.gateway !== null &&
+    slot.runtime !== "draining" &&
+    (slot.holdUntil === null || slot.holdUntil > now)
+  );
 }
 
 /**

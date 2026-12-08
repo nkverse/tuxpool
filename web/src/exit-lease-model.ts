@@ -1,12 +1,13 @@
+/**
+ * The cockpit's join between a Lease and the Exit row it holds.
+ *
+ * The snapshot publishes active Leases only, keyed by the private registry key
+ * `ip:port`, which is the same address the Exits table uses for a row. A row
+ * therefore finds its holder in one lookup instead of scanning the feed.
+ */
 import type { LeaseView } from "@tuxpool/protocol";
 
-/**
- * Index a snapshot's Leases by the Exit they hold.
- *
- * The snapshot key is `${ip}:${port}`, the same address the table uses for a
- * row, so a row finds its holder in one lookup. The snapshot publishes active
- * Leases only; if two ever name the same Exit, the newest is the holder.
- */
+/** Index a snapshot's Leases by the Exit key they hold; the newest wins a clash. */
 export function leaseByExit(
   leases: readonly LeaseView[],
 ): ReadonlyMap<string, LeaseView> {

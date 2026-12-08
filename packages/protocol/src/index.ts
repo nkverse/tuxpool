@@ -68,13 +68,14 @@ export interface GatewayAddress {
 /**
  * One Exit reserved for one consumer until release, loss, or expiry. The Pool
  * never re-points an active Lease at a different Exit.
+ *
+ * A Lease never names its relay port: that address is a bearer credential while
+ * the Exit is alive, and the signed token carries it to the Gateway instead.
  */
 export interface Lease {
   id: string;
   /** The Slot that holds the Exit and runs the Gateway. */
   slot: string;
-  /** The registry key of the Exit, `ip:port`. */
-  exit: string;
   /** The Exit's egress identity, for the consumer's records. */
   exitIp: string;
   /** The address the consumer dials; published by the Slot's tunnel. */
@@ -90,8 +91,11 @@ export interface Lease {
   expiresAt: number;
 }
 
-/** A Lease as the snapshot publishes it: no credential, plus its consumer. */
-export type LeaseView = Omit<Lease, "password"> & { consumer: string };
+/**
+ * A Lease as the snapshot publishes it: no credential, plus its consumer and the
+ * private registry key `ip:port` the cockpit joins its rows on.
+ */
+export type LeaseView = Omit<Lease, "password"> & { consumer: string; exit: string };
 
 /** Why the Pool ended a Lease; the consumer hears exactly one per Lease. */
 export type LeaseLostReason = "dead" | "expired" | "unregistered" | "slot-gone";

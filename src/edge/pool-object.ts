@@ -71,10 +71,13 @@ import {
   signLeaseToken,
 } from "../pool/protocol.ts";
 import {
+  MAX_CONSUMER_PARALLEL,
   MAX_LEASE_MS,
   allocateLeases,
   clampParallel,
+  countLeasable,
   exitKey,
+  readMaxConsumerParallel,
   type LeaseDemand,
 } from "./leases.ts";
 
@@ -94,6 +97,8 @@ export interface PoolEnv {
   GITHUB_API_BASE?: string;
   /** Test-only window multiplier for local workerd and CI; absent in production. */
   POOL_DEADLINE_SCALE?: string;
+  /** Most Leases one consumer may hold at once; default 64, clamped to 1..1000. */
+  MAX_CONSUMER_PARALLEL?: string;
 }
 
 /** What the operator asked for; kept apart from the runtime view so it outlives it. */
@@ -135,6 +140,8 @@ interface StoredCommand extends CommandRecord {
 
 /** A Lease plus the socket that asked for it, so a close can return it. */
 interface StoredLease extends Lease {
+  /** The private registry key `ip:port`; it never travels on a consumer message. */
+  exit: string;
   consumer: string;
   socketId: string;
 }
@@ -223,6 +230,13 @@ export class PoolObject implements DurableObject {
   private readonly closingSockets = new Set<WebSocket>();
   /** Open demand, keyed by the socket that declared it. */
   private readonly demands = new Map<string, StoredDemand>();
+  /** The configured consumer parallel ceiling, from the env. */
+  private readonly maxConsumerParallel: number;
+  /**
+   * Exit keys promised to a Lease whose token is being signed. The allocation is
+   * synchronous, the sign is not, so a second allocator pass must see this set.
+   */
+  private readonly reservedExits = new Set<string>();
 
   constructor(
     private readonly ctx: DurableObjectState,
@@ -231,6 +245,7 @@ export class PoolObject implements DurableObject {
   ) {
     this.deadlineScale = readDeadlineScale(env.POOL_DEADLINE_SCALE);
     this.leaseMaxMs = leaseMaxMs;
+    this.maxConsumerParallel = readMaxConsumerParallel(env.MAX_CONSUMER_PARALLEL);
     this.ctx.blockConcurrencyWhile(async () => {
       this.state = await this.load();
       // Storage may outlive an earlier actor; rebuild every slot actor lazily
@@ -349,13 +364,21 @@ export class PoolObject implements DurableObject {
       typeof attachment.consumer === "string" && attachment.consumer !== ""
         ? attachment.consumer
         : null;
-    const demand = readAttachmentDemand(attachment.demand);
+    const demand = readAttachmentDemand(attachment.demand, this.maxConsumerParallel);
+    // A stored demand is a plain object; compare its fields, never its identity,
+    // so a read does not re-serialise an attachment that is already correct.
+    const sameDemand =
+      demand === null
+        ? attachment.demand === null
+        : attachment.demand !== null &&
+          attachment.demand.parallel === demand.parallel &&
+          attachment.demand.country === demand.country;
     if (
       typeof attachment.socketId === "string" &&
       attachment.socketId !== "" &&
       attachment.role === role &&
       attachment.consumer === consumer &&
-      attachment.demand === demand
+      sameDemand
     ) {
       return attachment;
     }
@@ -1211,7 +1234,7 @@ export class PoolObject implements DurableObject {
       type: "hello",
       role,
       slot,
-      snapshot: this.snapshot(),
+      snapshot: role === "consumer" ? this.consumerSnapshot() : this.snapshot(),
     };
     try {
       server.send(JSON.stringify(hello));
@@ -1252,7 +1275,7 @@ export class PoolObject implements DurableObject {
           typeof parsed.country === "string" && parsed.country.trim() !== ""
             ? parsed.country.trim()
             : null;
-        const parallel = clampParallel(parsed.parallel);
+        const parallel = clampParallel(parsed.parallel, this.maxConsumerParallel);
         this.demands.set(attachment.socketId, {
           socketId: attachment.socketId,
           consumer: attachment.consumer,
@@ -1508,6 +1531,10 @@ export class PoolObject implements DurableObject {
    * Turn the allocator's decision into signed Leases and push them. The
    * allocator never sees a token; this is the only place one is minted. A blank
    * pool token means no Leases, because the Gateway could not verify them.
+   *
+   * Allocation is synchronous and signing is not, so each chosen Exit is
+   * reserved before the first await. Two overlapping calls therefore cannot
+   * promise the same Exit, and a consumer that leaves mid-sign leaves no orphan.
    */
   private async fulfillDemands(): Promise<boolean> {
     const secret = this.env.POOL_TOKEN;
@@ -1524,49 +1551,59 @@ export class PoolObject implements DurableObject {
       })),
       slots: Object.values(this.state.slots).map((view) => this.slotView(view.slot, now)),
       demands,
+      reserved: [...this.reservedExits],
       leaseMaxMs: this.leaseMaxMs,
+      maxParallel: this.maxConsumerParallel,
       now,
     });
 
-    for (const assignment of assignments) {
-      const demand = demands.find((entry) => entry.consumer === assignment.consumer);
-      if (demand === undefined) continue;
-      const socket = this.consumerSocket(demand.socketId);
-      if (socket === null) continue;
-      const id = crypto.randomUUID();
-      const expiresAt = assignment.expiresAt;
-      const exit = exitKey(assignment.exit);
-      let password: string;
-      try {
-        password = await signLeaseToken(secret, {
-          version: LEASE_TOKEN_VERSION,
-          lease: id,
+    const reserved = assignments.map((assignment) => exitKey(assignment.exit));
+    for (const key of reserved) this.reservedExits.add(key);
+    try {
+      for (const assignment of assignments) {
+        const demand = demands.find((entry) => entry.consumer === assignment.consumer);
+        if (demand === undefined) continue;
+        const id = crypto.randomUUID();
+        const expiresAt = assignment.expiresAt;
+        const exit = exitKey(assignment.exit);
+        let password: string;
+        try {
+          password = await signLeaseToken(secret, {
+            version: LEASE_TOKEN_VERSION,
+            lease: id,
+            slot: assignment.exit.slot,
+            exit,
+            expiresAt,
+          });
+        } catch {
+          continue;
+        }
+        // The demand or the socket may have gone while the token was signed.
+        const stillDemanded = this.demands.get(demand.socketId);
+        const socket = this.consumerSocket(demand.socketId);
+        if (stillDemanded === undefined || socket === null) continue;
+        const lease: Lease = {
+          id,
           slot: assignment.exit.slot,
-          exit,
+          exitIp: assignment.exit.ip,
+          gateway: assignment.gateway,
+          username: "lease",
+          password,
+          country: assignment.exit.country,
+          issuedAt: now,
           expiresAt,
+        };
+        this.state.leases.push({
+          ...lease,
+          exit,
+          consumer: assignment.consumer,
+          socketId: demand.socketId,
         });
-      } catch {
-        continue;
+        this.send(socket, { type: "lease", lease });
+        changed = true;
       }
-      const lease: Lease = {
-        id,
-        slot: assignment.exit.slot,
-        exit,
-        exitIp: assignment.exit.ip,
-        gateway: assignment.gateway,
-        username: "lease",
-        password,
-        country: assignment.exit.country,
-        issuedAt: now,
-        expiresAt,
-      };
-      this.state.leases.push({
-        ...lease,
-        consumer: assignment.consumer,
-        socketId: demand.socketId,
-      });
-      this.send(socket, { type: "lease", lease });
-      changed = true;
+    } finally {
+      for (const key of reserved) this.reservedExits.delete(key);
     }
     return changed;
   }
@@ -1645,9 +1682,14 @@ export class PoolObject implements DurableObject {
       counts: {
         exits: exits.length,
         uniqueIps: new Set(exits.map((exit) => exit.ip)).size,
-        // Only a connected slot holds anything; a stopped one may still be in the
-        // list for history, but its exits were released on the way out.
-        leasable: connected.reduce((total, slot) => total + slot.leasable, 0),
+        // The allocator's own supply, not a sum of runner arithmetic: "is the
+        // Pool empty?" must be answered by the same rule that hands out Leases.
+        leasable: countLeasable({
+          leases: this.state.leases,
+          exits,
+          slots,
+          now,
+        }),
         slots: slots.length,
         connectedSlots: connected.length,
         leased: leases.length,
@@ -1657,6 +1699,15 @@ export class PoolObject implements DurableObject {
       config: this.config(),
       repo: this.env.GITHUB_REPO ?? "",
     };
+  }
+
+  /**
+   * The snapshot a consumer may see. A relay port is a bearer credential while
+   * the Exit lives, so it never rides on a consumer socket; the consumer reads
+   * its Lease, the Gateway address and `counts.leasable` instead.
+   */
+  private consumerSnapshot(): PoolSnapshot {
+    return { ...this.snapshot(), exits: [], leases: [] };
   }
 
   /** A runtime view, or an intent-only slot when no runner has reported yet. */
@@ -1728,15 +1779,30 @@ export class PoolObject implements DurableObject {
   private broadcast(): void {
     const sockets = this.ctx.getWebSockets();
     if (sockets.length === 0) return;
-    const payload = JSON.stringify({
-      type: "snapshot",
-      snapshot: this.snapshot(),
-    } satisfies ServerMessage);
+    let full: string | null = null;
+    let consumer: string | null = null;
     for (const socket of sockets) {
       const attachment = socket.deserializeAttachment() as SocketAttachment | null;
-      if (attachment?.role !== "ui" && attachment?.role !== "consumer") continue;
+      const role = attachment?.role;
+      if (role !== "ui" && role !== "consumer") continue;
+      if (role === "consumer") {
+        consumer ??= JSON.stringify({
+          type: "snapshot",
+          snapshot: this.consumerSnapshot(),
+        } satisfies ServerMessage);
+        try {
+          socket.send(consumer);
+        } catch {
+          /* ignore */
+        }
+        continue;
+      }
+      full ??= JSON.stringify({
+        type: "snapshot",
+        snapshot: this.snapshot(),
+      } satisfies ServerMessage);
       try {
-        socket.send(payload);
+        socket.send(full);
       } catch {
         /* ignore */
       }
@@ -1966,12 +2032,15 @@ function readStoredLeases(value: unknown): StoredLease[] {
 }
 
 /** An attachment demand survives only when both fields still parse. */
-function readAttachmentDemand(value: unknown): SocketAttachment["demand"] {
+function readAttachmentDemand(
+  value: unknown,
+  maxParallel: number = MAX_CONSUMER_PARALLEL,
+): SocketAttachment["demand"] {
   if (value === null || typeof value !== "object") return null;
   const record = value as Record<string, unknown>;
   if (typeof record.parallel !== "number" || !Number.isFinite(record.parallel)) return null;
   const country = typeof record.country === "string" ? record.country : null;
-  return { parallel: clampParallel(record.parallel), country };
+  return { parallel: clampParallel(record.parallel, maxParallel), country };
 }
 
 /**

@@ -54,6 +54,7 @@ test("a tunnel publishes the port ssh allocated on stderr", async () => {
       "StrictHostKeyChecking=accept-new",
       "ServerAliveInterval=15",
       "ServerAliveCountMax=3",
+      "GatewayPorts=no",
     ]) {
       assert.ok(args.includes(option), `ssh is given ${option}`);
     }

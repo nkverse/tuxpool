@@ -96,8 +96,6 @@ type ExitRow = {
   /** The country the slot asked for: ISO-2, `any`, or null when unsaid. */
   requestedCountry: string | null;
   registryCountry: string | null;
-  /** The active Lease holding this Exit, or null when it is offered. */
-  lease: LeaseView | null;
   /** The holder label, or null when offered; sorts without comparing objects. */
   leaseConsumer: string | null;
   /** The geo endpoint's country on the last probe. */
@@ -243,7 +241,6 @@ function rowFrom(
     live: exit.live,
     requestedCountry: exit.requestedCountry ?? null,
     registryCountry: exit.registryCountry ?? null,
-    lease,
     leaseConsumer: leaseHolder(lease ?? undefined),
     probedCountry: probedCountry ?? DASH,
     rawProbedCountry: probedCountry,

@@ -69,6 +69,10 @@ function sshArgs(options: TunnelOptions): string[] {
     "ServerAliveInterval=15",
     "-o",
     "ServerAliveCountMax=3",
+    // The forward is for this consumer alone: the relay must not open it to the
+    // world, so a stranger can never reach the Gateway.
+    "-o",
+    "GatewayPorts=no",
   ];
   const keyPath = options.keyPath?.trim() ?? "";
   if (keyPath !== "") args.push("-o", "IdentitiesOnly=yes", "-i", keyPath);

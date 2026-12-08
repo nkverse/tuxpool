@@ -1584,6 +1584,13 @@ async function main(): Promise<void> {
       return record;
     };
 
+    /** The private registry key for an egress IP; a consumer never receives it. */
+    const keyOf = (exitIp: string): string => {
+      const record = leaseRecords.find((entry) => entry.ip === exitIp);
+      assert.ok(record !== undefined, `no registered Exit for ${exitIp}`);
+      return `${record.ip}:${record.port}`;
+    };
+
     const leaseRunner = await socket({ role: "runner", slot: leaseSlot, runId: "run-lease" });
     await waitFor(leaseRunner.state, (m) => m.type === "hello", "lease runner hello");
     const leaseGateway = {
@@ -1664,6 +1671,7 @@ async function main(): Promise<void> {
     )) as Extract<ServerMessage, { type: "hello" }>;
     assert.equal(consumerHello.role, "consumer");
     assert.equal(consumerHello.snapshot.schema, 5);
+    assert.deepEqual(consumerHello.snapshot.exits, [], "a consumer never sees a relay port");
     assert.deepEqual(consumerHello.snapshot.leases, []);
     assert.equal(consumerHello.snapshot.counts.leased, 0);
     ok("a consumer ticket opens the feed and receives the snapshot");
@@ -1685,8 +1693,8 @@ async function main(): Promise<void> {
     const heldOne = await waitForLeases(consumerOne.state, 2, "consumer one leases");
     assert.ok(heldOne.length <= 3, "parallel 3 never yields more than three Leases");
     assert.deepEqual(
-      new Set(heldOne.map((lease) => lease.exit)),
-      new Set([`${ip(101)}:${leaseBasePort + 1}`, `${ip(102)}:${leaseBasePort + 2}`]),
+      new Set(heldOne.map((lease) => lease.exitIp)),
+      new Set([ip(101), ip(102)]),
       "only the live matching Exits are leased",
     );
     ok("a consumer that declares parallel 3 receives at most three Leases");
@@ -1696,10 +1704,11 @@ async function main(): Promise<void> {
       assert.deepEqual(lease.gateway, leaseGateway);
       assert.equal(lease.country, leaseCountry);
       assert.ok(lease.exitIp.length > 0);
+      assert.equal("exit" in lease, false, "a Lease never carries the relay port");
       assert.ok(lease.expiresAt > Date.now());
       const claims = await verifyLeaseToken(token, lease.password, {
         slot: leaseSlot,
-        exits: new Set([lease.exit]),
+        exits: new Set([keyOf(lease.exitIp)]),
       });
       assert.equal(claims?.lease, lease.id, "the signed token names its Lease");
     }
@@ -1716,7 +1725,7 @@ async function main(): Promise<void> {
     assert.equal(heldTwo.length, 1);
     assert.deepEqual(
       heldOneNow.filter((lease) =>
-        heldTwo.some((other) => other.exit === lease.exit),
+        heldTwo.some((other) => other.exitIp === lease.exitIp),
       ),
       [],
       "the two consumers hold disjoint Exits",
@@ -1745,7 +1754,7 @@ async function main(): Promise<void> {
     const candidate = fullTwo[0];
     assert.ok(candidate !== undefined);
     const candidateRecord = leaseRecords.find(
-      (record) => `${record.ip}:${record.port}` === candidate.exit,
+      (record) => record.ip === candidate.exitIp,
     );
     assert.ok(candidateRecord !== undefined, "the released Lease names a registered Exit");
     await api<RegisterResult>("/v1/register", {
@@ -1757,7 +1766,7 @@ async function main(): Promise<void> {
       (lease) => !fullTwo.some((held) => held.id === lease.id),
     );
     assert.ok(replacement !== undefined, "a release offers the next live Exit");
-    assert.equal(replacement.exit, `${ip(106)}:${leaseBasePort + 6}`);
+    assert.equal(replacement.exitIp, ip(106));
     ok("releasing a Lease leads the Pool to offer another live Exit");
 
     await api("/v1/unregister", {
@@ -1822,7 +1831,7 @@ async function main(): Promise<void> {
     ok("a Lease is never issued for a Slot that has not reported a Gateway");
 
     const consumerOneLabel = withLeases.leases.find(
-      (lease) => lease.exit === heldOneNow[0]?.exit,
+      (lease) => lease.exitIp === heldOneNow[0]?.exitIp,
     )?.consumer;
     assert.ok(consumerOneLabel !== undefined);
     const beforeClose = await api<PoolSnapshot>("/v1/snapshot");
@@ -1868,7 +1877,7 @@ async function main(): Promise<void> {
       assert.equal(firstLease.username, "lease");
       const claims = await verifyLeaseToken(token, firstLease.password, {
         slot: leaseSlot,
-        exits: new Set([firstLease.exit]),
+        exits: new Set([keyOf(firstLease.exitIp)]),
       });
       assert.equal(claims?.lease, firstLease.id, "the password is the Lease's signed token");
 
@@ -2106,7 +2115,7 @@ async function main(): Promise<void> {
     assert.equal(
       leasesOf(expiryConsumer.state).some(
         (lease) =>
-          lease.id !== leaseExpiring.id && lease.exit === leaseExpiring.exit,
+          lease.id !== leaseExpiring.id && lease.exitIp === leaseExpiring.exitIp,
       ),
       false,
       "an ended hold offers no replacement Lease",
