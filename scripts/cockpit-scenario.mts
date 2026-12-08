@@ -110,6 +110,10 @@ const DISPATCH_TIMEOUT_MS = 30_000;
 
 let base = production ? (process.env.TUXPOOL_URL ?? "").replace(/\/+$/, "") : "";
 let token = production ? (process.env.TUXPOOL_POOL_TOKEN ?? "") : crypto.randomUUID();
+// The local worker needs the other two Worker secrets. Production holds them
+// server-side, so the scenario never reads them there.
+const leaseSecret = production ? "" : crypto.randomUUID();
+const ticketSecret = production ? "" : crypto.randomUUID();
 // The consumer is a third role with its own bearer. The local run mints one so
 // a real consumer socket can hold a Lease while the browser watches it.
 const consumerToken = production
@@ -468,6 +472,10 @@ async function startWrangler(stubBase: string): Promise<void> {
       String(inspectorPort),
       "--var",
       `POOL_TOKEN:${token}`,
+      "--var",
+      `LEASE_SECRET:${leaseSecret}`,
+      "--var",
+      `TICKET_SECRET:${ticketSecret}`,
       "--var",
       `CONSUMER_TOKEN:${consumerToken}`,
       "--var",

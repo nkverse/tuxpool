@@ -8,7 +8,8 @@
  *
  * The pool Durable Object is optional, not required: without `TUXPOOL_POOL_URL`
  * and `TUXPOOL_POOL_TOKEN` the runner still builds and holds, just with no shared
- * dedupe and no cockpit commands.
+ * dedupe and no cockpit commands. `TUXPOOL_LEASE_SECRET` is separate: without it
+ * the Slot starts no Gateway and publishes no address.
  */
 import { appendFileSync } from "node:fs";
 
@@ -17,6 +18,7 @@ import type { PoolRegistry } from "../src/pool/registry.ts";
 import { RemoteRegistry } from "../src/pool/remote-registry.ts";
 import { SlotChannel } from "../src/pool/slot-channel.ts";
 import { runSlot } from "../src/runner.ts";
+import { readRunnerSecrets } from "../src/runner-secrets.ts";
 import {
   GATEWAY_LEASE_SOCKET_CAP_ENV,
   GATEWAY_SWEEP_MS_ENV,
@@ -54,7 +56,7 @@ function output(key: string, value: string) {
 const log = (line: string) => console.log(line);
 
 const poolUrl = process.env.TUXPOOL_POOL_URL ?? "";
-const poolToken = process.env.TUXPOOL_POOL_TOKEN ?? "";
+const { poolToken, leaseSecret } = readRunnerSecrets();
 const poolReady = poolUrl !== "" && poolToken !== "";
 const runId = process.env.GITHUB_RUN_ID ?? null;
 const slot = process.env.TUXPOOL_SLOT ?? "local";
@@ -190,7 +192,7 @@ const result = await runSlot({
   inbox,
   runId,
   slot,
-  leaseSecret: poolToken,
+  leaseSecret,
   log,
 });
 

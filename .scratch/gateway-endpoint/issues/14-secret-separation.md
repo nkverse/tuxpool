@@ -4,7 +4,7 @@
 
 **Blocked by:** 12
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] With `LEASE_SECRET` unset, the Pool issues no Leases and logs a configuration error; the Gateway serves nothing.
 - [ ] A `POOL_TOKEN` cannot sign or verify a Lease token, and a Lease token cannot mint a ticket or register a route.

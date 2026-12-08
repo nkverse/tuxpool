@@ -114,6 +114,9 @@ function readUnverifiedClaim(token: string): UnverifiedClaim | null {
 }
 
 export async function startGateway(options: GatewayOptions): Promise<SocksServer> {
+  if (options.secret.trim() === "") {
+    throw new Error("LEASE_SECRET is required; the Gateway refuses to serve without it");
+  }
   const capOption = options.maxSocketsPerLease ?? DEFAULT_LEASE_SOCKET_CAP;
   const initialCap = typeof capOption === "function" ? capOption() : capOption;
   if (!Number.isInteger(initialCap) || initialCap < MIN_LEASE_SOCKET_CAP || initialCap > MAX_LEASE_SOCKET_CAP) {

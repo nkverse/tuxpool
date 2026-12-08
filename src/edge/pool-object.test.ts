@@ -64,6 +64,7 @@ function fakeSocket(attachment: unknown): FakeSocket {
 interface FakeEnv {
   POOL: DurableObjectNamespace;
   POOL_TOKEN: string;
+  LEASE_SECRET: string;
   GITHUB_REPO: string;
 }
 
@@ -153,6 +154,7 @@ function storedState(over: Record<string, unknown> = {}): Record<string, unknown
 const env: FakeEnv = {
   POOL: {} as DurableObjectNamespace,
   POOL_TOKEN: "test-token",
+  LEASE_SECRET: "test-lease-secret",
   GITHUB_REPO: "owner/repo",
 };
 
@@ -1853,7 +1855,7 @@ test("a consumer demand receives one signed Lease per live Exit and the snapshot
       "the snapshot key names the same egress IP",
     );
     assert.equal(lease.expiresAt - lease.issuedAt, MAX_LEASE_MS);
-    const claims = await verifyLeaseToken(env.POOL_TOKEN, lease.password, {
+    const claims = await verifyLeaseToken(env.LEASE_SECRET, lease.password, {
       slot: "slot-a",
       exits: new Set([held?.exit ?? ""]),
       username: lease.username,
@@ -1927,6 +1929,38 @@ test("a Lease whose token would exceed the SOCKS5 password limit is not issued a
     logged.some((line) => line.includes(slot) && /lease=[0-9a-f-]{36}/.test(line)),
     true,
     `the pass logs the Slot and the candidate Lease id: ${logged.join("\n")}`,
+  );
+});
+
+test("without LEASE_SECRET the Pool issues no Leases and logs a configuration error", async () => {
+  const consumer = consumerSocket("consumer-no-lease-secret");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {
+    "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
+  });
+  const pool = new PoolObject(fake.ctx, { ...env, LEASE_SECRET: "" } as never);
+  await settle();
+
+  const logged: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map((value) => String(value)).join(" "));
+  };
+  try {
+    await pool.webSocketMessage(
+      consumer as unknown as WebSocket,
+      JSON.stringify({ type: "demand", parallel: 1 }),
+    );
+  } finally {
+    console.error = original;
+  }
+
+  assert.deepEqual(sentLeases(consumer), [], "no Lease is issued without a signing secret");
+  assert.equal(pool.snapshot().counts.leased, 0);
+  assert.equal(
+    logged.some((line) => line.includes("LEASE_SECRET")),
+    true,
+    `the configuration error names LEASE_SECRET: ${logged.join("\n")}`,
   );
 });
 
@@ -2167,7 +2201,7 @@ test("a Slot name at the SOCKS password boundary fits and one character more is 
   const exit = "198.51.100.20:30020";
   const expiresAt = Date.now() + MAX_LEASE_MS;
   const boundary = await largestFittingSlot(
-    env.POOL_TOKEN,
+    env.LEASE_SECRET,
     "00000000-0000-4000-8000-000000000000",
     exit,
     expiresAt,

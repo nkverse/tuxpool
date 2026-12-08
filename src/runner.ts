@@ -78,8 +78,9 @@ export interface SlotOptions {
   /** This runner's identity in the registry; defaults to `local`. */
   slot?: string;
   /**
-   * The Pool token, used as the lease HMAC key. Blank means no Gateway: the Slot
-   * still holds its Exits but publishes no address.
+   * The Lease HMAC key (`TUXPOOL_LEASE_SECRET`), separate from the Pool token.
+   * Blank means no Gateway: the Slot still holds its Exits but publishes no
+   * address. It is never read from the Pool token.
    */
   leaseSecret?: string;
   /**
@@ -358,8 +359,12 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
    * lease key unset, so the Slot serves no address rather than an open door.
    */
   const startSlotGateway = async (): Promise<void> => {
-    const secret = options.leaseSecret ?? "";
-    if (gateway !== null || secret === "") return;
+    const secret = (options.leaseSecret ?? "").trim();
+    if (gateway !== null) return;
+    if (secret === "") {
+      log("gateway: TUXPOOL_LEASE_SECRET is blank; serving nothing");
+      return;
+    }
     try {
       gateway = await startGateway({
         secret,

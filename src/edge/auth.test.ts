@@ -48,6 +48,19 @@ test("a session signed with a different secret is rejected", async () => {
   assert.equal(await verifySession(SECRET, ticket), null);
 });
 
+test("a ticket signed with the lease secret or the pool token is refused", async () => {
+  const ticketSecret = "the-ticket-secret";
+  const claims = { role: "ui" as const, slot: null, runId: null, bucket: null, country: null };
+  for (const foreign of ["the-lease-secret", "the-pool-token"]) {
+    const { ticket } = await issueTicket(foreign, claims);
+    assert.equal(
+      await verifyTicket(ticketSecret, ticket),
+      null,
+      `a ticket signed with ${foreign} must not verify with TICKET_SECRET`,
+    );
+  }
+});
+
 test("a tampered payload is rejected", async () => {
   const ticket = await issueSession(SECRET);
   const dot = ticket.indexOf(".");

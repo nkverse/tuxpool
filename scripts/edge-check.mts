@@ -15,6 +15,7 @@ import assert from "node:assert/strict";
 
 import { connectLeaseClient } from "@tuxpool/lease-client";
 
+import { issueTicket } from "../src/edge/auth.ts";
 import type {
   CommandRecord,
   Lease,
@@ -39,6 +40,11 @@ const consumerToken = arg(
   "--consumer-token",
   process.env.TUXPOOL_CONSUMER_TOKEN ?? "dev-consumer-token",
 );
+/**
+ * The Lease signing key, when the caller has it. Production runs do not, so the
+ * signature check is skipped there; `verify:worker` always passes it.
+ */
+const leaseSecret = arg("--lease-secret", process.env.TUXPOOL_LEASE_SECRET ?? "");
 /** Mutation checks that leave permanent state only run against a local workerd. */
 const poolHost = new URL(url).hostname;
 const isLoopbackPool =
@@ -337,6 +343,21 @@ async function main(): Promise<void> {
   const badTicket = await fetch(`${url}/v1/ticket`, { method: "POST" });
   assert.equal(badTicket.status, 401);
   ok("unauthenticated reads and ticket requests are refused");
+
+  // A ticket is signed with TICKET_SECRET only. A ticket forged with the
+  // operator bearer must not open a socket, even though the bearer is valid.
+  const poolSigned = await issueTicket(token, {
+    role: "ui",
+    slot: null,
+    runId: null,
+    bucket: null,
+    country: null,
+  });
+  const forgedSocket = await fetch(
+    `${url}/v1/socket?ticket=${encodeURIComponent(poolSigned.ticket)}`,
+  );
+  assert.equal(forgedSocket.status, 401, "a ticket signed with POOL_TOKEN is refused");
+  ok("a ticket signed with the pool token is refused");
 
   const ui = await socket({ role: "ui" });
   const hello = (await waitFor(ui.state, (m) => m.type === "hello", "ui hello")) as Extract<
@@ -1758,14 +1779,40 @@ async function main(): Promise<void> {
       assert.ok(lease.exitIp.length > 0);
       assert.equal("exit" in lease, false, "a Lease never carries the relay port");
       assert.ok(lease.expiresAt > Date.now());
-      const claims = await verifyLeaseToken(token, lease.password, {
-        slot: leaseSlot,
-        exits: new Set([keyOf(lease.exitIp)]),
-        username: lease.username,
-      });
-      assert.equal(claims?.lease, lease.id, "the signed token names its Lease");
+      if (leaseSecret !== "") {
+        const claims = await verifyLeaseToken(leaseSecret, lease.password, {
+          slot: leaseSlot,
+          exits: new Set([keyOf(lease.exitIp)]),
+          username: lease.username,
+        });
+        assert.equal(claims?.lease, lease.id, "the signed token names its Lease");
+        assert.equal(
+          await verifyLeaseToken(token, lease.password, {
+            slot: leaseSlot,
+            exits: new Set([keyOf(lease.exitIp)]),
+            username: lease.username,
+          }),
+          null,
+          "the pool token cannot verify a Lease token",
+        );
+      }
+    }
+    if (leaseSecret === "") {
+      console.log("  --  lease signature check skipped: no --lease-secret was supplied");
     }
     ok("each Lease names the Gateway, its Lease-id username, a signed token, the Exit IP, country and expiry");
+
+    // A Lease token is a SOCKS password, not a Pool bearer: it cannot mint a ticket.
+    const leaseMint = await fetch(`${url}/v1/ticket`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${heldOne[0]?.password ?? ""}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ role: "consumer" }),
+    });
+    assert.equal(leaseMint.status, 401, "a Lease token cannot mint a ticket");
+    ok("a Lease token cannot mint a ticket");
 
     const consumerTwo = await consumerSocket();
     await waitFor(consumerTwo.state, (m) => m.type === "hello", "consumer two hello");
@@ -2019,12 +2066,14 @@ async function main(): Promise<void> {
       assert.equal(firstLease.gateway.host, leaseGateway.host);
       assert.equal(firstLease.gateway.port, leaseGateway.port);
       assert.equal(firstLease.username, firstLease.id);
-      const claims = await verifyLeaseToken(token, firstLease.password, {
-        slot: leaseSlot,
-        exits: new Set([keyOf(firstLease.exitIp)]),
-        username: firstLease.username,
-      });
-      assert.equal(claims?.lease, firstLease.id, "the password is the Lease's signed token");
+      if (leaseSecret !== "") {
+        const claims = await verifyLeaseToken(leaseSecret, firstLease.password, {
+          slot: leaseSlot,
+          exits: new Set([keyOf(firstLease.exitIp)]),
+          username: firstLease.username,
+        });
+        assert.equal(claims?.lease, firstLease.id, "the password is the Lease's signed token");
+      }
 
       leaseClient.release(firstLease.id);
       const replacement = await leaseClient.next();

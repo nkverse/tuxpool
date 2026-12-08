@@ -37,6 +37,10 @@ serves no SOCKS endpoint.
 | Reverse forward port range | `39000-39999` |
 | Route token | `RELAY_TOKEN` in the environment file |
 
+The host holds no other secret. `LEASE_SECRET`, `TICKET_SECRET` and `POOL_TOKEN`
+live with the Worker and the runners; section 13 covers their deploy order and
+rotation.
+
 ## 1. Create the host
 
 1. Ubuntu 24.04 LTS, 2 vCPU, 2 to 4 GB, 20 GB disk.
@@ -406,7 +410,91 @@ Registrations fail during the changeover and recover on the next heartbeat.
 Relay-first means no token the relay still accepts outlives the change. If the
 token leaked, rotate relay-first and accept the short refusal window.
 
-## 13. Rollback
+## 13. Worker and runner secrets: deploy order and rotation
+
+Four secrets replace the one overworked token. Each has one owner and one effect;
+none may stand in for another.
+
+| Secret | Where it lives | What it authorises | Rotating it invalidates |
+|---|---|---|---|
+| `POOL_TOKEN` | Worker secret; runner `TUXPOOL_POOL_TOKEN`; operator login | Runner and operator bearer access | Bearer requests and runner Pool auth. Sessions and Leases survive. |
+| `LEASE_SECRET` | Worker secret; runner `TUXPOOL_LEASE_SECRET`; every Slot Gateway | Signs Lease tokens in the Pool and verifies them in the Gateway | Outstanding Lease tokens. Rotate the Worker and all runners together. |
+| `TICKET_SECRET` | Worker secret | Consumer, runner and operator tickets, including the UI session cookie | Open sockets and UI sessions. Leases and routes survive. |
+| `RELAY_TOKEN` | Relay `/etc/tuxpool/relay.env`; runner `TUXPOOL_RELAY_TOKEN` | `POST /v1/route` only | Route registrations. Leases and tickets survive. |
+
+The relay holds only `RELAY_TOKEN`. It never reads `LEASE_SECRET`, so a relay
+compromise can deny routing but cannot mint a Lease.
+
+### Deploy order
+
+1. Set the new Worker secrets. The values are entered at the prompt and never
+   written to shell history or a file:
+
+   ```bash
+   npx wrangler secret put LEASE_SECRET
+   npx wrangler secret put TICKET_SECRET
+   ```
+
+2. Set the new runner secrets and the relay values:
+
+   ```bash
+   gh secret set TUXPOOL_LEASE_SECRET --repo <owner>/<repo>
+   gh secret set TUXPOOL_RELAY_TOKEN --repo <owner>/<repo>
+   gh variable set TUXPOOL_RELAY_STABLE_HOST --repo <owner>/<repo>
+   gh variable set TUXPOOL_RELAY_STABLE_PORT --repo <owner>/<repo>
+   ```
+
+   Put the same route token in the relay environment file with section 7, and
+   follow section 12 for its restart and confirmation.
+
+3. Deploy the Worker and the slot workflow together. The workflow passes
+   `TUXPOOL_LEASE_SECRET`, `TUXPOOL_RELAY_TOKEN` and the stable endpoint; a
+   Worker alone would sign Leases that no Gateway can verify. Never leave one
+   side without the new secret: a partial deploy must fail closed, not borrow
+   `POOL_TOKEN`.
+
+   ```bash
+   npm run deploy
+   ```
+
+4. Confirm the data plane still comes up. In the relay's admin forward:
+
+   ```bash
+   curl -s http://127.0.0.1:8787/v1/routes
+   ```
+
+   The Slot that just started must appear. Then mint a consumer ticket against
+   the Worker and confirm it is a ticket, not a 401 or 500:
+
+   ```bash
+   curl -s -X POST https://<worker>/v1/ticket \
+     -H "Authorization: Bearer $TUXPOOL_CONSUMER_TOKEN" \
+     -H "content-type: application/json" \
+     -d '{"role":"consumer"}'
+   ```
+
+### Rotation
+
+Rotate one secret at a time; changing one invalidates only its own artifacts.
+
+- `POOL_TOKEN`: set the Worker secret and the `TUXPOOL_POOL_TOKEN` GitHub secret.
+  Update operator clients. Sessions survive because they are signed with
+  `TICKET_SECRET`; Leases and routes are untouched.
+- `LEASE_SECRET`: set the Worker secret and `TUXPOOL_LEASE_SECRET` together, then
+  restart every Slot so its Gateway picks up the new key. Every outstanding Lease
+  token stops verifying at that point, and the Pool issues new Leases under the
+  new key. Rotating only one side is a fail-closed outage, not a fallback.
+- `TICKET_SECRET`: set the Worker secret only. Open WebSockets are refused on
+  their next ticket, and UI sessions must log in again. Leases and route
+  registrations survive.
+- `RELAY_TOKEN`: follow section 12. The runner's `TUXPOOL_RELAY_TOKEN` and the
+  relay environment file are the only copies.
+
+A missing `LEASE_SECRET` makes the Pool log a configuration error and issue no
+Leases, and a Slot with no `TUXPOOL_LEASE_SECRET` starts no Gateway and publishes
+no address.
+
+## 14. Rollback
 
 - Public bind: `sudo ufw delete allow 1080/tcp` first, then set
   `RELAY_BIND_MODE=private`, `RELAY_BIND_HOST=<tailscale ip>` and

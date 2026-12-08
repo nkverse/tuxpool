@@ -91,6 +91,16 @@ async function leaseConnect(
   }
 }
 
+test("a gateway with no lease secret refuses to serve", async () => {
+  for (const secret of ["", "   "]) {
+    await assert.rejects(
+      () => startGateway({ secret, slot: SLOT, dials: new Map() }),
+      /LEASE_SECRET is required/,
+      "a blank signing secret must not start a listener",
+    );
+  }
+});
+
 test("a gateway reads the current dial map on every authentication", async () => {
   const firstExit = "198.51.100.10:40001";
   const secondExit = "198.51.100.11:40002";

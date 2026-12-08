@@ -366,6 +366,17 @@ test("registration needs the route token and a port inside the configured range"
   const router = await startRouter(testConfig({ routePortMin: 39100, routePortMax: 39110 }));
   try {
     assert.equal((await register(router.adminPort, { slot: "slot-1", port: 39100 }, "wrong")).status, 401);
+    const leaseToken = await tokenFor("slot-1", "lease-0001", "exit-1", "the-lease-secret");
+    assert.equal(
+      (await register(router.adminPort, { slot: "slot-1", port: 39100 }, leaseToken)).status,
+      401,
+      "a Lease token cannot register a route",
+    );
+    assert.equal(
+      (await register(router.adminPort, { slot: "slot-1", port: 39100 }, "the-pool-token")).status,
+      401,
+      "a Pool token cannot register a route",
+    );
     const missing = await fetch(`http://127.0.0.1:${router.adminPort}/v1/route`, {
       method: "POST",
       headers: { "content-type": "application/json" },

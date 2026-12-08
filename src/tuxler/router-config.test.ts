@@ -51,7 +51,13 @@ test("the documented defaults are private, loopback-admin and fail closed on the
 });
 
 test("a missing or blank route token is refused with the variable named", () => {
-  for (const env of [{}, { [RELAY_TOKEN_ENV]: "" }, { [RELAY_TOKEN_ENV]: "   " }]) {
+  for (const env of [
+    {},
+    { [RELAY_TOKEN_ENV]: "" },
+    { [RELAY_TOKEN_ENV]: "   " },
+    // Another secret is not a substitute for the route token.
+    { POOL_TOKEN: "the-pool-token", LEASE_SECRET: "the-lease-secret" },
+  ]) {
     assert.throws(
       () => routerConfigFromEnv(env),
       (error: unknown) =>
@@ -147,7 +153,16 @@ test("the systemd unit starts the Router from a mode-600 environment file", asyn
     "utf8",
   );
   assert.match(env, new RegExp(`^${RELAY_TOKEN_ENV}=`, "m"));
-  assert.doesNotMatch(env, /LEASE_SECRET/, "the Router environment carries no signing secret");
+  // Comments may name the secrets that are deliberately absent; assignments may not.
+  const assignments = env
+    .split("\n")
+    .filter((line) => !line.trim().startsWith("#"))
+    .join("\n");
+  assert.doesNotMatch(
+    assignments,
+    /LEASE_SECRET|TICKET_SECRET|POOL_TOKEN/,
+    "the Router environment carries no signing or Pool secret",
+  );
   assert.match(env, /mode 600/i, "the example tells the operator the file mode");
 });
 

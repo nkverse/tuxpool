@@ -44,6 +44,23 @@ test("a token signed with another secret is refused", async () => {
   assert.equal(await verifyLeaseToken(SECRET, token, expected), null);
 });
 
+test("the pool token cannot sign or verify a Lease token", async () => {
+  const poolToken = "the-pool-token";
+  const leaseSecret = "the-lease-secret";
+  const signedWithPool = await signLeaseToken(poolToken, claims());
+  assert.equal(
+    await verifyLeaseToken(leaseSecret, signedWithPool, expected),
+    null,
+    "a Lease signed with the pool token is refused by the lease secret",
+  );
+  const signedWithLease = await signLeaseToken(leaseSecret, claims());
+  assert.equal(
+    await verifyLeaseToken(poolToken, signedWithLease, expected),
+    null,
+    "the pool token cannot verify a Lease token",
+  );
+});
+
 test("a token whose signature was changed is refused", async () => {
   const token = await signLeaseToken(SECRET, claims());
   const separator = token.indexOf(".");

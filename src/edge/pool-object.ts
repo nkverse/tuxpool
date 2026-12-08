@@ -84,8 +84,13 @@ import {
 
 export interface PoolEnv {
   POOL: DurableObjectNamespace;
-  /** Shared secret for runners and the cockpit. Set with `wrangler secret put`. */
+  /** Shared bearer for runners and the operator. Set with `wrangler secret put`. */
   POOL_TOKEN: string;
+  /**
+   * The Lease signing key shared with every Slot's Gateway. A blank value makes
+   * the Pool issue no Leases; it is never borrowed from `POOL_TOKEN`.
+   */
+  LEASE_SECRET: string;
   /** `owner/repo` that hosts the slot workflow. */
   GITHUB_REPO: string;
   /** Token that may dispatch/cancel workflows; absent means commands stay local. */
@@ -248,6 +253,8 @@ export class PoolObject implements DurableObject {
    * for this object's life, deliberately not part of the stored document.
    */
   private leaseErrors = 0;
+  /** One configuration-error line per object, not one per allocation pass. */
+  private leaseSecretMissingLogged = false;
   /** Test-only pause after a persist, so the local Worker check can read it. */
   private readonly leaseSendPauseMs: number;
   private leaseSendPauseUsed = false;
@@ -1576,17 +1583,22 @@ export class PoolObject implements DurableObject {
   /**
    * Turn the allocator's decision into signed Leases and push them. The
    * allocator never sees a token; this is the only place one is minted. A blank
-   * pool token means no Leases, because the Gateway could not verify them.
+   * `LEASE_SECRET` means no Leases, because the Gateway could not verify them;
+   * the operator bearer is never a substitute.
    *
    * Allocation is synchronous and signing is not, so each chosen Exit is
    * reserved before the first await. Two overlapping calls therefore cannot
    * promise the same Exit, and a consumer that leaves mid-sign leaves no orphan.
    */
   private async fulfillDemands(): Promise<boolean> {
-    const secret = this.env.POOL_TOKEN;
+    const secret = (this.env.LEASE_SECRET ?? "").trim();
     const now = Date.now();
     let changed = this.expireLeases(now);
-    if (secret === "" || this.demands.size === 0) return changed;
+    if (secret === "") {
+      this.noteLeaseSecretMissing();
+      return changed;
+    }
+    if (this.demands.size === 0) return changed;
 
     const demands = [...this.demands.values()];
     const assignments = allocateLeases({
@@ -1713,6 +1725,19 @@ export class PoolObject implements DurableObject {
     } finally {
       for (const key of reserved) this.reservedExits.delete(key);
     }
+  }
+
+  /**
+   * Say once why no Lease can be issued. A missing signing key is a deployment
+   * error, not an empty pool, so it must be visible in the Worker log and must
+   * not turn into a retry storm on every consumer demand.
+   */
+  private noteLeaseSecretMissing(): void {
+    if (this.leaseSecretMissingLogged) return;
+    this.leaseSecretMissingLogged = true;
+    console.error(
+      "lease-secret-missing: LEASE_SECRET is not set; the Pool issues no Leases",
+    );
   }
 
   /**

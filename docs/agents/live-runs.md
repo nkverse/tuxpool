@@ -21,6 +21,8 @@ The Slot publishes its Gateway by opening an outbound SSH reverse tunnel to the 
 | `TUXPOOL_RELAY_USER` | variable | The account that owns the reverse forward. |
 | `TUXPOOL_RELAY_PORT` | variable | That account's SSH port. Blank means 22. |
 | `TUXPOOL_RELAY_SSH_KEY` | secret | The private key, whose public half is in that account's `authorized_keys`. |
+| `TUXPOOL_RELAY_TOKEN` | secret | Route registration at the Gateway relay. It is not a Lease or Pool credential. |
+| `TUXPOOL_LEASE_SECRET` | secret | The Lease signing key. Blank starts no Gateway and publishes no address. |
 
 The host needs `AllowTcpForwarding remote`, and the key should carry `no-pty` at least. The
 runner asks for a loopback forward with `GatewayPorts=no`, so the published port is never
@@ -54,7 +56,8 @@ feature branch.
 
 - One Slot on `ubuntu-latest`, one real egress Bucket, **no pool connection**: it sets no
   `TUXPOOL_POOL_URL` / `TUXPOOL_POOL_TOKEN`, so there is no shared dedupe, no cockpit channel
-  and no production state touched.
+  and no production state touched. It also sets no `TUXPOOL_LEASE_SECRET`, so no Gateway
+  starts and the run proves only the forest, not the data plane.
 - The runner writes `recycle`, `reason`, `egress_ip`, `unique_ips`, `leasable` and
   `changes_spent` to the step output; the `Run outputs` step echoes them even when the run
   step failed, so the log always states the outcome.
