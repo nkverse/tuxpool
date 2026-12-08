@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { Lease } from "@tuxpool/protocol";
+import type { Lease } from "./types.ts";
 
 import {
   LeaseFeedClosedError,

@@ -14,7 +14,7 @@ import type {
   LeaseLostReason,
   ServerMessage,
   TicketResponse,
-} from "@tuxpool/protocol";
+} from "./types.ts";
 
 export interface LeaseClientOptions {
   /** Base URL, e.g. https://tuxpool-edge.vonii.workers.dev */
