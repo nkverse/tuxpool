@@ -81,6 +81,24 @@ export {
   type TunnelDialer,
 } from "./socks";
 export {
+  RouteError,
+  RouteTable,
+  readRouteTokenClaims,
+  startRouter,
+  type LiveRoute,
+  type RouteTableOptions,
+  type Router,
+  type RouterMetrics,
+  type RouterOptions,
+} from "./router";
+export {
+  RouterConfigError,
+  isLoopbackHost,
+  isPrivateBindHost,
+  routerConfigFromEnv,
+  type RouterConfig,
+} from "./router-config";
+export {
   HOSTING_ASNS,
   classifyAsn,
   cymruLookup,

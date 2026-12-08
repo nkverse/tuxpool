@@ -4,7 +4,7 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] A real SOCKS5 client that registers a route and dials the stable address completes the handshake and reaches a fake Gateway, and the auth bytes arrive at the fake Gateway unchanged.
 - [ ] A malformed greeting, a method other than username/password, an undecodable token, an unknown Slot, a stale route and a refused dial each produce a readable SOCKS failure and a close.
