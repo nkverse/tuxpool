@@ -60,7 +60,11 @@ import type {
   PoolSnapshot,
   SlotView,
 } from "@tuxpool/protocol";
-import { leaseByExit, leaseHolder } from "./exit-lease-model.ts";
+import {
+  leaseByExit,
+  leaseErrorCount,
+  leaseIdentity,
+} from "./exit-lease-model.ts";
 import { useRequest } from "./use-request.ts";
 import {
   COMPACT_SURFACE_QUERY,
@@ -96,8 +100,8 @@ type ExitRow = {
   /** The country the slot asked for: ISO-2, `any`, or null when unsaid. */
   requestedCountry: string | null;
   registryCountry: string | null;
-  /** The holder label, or null when offered; sorts without comparing objects. */
-  leaseConsumer: string | null;
+  /** The Lease id and consumer, or null when offered; sorts on the same text. */
+  leaseLabel: string | null;
   /** The geo endpoint's country on the last probe. */
   probedCountry: string;
   rawProbedCountry: string | null;
@@ -241,7 +245,7 @@ function rowFrom(
     live: exit.live,
     requestedCountry: exit.requestedCountry ?? null,
     registryCountry: exit.registryCountry ?? null,
-    leaseConsumer: leaseHolder(lease ?? undefined),
+    leaseLabel: leaseIdentity(lease ?? undefined),
     probedCountry: probedCountry ?? DASH,
     rawProbedCountry: probedCountry,
     lastProbeAt,
@@ -297,13 +301,14 @@ function columnsFor(): Record<ExitColumnKey, TableColumn<ExitRow>> {
     lease: {
       key: "lease",
       header: "Lease",
-      width: pixel(120),
-      sortable: { sortKey: "leaseConsumer" },
+      width: proportional(2, { minWidth: 200 }),
+      sortable: { sortKey: "leaseLabel" },
       renderCell: row => (
         <Text
-          color={row.leaseConsumer === null ? "secondary" : undefined}
+          color={row.leaseLabel === null ? "secondary" : undefined}
+          maxLines={1}
           data-testid={`exit-lease-${row.address}`}>
-          {row.leaseConsumer ?? "Unleased"}
+          {row.leaseLabel ?? "Unleased"}
         </Text>
       ),
     },
@@ -633,6 +638,7 @@ export function ExitTable({
     rotateRequest.isPending && active !== null && confirmId === active.id;
 
   const hasFilters = slotFilter !== ALL || countryFilter !== ALL;
+  const leaseErrors = leaseErrorCount(snapshot.counts.leaseErrors);
   const clearFilters = () => {
     setSlotFilter(ALL);
     setCountryFilter(ALL);
@@ -702,6 +708,20 @@ export function ExitTable({
           {snapshot.counts.leased}
         </Text>
       </HStack>
+      {leaseErrors === null ? null : (
+        <HStack gap={1} vAlign="center">
+          <Text type="supporting" color="secondary">
+            Lease errors
+          </Text>
+          <Text
+            type="supporting"
+            weight="semibold"
+            hasTabularNumbers
+            data-testid="totals-lease-errors">
+            {leaseErrors}
+          </Text>
+        </HStack>
+      )}
     </HStack>
   );
 
@@ -919,13 +939,13 @@ export function ExitTable({
           <MetadataListItem label="Lease">
             <HStack gap={2} vAlign="center">
               <StatusDot
-                variant={active.leaseConsumer === null ? "neutral" : "success"}
-                label={active.leaseConsumer === null ? "unleased" : "leased"}
+                variant={active.leaseLabel === null ? "neutral" : "success"}
+                label={active.leaseLabel === null ? "unleased" : "leased"}
               />
               <Text
                 type="body"
-                color={active.leaseConsumer === null ? "secondary" : undefined}>
-                {active.leaseConsumer ?? "Unleased"}
+                color={active.leaseLabel === null ? "secondary" : undefined}>
+                {active.leaseLabel ?? "Unleased"}
               </Text>
             </HStack>
           </MetadataListItem>
