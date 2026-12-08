@@ -4,8 +4,8 @@
  * A pure function over the current Leases, the live Exits, the Slot views, and
  * the consumer demands. Exclusivity is proven once, here, so the Durable Object
  * only has to sign the token and send the message. An Exit qualifies only when
- * it is live, its Slot is connected and reported a Gateway, no active Lease
- * holds it, and its country matches the demand.
+ * it is live, its Slot is connected, reported a Gateway, is not draining, and
+ * has hold time left, no active Lease holds it, and its country matches.
  */
 import type { ExitRecord, GatewayAddress, LeaseView, SlotView } from "../pool/protocol.ts";
 
@@ -27,6 +27,8 @@ export interface LeaseAssignment {
   consumer: string;
   exit: ExitRecord;
   gateway: GatewayAddress;
+  /** The earlier of the Slot's hold deadline and the configured ceiling. */
+  expiresAt: number;
 }
 
 export interface LeaseAllocationInput {
@@ -35,6 +37,8 @@ export interface LeaseAllocationInput {
   exits: readonly ExitRecord[];
   slots: readonly SlotView[];
   demands: readonly LeaseDemand[];
+  /** The Lease ceiling; the Slot's hold deadline may end a Lease sooner. */
+  leaseMaxMs?: number;
   now: number;
 }
 
@@ -49,9 +53,13 @@ export function clampParallel(value: number): number {
  * its existing count, so a second call offers only the difference up to its
  * parallel bound. Demands are served in rounds so one consumer cannot take the
  * whole supply before the next is considered.
+ *
+ * A Slot that is draining keeps the Leases it holds but is offered no new ones,
+ * and a Slot whose hold is over offers nothing at all.
  */
 export function allocateLeases(input: LeaseAllocationInput): LeaseAssignment[] {
   const { now } = input;
+  const leaseMaxMs = input.leaseMaxMs ?? MAX_LEASE_MS;
   const active = input.leases.filter((lease) => lease.expiresAt > now);
   const used = new Set(active.map((lease) => lease.exit));
   const held = new Map<string, number>();
@@ -64,7 +72,13 @@ export function allocateLeases(input: LeaseAllocationInput): LeaseAssignment[] {
     .filter((record) => record.live)
     .filter((record) => {
       const slot = slots.get(record.slot);
-      return slot !== undefined && slot.connected && slot.gateway !== null;
+      return (
+        slot !== undefined &&
+        slot.connected &&
+        slot.gateway !== null &&
+        slot.runtime !== "draining" &&
+        (slot.holdUntil === null || slot.holdUntil > now)
+      );
     })
     .sort(
       (left, right) =>
@@ -95,7 +109,12 @@ export function allocateLeases(input: LeaseAllocationInput): LeaseAssignment[] {
       if (slot === undefined || slot.gateway === null) continue;
       used.add(exitKey(record));
       entry.remaining -= 1;
-      assignments.push({ consumer: entry.consumer, exit: record, gateway: slot.gateway });
+      assignments.push({
+        consumer: entry.consumer,
+        exit: record,
+        gateway: slot.gateway,
+        expiresAt: Math.min(now + leaseMaxMs, slot.holdUntil ?? Number.POSITIVE_INFINITY),
+      });
       offered = true;
     }
   }

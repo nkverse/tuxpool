@@ -252,6 +252,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   let stopRequested = false;
   let draining = false;
   let holding = false;
+  let holdUntil: number | null = null;
   let gateway: SocksServer | null = null;
 
   const totals = () => {
@@ -306,6 +307,8 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         runId: options.runId ?? null,
         // The address the Slot's tunnel published; null until one is running.
         gateway: gateway === null ? null : { host: gateway.host, port: gateway.port },
+        // The same deadline the hold loop uses; a Lease must not outlive it.
+        holdUntil,
       });
     } catch (error) {
       log(`report failed (${(error as Error).message})`);
@@ -825,6 +828,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   }
 
   const until = Date.now() + (options.holdMinutes ?? 30) * 60_000;
+  holdUntil = until;
   await startSlotGateway();
   holding = true;
   publish();
@@ -914,6 +918,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   // report would be the last tick's, not the end of the Cycle. The Gateway is
   // stopped first, so the last report carries no address.
   await stopSlotGateway();
+  holdUntil = null;
   publish();
   for (const builder of builders) builder.stop();
   await releaseRegistry();

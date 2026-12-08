@@ -130,6 +130,7 @@ export function deriveSlotRows(
       allowance: null,
       runId: null,
       gateway: null,
+      holdUntil: null,
       connectedAt: null,
       lastSeen: now,
       runtime: "awaiting-supervisor",

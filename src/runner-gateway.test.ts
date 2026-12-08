@@ -261,6 +261,36 @@ test("the gateway stops when the cycle ends and the slot reports no address", as
   }
 });
 
+test("the holding report carries the hold deadline and the final report clears it", async () => {
+  const relay = await refillRelay();
+  const reports: RunnerReport[] = [];
+  try {
+    await runSlot({
+      ...options(relay, { holdMinutes: 0.01 }),
+      slot: "local",
+      leaseSecret: LEASE_SECRET,
+      report: (report) => reports.push(report),
+    });
+
+    const holding = reports.filter((report) => report.gateway !== null);
+    assert.ok(holding.length > 0, "the slot reported its hold");
+    const deadlines = new Set(holding.map((report) => report.holdUntil));
+    assert.equal(deadlines.size, 1, "every holding report names the same deadline");
+    const [deadline] = [...deadlines];
+    assert.equal(typeof deadline, "number", "a holding report carries its hold deadline");
+    assert.equal(reports.at(-1)?.holdUntil, null, "the final report clears it");
+    assert.equal(reports.at(-1)?.gateway, null, "the final report carries no address");
+    assert.ok(
+      reports
+        .filter((report) => report.phase === "building")
+        .every((report) => report.holdUntil === null),
+      "before the hold there is no deadline to report",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
 test("a blank lease secret starts no gateway and reports no address", async () => {
   const relay = await refillRelay();
   const reports: RunnerReport[] = [];

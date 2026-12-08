@@ -93,6 +93,9 @@ export interface Lease {
 /** A Lease as the snapshot publishes it: no credential, plus its consumer. */
 export type LeaseView = Omit<Lease, "password"> & { consumer: string };
 
+/** Why the Pool ended a Lease; the consumer hears exactly one per Lease. */
+export type LeaseLostReason = "dead" | "expired" | "unregistered" | "slot-gone";
+
 /** One hop in the chain a child exit is dialled through, root first. */
 export interface RelayHop {
   /** The relay server serving this hop's port. */
@@ -174,6 +177,11 @@ export interface SlotView {
   runId: string | null;
   /** The Gateway this Slot published, or null while it runs none. */
   gateway: GatewayAddress | null;
+  /**
+   * Epoch ms when the runner's hold ends, set from the same deadline its hold
+   * loop uses. A Lease never outlives it; null before the hold and after it.
+   */
+  holdUntil: number | null;
   connectedAt: number | null;
   lastSeen: number;
   /** What the slot is actually doing now; independent of `desired`. */
@@ -295,6 +303,11 @@ export interface RunnerReport {
    */
   gateway?: GatewayAddress | null;
   /**
+   * Epoch ms when the hold ends; null before it starts and in the final report.
+   * The same deadline the hold loop uses, so a Lease can never outlive it.
+   */
+  holdUntil?: number | null;
+  /**
    * Supply state, optional so a stored report from before the saturation rule
    * still loads. `filling` still has Changes to spend, `saturated` is waiting out
    * a measured empty streak, `exhausted` was refused by the relay itself.
@@ -326,6 +339,7 @@ export type ServerMessage =
   | { type: "snapshot"; snapshot: PoolSnapshot }
   | { type: "command"; command: CommandRecord }
   | { type: "lease"; lease: Lease }
+  | { type: "lease-lost"; id: string; reason: LeaseLostReason }
   | { type: "pong"; at: number }
   | { type: "error"; message: string };
 

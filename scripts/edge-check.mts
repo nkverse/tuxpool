@@ -212,6 +212,29 @@ async function waitForLeases(
   throw new Error(`timed out waiting for ${count} Leases (${label})`);
 }
 
+type LeaseLoss = Extract<ServerMessage, { type: "lease-lost" }>;
+
+/** Every Lease loss a socket has been told about, newest last. */
+function lossesOf(state: Pending): LeaseLoss[] {
+  return state.messages.filter((message): message is LeaseLoss => message.type === "lease-lost");
+}
+
+function waitForLoss(
+  state: Pending,
+  id: string,
+  reason: LeaseLoss["reason"],
+  label: string,
+  timeoutMs = 10_000,
+): Promise<LeaseLoss> {
+  return waitFor(
+    state,
+    (message) =>
+      message.type === "lease-lost" && message.id === id && message.reason === reason,
+    label,
+    timeoutMs,
+  ) as Promise<LeaseLoss>;
+}
+
 /** Poll the HTTP snapshot for a state the next broadcast will also carry. */
 async function waitForSnapshot(
   match: (snapshot: PoolSnapshot) => boolean,
@@ -1827,6 +1850,278 @@ async function main(): Promise<void> {
     ok("the lease checks clean up after themselves");
   }
   // --- end Lease feed -------------------------------------------------------
+
+  // --- Lease loss and expiry -----------------------------------------------
+  // Each reason is driven over the real Worker: an Exit that leaves the
+  // registry, a probe that failed first, a duplicate eviction, a hold that ends,
+  // a Slot that drops its Gateway, and a Slot that disconnects.
+  if (!isLoopbackPool) {
+    console.log("  --  lease loss checks skipped: they need a loopback pool");
+  } else {
+    const lossSlot = `edge-loss-${octet()}`;
+    const expirySlot = `edge-loss-exp-${octet()}`;
+    const goneSlot = `edge-loss-gone-${octet()}`;
+    const drainSlot = `edge-loss-drain-${octet()}`;
+    const lossBasePort = 33_000 + Math.floor(Math.random() * 400);
+    const lossGateway = {
+      host: "127.0.0.1",
+      port: 45_000 + Math.floor(Math.random() * 500),
+    };
+    const lossRecords: ExitRecord[] = [];
+
+    const lossExit = (
+      n: number,
+      slot: string,
+      over: Partial<ExitRecord> = {},
+    ): ExitRecord => {
+      const record = exit({
+        ip: ip(140 + n),
+        port: lossBasePort + n,
+        slot,
+        country: "United States",
+        requestedCountry: "US",
+        relayCountryIso: "US",
+        registryCountry: "US",
+        probedCountry: "US",
+        probedIp: ip(140 + n),
+        probeOk: true,
+        lastProbeAt: Date.now(),
+        probeExpiresAt: Date.now() + 2 * 60_000,
+        live: false,
+        firstSeen: Date.now() + n,
+        ...over,
+      });
+      lossRecords.push(record);
+      return record;
+    };
+
+    const attachRunner = async (slot: string): Promise<{ ws: WebSocket; state: Pending }> => {
+      const runner = await socket({ role: "runner", slot });
+      await waitFor(runner.state, (m) => m.type === "hello", `${slot} hello`);
+      return runner;
+    };
+
+    const reportHolding = (
+      runner: { ws: WebSocket },
+      slot: string,
+      over: Record<string, unknown> = {},
+    ): void => {
+      runner.ws.send(
+        JSON.stringify({
+          type: "report",
+          report: {
+            slot,
+            bucket: "203.0.113.9",
+            country: "US",
+            phase: "holding",
+            leasable: 4,
+            uniqueIps: 4,
+            changesSpent: 0,
+            allowance: null,
+            runId: `run-${slot}`,
+            gateway: lossGateway,
+            ...over,
+          },
+        }),
+      );
+    };
+
+    const attachConsumer = async (parallel = 1): Promise<{ ws: WebSocket; state: Pending }> => {
+      const consumer = await consumerSocket();
+      await waitFor(consumer.state, (m) => m.type === "hello", "loss consumer hello");
+      consumer.ws.send(JSON.stringify({ type: "demand", parallel, country: "US" }));
+      return consumer;
+    };
+
+    const openSlot = async (
+      slot: string,
+    ): Promise<{ ws: WebSocket; state: Pending }> => {
+      const runner = await attachRunner(slot);
+      reportHolding(runner, slot);
+      await waitForSnapshot(
+        (snapshot) =>
+          snapshot.slots.some(
+            (entry) => entry.slot === slot && entry.gateway?.port === lossGateway.port,
+          ),
+        `${slot} Gateway`,
+      );
+      return runner;
+    };
+
+    const lossRunner = await openSlot(lossSlot);
+
+    const recordUnregistered = lossExit(1, lossSlot);
+    await api<RegisterResult>("/v1/register", { record: recordUnregistered });
+    const consumerUnregistered = await attachConsumer();
+    const [leaseUnregistered] = await waitForLeases(
+      consumerUnregistered.state,
+      1,
+      "the unregistered Lease",
+    );
+    assert.ok(leaseUnregistered !== undefined);
+    await api("/v1/unregister", {
+      ip: recordUnregistered.ip,
+      port: recordUnregistered.port,
+      slot: lossSlot,
+    });
+    await waitForLoss(
+      consumerUnregistered.state,
+      leaseUnregistered.id,
+      "unregistered",
+      "the unregistered reason",
+    );
+    assert.equal(
+      (await api<PoolSnapshot>("/v1/snapshot")).leases.some(
+        (lease) => lease.id === leaseUnregistered.id,
+      ),
+      false,
+      "an unregistered Lease leaves the snapshot",
+    );
+    consumerUnregistered.ws.close();
+    await delay(150);
+    ok("an unregistered Exit reaches its consumer as lease-lost unregistered");
+
+    const recordDead = lossExit(2, lossSlot);
+    await api<RegisterResult>("/v1/register", { record: recordDead });
+    const consumerDead = await attachConsumer();
+    const [leaseDead] = await waitForLeases(consumerDead.state, 1, "the doomed Lease");
+    assert.ok(leaseDead !== undefined);
+    await api<RegisterResult>("/v1/register", {
+      record: {
+        ...recordDead,
+        probeOk: false,
+        probeExpiresAt: Date.now() - 1,
+        probeFailure: "dial ECONNREFUSED",
+      },
+    });
+    await api("/v1/unregister", {
+      ip: recordDead.ip,
+      port: recordDead.port,
+      slot: lossSlot,
+    });
+    await waitForLoss(consumerDead.state, leaseDead.id, "dead", "the dead reason");
+    consumerDead.ws.close();
+    await delay(150);
+    ok("a probe failure that retires an Exit reaches its consumer as lease-lost dead");
+
+    const recordDuplicate = lossExit(3, lossSlot);
+    await api<RegisterResult>("/v1/register", { record: recordDuplicate });
+    const consumerDuplicate = await attachConsumer();
+    const [leaseDuplicate] = await waitForLeases(consumerDuplicate.state, 1, "the shadowed Lease");
+    assert.ok(leaseDuplicate !== undefined);
+    const duplicate = lossExit(4, lossSlot, {
+      ip: recordDuplicate.ip,
+      probedIp: recordDuplicate.ip,
+      firstSeen: 1,
+    });
+    await api<RegisterResult>("/v1/register", { record: duplicate });
+    await waitForLoss(
+      consumerDuplicate.state,
+      leaseDuplicate.id,
+      "unregistered",
+      "the duplicate-eviction reason",
+    );
+    consumerDuplicate.ws.close();
+    await delay(150);
+    await api("/v1/unregister", { ip: duplicate.ip, port: duplicate.port, slot: lossSlot });
+    ok("a duplicate eviction reaches the shadowed Lease as lease-lost unregistered");
+
+    const expiryRunner = await openSlot(expirySlot);
+    const expiryRecord = lossExit(5, expirySlot);
+    await api<RegisterResult>("/v1/register", { record: expiryRecord });
+    const holdUntil = Date.now() + 2_500;
+    reportHolding(expiryRunner, expirySlot, { holdUntil });
+    await waitForSnapshot(
+      (snapshot) =>
+        snapshot.slots.find((entry) => entry.slot === expirySlot)?.holdUntil === holdUntil,
+      "the Slot's hold deadline",
+    );
+    const expiryConsumer = await attachConsumer();
+    const [leaseExpiring] = await waitForLeases(expiryConsumer.state, 1, "the expiring Lease");
+    assert.ok(leaseExpiring !== undefined);
+    assert.equal(leaseExpiring.expiresAt, holdUntil, "the hold deadline bounds the Lease");
+    await waitForLoss(
+      expiryConsumer.state,
+      leaseExpiring.id,
+      "expired",
+      "the expired reason",
+      10_000,
+    );
+    const afterExpiry = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(
+      afterExpiry.leases.some((lease) => lease.id === leaseExpiring.id),
+      false,
+      "an expired Lease leaves the snapshot",
+    );
+    assert.equal(
+      leasesOf(expiryConsumer.state).some(
+        (lease) =>
+          lease.id !== leaseExpiring.id && lease.exit === leaseExpiring.exit,
+      ),
+      false,
+      "an ended hold offers no replacement Lease",
+    );
+    expiryConsumer.ws.close();
+    expiryRunner.ws.close();
+    await delay(150);
+    ok("a Lease expires at the Slot's hold deadline and the alarm reports lease-lost expired");
+
+    const goneRunner = await openSlot(goneSlot);
+    const goneRecord = lossExit(6, goneSlot);
+    await api<RegisterResult>("/v1/register", { record: goneRecord });
+    const consumerGone = await attachConsumer();
+    const [leaseGone] = await waitForLeases(consumerGone.state, 1, "the disconnected Lease");
+    assert.ok(leaseGone !== undefined);
+    goneRunner.ws.close();
+    await waitForLoss(consumerGone.state, leaseGone.id, "slot-gone", "the disconnect reason");
+    consumerGone.ws.close();
+    await delay(150);
+    await api("/v1/unregister", { ip: goneRecord.ip, port: goneRecord.port, slot: goneSlot });
+    ok("a Slot disconnect reaches its consumer as lease-lost slot-gone");
+
+    const drainRunner = await openSlot(drainSlot);
+    const drainRecord = lossExit(7, drainSlot);
+    await api<RegisterResult>("/v1/register", { record: drainRecord });
+    const consumerDrain = await attachConsumer();
+    const [leaseDraining] = await waitForLeases(consumerDrain.state, 1, "the draining Lease");
+    assert.ok(leaseDraining !== undefined);
+    const drainCommand = await control({ action: "drain", slot: drainSlot });
+    assert.equal(drainCommand.status, "delivered");
+    drainRunner.ws.send(JSON.stringify({ type: "ack", id: drainCommand.id, ok: true }));
+    await waitForSnapshot(
+      (snapshot) =>
+        snapshot.slots.find((entry) => entry.slot === drainSlot)?.runtime === "draining",
+      "the drain to be acknowledged",
+    );
+    const drainSecond = lossExit(8, drainSlot);
+    await api<RegisterResult>("/v1/register", { record: drainSecond });
+    await delay(400);
+    assert.equal(lossesOf(consumerDrain.state).length, 0, "starting a drain loses nothing");
+    assert.equal(
+      leasesOf(consumerDrain.state).length,
+      1,
+      "a draining Slot is offered no new Lease",
+    );
+    assert.equal(
+      (await api<PoolSnapshot>("/v1/snapshot")).leases.some(
+        (lease) => lease.id === leaseDraining.id,
+      ),
+      true,
+      "a draining Slot keeps the Lease it holds",
+    );
+    reportHolding(drainRunner, drainSlot, { gateway: null });
+    await waitForLoss(consumerDrain.state, leaseDraining.id, "slot-gone", "the drain completion");
+    consumerDrain.ws.close();
+    drainRunner.ws.close();
+    ok("a drain keeps its Leases, takes none, and ends them as slot-gone when the Slot is gone");
+
+    for (const record of lossRecords) {
+      await api("/v1/unregister", { ip: record.ip, port: record.port, slot: record.slot });
+    }
+    lossRunner.ws.close();
+    ok("the lease loss checks clean up after themselves");
+  }
+  // --- end Lease loss and expiry -------------------------------------------
 
   // --- start parameter validation ------------------------------------------
   // A start whose country or params fail the same validator the config uses

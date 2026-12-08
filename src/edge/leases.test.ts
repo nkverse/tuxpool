@@ -48,6 +48,7 @@ function slot(over: Partial<SlotView> & Pick<SlotView, "slot">): SlotView {
     allowance: null,
     runId: null,
     gateway: { host: "127.0.0.1", port: 41_000 },
+    holdUntil: null,
     connectedAt: NOW,
     lastSeen: NOW,
     runtime: "holding",
@@ -285,6 +286,57 @@ test("parallel is clamped to zero through the maximum", () => {
   assert.equal(MAX_CONSUMER_PARALLEL, 64);
   assert.equal(clampParallel(1_000), MAX_CONSUMER_PARALLEL);
   assert.equal(clampParallel(Number.NaN), 0);
+});
+
+test("a draining Slot is offered no new Leases and a finished hold offers nothing", () => {
+  const exits = [
+    exit({ ip: "198.51.100.1", port: 30_001, slot: "slot-a", firstSeen: 1 }),
+    exit({ ip: "198.51.100.2", port: 30_002, slot: "slot-a", firstSeen: 2 }),
+  ];
+
+  const draining = allocateLeases({
+    leases: [
+      { consumer: "consumer-1", exit: "198.51.100.1:30001", expiresAt: NOW + 60_000 },
+    ],
+    exits,
+    slots: [slot({ slot: "slot-a", runtime: "draining" })],
+    demands: [demand("consumer-1", 2)],
+    now: NOW,
+  });
+  assert.deepEqual(draining, [], "a draining Slot takes no second Lease");
+
+  const finished = allocateLeases({
+    leases: [],
+    exits,
+    slots: [slot({ slot: "slot-a", holdUntil: NOW - 1 })],
+    demands: [demand("consumer-1", 2)],
+    now: NOW,
+  });
+  assert.deepEqual(finished, [], "a Slot past its hold offers nothing");
+});
+
+test("a Lease expires at the earlier of the Slot's hold deadline and the ceiling", () => {
+  const exits = [exit({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" })];
+
+  const held = allocateLeases({
+    leases: [],
+    exits,
+    slots: [slot({ slot: "slot-a", holdUntil: NOW + 5_000 })],
+    demands: [demand("consumer-1", 1)],
+    leaseMaxMs: 60_000,
+    now: NOW,
+  });
+  assert.equal(held[0]?.expiresAt, NOW + 5_000, "the hold deadline comes first");
+
+  const ceiling = allocateLeases({
+    leases: [],
+    exits,
+    slots: [slot({ slot: "slot-a", holdUntil: NOW + 120_000 })],
+    demands: [demand("consumer-1", 1)],
+    leaseMaxMs: 60_000,
+    now: NOW,
+  });
+  assert.equal(ceiling[0]?.expiresAt, NOW + 60_000, "the ceiling bounds a longer hold");
 });
 
 test("an empty pool sends nothing rather than failing", () => {

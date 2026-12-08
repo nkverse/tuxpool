@@ -50,6 +50,7 @@ import type {
   CommandRequest,
   GatewayAddress,
   Lease,
+  LeaseLostReason,
   LeaseView,
   PoolSnapshot,
   RunnerReport,
@@ -114,6 +115,8 @@ interface RuntimeSlotView {
   runId: string | null;
   /** The Gateway the Slot last published, or null when it runs none. */
   gateway: GatewayAddress | null;
+  /** Epoch ms when the Slot's hold ends; null before the hold and after it. */
+  holdUntil: number | null;
   connectedAt: number | null;
   lastSeen: number;
   runtime: RuntimeState;
@@ -324,6 +327,12 @@ export class PoolObject implements DurableObject {
         this.applySlotTransition(slot, { type: "RUNNER_CONNECTED", at: now }, now, { touch: false });
       }
     }
+
+    // A Lease cannot outlive the runner socket that serves it. A hibernated
+    // socket survives here, so a Slot missing from this set is really gone.
+    for (const lease of [...this.state.leases]) {
+      if (!live.has(lease.slot)) this.loseLease(lease, "slot-gone");
+    }
   }
 
   /**
@@ -408,6 +417,11 @@ export class PoolObject implements DurableObject {
         target = Math.min(target, command.ackDeadlineAt);
       }
     }
+    // A Lease ends at its own deadline, so the alarm must wake for it even when
+    // the reconcile window is still far away.
+    for (const lease of this.state.leases) {
+      target = Math.min(target, lease.expiresAt);
+    }
     await this.ctx.storage.setAlarm(Math.max(target, now + 1));
   }
 
@@ -490,8 +504,10 @@ export class PoolObject implements DurableObject {
     for (const other of Object.values(this.state.exits)) applyLiveness(other, now);
     const { keep, evicted } = reconcile(Object.values(this.state.exits));
     for (const loser of evicted) {
-      delete this.state.exits[recordKey(loser)];
+      const key = recordKey(loser);
+      delete this.state.exits[key];
       this.state.duplicatesRemoved += 1;
+      this.loseExitLeases(key, removalReason(loser));
     }
 
     const survived = keep.some((kept) => recordKey(kept) === key);
@@ -540,6 +556,7 @@ export class PoolObject implements DurableObject {
       if (now - record.lastSeen > ttl) {
         delete this.state.exits[key];
         dropped.push(record);
+        this.loseExitLeases(key, removalReason(record));
         changed = true;
       }
     }
@@ -558,6 +575,7 @@ export class PoolObject implements DurableObject {
       if (view.connected) continue;
       delete this.state.slots[slot];
       this.slotActors.delete(slot);
+      this.loseSlotLeases(slot, "slot-gone");
       if (orphanRunning) delete this.state.desired[slot];
       // A deleted slot view changes the snapshot even when no exit went with
       // it, so it must be persisted and pushed like any other mutation.
@@ -716,6 +734,7 @@ export class PoolObject implements DurableObject {
     const record = this.state.exits[key];
     if (record === undefined || record.slot !== slot) return false;
     delete this.state.exits[key];
+    this.loseExitLeases(key, removalReason(record));
     await this.fulfillDemands();
     await this.persist();
     this.broadcast();
@@ -923,6 +942,7 @@ export class PoolObject implements DurableObject {
       allowance: null,
       runId: null,
       gateway: null,
+      holdUntil: null,
       connectedAt: null,
       lastSeen: now,
       runtime: intent === "stopped" ? "stopped" : "awaiting-supervisor",
@@ -1385,6 +1405,8 @@ export class PoolObject implements DurableObject {
             this.settleStopped(attachment.slot, now);
           }
         }
+        // The Leases went with the tree, whether or not a view survived.
+        this.loseSlotLeases(attachment.slot, "slot-gone");
         await this.persist();
         this.broadcast();
       }
@@ -1451,6 +1473,37 @@ export class PoolObject implements DurableObject {
   }
 
   /**
+   * End one Lease and tell the one socket that owns it. A lost Lease is removed
+   * and never revived; its Exit may be offered again as a new Lease.
+   */
+  private loseLease(lease: StoredLease, reason: LeaseLostReason): void {
+    this.state.leases = this.state.leases.filter((entry) => entry.id !== lease.id);
+    const socket = this.consumerSocket(lease.socketId);
+    if (socket !== null) this.send(socket, { type: "lease-lost", id: lease.id, reason });
+  }
+
+  /** End every Lease on a Slot; the reason is the Slot's, not the Exit's. */
+  private loseSlotLeases(slot: string, reason: LeaseLostReason): void {
+    for (const lease of this.state.leases.filter((entry) => entry.slot === slot)) {
+      this.loseLease(lease, reason);
+    }
+  }
+
+  /** End every Lease that points at one registry key. */
+  private loseExitLeases(exit: string, reason: LeaseLostReason): void {
+    for (const lease of this.state.leases.filter((entry) => entry.exit === exit)) {
+      this.loseLease(lease, reason);
+    }
+  }
+
+  /** Expire every Lease whose deadline arrived; the alarm and allocator share this. */
+  private expireLeases(now: number): boolean {
+    const expired = this.state.leases.filter((lease) => lease.expiresAt <= now);
+    for (const lease of expired) this.loseLease(lease, "expired");
+    return expired.length > 0;
+  }
+
+  /**
    * Turn the allocator's decision into signed Leases and push them. The
    * allocator never sees a token; this is the only place one is minted. A blank
    * pool token means no Leases, because the Gateway could not verify them.
@@ -1458,9 +1511,7 @@ export class PoolObject implements DurableObject {
   private async fulfillDemands(): Promise<boolean> {
     const secret = this.env.POOL_TOKEN;
     const now = Date.now();
-    const active = this.state.leases.filter((lease) => lease.expiresAt > now);
-    let changed = active.length !== this.state.leases.length;
-    this.state.leases = active;
+    let changed = this.expireLeases(now);
     if (secret === "" || this.demands.size === 0) return changed;
 
     const demands = [...this.demands.values()];
@@ -1472,6 +1523,7 @@ export class PoolObject implements DurableObject {
       })),
       slots: Object.values(this.state.slots).map((view) => this.slotView(view.slot, now)),
       demands,
+      leaseMaxMs: this.leaseMaxMs,
       now,
     });
 
@@ -1481,7 +1533,7 @@ export class PoolObject implements DurableObject {
       const socket = this.consumerSocket(demand.socketId);
       if (socket === null) continue;
       const id = crypto.randomUUID();
-      const expiresAt = now + this.leaseMaxMs;
+      const expiresAt = assignment.expiresAt;
       const exit = exitKey(assignment.exit);
       let password: string;
       try {
@@ -1529,9 +1581,13 @@ export class PoolObject implements DurableObject {
     view.allowance = report.allowance;
     view.runId = report.runId ?? view.runId ?? null;
     view.gateway = readGateway(report.gateway);
+    view.holdUntil = typeof report.holdUntil === "number" ? report.holdUntil : null;
     view.connected = true;
     view.connectedAt = view.connectedAt ?? now;
     view.lastSeen = now;
+    // A Slot that publishes no address cannot serve the Leases it handed out,
+    // and nothing re-points them at another Exit.
+    if (view.gateway === null) this.loseSlotLeases(report.slot, "slot-gone");
 
     // A report is an input, never a write: a stopped intent leaves the runtime
     // alone, and a non-holding report only refreshes the facts.
@@ -1623,6 +1679,7 @@ export class PoolObject implements DurableObject {
         allowance: null,
         runId: null,
         gateway: null,
+        holdUntil: null,
         connectedAt: null,
         lastSeen: intent?.updatedAt ?? now,
         runtime,
@@ -1651,6 +1708,7 @@ export class PoolObject implements DurableObject {
       allowance: view.allowance,
       runId: view.runId,
       gateway: view.gateway,
+      holdUntil: view.holdUntil,
       connectedAt: view.connectedAt,
       lastSeen: view.lastSeen,
       runtime: view.runtime,
@@ -1755,7 +1813,7 @@ export class PoolObject implements DurableObject {
   async alarm(): Promise<void> {
     await this.prune(DEFAULT_EXIT_TTL_MS);
     const now = Date.now();
-    let changed = false;
+    let changed = this.expireLeases(now);
     const justLost = new Set<string>();
 
     for (const slot of Object.keys(this.state.slots)) {
@@ -1787,7 +1845,9 @@ export class PoolObject implements DurableObject {
       changed = true;
     }
 
-    if (changed) {
+    // A freed Exit is offered again in this same pass, under a new Lease id.
+    const filled = await this.fulfillDemands();
+    if (changed || filled) {
       await this.persist();
       this.broadcast();
     }
@@ -1825,6 +1885,17 @@ function toWireCommand(command: StoredCommand): CommandRecord {
     status: command.status,
     result: command.result,
   };
+}
+
+/**
+ * Why an Exit left the pool. A probe that failed before the Exit was removed
+ * is the one cause a consumer must hear as `dead`; every other removal is
+ * `unregistered`.
+ */
+function removalReason(record: ExitRecord): LeaseLostReason {
+  return record.probeFailure !== null && record.probeFailure !== undefined
+    ? "dead"
+    : "unregistered";
 }
 
 /** A Lease as the snapshot publishes it: no token, no socket, plus its consumer. */
@@ -1929,6 +2000,7 @@ function migrateSlot(
     allowance: typeof record.allowance === "number" ? record.allowance : null,
     runId: typeof record.runId === "string" ? record.runId : null,
     gateway: readGateway(record.gateway),
+    holdUntil: typeof record.holdUntil === "number" ? record.holdUntil : null,
     connectedAt: typeof record.connectedAt === "number" ? record.connectedAt : null,
     lastSeen: typeof record.lastSeen === "number" ? record.lastSeen : now,
     runtime,

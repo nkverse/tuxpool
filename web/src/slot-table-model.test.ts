@@ -20,6 +20,7 @@ function slot(overrides: Partial<SlotView>): SlotView {
     allowance: null,
     runId: null,
     gateway: null,
+    holdUntil: null,
     connectedAt: null,
     lastSeen: NOW - 5_000,
     runtime: "awaiting-supervisor",
