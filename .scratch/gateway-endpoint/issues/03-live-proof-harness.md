@@ -20,11 +20,11 @@ Spec: user stories 13, 28, 29. This harness is used by 04 and 07 and is supersed
 ## Comments
 
 - Branch: `ticket/gp-03`
-- Commit: `ca54bae1e80bb0631cb4b073041d68614daa9a05`
+- Commits: `ca54bae1` (harness, test and command), `f9f74055` (end the echo read at Content-Length or the zero chunk)
 - Command: `npm run live:proof` (`scripts/live-proof.mts`)
 - Evidence line: `live-proof lease=<id> slot=<slot> exit=<ip> gateway=<host>:<port> observed=<ip> echo=<url>`
 - Checks:
-  - `npm test`: 724 pass, 0 fail (includes the 7 new `scripts/live-proof.test.ts` cases)
+  - `npm test`: 734 pass, 0 fail (includes the 8 new `scripts/live-proof.test.ts` cases)
   - `npm run lint`: pass (preflight, typecheck, web typecheck, test typecheck, knip)
   - `npm run check:issues`: pass (gateway-endpoint: 17 tickets)
 - Notes: the proof passes only when the echo names the Lease's Exit address, per D11, so a wrong address is reported as `probe-failed` after the evidence line and the Lease is still released. The token is read from `TUXPOOL_POOL_TOKEN` in the environment only; the command performs no file I/O and never logs the password. `scripts/**/*.test.ts` was added to the test glob and to `tsconfig.test.json` so the test can live next to the script.
