@@ -1,15 +1,15 @@
 [Unit]
 Description=Tuxpool Gateway relay Router
-Documentation=file:///opt/tuxpool/deploy/gateway-relay/README.md
+Documentation=file:///srv/tuxpool/relay/deploy/gateway-relay/README.md
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=tuxpool
-Group=tuxpool
-WorkingDirectory=/opt/tuxpool
-EnvironmentFile=/etc/tuxpool/router.env
+User=relay
+Group=relay
+WorkingDirectory=/srv/tuxpool/relay
+EnvironmentFile=/etc/tuxpool/relay.env
 ExecStart=/usr/bin/env node --import tsx scripts/router.mts
 Restart=on-failure
 RestartSec=2

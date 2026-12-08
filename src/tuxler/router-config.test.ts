@@ -16,15 +16,16 @@ import test from "node:test";
 import {
   RELAY_ADMIN_HOST_ENV,
   RELAY_ADMIN_PORT_ENV,
-  RELAY_BIND_PORT_ENV,
+  RELAY_BIND_MODE_ENV,
   RELAY_DIAL_TIMEOUT_ENV,
   RELAY_MAX_CONNECTIONS_ENV,
   RELAY_MAX_PER_SOURCE_ENV,
-  RELAY_PUBLIC_ENV,
+  RELAY_PUBLIC_BIND_ENV,
   RELAY_ROUTE_DEADLINE_ENV,
   RELAY_ROUTE_PORT_MAX_ENV,
   RELAY_ROUTE_PORT_MIN_ENV,
   RELAY_SOCKS_HOST_ENV,
+  RELAY_SOCKS_PORT_ENV,
   RELAY_TOKEN_ENV,
   RouterConfigError,
   routerConfigFromEnv,
@@ -39,7 +40,7 @@ test("the documented defaults are private, loopback-admin and fail closed on the
   assert.equal(config.bindPort, 1080);
   assert.equal(config.publicBind, false, "a public bind is not the default");
   assert.equal(config.adminHost, "127.0.0.1", "the admin listener is loopback only");
-  assert.equal(config.adminPort, 8791);
+  assert.equal(config.adminPort, 8787);
   assert.equal(config.routePortMin, 39000);
   assert.equal(config.routePortMax, 39999);
   assert.equal(config.routeDeadlineMs, 90_000);
@@ -73,8 +74,8 @@ test("the admin listener refuses a non-loopback host", () => {
 test("an invalid port, range, deadline or cap is refused, not clamped", () => {
   const cases: Array<[string, string]> = [
     [RELAY_SOCKS_HOST_ENV, ""],
-    [RELAY_BIND_PORT_ENV, "0"],
-    [RELAY_BIND_PORT_ENV, "65536"],
+    [RELAY_SOCKS_PORT_ENV, "0"],
+    [RELAY_SOCKS_PORT_ENV, "65536"],
     [RELAY_ADMIN_PORT_ENV, "no"],
     [RELAY_ROUTE_PORT_MIN_ENV, "40000"],
     [RELAY_ROUTE_PORT_MAX_ENV, "38999"],
@@ -82,7 +83,8 @@ test("an invalid port, range, deadline or cap is refused, not clamped", () => {
     [RELAY_MAX_CONNECTIONS_ENV, "0"],
     [RELAY_MAX_PER_SOURCE_ENV, "-1"],
     [RELAY_DIAL_TIMEOUT_ENV, "0"],
-    [RELAY_PUBLIC_ENV, "sometimes"],
+    [RELAY_BIND_MODE_ENV, "sometimes"],
+    [RELAY_PUBLIC_BIND_ENV, "sometimes"],
   ];
   for (const [name, value] of cases) {
     const env: Record<string, string> = { ...BASE };
@@ -103,15 +105,31 @@ test("an invalid port, range, deadline or cap is refused, not clamped", () => {
   }
 });
 
-test("the public bind is an explicit opt-in", () => {
+test("the public bind is an explicit, consistent opt-in", () => {
   assert.equal(routerConfigFromEnv(BASE).publicBind, false);
   for (const value of ["1", "true", "yes", "on"]) {
     assert.equal(
-      routerConfigFromEnv({ ...BASE, [RELAY_PUBLIC_ENV]: value }).publicBind,
+      routerConfigFromEnv({
+        ...BASE,
+        [RELAY_BIND_MODE_ENV]: "public",
+        [RELAY_PUBLIC_BIND_ENV]: value,
+      }).publicBind,
       true,
       `${value} should enable the public bind`,
     );
   }
+  assert.throws(
+    () => routerConfigFromEnv({ ...BASE, [RELAY_BIND_MODE_ENV]: "public" }),
+    (error: unknown) =>
+      error instanceof RouterConfigError && error.message.includes(RELAY_PUBLIC_BIND_ENV),
+    "public mode without the bind flag is refused",
+  );
+  assert.throws(
+    () => routerConfigFromEnv({ ...BASE, [RELAY_PUBLIC_BIND_ENV]: "1" }),
+    (error: unknown) =>
+      error instanceof RouterConfigError && error.message.includes(RELAY_BIND_MODE_ENV),
+    "the bind flag without public mode is refused",
+  );
 });
 
 test("the systemd unit starts the Router from a mode-600 environment file", async () => {
@@ -119,13 +137,13 @@ test("the systemd unit starts the Router from a mode-600 environment file", asyn
     fileURLToPath(new URL("../../deploy/gateway-relay/tuxpool-router.service", import.meta.url)),
     "utf8",
   );
-  assert.match(unit, /EnvironmentFile=\/etc\/tuxpool\/router\.env/);
+  assert.match(unit, /EnvironmentFile=\/etc\/tuxpool\/relay\.env/);
   assert.match(unit, /ExecStart=.*router\.mts/);
   assert.match(unit, /Restart=on-failure/);
   assert.doesNotMatch(unit, /LEASE_SECRET/, "the Router unit carries no signing secret");
 
   const env = await readFile(
-    fileURLToPath(new URL("../../deploy/gateway-relay/router.env.example", import.meta.url)),
+    fileURLToPath(new URL("../../deploy/gateway-relay/relay.env.example", import.meta.url)),
     "utf8",
   );
   assert.match(env, new RegExp(`^${RELAY_TOKEN_ENV}=`, "m"));

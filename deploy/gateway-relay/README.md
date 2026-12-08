@@ -5,27 +5,33 @@ consumer to the Slot named by an unverified lease token, then splices the
 connection to that Slot's Gateway, which verifies the token. The Router holds no
 `LEASE_SECRET`.
 
+The full host build, sshd rules and firewall are in `runbook.md`. This note is
+the service install only.
+
 ## Install
 
+The repository lives at `/srv/tuxpool/relay` (runbook section 8), owned
+`root:relay` with the group read bit set.
+
 ```sh
-install -d -m 0750 /etc/tuxpool
-install -m 600 router.env.example /etc/tuxpool/router.env
-editor /etc/tuxpool/router.env       # set RELAY_TOKEN
-install -m 0644 tuxpool-router.service /etc/systemd/system/tuxpool-router.service
-systemctl daemon-reload
-systemctl enable --now tuxpool-router
+sudo install -m 600 -o root -g root relay.env.example /etc/tuxpool/relay.env
+sudo editor /etc/tuxpool/relay.env       # set RELAY_BIND_HOST and RELAY_TOKEN
+sudo install -m 0644 tuxpool-router.service /etc/systemd/system/tuxpool-router.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now tuxpool-router
 ```
 
-The environment file must be mode 600 and owned by the account in `User=`. A
-missing or invalid value stops the service with a line naming the variable; the
-Router fails closed rather than starting with a default secret.
+The environment file is mode 600 and root-owned; systemd reads it as root before
+dropping to `User=relay`. A missing or invalid value stops the service with a
+line naming the variable. The Router fails closed rather than starting with a
+default secret.
 
 ## Ports
 
 | Listener | Default | Exposure |
 |---|---|---|
-| SOCKS | `127.0.0.1:1080` | Private network by default; public only with `RELAY_PUBLIC=1` |
-| Admin | `127.0.0.1:8791` | Loopback only; reached through the runner's SSH local forward |
+| SOCKS | `<RELAY_BIND_HOST>:1080` | Private network by default; public only with `RELAY_BIND_MODE=public` and `RELAY_PUBLIC_BIND=1` |
+| Admin | `127.0.0.1:8787` | Loopback only; reached through the runner's SSH local forward |
 | Routes | `39000-39999` | The runner's reverse forward allocates a loopback port in this range |
 
 The admin listener serves `POST /v1/route` (with `Authorization: Bearer

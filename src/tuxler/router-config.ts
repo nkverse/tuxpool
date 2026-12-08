@@ -15,8 +15,9 @@
 
 export const RELAY_TOKEN_ENV = "RELAY_TOKEN";
 export const RELAY_SOCKS_HOST_ENV = "RELAY_BIND_HOST";
-export const RELAY_BIND_PORT_ENV = "RELAY_BIND_PORT";
-export const RELAY_PUBLIC_ENV = "RELAY_PUBLIC";
+export const RELAY_SOCKS_PORT_ENV = "RELAY_SOCKS_PORT";
+export const RELAY_BIND_MODE_ENV = "RELAY_BIND_MODE";
+export const RELAY_PUBLIC_BIND_ENV = "RELAY_PUBLIC_BIND";
 export const RELAY_ADMIN_HOST_ENV = "RELAY_ADMIN_HOST";
 export const RELAY_ADMIN_PORT_ENV = "RELAY_ADMIN_PORT";
 export const RELAY_ROUTE_PORT_MIN_ENV = "RELAY_ROUTE_PORT_MIN";
@@ -27,9 +28,9 @@ export const RELAY_MAX_PER_SOURCE_ENV = "RELAY_MAX_CONNECTIONS_PER_SOURCE";
 export const RELAY_DIAL_TIMEOUT_ENV = "RELAY_DIAL_TIMEOUT_MS";
 
 const DEFAULT_BIND_HOST = "127.0.0.1";
-const DEFAULT_BIND_PORT = 1080;
+const DEFAULT_SOCKS_PORT = 1080;
 const DEFAULT_ADMIN_HOST = "127.0.0.1";
-const DEFAULT_ADMIN_PORT = 8791;
+const DEFAULT_ADMIN_PORT = 8787;
 const DEFAULT_ROUTE_PORT_MIN = 39_000;
 const DEFAULT_ROUTE_PORT_MAX = 39_999;
 const DEFAULT_ROUTE_DEADLINE_SECONDS = 90;
@@ -108,6 +109,18 @@ function readBoolean(
   );
 }
 
+function readBindMode(
+  env: Record<string, string | undefined>,
+  name: string,
+  fallback: "private" | "public",
+): "private" | "public" {
+  const value = text(env, name);
+  if (value === undefined || value === "") return fallback;
+  const lowered = value.toLowerCase();
+  if (lowered === "private" || lowered === "public") return lowered;
+  throw new RouterConfigError(`${name} must be private or public, got ${JSON.stringify(value)}`);
+}
+
 function requirePort(name: string, value: number, allowZero = false): number {
   const minimum = allowZero ? 0 : 1;
   if (value < minimum || value > 65_535) {
@@ -126,7 +139,7 @@ export function isLoopbackHost(host: string): boolean {
 /**
  * A bind host that is not reachable from the public internet: loopback,
  * RFC 1918, CGNAT (which includes a Tailscale address), link-local or IPv6 ULA.
- * Anything else needs `RELAY_PUBLIC=1`, because a bearer token crosses it.
+ * Anything else needs `RELAY_PUBLIC_BIND=1`, because a bearer token crosses it.
  */
 export function isPrivateBindHost(host: string): boolean {
   const value = host.trim().toLowerCase();
@@ -165,10 +178,21 @@ export function routerConfigFromEnv(
 
   const bindHost = readString(env, RELAY_SOCKS_HOST_ENV, DEFAULT_BIND_HOST);
   const bindPort = requirePort(
-    RELAY_BIND_PORT_ENV,
-    readInteger(env, RELAY_BIND_PORT_ENV, DEFAULT_BIND_PORT),
+    RELAY_SOCKS_PORT_ENV,
+    readInteger(env, RELAY_SOCKS_PORT_ENV, DEFAULT_SOCKS_PORT),
   );
-  const publicBind = readBoolean(env, RELAY_PUBLIC_ENV, false);
+  const bindMode = readBindMode(env, RELAY_BIND_MODE_ENV, "private");
+  const publicBind = readBoolean(env, RELAY_PUBLIC_BIND_ENV, false);
+  if (bindMode === "public" && !publicBind) {
+    throw new RouterConfigError(
+      `${RELAY_BIND_MODE_ENV}=public requires ${RELAY_PUBLIC_BIND_ENV}=1; the public bind is an explicit opt-in`,
+    );
+  }
+  if (bindMode === "private" && publicBind) {
+    throw new RouterConfigError(
+      `${RELAY_PUBLIC_BIND_ENV}=1 requires ${RELAY_BIND_MODE_ENV}=public; refusing a half-set public opt-in`,
+    );
+  }
 
   const adminHost = readString(env, RELAY_ADMIN_HOST_ENV, DEFAULT_ADMIN_HOST);
   if (!isLoopbackHost(adminHost)) {

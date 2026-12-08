@@ -30,7 +30,8 @@ import {
 import {
   isLoopbackHost,
   isPrivateBindHost,
-  RELAY_PUBLIC_ENV,
+  RELAY_BIND_MODE_ENV,
+  RELAY_PUBLIC_BIND_ENV,
   RELAY_TOKEN_ENV,
   type RouterConfig,
 } from "./router-config";
@@ -242,7 +243,7 @@ export async function startRouter(
   if (!config.publicBind && !isPrivateBindHost(config.bindHost)) {
     throw new Error(
       `the SOCKS listener refuses a public bind (${config.bindHost}); ` +
-        `set ${RELAY_PUBLIC_ENV}=1 to opt in and accept that the bearer token crosses the internet in plaintext`,
+        `set ${RELAY_BIND_MODE_ENV}=public and ${RELAY_PUBLIC_BIND_ENV}=1 to opt in and accept that the bearer token crosses the internet in plaintext`,
     );
   }
   if (!isLoopbackHost(config.adminHost)) {
