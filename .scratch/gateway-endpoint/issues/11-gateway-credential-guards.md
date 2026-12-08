@@ -4,7 +4,7 @@
 
 **Blocked by:** 08
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] An authenticated socket whose Lease expires is closed within one sweep.
 - [ ] A socket whose Exit is removed from the Gateway's held set is closed within one sweep.

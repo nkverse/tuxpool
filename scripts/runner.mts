@@ -18,6 +18,10 @@ import { RemoteRegistry } from "../src/pool/remote-registry.ts";
 import { SlotChannel } from "../src/pool/slot-channel.ts";
 import { runSlot } from "../src/runner.ts";
 import {
+  GATEWAY_LEASE_SOCKET_CAP_ENV,
+  GATEWAY_SWEEP_MS_ENV,
+} from "../src/tuxler/gateway.ts";
+import {
   RELAY_ADMIN_PORT_ENV,
   RELAY_ROUTE_DEADLINE_ENV,
   RELAY_ROUTE_PORT_ENV,
@@ -150,6 +154,10 @@ function envNumber(name: string): number {
 }
 
 const probeIntervalMs = envNumber("EXIT_PROBE_INTERVAL_MS");
+// The Gateway's credential guards: how often an open socket is re-checked, and
+// how many sockets one Lease may hold. Both have library defaults.
+const gatewaySweepMs = envNumber(GATEWAY_SWEEP_MS_ENV);
+const gatewayLeaseSocketCap = envNumber(GATEWAY_LEASE_SOCKET_CAP_ENV);
 // Saturation tuning: K metered-empty purchases and the cooldown. The defaults
 // live in `src/supply.ts`; these two overrides let a measured duplicate rate tune
 // them without a protocol change.
@@ -168,6 +176,8 @@ const result = await runSlot({
   holdMinutes: Number(arg("--hold", "30")),
   pacingMs: Number(arg("--pacing", "5000")),
   ...(Number.isFinite(probeIntervalMs) && probeIntervalMs > 0 ? { probeIntervalMs } : {}),
+  ...(Number.isFinite(gatewaySweepMs) && gatewaySweepMs > 0 ? { gatewaySweepMs } : {}),
+  ...(Number.isFinite(gatewayLeaseSocketCap) ? { gatewayLeaseSocketCap } : {}),
   ...(Number.isFinite(saturationStrikes) && saturationStrikes > 0 ? { saturationStrikes } : {}),
   ...(Number.isFinite(saturationCooldownMs) && saturationCooldownMs > 0
     ? { saturationCooldownMs }
