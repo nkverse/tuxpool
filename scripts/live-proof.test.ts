@@ -97,6 +97,7 @@ function lease(over: Partial<ProbeLease> = {}): ProbeLease {
     gateway: { host: "127.0.0.1", port: 1 },
     username: "lease-1",
     password: TOKEN,
+    expiresAt: Date.now() + 60_000,
     ...over,
   };
 }

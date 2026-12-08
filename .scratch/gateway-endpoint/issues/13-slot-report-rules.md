@@ -4,18 +4,33 @@
 
 **Blocked by:** 08
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] A report whose gateway host or port differs from the previous report ends the Slot's Leases with `gateway-changed`, and the next allocation uses the new endpoint.
-- [ ] A report with the same endpoint after a reconnect keeps the Leases and does not send a terminal event.
-- [ ] A report with a shorter hold moves each Lease's effective expiry earlier; at that deadline the Lease is ended with `expired` and the consumer is told.
-- [ ] A hold beyond 30 minutes still yields an expiry no later than 30 minutes.
-- [ ] A report with a null gateway ends the Slot's Leases with `slot-gone`, and no new Lease is issued until the tunnel is back.
-- [ ] A second `demand` message with a lower parallel ends the newest surplus and leaves the oldest.
-- [ ] A released, expired or demand-reduced Exit is offerable in the same pass; a lost, unregistered, slot-gone or gateway-changed Exit is not.
-- [ ] `countLeasable` returns the same number the allocator would offer under unlimited demand.
-- [ ] `npm test` covers the pure allocator and `npm run verify:worker` covers the report and feed path.
+- [x] A report whose gateway host or port differs from the previous report ends the Slot's Leases with `gateway-changed`, and the next allocation uses the new endpoint.
+- [x] A report with the same endpoint after a reconnect keeps the Leases and does not send a terminal event.
+- [x] A report with a shorter hold moves each Lease's effective expiry earlier; at that deadline the Lease is ended with `expired` and the consumer is told.
+- [x] A hold beyond 30 minutes still yields an expiry no later than 30 minutes.
+- [x] A report with a null gateway ends the Slot's Leases with `slot-gone`, and no new Lease is issued until the tunnel is back.
+- [x] A second `demand` message with a lower parallel ends the newest surplus and leaves the oldest.
+- [x] A released, expired or demand-reduced Exit is offerable in the same pass; a lost, unregistered, slot-gone or gateway-changed Exit is not.
+- [x] `countLeasable` returns the same number the allocator would offer under unlimited demand.
+- [x] `npm test` covers the pure allocator and `npm run verify:worker` covers the report and feed path.
 
 ## Notes
 
 Spec: D8, user stories 41 to 43, 49, 60. "Moved" means the reported endpoint changed; a new loopback port under the same stable endpoint is not a move. The hold shrink is enforced at the Pool's deadline; the Slot drops the Exit at the same deadline and the Gateway sweep closes the socket. The re-offer rule is about one pass, not forever. The lower-demand test can send a raw `demand` over the Worker seam; the client's method to send it arrives in 09.
+
+## Comments
+
+- Branch: `ticket/gp-13`.
+- Commit: `723f81ff` (implementation and tests). Merged `feat/gateway-endpoint` at `cf59efc3`, no conflicts.
+- Move rule: `applyReport` compares the previous and next dialable Gateway. A different host or port ends every Lease on the Slot with `gateway-changed`; a null Gateway ends them with `slot-gone`; the same endpoint changes nothing. A Slot that just moved or vanished is fenced out of that one allocation pass, so the next pass issues on the new endpoint.
+- Hold shrink: every report writes each Lease's effective `expiresAt` to the earlier of its issued expiry and the Slot's `holdUntil`. A deadline already passed ends the Lease with `expired`. A longer hold never extends a Lease past the 30 minute ceiling.
+- Demand reduction: `surplusLeaseIds` in `src/edge/leases.ts` returns the newest surplus Lease ids first, with table order breaking an issuance-time tie. The demand handler ends them with `demand-reduced`, then runs the normal allocation pass, so the freed Exit is offerable at once.
+- Allocator parity: `countLeasable` and `allocateLeases` now share one `offerableExits` predicate.
+- Tests: `src/edge/pool-object.test.ts` adds the move, stable reconnect, hold shrink, hold ceiling, null gateway and lower-demand cases. `src/edge/leases.test.ts` adds the allocator parity and surplus selection cases. `scripts/edge-check.mts` drives the same behaviour over the local Worker, including no-reoffer assertions for unregistered, dead, slot-gone and gateway-changed Exits.
+- `npm test`: pass, 816 tests, 0 fail.
+- `npm run lint`: pass (typecheck, worker typecheck, web typecheck, test typecheck, knip).
+- `npm run verify:worker`: pass, 98 checks, including the five report-rule checks.
+- `npm run check:issues`: pass (`gateway-endpoint: 17 tickets`, `slot-gateway: 8 tickets`).
+- No deviation: the secret layout (14) and the cockpit (15) are untouched.
