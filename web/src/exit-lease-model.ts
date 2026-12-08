@@ -21,7 +21,18 @@ export function leaseByExit(
   return byExit;
 }
 
-/** The consumer label holding an Exit, or `null` when the snapshot offers it. */
-export function leaseHolder(lease: LeaseView | undefined): string | null {
-  return lease === undefined ? null : lease.consumer;
+/**
+ * The Lease column's text: the Lease id is the identity, and the consumer that
+ * holds it is named beside it. The signed token is never part of this view.
+ */
+export function leaseIdentity(lease: LeaseView | undefined): string | null {
+  if (lease === undefined) return null;
+  return lease.consumer === ""
+    ? lease.id
+    : `${lease.id} · ${lease.consumer}`;
+}
+
+/** The refused-token count to show, or `null` while the pool has refused none. */
+export function leaseErrorCount(leaseErrors: number): number | null {
+  return leaseErrors > 0 ? leaseErrors : null;
 }

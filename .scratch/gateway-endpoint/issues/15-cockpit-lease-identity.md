@@ -4,7 +4,7 @@
 
 **Blocked by:** 12
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] The existing `exit-lease-<address>` cell shows the Lease id (and the consumer when present), and does not contain the password.
 - [ ] The token value is absent from the rendered page and from the snapshot payload the cockpit reads.
