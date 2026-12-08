@@ -26,7 +26,7 @@ export const PROTOCOL_VERSION = 1;
  * release can prove the live object is running the code just deployed, instead
  * of an old instance kept alive by its sockets.
  */
-export const SNAPSHOT_SCHEMA = 4;
+export const SNAPSHOT_SCHEMA = 5;
 
 export type { RuntimeState, SlotIntent } from "./deadlines.ts";
 export {
@@ -64,6 +64,34 @@ export interface GatewayAddress {
   host: string;
   port: number;
 }
+
+/**
+ * One Exit reserved for one consumer until release, loss, or expiry. The Pool
+ * never re-points an active Lease at a different Exit.
+ */
+export interface Lease {
+  id: string;
+  /** The Slot that holds the Exit and runs the Gateway. */
+  slot: string;
+  /** The registry key of the Exit, `ip:port`. */
+  exit: string;
+  /** The Exit's egress identity, for the consumer's records. */
+  exitIp: string;
+  /** The address the consumer dials; published by the Slot's tunnel. */
+  gateway: GatewayAddress;
+  /** SOCKS5 username. Constant, so a proxy row is easy to build. */
+  username: "lease";
+  /** SOCKS5 password. The signed token. */
+  password: string;
+  /** The Exit's country, or null when the Slot did not say. */
+  country: string | null;
+  issuedAt: number;
+  /** The earlier of the Exit's rotation deadline and the lease ceiling. */
+  expiresAt: number;
+}
+
+/** A Lease as the snapshot publishes it: no credential, plus its consumer. */
+export type LeaseView = Omit<Lease, "password"> & { consumer: string };
 
 /** One hop in the chain a child exit is dialled through, root first. */
 export interface RelayHop {
@@ -169,6 +197,8 @@ export interface PoolCounts {
   leasable: number;
   slots: number;
   connectedSlots: number;
+  /** Exits currently held by an active Lease. */
+  leased: number;
   /** Duplicates evicted since this pool document was created. */
   duplicatesRemoved: number;
 }
@@ -197,6 +227,8 @@ export interface PoolSnapshot {
   now: number;
   exits: ExitRecord[];
   slots: SlotView[];
+  /** Active Leases, without their signed tokens. */
+  leases: LeaseView[];
   counts: PoolCounts;
   /** Most recent commands, newest last. Bounded by the Durable Object. */
   commands: CommandRecord[];
@@ -277,15 +309,23 @@ export interface RunnerReport {
 }
 
 export type ClientMessage =
-  | { type: "hello"; role: "runner" | "ui" }
+  | { type: "hello"; role: "runner" | "ui" | "consumer" }
   | { type: "report"; report: RunnerReport }
   | { type: "ack"; id: string; ok: boolean; result?: string }
+  | { type: "demand"; parallel: number; country?: string | null }
+  | { type: "release"; id: string }
   | { type: "ping" };
 
 export type ServerMessage =
-  | { type: "hello"; role: "runner" | "ui"; slot: string | null; snapshot: PoolSnapshot }
+  | {
+      type: "hello";
+      role: "runner" | "ui" | "consumer";
+      slot: string | null;
+      snapshot: PoolSnapshot;
+    }
   | { type: "snapshot"; snapshot: PoolSnapshot }
   | { type: "command"; command: CommandRecord }
+  | { type: "lease"; lease: Lease }
   | { type: "pong"; at: number }
   | { type: "error"; message: string };
 
@@ -296,7 +336,7 @@ export interface TicketResponse {
 
 /** The role and slot a verified ticket grants, forwarded to the Durable Object. */
 export interface TicketClaims {
-  role: "runner" | "ui";
+  role: "runner" | "ui" | "consumer";
   slot: string | null;
   /** `runId` and `bucket` ride along so the cockpit knows the workflow run. */
   runId: string | null;

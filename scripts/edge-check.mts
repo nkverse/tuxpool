@@ -1,7 +1,8 @@
 /**
  * End-to-end check of the pool Durable Object.
  *
- *   node --import tsx scripts/edge-check.mts --url http://127.0.0.1:8787 --token dev
+ *   node --import tsx scripts/edge-check.mts --url http://127.0.0.1:8787 --token dev \
+ *     --consumer-token dev-consumer-token
  *
  * It talks to the deployed shape, not to internals: bearer auth, HTTP registry
  * calls, ticketed WebSockets, command delivery and ack. Run it against `wrangler
@@ -14,10 +15,12 @@ import assert from "node:assert/strict";
 
 import type {
   CommandRecord,
+  Lease,
   PoolConfig,
   PoolSnapshot,
   ServerMessage,
 } from "../src/pool/protocol.ts";
+import { verifyLeaseToken } from "../src/pool/protocol.ts";
 import type { ExitRecord, RegisterResult } from "../src/pool/registry.ts";
 
 function arg(name: string, fallback = ""): string {
@@ -30,6 +33,10 @@ const url = arg("--url", process.env.TUXPOOL_POOL_URL ?? "http://127.0.0.1:8787"
   "",
 );
 const token = arg("--token", process.env.TUXPOOL_POOL_TOKEN ?? "dev-token");
+const consumerToken = arg(
+  "--consumer-token",
+  process.env.TUXPOOL_CONSUMER_TOKEN ?? "dev-consumer-token",
+);
 /** Mutation checks that leave permanent state only run against a local workerd. */
 const poolHost = new URL(url).hostname;
 const isLoopbackPool =
@@ -147,17 +154,77 @@ function assertSecurityHeaders(response: Response, label: string): void {
   assert.doesNotMatch(csp, /(?:script-src|connect-src)[^;]*\*/, `${label}: CSP wildcard`);
 }
 
-async function socket(claims: unknown): Promise<{ ws: WebSocket; state: Pending }> {
-  const ticket = await api<{ ticket: string }>("/v1/ticket", claims);
-  assert.ok(ticket.ticket.length > 20, "ticket looks real");
+async function connect(ticket: string): Promise<{ ws: WebSocket; state: Pending }> {
   const base = url.replace(/^http/, "ws");
-  const ws = new WebSocket(`${base}/v1/socket?ticket=${encodeURIComponent(ticket.ticket)}`);
+  const ws = new WebSocket(`${base}/v1/socket?ticket=${encodeURIComponent(ticket)}`);
   const state = watch(ws);
   await new Promise<void>((resolve, reject) => {
     ws.addEventListener("open", () => resolve(), { once: true });
     ws.addEventListener("error", () => reject(new Error("socket failed to open")), { once: true });
   });
   return { ws, state };
+}
+
+async function socket(claims: unknown): Promise<{ ws: WebSocket; state: Pending }> {
+  const ticket = await api<{ ticket: string }>("/v1/ticket", claims);
+  assert.ok(ticket.ticket.length > 20, "ticket looks real");
+  return connect(ticket.ticket);
+}
+
+/** A consumer trades its own bearer for a `consumer` ticket, never the pool token. */
+async function consumerSocket(): Promise<{ ws: WebSocket; state: Pending }> {
+  const response = await fetch(`${url}/v1/ticket`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${consumerToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ role: "consumer" }),
+  });
+  const text = await response.text();
+  assert.equal(response.status, 200, `consumer ticket expected 200, got ${response.status}: ${text}`);
+  const ticket = JSON.parse(text) as { ticket: string };
+  assert.ok(ticket.ticket.length > 20, "consumer ticket looks real");
+  return connect(ticket.ticket);
+}
+
+/** Lease messages a socket has received, newest wins, one entry per Lease id. */
+function leasesOf(state: Pending): Lease[] {
+  const leases = new Map<string, Lease>();
+  for (const message of state.messages) {
+    if (message.type === "lease") leases.set(message.lease.id, message.lease);
+  }
+  return [...leases.values()];
+}
+
+async function waitForLeases(
+  state: Pending,
+  count: number,
+  label: string,
+  timeoutMs = 10_000,
+): Promise<Lease[]> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const leases = leasesOf(state);
+    if (leases.length >= count) return leases;
+    await delay(50);
+  }
+  throw new Error(`timed out waiting for ${count} Leases (${label})`);
+}
+
+/** Poll the HTTP snapshot for a state the next broadcast will also carry. */
+async function waitForSnapshot(
+  match: (snapshot: PoolSnapshot) => boolean,
+  label: string,
+  timeoutMs = 10_000,
+): Promise<PoolSnapshot> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const snapshot = await api<PoolSnapshot>("/v1/snapshot");
+    if (match(snapshot)) return snapshot;
+    await delay(50);
+  }
+  throw new Error(`timed out waiting for the snapshot to show ${label}`);
 }
 
 const octet = () => 1 + Math.floor(Math.random() * 250);
@@ -1456,6 +1523,310 @@ async function main(): Promise<void> {
     configUi.ws.close();
   }
   // --- end pool config ------------------------------------------------------
+
+  // --- Lease feed -----------------------------------------------------------
+  // The consumer is the third role. These checks need a live runner socket and
+  // leave exits behind, so they only run against a loopback pool.
+  if (!isLoopbackPool) {
+    console.log("  --  lease checks skipped: they need a loopback pool");
+  } else {
+    const leaseCountry = `Q${String.fromCharCode(65 + Math.floor(Math.random() * 26))}`;
+    const leaseSlot = `edge-lease-${octet()}`;
+    const noGatewaySlot = `edge-lease-nogw-${octet()}`;
+    const leaseBasePort = 31_000 + Math.floor(Math.random() * 300);
+    const leaseRecords: ExitRecord[] = [];
+
+    const leaseExit = (n: number, over: Partial<ExitRecord> = {}): ExitRecord => {
+      const record = exit({
+        ip: ip(100 + n),
+        port: leaseBasePort + n,
+        slot: leaseSlot,
+        requestedCountry: leaseCountry,
+        country: leaseCountry,
+        relayCountryIso: leaseCountry,
+        registryCountry: leaseCountry,
+        probedCountry: leaseCountry,
+        probedIp: ip(100 + n),
+        probeOk: true,
+        lastProbeAt: Date.now(),
+        probeExpiresAt: Date.now() + 2 * 60_000,
+        // The probe decides liveness; a writer's own flag is not trusted.
+        live: false,
+        firstSeen: Date.now() + n,
+        ...over,
+      });
+      leaseRecords.push(record);
+      return record;
+    };
+
+    const leaseRunner = await socket({ role: "runner", slot: leaseSlot, runId: "run-lease" });
+    await waitFor(leaseRunner.state, (m) => m.type === "hello", "lease runner hello");
+    const leaseGateway = {
+      host: "127.0.0.1",
+      port: 42_000 + Math.floor(Math.random() * 1_000),
+    };
+    leaseRunner.ws.send(
+      JSON.stringify({
+        type: "report",
+        report: {
+          slot: leaseSlot,
+          bucket: "203.0.113.9",
+          country: leaseCountry,
+          phase: "holding",
+          leasable: 8,
+          uniqueIps: 8,
+          changesSpent: 0,
+          allowance: null,
+          runId: "run-lease",
+          gateway: leaseGateway,
+        },
+      }),
+    );
+    await waitForSnapshot(
+      (snapshot) =>
+        snapshot.slots.some(
+          (slot) => slot.slot === leaseSlot && slot.gateway?.port === leaseGateway.port,
+        ),
+      "the lease slot's Gateway",
+    );
+
+    const operatorConsumerTicket = await fetch(`${url}/v1/ticket`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ role: "consumer" }),
+    });
+    assert.equal(operatorConsumerTicket.status, 403, "the pool token cannot become a consumer");
+    ok("an operator token cannot mint a consumer ticket");
+
+    const consumerRunnerTicket = await fetch(`${url}/v1/ticket`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${consumerToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ role: "runner", slot: leaseSlot }),
+    });
+    assert.equal(consumerRunnerTicket.status, 403, "a consumer cannot become a runner");
+    const consumerUiTicket = await fetch(`${url}/v1/ticket`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${consumerToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ role: "ui" }),
+    });
+    assert.equal(consumerUiTicket.status, 403, "a consumer cannot become a cockpit");
+    ok("a consumer token cannot mint a runner or ui ticket");
+
+    const leaseUi = await socket({ role: "ui" });
+    await waitFor(leaseUi.state, (m) => m.type === "hello", "lease ui hello");
+    leaseUi.ws.send(JSON.stringify({ type: "demand", parallel: 1 }));
+    const uiDemandRefusal = (await waitNext(
+      leaseUi.state,
+      (m) => m.type === "error",
+      "ui demand refusal",
+    )) as Extract<ServerMessage, { type: "error" }>;
+    assert.equal(uiDemandRefusal.message, "demand is only for a consumer socket");
+
+    leaseRunner.ws.send(JSON.stringify({ type: "demand", parallel: 1 }));
+    const runnerDemandRefusal = (await waitNext(
+      leaseRunner.state,
+      (m) => m.type === "error",
+      "runner demand refusal",
+    )) as Extract<ServerMessage, { type: "error" }>;
+    assert.equal(runnerDemandRefusal.message, "demand is only for a consumer socket");
+    ok("an operator socket and a runner socket cannot declare demand");
+
+    const consumerOne = await consumerSocket();
+    const consumerHello = (await waitFor(
+      consumerOne.state,
+      (m) => m.type === "hello",
+      "consumer hello",
+    )) as Extract<ServerMessage, { type: "hello" }>;
+    assert.equal(consumerHello.role, "consumer");
+    assert.equal(consumerHello.snapshot.schema, 5);
+    assert.deepEqual(consumerHello.snapshot.leases, []);
+    assert.equal(consumerHello.snapshot.counts.leased, 0);
+    ok("a consumer ticket opens the feed and receives the snapshot");
+
+    consumerOne.ws.send(
+      JSON.stringify({ type: "demand", parallel: 3, country: leaseCountry }),
+    );
+    await delay(300);
+    assert.deepEqual(leasesOf(consumerOne.state), [], "an empty pool sends no Lease");
+    assert.equal(
+      consumerOne.state.messages.some((message) => message.type === "error"),
+      false,
+      "an empty pool is not an error",
+    );
+    ok("with no live Exit the consumer receives no Lease and no error");
+
+    await api<RegisterResult>("/v1/register", { record: leaseExit(1) });
+    await api<RegisterResult>("/v1/register", { record: leaseExit(2) });
+    const heldOne = await waitForLeases(consumerOne.state, 2, "consumer one leases");
+    assert.ok(heldOne.length <= 3, "parallel 3 never yields more than three Leases");
+    assert.deepEqual(
+      new Set(heldOne.map((lease) => lease.exit)),
+      new Set([`${ip(101)}:${leaseBasePort + 1}`, `${ip(102)}:${leaseBasePort + 2}`]),
+      "only the live matching Exits are leased",
+    );
+    ok("a consumer that declares parallel 3 receives at most three Leases");
+
+    for (const lease of heldOne) {
+      assert.equal(lease.username, "lease");
+      assert.deepEqual(lease.gateway, leaseGateway);
+      assert.equal(lease.country, leaseCountry);
+      assert.ok(lease.exitIp.length > 0);
+      assert.ok(lease.expiresAt > Date.now());
+      const claims = await verifyLeaseToken(token, lease.password, {
+        slot: leaseSlot,
+        exits: new Set([lease.exit]),
+      });
+      assert.equal(claims?.lease, lease.id, "the signed token names its Lease");
+    }
+    ok("each Lease names the Gateway, the lease username, a signed token, the Exit IP, country and expiry");
+
+    const consumerTwo = await consumerSocket();
+    await waitFor(consumerTwo.state, (m) => m.type === "hello", "consumer two hello");
+    consumerTwo.ws.send(JSON.stringify({ type: "demand", parallel: 2, country: leaseCountry }));
+    await api<RegisterResult>("/v1/register", { record: leaseExit(3) });
+    await api<RegisterResult>("/v1/register", { record: leaseExit(4) });
+    const heldOneNow = await waitForLeases(consumerOne.state, 3, "consumer one back to three");
+    const heldTwo = await waitForLeases(consumerTwo.state, 1, "consumer two's first Lease");
+    assert.equal(heldOneNow.length, 3);
+    assert.equal(heldTwo.length, 1);
+    assert.deepEqual(
+      heldOneNow.filter((lease) =>
+        heldTwo.some((other) => other.exit === lease.exit),
+      ),
+      [],
+      "the two consumers hold disjoint Exits",
+    );
+    ok("two consumers never hold the same Exit at once");
+
+    const withLeases = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(withLeases.schema, 5);
+    assert.equal(withLeases.counts.leased, withLeases.leases.length);
+    assert.ok(withLeases.leases.length >= 4);
+    assert.ok(
+      withLeases.leases.every(
+        (lease) =>
+          !("password" in lease) &&
+          typeof lease.consumer === "string" &&
+          lease.gateway !== null,
+      ),
+      "the snapshot carries Leases without their tokens",
+    );
+    ok("the snapshot carries the Lease list and a leased count at schema 5");
+
+    await api<RegisterResult>("/v1/register", { record: leaseExit(5) });
+    const fullTwo = await waitForLeases(consumerTwo.state, 2, "consumer two's second Lease");
+    await api<RegisterResult>("/v1/register", { record: leaseExit(6) });
+
+    const candidate = fullTwo[0];
+    assert.ok(candidate !== undefined);
+    const candidateRecord = leaseRecords.find(
+      (record) => `${record.ip}:${record.port}` === candidate.exit,
+    );
+    assert.ok(candidateRecord !== undefined, "the released Lease names a registered Exit");
+    await api<RegisterResult>("/v1/register", {
+      record: { ...candidateRecord, probeExpiresAt: Date.now() - 1, live: false },
+    });
+    consumerTwo.ws.send(JSON.stringify({ type: "release", id: candidate.id }));
+    const afterRelease = await waitForLeases(consumerTwo.state, 3, "the replacement Lease");
+    const replacement = afterRelease.find(
+      (lease) => !fullTwo.some((held) => held.id === lease.id),
+    );
+    assert.ok(replacement !== undefined, "a release offers the next live Exit");
+    assert.equal(replacement.exit, `${ip(106)}:${leaseBasePort + 6}`);
+    ok("releasing a Lease leads the Pool to offer another live Exit");
+
+    await api("/v1/unregister", {
+      ip: ip(106),
+      port: leaseBasePort + 6,
+      slot: leaseSlot,
+    });
+    consumerTwo.ws.send(JSON.stringify({ type: "release", id: replacement.id }));
+    await delay(400);
+    assert.equal(
+      leasesOf(consumerTwo.state).length,
+      3,
+      "no new Lease arrives when no live Exit exists",
+    );
+    ok("a release with no live Exit sends nothing");
+
+    const noGatewayRunner = await socket({ role: "runner", slot: noGatewaySlot });
+    await waitFor(noGatewayRunner.state, (m) => m.type === "hello", "no-gateway runner hello");
+    noGatewayRunner.ws.send(
+      JSON.stringify({
+        type: "report",
+        report: {
+          slot: noGatewaySlot,
+          bucket: "203.0.113.9",
+          country: leaseCountry,
+          phase: "holding",
+          leasable: 1,
+          uniqueIps: 1,
+          changesSpent: 0,
+          allowance: null,
+          runId: "run-lease-nogw",
+          gateway: null,
+        },
+      }),
+    );
+    const noGatewayRecord = exit({
+      ip: ip(107),
+      port: leaseBasePort + 7,
+      slot: noGatewaySlot,
+      requestedCountry: leaseCountry,
+      country: leaseCountry,
+      relayCountryIso: leaseCountry,
+      registryCountry: leaseCountry,
+      probedCountry: leaseCountry,
+      probedIp: ip(107),
+      probeOk: true,
+      lastProbeAt: Date.now(),
+      probeExpiresAt: Date.now() + 2 * 60_000,
+      live: false,
+    });
+    leaseRecords.push(noGatewayRecord);
+    await api<RegisterResult>("/v1/register", { record: noGatewayRecord });
+    await delay(300);
+    const noGatewaySnapshot = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(
+      noGatewaySnapshot.leases.some(
+        (lease) => lease.exit === `${ip(107)}:${leaseBasePort + 7}`,
+      ),
+      false,
+      "a Slot without a Gateway yields no Lease",
+    );
+    ok("a Lease is never issued for a Slot that has not reported a Gateway");
+
+    const consumerOneLabel = withLeases.leases.find(
+      (lease) => lease.exit === heldOneNow[0]?.exit,
+    )?.consumer;
+    assert.ok(consumerOneLabel !== undefined);
+    const beforeClose = await api<PoolSnapshot>("/v1/snapshot");
+    consumerOne.ws.close();
+    const afterClose = await waitForSnapshot(
+      (snapshot) => snapshot.counts.leased < beforeClose.counts.leased,
+      "a consumer close to release its Leases",
+    );
+    assert.equal(
+      afterClose.leases.some((lease) => lease.consumer === consumerOneLabel),
+      false,
+      "the closed consumer holds nothing",
+    );
+    ok("closing a consumer socket releases every Lease it held");
+
+    for (const record of leaseRecords) {
+      await api("/v1/unregister", {
+        ip: record.ip,
+        port: record.port,
+        slot: record.slot,
+      });
+    }
+    leaseRunner.ws.close();
+    leaseUi.ws.close();
+    consumerTwo.ws.close();
+    noGatewayRunner.ws.close();
+    ok("the lease checks clean up after themselves");
+  }
+  // --- end Lease feed -------------------------------------------------------
 
   // --- start parameter validation ------------------------------------------
   // A start whose country or params fail the same validator the config uses

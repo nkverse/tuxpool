@@ -10,7 +10,7 @@
  */
 
 export interface TicketClaims {
-  role: "runner" | "ui";
+  role: "runner" | "ui" | "consumer";
   slot: string | null;
   runId: string | null;
   bucket: string | null;
@@ -181,7 +181,7 @@ function parseClaims(value: unknown): TicketClaims | null {
   if (value === null || typeof value !== "object") return null;
   const raw = value as Record<string, unknown>;
 
-  if (raw.role !== "runner" && raw.role !== "ui") return null;
+  if (raw.role !== "runner" && raw.role !== "ui" && raw.role !== "consumer") return null;
   if (typeof raw.expiresAt !== "number" || !Number.isFinite(raw.expiresAt)) return null;
 
   const slot = nullableString(raw.slot);

@@ -92,6 +92,21 @@ test("a runner ticket does not pass as a session", async () => {
   assert.equal(await verifySession(SECRET, ticket), null);
 });
 
+test("a consumer ticket verifies as the consumer role and is not a session", async () => {
+  const { ticket } = await issueTicket(SECRET, {
+    role: "consumer",
+    slot: null,
+    runId: null,
+    bucket: null,
+    country: null,
+  });
+
+  const claims = await verifyTicket(SECRET, ticket);
+  assert.equal(claims?.role, "consumer");
+  assert.equal(claims?.slot, null);
+  assert.equal(await verifySession(SECRET, ticket), null);
+});
+
 test("the session cookie carries the exact spec flags", () => {
   assert.equal(
     sessionCookie("abc.def"),

@@ -26,6 +26,11 @@ import type { PoolEnv } from "./pool-object.ts";
 export interface Env extends PoolEnv {
   /** Ticket-signing secret. Falls back to `POOL_TOKEN` when absent. */
   TICKET_SECRET?: string;
+  /**
+   * The consumer's standing credential. It may mint only a `consumer` ticket:
+   * it can read snapshots and take Leases, never command Slots or change config.
+   */
+  CONSUMER_TOKEN?: string;
   /** The built cockpit (`web/dist`), served as a single-page application. */
   ASSETS: Fetcher;
 }
@@ -178,7 +183,8 @@ async function deleteSession(request: Request, url: URL, env: Env): Promise<Resp
 }
 
 async function issue(request: Request, env: Env): Promise<Response> {
-  const auth = await authenticate(request, env);
+  const consumer = consumerMatches(request.headers.get("authorization"), env);
+  const auth = consumer ? { viaCookie: false } : await authenticate(request, env);
   if (auth === null) {
     return json({ error: "unauthorized" }, 401);
   }
@@ -201,8 +207,15 @@ async function issue(request: Request, env: Env): Promise<Response> {
 
   const input = body as Record<string, unknown>;
   const role = input.role;
-  if (role !== "runner" && role !== "ui") {
+  if (role !== "runner" && role !== "ui" && role !== "consumer") {
     return json({ error: "role required" }, 400);
+  }
+
+  // Each credential mints only its own role: the consumer cannot become a
+  // runner or a cockpit, and neither the pool token nor a UI cookie can become
+  // a consumer.
+  if (consumer !== (role === "consumer")) {
+    return json({ error: "forbidden" }, 403);
   }
 
   // Read access must not silently become write access: a browser session may
@@ -225,7 +238,8 @@ async function issue(request: Request, env: Env): Promise<Response> {
     return json(ticket);
   }
 
-  // A cockpit sees the whole pool, so it holds no slot or runner identity.
+  // A cockpit and a consumer see the whole pool, so neither holds a slot or
+  // runner identity.
   const ticket = await issueTicket(secret, {
     role,
     slot: null,
@@ -234,6 +248,12 @@ async function issue(request: Request, env: Env): Promise<Response> {
     country: null,
   });
   return json(ticket);
+}
+
+/** A consumer bearer is a separate credential from the operator's pool token. */
+function consumerMatches(header: string | null, env: Env): boolean {
+  const token = env.CONSUMER_TOKEN;
+  return token !== undefined && token !== "" && bearerMatches(header, token);
 }
 
 async function socket(request: Request, url: URL, env: Env): Promise<Response> {
