@@ -4,7 +4,7 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] A Slot that holds at least one Exit reports a Gateway host and port, and the snapshot shows that address on the Slot.
 - [ ] The Gateway stops when the Cycle ends, and the Slot then reports no address.
