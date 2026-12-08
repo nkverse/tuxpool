@@ -102,6 +102,14 @@ const CHILD_EXIT = {
   requestedCountry: "US",
   registryCountry: "US",
 };
+// A synthetic Exit whose address is long enough that its signed token cannot
+// fit the SOCKS5 password field. The Pool counts the refusal instead of
+// issuing it, and the cockpit must expose that count.
+const LEASE_ERROR_EXIT = {
+  ...EXIT,
+  ip: `${EXIT.ip}${"1".repeat(220)}`,
+  port: 31_003,
+};
 const ACK_RESULT = "stopped by scenario";
 const ACK_DELAY_MS = 1_500;
 const DISPATCH_DELAY_MS = 1_500;
@@ -131,6 +139,8 @@ let runner: WebSocket | null = null;
 let consumer: WebSocket | null = null;
 /** The Lease the consumer socket holds, so the browser step can release it. */
 let consumerLease: { id: string; exit: string } | null = null;
+/** The signed token the consumer received; it must never reach the cockpit. */
+let consumerLeaseToken: { id: string; token: string } | null = null;
 let persistDir: string | null = null;
 let workerPorts: number[] = [];
 const cleanups: { label: string; run: () => Promise<void> }[] = [];
@@ -245,6 +255,12 @@ function ab(args: string[], stdin?: string): Promise<string> {
 
 async function browserText(selector: string): Promise<string> {
   return (await ab(["get", "text", selector])).trim();
+}
+
+/** Whether the rendered document carries a value anywhere, visible or not. */
+async function pageContains(value: string): Promise<boolean> {
+  const script = `document.documentElement.outerHTML.includes(${JSON.stringify(value)})`;
+  return JSON.parse(await ab(["eval", "--stdin"], script)) as boolean;
 }
 
 async function browserWait(
@@ -688,6 +704,21 @@ async function seedLease(): Promise<void> {
       once: true,
     });
   });
+  // The consumer is the only role that sees the signed token. Keep it for the
+  // browser step, which proves it never reaches the cockpit.
+  socket.addEventListener("message", event => {
+    let message: { type?: string; lease?: { id?: string; password?: string } };
+    try {
+      message = JSON.parse(String(event.data)) as typeof message;
+    } catch {
+      return;
+    }
+    if (message.type !== "lease") return;
+    const id = message.lease?.id;
+    const password = message.lease?.password;
+    if (typeof id !== "string" || typeof password !== "string") return;
+    consumerLeaseToken = { id, token: password };
+  });
 
   socket.send(JSON.stringify({ type: "demand", parallel: 1 }));
 
@@ -707,12 +738,104 @@ async function seedLease(): Promise<void> {
         "the only live Exit is the one the consumer holds",
       );
       consumerLease = { id: lease.id, exit: lease.exit };
+      const tokenDeadline = Date.now() + 5_000;
+      while (
+        (consumerLeaseToken === null ||
+          consumerLeaseToken.id !== lease.id) &&
+        Date.now() < tokenDeadline
+      ) {
+        await delay(100);
+      }
+      assert.equal(
+        consumerLeaseToken?.id,
+        lease.id,
+        "the consumer never received the token for the snapshot's Lease",
+      );
       return;
     }
     await delay(200);
   }
   throw new Error(
     `consumer demand did not lease ${EXIT.ip}:${EXIT.port}; snapshot counts.leased stayed at 0`,
+  );
+}
+
+/**
+ * Open a fresh runner socket for the scenario slot and report it holding. The
+ * stop/start steps close the original runner, so the Lease checks at the end
+ * need the slot connected again before it can supply a Lease.
+ */
+async function reconnectRunner(): Promise<void> {
+  const ticket = await api<{ ticket: string }>("/v1/ticket", {
+    role: "runner",
+    slot: SLOT,
+    runId: RUN_ID,
+  });
+  const socket = new WebSocket(
+    `${base.replace(/^http/, "ws")}/v1/socket?ticket=${encodeURIComponent(ticket.ticket)}`,
+  );
+  runner = socket;
+  await new Promise<void>((resolve, reject) => {
+    socket.addEventListener("open", () => resolve(), { once: true });
+    socket.addEventListener("error", () => reject(new Error("runner reconnect failed")), {
+      once: true,
+    });
+  });
+  socket.send(
+    JSON.stringify({
+      type: "report",
+      report: {
+        slot: SLOT,
+        bucket: EXIT.bucket,
+        country: EXIT.country,
+        phase: "holding",
+        leasable: 2,
+        uniqueIps: 2,
+        changesSpent: 1,
+        allowance: 50,
+        runId: RUN_ID,
+        gateway: { host: "127.0.0.1", port: await freePort() },
+      },
+    }),
+  );
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    const snapshot = await api<SeedSnapshot>("/v1/snapshot");
+    const slot = snapshot.slots.find(entry => entry.slot === SLOT);
+    if (slot?.connected === true && slot.runtime === "holding") return;
+    await delay(200);
+  }
+  throw new Error(`runner ${SLOT} did not reconnect`);
+}
+
+/**
+ * Register an Exit whose address overflows the Lease token, under the connected
+ * slot, and wait until the snapshot holds it.
+ */
+async function seedLeaseErrorExit(): Promise<void> {
+  const now = Date.now();
+  await api("/v1/register", {
+    record: {
+      ...LEASE_ERROR_EXIT,
+      slot: SLOT,
+      firstSeen: now,
+      lastSeen: now,
+      lastProbeAt: now,
+      probeExpiresAt: now + 2 * 60_000,
+    },
+  });
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    const snapshot = await api<SeedSnapshot>("/v1/snapshot");
+    const exit = snapshot.exits.find(
+      entry =>
+        entry.ip === LEASE_ERROR_EXIT.ip && entry.port === LEASE_ERROR_EXIT.port,
+    );
+    if (exit !== undefined) return;
+    await delay(200);
+  }
+  throw new Error(
+    `the overlong exit ${LEASE_ERROR_EXIT.ip}:${LEASE_ERROR_EXIT.port} did not appear`,
   );
 }
 
@@ -894,10 +1017,46 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       "the Exits table did not render the lease column",
       20_000,
     );
+    const heldLease = consumerLease;
+    const heldToken = consumerLeaseToken;
+    assert.ok(
+      heldLease !== null &&
+        heldToken !== null &&
+        heldToken.id === heldLease.id,
+      "the scenario did not record the Lease and its signed token",
+    );
+    const leaseCell = (await browserText(rootLeaseCell)).trim();
+    assert.ok(
+      leaseCell.includes(heldLease.id),
+      `the leased row does not name the Lease id: ${JSON.stringify(leaseCell)}`,
+    );
+    assert.ok(
+      leaseCell.includes("consumer-1"),
+      `the leased row does not name the consumer holding its Exit: ${JSON.stringify(leaseCell)}`,
+    );
     assert.equal(
-      (await browserText(rootLeaseCell)).trim(),
-      "consumer-1",
-      "the leased row does not name the consumer holding its Exit",
+      leaseCell.includes(heldToken.token),
+      false,
+      "the Lease cell rendered the signed token",
+    );
+    assert.equal(
+      await pageContains(heldToken.token),
+      false,
+      "the signed token appears in the rendered page",
+    );
+    const snapshotResponse = await fetch(`${base}/v1/snapshot`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(snapshotResponse.status, 200, "the snapshot could not be read");
+    assert.equal(
+      (await snapshotResponse.text()).includes(heldToken.token),
+      false,
+      "the signed token appears in the snapshot payload the cockpit reads",
+    );
+    assert.equal(
+      (await ab(["get", "count", '[data-testid="totals-lease-errors"]'])).trim(),
+      "0",
+      "a zero Lease error count is rendered",
     );
     assert.equal(
       (await browserText(childLeaseCell)).trim(),
@@ -965,10 +1124,9 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       [childRowId, rootRowId],
       "sorting by Exit did not reverse the rows while a Lease is shown",
     );
-    assert.equal(
-      (await browserText(rootLeaseCell)).trim(),
-      "consumer-1",
-      "the holder left its row after sorting by Exit",
+    assert.ok(
+      (await browserText(rootLeaseCell)).includes(heldLease.id),
+      "the Lease identity left its row after sorting by Exit",
     );
     await clickExitHeader();
     await waitForRowOrder(
@@ -1727,6 +1885,58 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     }
   }
   stamp("narrow drawer reaches every destination", drawerStart);
+
+  // A token too long for the SOCKS5 password field is refused and counted, not
+  // issued. The count is a diagnostic beside the leased total, and a zero count
+  // is not rendered at all.
+  if (!production) {
+    const errorCountStart = Date.now();
+    await ab(["set", "viewport", "1280", "900"]);
+    await ab(["find", "testid", "destination-exits", "click"]);
+    await browserWait(
+      '[data-testid="exit-slot-filter"]',
+      "the Exits destination did not render before the Lease error check",
+      20_000,
+    );
+    await reconnectRunner();
+    // Hold the healthy Exit first, so the overlong one is the only supply the
+    // next demand can reach and the refusal is the pass's only outcome.
+    consumer?.send(JSON.stringify({ type: "demand", parallel: 1 }));
+    const leasedDeadline = Date.now() + 15_000;
+    while (Date.now() < leasedDeadline) {
+      const snapshot = await api<SeedLeaseSnapshot>("/v1/snapshot");
+      if (snapshot.counts.leased === 1) break;
+      await delay(200);
+    }
+    await seedLeaseErrorExit();
+    consumer?.send(JSON.stringify({ type: "demand", parallel: 2 }));
+    await browserWait(
+      '[data-testid="totals-lease-errors"]',
+      "the cockpit did not show the refused Lease token",
+      20_000,
+    );
+    assert.equal(
+      (await browserText('[data-testid="totals-lease-errors"]')).trim(),
+      "1",
+      "the Lease error count does not match the one refused token",
+    );
+    assert.equal(
+      (await browserText('[data-testid="totals-leased"]')).trim(),
+      "1",
+      "the Lease error count moved the leased total",
+    );
+    consumer?.send(JSON.stringify({ type: "demand", parallel: 0 }));
+    const active = await api<SeedLeaseSnapshot>("/v1/snapshot");
+    for (const lease of active.leases) {
+      consumer?.send(JSON.stringify({ type: "release", id: lease.id }));
+    }
+    await api("/v1/unregister", {
+      ip: LEASE_ERROR_EXIT.ip,
+      port: LEASE_ERROR_EXIT.port,
+      slot: SLOT,
+    });
+    stamp("a refused Lease token shows beside the leased total", errorCountStart);
+  }
 
   await assertConsoleClean();
 
