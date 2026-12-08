@@ -24,9 +24,10 @@ Spec: D9, user stories 7, 8, 47. `RELAY_TOKEN` is introduced with the Router in 
 - Implementation commit: `9b691137`.
 - Final env names: Worker `POOL_TOKEN`, `LEASE_SECRET`, `TICKET_SECRET`; runner `TUXPOOL_POOL_TOKEN`, `TUXPOOL_LEASE_SECRET`, `TUXPOOL_RELAY_TOKEN`; relay `RELAY_TOKEN`.
 - Evidence: `src/edge/pool-object.test.ts` proves a missing `LEASE_SECRET` sends no Lease and logs `lease-secret-missing`. `src/tuxler/gateway.test.ts` and `src/runner-gateway.test.ts` prove a blank key starts no Gateway. `src/runner-secrets.test.ts` proves `TUXPOOL_POOL_TOKEN` is never read as the lease secret. `src/edge/auth.test.ts`, `packages/protocol/src/lease-token.test.ts`, `src/tuxler/router.test.ts` and `src/tuxler/router-config.test.ts` prove cross-secret refusal in both directions. `scripts/edge-check.mts` proves a ticket signed with `POOL_TOKEN` is refused and a Lease token cannot mint a ticket.
-- `npm test`: pass, 799 tests, 799 pass, 0 fail.
-- `npm run lint`: pass (typecheck, web typecheck, test typecheck, knip), exit 0.
-- `npm run verify:worker`: pass, 95 checks, `worker verification passed`.
+- Merged `feat/gateway-endpoint` at `d3d844b6`; the only conflict was `fulfillDemands`, resolved by keeping the upstream `skipSlots` parameter with the separate `LEASE_SECRET`.
+- `npm test` after the merge: pass, 824 tests, 824 pass, 0 fail.
+- `npm run lint` after the merge: pass (typecheck, web typecheck, test typecheck, knip), exit 0.
+- `npm run verify:worker` after the merge: pass, 100 checks, `worker verification passed`.
 - `npm run check:issues`: pass (`gateway-endpoint: 17 tickets`, `slot-gateway: 8 tickets`).
 - Docs: README, `deploy/gateway-relay/runbook.md`, `relay.env.example` and `docs/agents/live-runs.md` carry the four-secret table, deploy order and per-secret rotation.
 - Deviation: no deploy or live dispatch was run; the instructions forbid deploying. The runbook documents the live confirmation steps.
