@@ -175,6 +175,11 @@ interface PoolCounts {
   connectedSlots: number;
   /** Exits currently held by an active Lease. */
   leased: number;
+  /**
+   * Lease tokens refused because they exceeded the SOCKS5 password field.
+   * Monotonic for the life of the Durable Object and deliberately not durable.
+   */
+  leaseErrors: number;
   /** Duplicates evicted since this pool document was created. */
   duplicatesRemoved: number;
 }

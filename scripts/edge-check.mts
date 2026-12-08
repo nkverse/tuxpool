@@ -1663,6 +1663,58 @@ async function main(): Promise<void> {
     assert.equal(runnerDemandRefusal.message, "demand is only for a consumer socket");
     ok("an operator socket and a runner socket cannot declare demand");
 
+    // The local Worker pauses once after persisting a Lease and before sending
+    // it. Reading storage in that window proves the order, not just the result.
+    const storedProbe = await fetch(`${url}/v1/test/stored-leases`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    if (!storedProbe.ok) {
+      console.log("  --  lease order check skipped: POOL_TEST_LEASE_PAUSE_MS is not set");
+    } else {
+      const orderedConsumer = await consumerSocket();
+      await waitFor(orderedConsumer.state, (m) => m.type === "hello", "ordered consumer hello");
+      orderedConsumer.ws.send(
+        JSON.stringify({ type: "demand", parallel: 1, country: leaseCountry }),
+      );
+      await delay(200);
+      const orderedExit = leaseExit(0);
+      const registering = api<RegisterResult>("/v1/register", { record: orderedExit });
+      let storedLease: { id: string; exit: string } | undefined;
+      const storedDeadline = Date.now() + 1_500;
+      while (Date.now() < storedDeadline) {
+        const stored = await api<{ leases: Array<{ id: string; exit: string }> }>(
+          "/v1/test/stored-leases",
+        );
+        storedLease = stored.leases.find(
+          (lease) => lease.exit === `${orderedExit.ip}:${orderedExit.port}`,
+        );
+        if (storedLease !== undefined) break;
+        await delay(50);
+      }
+      assert.ok(storedLease !== undefined, "the Lease is in storage before it is sent");
+      assert.deepEqual(
+        leasesOf(orderedConsumer.state),
+        [],
+        "the consumer has not received the stored Lease yet",
+      );
+      await registering;
+      const [orderedLease] = await waitForLeases(
+        orderedConsumer.state,
+        1,
+        "the ordered Lease",
+      );
+      assert.equal(orderedLease.id, storedLease.id, "the stored Lease is the one that is sent");
+      orderedConsumer.ws.send(JSON.stringify({ type: "release", id: orderedLease.id }));
+      await delay(200);
+      await api("/v1/unregister", {
+        ip: orderedExit.ip,
+        port: orderedExit.port,
+        slot: leaseSlot,
+      });
+      orderedConsumer.ws.close();
+      ok("a Lease is persisted before it is sent");
+    }
+
     const consumerOne = await consumerSocket();
     const consumerHello = (await waitFor(
       consumerOne.state,
@@ -1831,6 +1883,96 @@ async function main(): Promise<void> {
       "a Slot without a Gateway yields no Lease",
     );
     ok("a Lease is never issued for a Slot that has not reported a Gateway");
+
+    // A Slot name long enough to overflow the SOCKS5 password field never
+    // issues a Lease; the refusal is visible as `counts.leaseErrors`.
+    const overflowCountry = `Z${String.fromCharCode(65 + Math.floor(Math.random() * 26))}`;
+    const overflowSlot = `edge-lease-overflow-${"x".repeat(150)}-${octet()}`;
+    const overflowRunner = await socket({
+      role: "runner",
+      slot: overflowSlot,
+      runId: "run-overflow",
+    });
+    await waitFor(overflowRunner.state, (m) => m.type === "hello", "overflow runner hello");
+    const overflowGateway = {
+      host: "127.0.0.1",
+      port: 43_000 + Math.floor(Math.random() * 500),
+    };
+    overflowRunner.ws.send(
+      JSON.stringify({
+        type: "report",
+        report: {
+          slot: overflowSlot,
+          bucket: "203.0.113.9",
+          country: overflowCountry,
+          phase: "holding",
+          leasable: 1,
+          uniqueIps: 1,
+          changesSpent: 0,
+          allowance: null,
+          runId: "run-overflow",
+          gateway: overflowGateway,
+        },
+      }),
+    );
+    await waitForSnapshot(
+      (snapshot) =>
+        snapshot.slots.some(
+          (slot) => slot.slot === overflowSlot && slot.gateway?.port === overflowGateway.port,
+        ),
+      "the overflow slot's Gateway",
+    );
+    const overflowConsumer = await consumerSocket();
+    await waitFor(overflowConsumer.state, (m) => m.type === "hello", "overflow consumer hello");
+    overflowConsumer.ws.send(
+      JSON.stringify({ type: "demand", parallel: 1, country: overflowCountry }),
+    );
+    await delay(200);
+    const overflowRecord = exit({
+      ip: ip(108),
+      port: leaseBasePort + 30,
+      slot: overflowSlot,
+      requestedCountry: overflowCountry,
+      country: overflowCountry,
+      relayCountryIso: overflowCountry,
+      registryCountry: overflowCountry,
+      probedCountry: overflowCountry,
+      probedIp: ip(108),
+      probeOk: true,
+      lastProbeAt: Date.now(),
+      probeExpiresAt: Date.now() + 2 * 60_000,
+      live: false,
+    });
+    leaseRecords.push(overflowRecord);
+    const beforeErrors = (await api<PoolSnapshot>("/v1/snapshot")).counts.leaseErrors;
+    await api<RegisterResult>("/v1/register", { record: overflowRecord });
+    const counted = await waitForSnapshot(
+      (snapshot) => snapshot.counts.leaseErrors > beforeErrors,
+      "a counted Lease error",
+    );
+    assert.ok(counted.counts.leaseErrors >= 1);
+    assert.equal(
+      counted.leases.some(
+        (lease) => lease.exit === `${overflowRecord.ip}:${overflowRecord.port}`,
+      ),
+      false,
+      "an oversized token issues no Lease",
+    );
+    assert.deepEqual(leasesOf(overflowConsumer.state), []);
+    await delay(200);
+    const afterErrors = await api<PoolSnapshot>("/v1/snapshot");
+    assert.ok(
+      afterErrors.counts.leaseErrors >= counted.counts.leaseErrors,
+      "leaseErrors is monotonic",
+    );
+    ok("an oversized token is counted as leaseErrors and issues no Lease");
+    await api("/v1/unregister", {
+      ip: overflowRecord.ip,
+      port: overflowRecord.port,
+      slot: overflowSlot,
+    });
+    overflowConsumer.ws.close();
+    overflowRunner.ws.close();
 
     const consumerOneLabel = withLeases.leases.find(
       (lease) => lease.exitIp === heldOneNow[0]?.exitIp,
