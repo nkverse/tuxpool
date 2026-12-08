@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] The Gateway listener uses the shared parser and its existing SOCKS tests pass unchanged.
 - [ ] A buffer split at every byte boundary yields the same greeting and auth result.
