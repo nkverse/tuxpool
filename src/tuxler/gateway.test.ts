@@ -18,13 +18,14 @@ import type { SocksTarget, TunnelDialer } from "./socks";
 const SECRET = "slot-lease-secret";
 const SLOT = "slot-1";
 
-function leaseClaims(exit: string): LeaseClaims {
+function leaseClaims(exit: string, overrides: Partial<LeaseClaims> = {}): LeaseClaims {
   return {
     version: LEASE_TOKEN_VERSION,
     lease: "lease-0001",
     slot: SLOT,
     exit,
     expiresAt: Date.now() + 60_000,
+    ...overrides,
   };
 }
 
@@ -135,6 +136,316 @@ test("a gateway reads the current dial map on every authentication", async () =>
     assert.equal(wrongName.granted, false, "a token presented under another username is refused");
     assert.equal(wrongName.result, 0x01, "the username mismatch is a readable auth rejection");
     assert.equal(secondTargets.length, 1, "a refused username never opens a tunnel");
+  } finally {
+    await server.close();
+  }
+});
+
+/** A real SOCKS client that stays open, so a sweep and a cap can act on it. */
+class LeasePeer {
+  private buffer = Buffer.alloc(0);
+  private closed = false;
+  private wake: (() => void) | null = null;
+  private readonly socket: net.Socket;
+
+  private constructor(socket: net.Socket) {
+    this.socket = socket;
+    socket.on("data", (chunk: Buffer) => {
+      this.buffer = Buffer.concat([this.buffer, chunk]);
+      this.signal();
+    });
+    socket.on("close", () => {
+      this.closed = true;
+      this.signal();
+    });
+    socket.on("error", () => {
+      this.closed = true;
+      this.signal();
+    });
+  }
+
+  static async open(port: number): Promise<LeasePeer> {
+    const socket = net.connect({ host: "127.0.0.1", port });
+    socket.setNoDelay(true);
+    await once(socket, "connect");
+    return new LeasePeer(socket);
+  }
+
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
+  private signal(): void {
+    const wake = this.wake;
+    this.wake = null;
+    wake?.();
+  }
+
+  private park(ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      this.wake = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+  }
+
+  async take(size: number, timeoutMs = 2_000): Promise<Buffer> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.buffer.length < size) {
+      if (this.closed) throw new Error("the SOCKS peer closed before enough bytes arrived");
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${size} bytes`);
+      await this.park(Math.min(20, Math.max(1, deadline - Date.now())));
+    }
+    const taken = this.buffer.subarray(0, size);
+    this.buffer = this.buffer.subarray(size);
+    return taken;
+  }
+
+  async greet(methods: number[]): Promise<number> {
+    this.socket.write(Buffer.from([0x05, methods.length, ...methods]));
+    const reply = await this.take(2);
+    assert.equal(reply[0], 0x05);
+    return reply[1]!;
+  }
+
+  async authenticate(username: string, password: string): Promise<Buffer> {
+    const user = Buffer.from(username, "latin1");
+    const pass = Buffer.from(password, "latin1");
+    this.socket.write(
+      Buffer.concat([Buffer.from([0x01, user.length]), user, Buffer.from([pass.length]), pass]),
+    );
+    return this.take(2);
+  }
+
+  async connect(host: string, port: number): Promise<Buffer> {
+    const name = Buffer.from(host, "latin1");
+    this.socket.write(
+      Buffer.concat([
+        Buffer.from([0x05, 0x01, 0x00, 0x03, name.length]),
+        name,
+        Buffer.from([port >> 8, port & 0xff]),
+      ]),
+    );
+    return this.take(10);
+  }
+
+  async waitForClose(timeoutMs = 2_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!this.closed) {
+      if (Date.now() > deadline) throw new Error("the SOCKS peer stayed open");
+      await this.park(Math.min(20, Math.max(1, deadline - Date.now())));
+    }
+  }
+
+  close(): void {
+    this.socket.destroy();
+  }
+}
+
+/** Authenticate and CONNECT, leaving the socket open for a sweep to act on it. */
+async function openLeased(
+  port: number,
+  token: string,
+  target: SocksTarget,
+  username = "lease-0001",
+): Promise<LeasePeer> {
+  const peer = await LeasePeer.open(port);
+  assert.equal(await peer.greet([0x02]), 0x02);
+  assert.deepEqual([...(await peer.authenticate(username, token))], [0x01, 0x00]);
+  const reply = await peer.connect(target.host, target.port);
+  assert.equal(reply[1], 0x00, "the lease must be granted before the sweep matters");
+  return peer;
+}
+
+test("a socket is closed within one sweep once its lease expires", async () => {
+  const exit = "198.51.100.10:40001";
+  const log: string[] = [];
+  const server = await startGateway({
+    secret: SECRET,
+    slot: SLOT,
+    dials: new Map([[exit, recordingDialer([])]]),
+    refusalWindowMs: 5,
+    sweepIntervalMs: 20,
+    log: (line) => log.push(line),
+  });
+
+  try {
+    const token = await signLeaseToken(
+      SECRET,
+      leaseClaims(exit, { expiresAt: Date.now() + 150 }),
+    );
+    const peer = await openLeased(server.port, token, { host: "expire.example.test", port: 80 });
+    try {
+      await peer.waitForClose();
+    } finally {
+      peer.close();
+    }
+    assert.ok(
+      log.some((line) => line.includes("lease=lease-0001") && line.includes("expired")),
+      "the close names the lease and the expiry",
+    );
+  } finally {
+    await server.close();
+  }
+});
+
+test("a socket is closed within one sweep when its exit leaves the held set", async () => {
+  const exit = "198.51.100.11:40002";
+  const log: string[] = [];
+  let dials = new Map<string, TunnelDialer>([[exit, recordingDialer([])]]);
+  const server = await startGateway({
+    secret: SECRET,
+    slot: SLOT,
+    dials: () => dials,
+    refusalWindowMs: 5,
+    sweepIntervalMs: 20,
+    log: (line) => log.push(line),
+  });
+
+  try {
+    const token = await signLeaseToken(SECRET, leaseClaims(exit));
+    const peer = await openLeased(server.port, token, { host: "held.example.test", port: 80 });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      assert.equal(peer.isClosed, false, "a live lease survives several sweeps");
+
+      dials = new Map();
+      await peer.waitForClose();
+      assert.ok(
+        log.some((line) => line.includes("lease=lease-0001") && line.includes("exit")),
+        "the close names the lease and the lost exit",
+      );
+    } finally {
+      peer.close();
+    }
+  } finally {
+    await server.close();
+  }
+});
+
+test("the 129th concurrent socket for one lease is refused and the first 128 keep working", async () => {
+  const exit = "198.51.100.12:40003";
+  const log: string[] = [];
+  const server = await startGateway({
+    secret: SECRET,
+    slot: SLOT,
+    dials: new Map([[exit, recordingDialer([])]]),
+    refusalWindowMs: 1,
+    sweepIntervalMs: 60_000,
+    log: (line) => log.push(line),
+  });
+  const peers: LeasePeer[] = [];
+
+  try {
+    const token = await signLeaseToken(SECRET, leaseClaims(exit));
+    for (let index = 0; index < 128; index += 1) {
+      peers.push(await openLeased(server.port, token, { host: "many.example.test", port: 80 }));
+    }
+    for (const peer of peers) {
+      assert.equal(peer.isClosed, false, "each of the first 128 sockets keeps working");
+    }
+
+    const over = await LeasePeer.open(server.port);
+    try {
+      assert.equal(await over.greet([0x02]), 0x02);
+      assert.deepEqual(
+        [...(await over.authenticate("lease-0001", token))],
+        [0x01, 0x01],
+        "the 129th socket is refused with a readable SOCKS failure",
+      );
+      await over.waitForClose();
+    } finally {
+      over.close();
+    }
+
+    const refusals = log.filter(
+      (line) => line.includes("lease=lease-0001") && line.includes("cap"),
+    );
+    assert.equal(refusals.length, 1, "one log line names the lease that hit the cap");
+  } finally {
+    for (const peer of peers) peer.close();
+    await server.close();
+  }
+});
+
+test("lowering the cap below the current count closes the excess on the next sweep", async () => {
+  const exit = "198.51.100.13:40004";
+  let cap = 4;
+  const server = await startGateway({
+    secret: SECRET,
+    slot: SLOT,
+    dials: new Map([[exit, recordingDialer([])]]),
+    maxSocketsPerLease: () => cap,
+    refusalWindowMs: 1,
+    sweepIntervalMs: 20,
+  });
+
+  try {
+    const token = await signLeaseToken(SECRET, leaseClaims(exit));
+    const peers: LeasePeer[] = [];
+    for (let index = 0; index < 4; index += 1) {
+      peers.push(await openLeased(server.port, token, { host: "shrink.example.test", port: 80 }));
+    }
+
+    cap = 2;
+    await peers[2]!.waitForClose();
+    await peers[3]!.waitForClose();
+    assert.equal(peers[0]!.isClosed, false, "the oldest sockets survive the shrink");
+    assert.equal(peers[1]!.isClosed, false, "the oldest sockets survive the shrink");
+
+    const over = await LeasePeer.open(server.port);
+    try {
+      assert.equal(await over.greet([0x02]), 0x02);
+      assert.deepEqual(
+        [...(await over.authenticate("lease-0001", token))],
+        [0x01, 0x01],
+        "a new socket over the lowered cap is refused",
+      );
+      await over.waitForClose();
+    } finally {
+      over.close();
+      for (const peer of peers) peer.close();
+    }
+  } finally {
+    await server.close();
+  }
+});
+
+test("a bad signature is logged once per lease id and never logs the secret", async () => {
+  const exit = "198.51.100.14:40005";
+  const log: string[] = [];
+  const server = await startGateway({
+    secret: SECRET,
+    slot: SLOT,
+    dials: new Map([[exit, recordingDialer([])]]),
+    refusalWindowMs: 1,
+    sweepIntervalMs: 60_000,
+    log: (line) => log.push(line),
+  });
+
+  try {
+    const forged = await signLeaseToken("another-secret", leaseClaims(exit));
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const peer = await LeasePeer.open(server.port);
+      try {
+        assert.equal(await peer.greet([0x02]), 0x02);
+        assert.deepEqual(
+          [...(await peer.authenticate("lease-0001", forged))],
+          [0x01, 0x01],
+          "a forged token is refused",
+        );
+        await peer.waitForClose();
+      } finally {
+        peer.close();
+      }
+    }
+
+    const lines = log.filter((line) => line.includes("lease=lease-0001"));
+    assert.equal(lines.length, 1, "three attempts produce one line, not three");
+    assert.equal(lines[0]!.includes(SECRET), false, "the secret is never logged");
+    assert.equal(lines[0]!.includes(forged), false, "the token is never logged");
   } finally {
     await server.close();
   }
