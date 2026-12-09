@@ -111,6 +111,11 @@ function readEnvFile(path: string): Record<string, string> {
   return values;
 }
 
+/** A single-quoted POSIX word, safe inside a script sent on stdin. */
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 function run(command: string, args: string[], options: RunOptions = {}): RunResult {
   const { input = "", stream = false } = options;
   const result = spawnSync(command, args, {
@@ -325,13 +330,16 @@ async function push(dryRun: boolean): Promise<void> {
     );
 
     console.log(`relay-push: 7/${steps.length} ${steps[6]}`);
+    // The token rides inside the script on stdin, not ahead of it: bash -s
+    // reads the first line as a command, so a separate token line would be
+    // executed and the read would see nothing.
     const versionScript = [
       "set -eu",
-      "IFS= read -r RELAY_TOKEN",
+      `RELAY_TOKEN=${shellQuote(token)}`,
       `curl -fsS -H "Authorization: Bearer $RELAY_TOKEN" "http://127.0.0.1:${adminPort}/v1/version"`,
       "",
     ].join("\n");
-    const report = run("ssh", sshTarget, { input: `${token}\n${versionScript}` }).stdout.trim();
+    const report = run("ssh", sshTarget, { input: versionScript }).stdout.trim();
 
     let body: { product?: unknown; version?: unknown; commit?: unknown };
     try {
