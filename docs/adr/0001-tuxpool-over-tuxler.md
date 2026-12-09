@@ -1,4 +1,4 @@
-# ADR 0001 — Tuxpool: a country-selectable rotating residential proxy pool over Tuxler
+# ADR 0001: Tuxpool: a country-selectable rotating residential proxy pool over Tuxler
 
 - **Status:** Accepted
 - **Date:** 2026-12-02
@@ -31,7 +31,7 @@ rotate on demand, as many distinct residential IPs as Tuxler will provide.
 
 | Fact | Value | How measured |
 |---|---|---|
-| Plan | **free** — `premium:0` | `--ban-check` login, `IP_SHARING_STATE` |
+| Plan | **free**: `premium:0` | `--ban-check` login, `IP_SHARING_STATE` |
 | Change budget | **10/day per bucket** | `LIMITS_INFO.ipLocationChangesLimit` |
 | Location cap | **50**, and it does **not** multiply with depth | `LIMITS_INFO.ipLocationPoolLimit` in root *and* child |
 | Bandwidth | unmetered (`-1`) | `LIMITS_INFO.bandwidthLimit` |
@@ -39,7 +39,7 @@ rotate on demand, as many distinct residential IPs as Tuxler will provide.
 | Handshake | 1.7–2.4 s | `--ban-check` |
 | Change latency (success) | **202 ms – 1.3 s** | calibration runs |
 | Change reliability | **one change, then the relay ignored the next** at 3 s spacing; answered both at 5 s spacing | `--quota-depth`, calibration |
-| Bucket isolation | **real** — child bucket counted 0→4 while parent spent 1 | `--quota-depth` |
+| Bucket isolation | **real**: child bucket counted 0→4 while parent spent 1 | `--quota-depth` |
 | Duplicate exits | a child "change" returned the **parent's own IP** | calibration |
 | Country list | 111 ISO-2 codes + `any`; 1,805 cities; **city selection is premium-only** | extension bundle 3.1.26 |
 
@@ -145,7 +145,7 @@ inbound Tuxler peer traffic, reselling.
   next tree run must be sequential and then ramp concurrency to find where it breaks.
 - Does premium renewal unlock `ext_api`? It answers `PREMIUM_EXPIRED` today.
 - Is the real branch factor 5? Untested; depth 2 has not held a node yet end-to-end.
-- `BANNED_IP_HOSTING` from a GitHub runner (datacenter) — 0 changes, still outstanding.
+- `BANNED_IP_HOSTING` from a GitHub runner (datacenter): 0 changes, still outstanding.
 - `currentIPLocationPool` reported **148** against `ipLocationPoolLimit: 50`, so that
   field is not a held-exit cap. What it does cap is unknown.
 

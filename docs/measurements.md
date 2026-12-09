@@ -45,7 +45,7 @@ held exit 140.177.209.140 FAILED read ECONNRESET
 child after: used=1
 ```
 
-**Verdict: the second change got no reply at all** — not `NOT_AVAILABLE`, not
+**Verdict: the second change got no reply at all**: not `NOT_AVAILABLE`, not
 `BUT_LIMIT`, just silence. The held exit died.
 
 ## 4. Calibration: pacing vs supply (`us-calibrate`, 2 root changes + 2 child)
@@ -87,7 +87,7 @@ PHASE 2 (child bucket, 5s gaps)
 - Real branch factor: how many child sessions one exit carries in practice.
 - Whether ~156 concurrent sessions trip `IP_NOT_CHANGED_MULTI_LOGIN`.
 - Depth-3 end-to-end latency.
-- `BANNED_IP_HOSTING` from a GitHub runner (datacenter) — 0 changes, still outstanding.
+- `BANNED_IP_HOSTING` from a GitHub runner (datacenter): 0 changes, still outstanding.
 
 ## 5. Depth-1 tree after the fixes (`probe:depth --depth 3 --branch 2`)
 
@@ -136,7 +136,7 @@ invalidates the "ext_api as primary" decision *for this account until renewal*.
 | `us-calibrate` | 2 |
 | `probe:depth` (branch 3) | 6 |
 | `probe:depth` (branch 2) | 4 |
-| **Total** | **14 (over the free 10 — expect `IP_NOT_CHANGED_LIMITS` until reset)** |
+| **Total** | **14 (over the free 10; expect `IP_NOT_CHANGED_LIMITS` until reset)** |
 
 Children of one parent share the parent's egress IP, so their changes are metered
 against the **parent's** bucket. That is why a tree run consumes the home budget
@@ -157,7 +157,7 @@ faster than "one change per root" suggests.
   relay. The earlier `bad-parent` failures were a bug in our gate: it dialled the
   exit's control port on `server1`, but the exit lives on `server21`. Fixed.
 - **XOR layering must be one layer per hop** ("stack"). A single shared layer ("flat")
-  produces no frames at all — this confirms `dialThrough` is correct.
+  produces no frames at all; this confirms `dialThrough` is correct.
 - The earlier `control socket closed` run was concurrent (4 grandchildren at once).
   Whether concurrency, not depth, is the real limiter is still untested.
 
@@ -169,7 +169,7 @@ RESET_INFO   2026-12-02T08:27:52-05:00  =  13:27:52 UTC
 ```
 
 Over budget at 11:41 UTC; reset in ~1h45m. A change now returns
-`IP_NOT_CHANGED_LIMITS`. Note `currentIPLocationPool: 148` — well above the
+`IP_NOT_CHANGED_LIMITS`. Note `currentIPLocationPool: 148`, well above the
 `ipLocationPoolLimit: 50` field, so that field is not a held-exit cap.
 
 ## 10. Depth attempts after the gate removal (2026-12-02, after reset)
@@ -238,7 +238,7 @@ by the object (`duplicatesRemoved`) during the checks.
 `rotate` latency is the change itself (session + `IP_CHANGED_SUCCESSFULLY`), not
 dispatch overhead. It is the honest number to put behind a spinner.
 
-**One failure, not the object's:** a `start`ed slot ended `bucket-unreadable` — the
+**One failure, not the object's:** a `start`ed slot ended `bucket-unreadable`; the
 relay sent no account frames within the 15 s read budget. The run still succeeded and
 recycled; only `maxCycles: 1` stopped the next cycle. Worth a wider read timeout or
 one retry, separately from the pool work.
@@ -247,7 +247,7 @@ one retry, separately from the pool work.
 
 Free tier, `2026-12-06`.
 
-**Run A — distinct root and child, the evidence for the verdict:**
+**Run A: distinct root and child, the evidence for the verdict:**
 
 ```
 entry: server1.ipsharkk.com
@@ -273,7 +273,7 @@ Run A predates two additions to the script: the `root-bucket-resume` line and th
 `ip=`/`detail=` fields on the concurrent lines. The verdicts below come from Run A;
 Run B exercises the additions.
 
-**Run B — the account over its change limit:**
+**Run B: the account over its change limit:**
 
 ```
 root: 154.164.180.234 -> server114.ipsharkk.com:30036
@@ -524,8 +524,8 @@ ran the same workflow with `TUXPOOL_ROTATE_BELOW=1` and `--hold 3` on egress
   32.7 s and 32.4 s apart. The 86.6 s gap between the first two is a refill pass
   buying Roots between sweeps: a probe sweep is followed by `refill()` in the same
   tick, and the next sweep starts only once the pass ends. The same reason explains
-  why the rotating Cycles each log one sweep — rotation fires on the first dry tick,
-  before a second sweep can happen — so the cadence is measured here, where the dry
+  why the rotating Cycles each log one sweep (rotation fires on the first dry tick,
+  before a second sweep can happen), so the cadence is measured here, where the dry
   Bucket holds.
 - **The counter is total spend, not the threshold.** Cycle 1 spent 23 Changes and
   cycle 2 spent 25, including the Roots and Children bought before the home Bucket
@@ -541,7 +541,7 @@ contradicts the spec's "the workflow already re-dispatches on `recycle=yes`". Co
 the runner's output together; the chain above is the run after that fix.
 
 **Cost:** 23 + 25 Changes for the chain, 11 for the cadence arm, and 29 for the run
-that exposed the mismatch — 88 Changes, each Bucket being a fresh egress with 10
+that exposed the mismatch: 88 Changes, each Bucket being a fresh egress with 10
 Changes/day. The chain is one sample on one pair of addresses; it is evidence that
 rotation, re-dispatch and the fresh-Bucket reading operate against the real relay,
 not a rate measurement.
@@ -678,8 +678,8 @@ exit=3
 **What it shows:**
 
 - **FAIL: an exit a runner holds is not dialable from this machine.** Eight live
-  exits across two snapshots — five roots dialled directly and three children
-  dialled through their `via` chain — accepted TCP and were closed 263–283 ms
+  exits across two snapshots (five roots dialled directly and three children
+  dialled through their `via` chain) accepted TCP and were closed 263–283 ms
   later. No echo came back, so none egressed from the exit's address.
 - **The protocol, the framing and the code are not the failure.** The runner's own
   sweep dialled the same exits successfully in the same window, and an exit this
@@ -694,8 +694,8 @@ exit=3
   printed `no-live-exit: the snapshot holds no exits` and exited 3, and the unit
   test drives that path against a local snapshot.
 
-**Consequence:** the Gateway's premise — a local process dialling runner-held exits
-on the operator's behalf — does not hold. The spec's own rule applies: the gate
+**Consequence:** the Gateway's premise (a local process dialling runner-held exits
+on the operator's behalf) does not hold. The spec's own rule applies: the gate
 failed, so the spec is rewritten rather than patched. The viable shapes are the
 ones where the machine that serves a consumer is also the machine that opened the
 session, or where a runner sells the exit from inside its own session.

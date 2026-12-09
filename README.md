@@ -23,13 +23,13 @@ consumer ──CONNECT──▶ edge relay (public addr) ──▶ tree pool (de
 dashboard ◀── WebSocket ── Durable Object ◀──────────┘  (live state + control)
 ```
 
-- **Edge relay** — the only thing with a public address. Terminates `CONNECT`,
+- **Edge relay**: the only thing with a public address. Terminates `CONNECT`,
   authenticates the key, leases an exit, pipes bytes, releases.
-- **Tree pool** — one Tuxler session per tree node; a node's exit is the tunnel
+- **Tree pool**: one Tuxler session per tree node; a node's exit is the tunnel
   its children dial through. Leaves are leasable; parents are tunnels.
-- **Durable Object** — the real-time hub. Sessions publish state and receive
+- **Durable Object**: the real-time hub. Sessions publish state and receive
   commands (`start`, `stop`, `rotate`, `drain`) as messages, not GitHub dispatches.
-- **Cockpit** — `/proxies`. Live exits, per-country yield, change budget, per-key
+- **Cockpit**: `/proxies`. Live exits, per-country yield, change budget, per-key
   usage, start/stop/rotate.
 
 ## Commands
@@ -67,7 +67,7 @@ A **slot** is one GitHub runner with one egress IP, and therefore one `(account,
 egress IP)` bucket.
 
 1. The runner logs in and reads *its own* bucket state (`clientIp`, `changesUsed`).
-   If the address already spent changes today, it recycles immediately — no ledger
+   If the address already spent changes today, it recycles immediately; no ledger
    needed, the relay is the ledger.
 2. Otherwise it buys `roots` root exits from that bucket, fans each into `branch`
    children (depth 1), and holds the forest.

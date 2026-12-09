@@ -2,7 +2,8 @@
  * The prose check, driven against strings instead of the real `.scratch` tree.
  *
  * What matters here: an em dash, a tab and a lower-case heading are each
- * reported at the line they sit on, and clean prose reports nothing.
+ * reported at the line they sit on, the same characters inside a fence are
+ * skipped, and clean prose reports nothing.
  */
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -37,6 +38,31 @@ test("a heading that starts lower case is reported on its line", () => {
   assert.equal(issues.length, 1);
   assert.equal(issues[0]?.line, 3);
   assert.match(issues[0]?.message ?? "", /lowercase "problem"/);
+});
+
+test("an em dash and a tab inside a fence are allowed, the same outside is reported", () => {
+  const issues = check(
+    [
+      "# Clean title",
+      "",
+      "```text",
+      "# a lower-case heading inside a fence is fine",
+      "a \u2014 b",
+      "a\tb",
+      "```",
+      "",
+      "a \u2014 b",
+      "a\tb",
+      "",
+    ].join("\n"),
+  );
+
+  assert.deepEqual(
+    issues.map((issue) => issue.line),
+    [9, 10],
+  );
+  assert.match(issues[0]?.message ?? "", /em dash \(U\+2014\)/);
+  assert.match(issues[1]?.message ?? "", /tab character/);
 });
 
 test("clean prose reports nothing", () => {

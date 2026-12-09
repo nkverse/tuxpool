@@ -29,7 +29,7 @@ form. Change both together.
 Each ticket file contains, in order:
 
 1. A level-1 title: `# <NN>: <title>`.
-2. A `What to build` field describing end-to-end behaviour from the user's perspective — not
+2. A `What to build` field describing end-to-end behaviour from the user's perspective, not
    a layer-by-layer implementation list.
 3. A `Blocked by` field: either `None (can start immediately)` or a comma-separated list of
    ticket numbers in the same feature directory.
@@ -101,12 +101,13 @@ A ticket is ready for an agent when all of these hold:
 
 ## Checks
 
-- `npm run check:issues` — this contract, structurally, plus the tracker prose rules: no em
-  dash character, no tab character, and a sentence-case heading that opens with a capital.
-- `npm run lint` — typecheck (including the web typecheck), test typecheck, and unused-code
+- `npm run check:issues`: this contract, structurally, plus the tracker, docs and README prose
+  rules: no em dash character, no tab character, and a sentence-case heading that opens with a
+  capital.
+- `npm run lint`: typecheck (including the web typecheck), test typecheck, and unused-code
   analysis.
-- `npm test` — unit and model tests.
-- `npm run verify:worker` — the local workerd + `scripts/edge-check.mts` seam; CI runs it.
-- `npm run e2e:browser` — the browser acceptance seam against local workerd.
-- `npm run preflight` — the pinned Node major.
+- `npm test`: unit and model tests.
+- `npm run verify:worker`: the local workerd + `scripts/edge-check.mts` seam; CI runs it.
+- `npm run e2e:browser`: the browser acceptance seam against local workerd.
+- `npm run preflight`: the pinned Node major.
 - The Astryx doctor on built output, for any ticket that changes the web workspace.

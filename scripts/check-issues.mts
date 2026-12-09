@@ -6,9 +6,10 @@
  * This is the executable form of `docs/agents/spec-contracts.md`: it reads
  * `.scratch/<feature>/`, checks the spec status and every ticket's title,
  * fields, numbering and blockers, then checks the prose of every markdown file
- * under `.scratch/`. It prints one error per violation as
- * `path:line: message`. Exit 0 when the tracker matches the contract, 1 when
- * it does not.
+ * under `.scratch/` and `docs/`, plus the root `README.md`. Fenced code is
+ * skipped by the prose checks. It prints one error per violation as
+ * `path:line: message`. Exit 0 when the tracker and prose match the contract, 1
+ * when they do not.
  */
 import { readFile, readdir, stat } from "node:fs/promises";
 import path from "node:path";
@@ -39,7 +40,7 @@ export interface Issue {
 }
 
 /** Product names that keep their own lower-case spelling; a heading may open with one. */
-const lowerCaseNames = new Set(["cpaa"]);
+const lowerCaseNames = new Set(["cpaa", "tuxpool"]);
 
 /** A markdown file handed to the prose check. */
 export interface SourceFile {
@@ -75,8 +76,9 @@ function usage(): string {
     "  - tickets have a title, What to build, Blocked by, Status and a checkbox",
     "  - a resolved ticket has every acceptance checkbox ticked",
     "  - blockers exist, are not the ticket itself, and are lower-numbered",
-    "  - prose carries no em dash character and no tab character",
-    "  - a heading starts with a capital letter",
+    "  - prose outside fenced code in .scratch/, docs/ and README.md carries no",
+    "    em dash character and no tab character",
+    "  - a heading outside fenced code starts with a capital letter",
     "",
     "Options:",
     "  -h, --help   print this message and exit 0",
@@ -271,10 +273,11 @@ function checkTicket(ticket: Ticket, lines: string[], numbers: Set<number>): Iss
 }
 
 /**
- * Check the prose of markdown files. Rules: no em dash character, no tab
- * character, and an ATX heading opens with a capital letter. Headings inside
- * fenced code are skipped, and a heading that opens with a digit or a product
- * name in `lowerCaseNames` has no first letter to judge.
+ * Check the prose of markdown files. Applied outside fenced code, the rules
+ * are: no em dash character, no tab character, and an ATX heading opens with a
+ * capital letter. Fenced code is skipped entirely, so a quoted line may carry
+ * any of them. A heading that opens with a digit or a product name in
+ * `lowerCaseNames` has no first letter to judge.
  */
 export function checkProse(files: SourceFile[]): Issue[] {
   const issues: Issue[] = [];
@@ -290,6 +293,11 @@ function checkProseFile(file: SourceFile): Issue[] {
   for (const [index, line] of file.text.split(/\r?\n/).entries()) {
     const lineNumber = index + 1;
     const fence = /^\s*(?:```|~~~)/.test(line);
+    if (fence) {
+      fenced = !fenced;
+      continue;
+    }
+    if (fenced) continue;
     if (line.includes("—")) {
       issues.push(
         error(
@@ -302,11 +310,6 @@ function checkProseFile(file: SourceFile): Issue[] {
     if (line.includes("\t")) {
       issues.push(error(file.path, lineNumber, "contains a tab character; indent with spaces"));
     }
-    if (fence) {
-      fenced = !fenced;
-      continue;
-    }
-    if (fenced) continue;
     const heading = /^#{1,6}\s+(\S.*)$/.exec(line);
     if (heading === null) continue;
     const text = (heading[1] ?? "").replace(/^[`*_]+/, "");
@@ -416,6 +419,19 @@ async function sourcesUnder(directory: string): Promise<SourceFile[]> {
   return files;
 }
 
+/** Every markdown file the prose rules cover: `.scratch/`, `docs/` and the root README. */
+async function proseSources(): Promise<SourceFile[]> {
+  const files: SourceFile[] = [];
+  for (const directory of [scratch, path.join(root, "docs")]) {
+    if (await exists(directory)) files.push(...(await sourcesUnder(directory)));
+  }
+  const readme = path.join(root, "README.md");
+  if (await exists(readme)) {
+    files.push({ path: readme, text: await readFile(readme, "utf8") });
+  }
+  return files;
+}
+
 async function main(): Promise<number> {
   if (process.argv.includes("--help") || process.argv.includes("-h")) {
     console.log(usage());
@@ -434,7 +450,7 @@ async function main(): Promise<number> {
 
   const errors = [
     ...results.flatMap((result) => result.errors),
-    ...checkProse(await sourcesUnder(scratch)),
+    ...checkProse(await proseSources()),
   ];
 
   for (const result of results) {

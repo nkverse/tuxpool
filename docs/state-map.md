@@ -26,7 +26,7 @@ One fact, one owner. "Owner" is who is allowed to decide the value; everyone els
 The rule that decides the first four: **if you can name the illegal values or the deadline, it
 is an actor; if every value is legal, it is a field.**
 
-## 1. Server state — authoritative
+## 1. Server state: authoritative
 
 All of it is one document under storage key `"pool"` (`src/edge/pool-object.ts:66-76`),
 rewritten whole on every persist (`:146-148`). One instance named `pool`
@@ -38,10 +38,10 @@ rewritten whole on every persist (`:146-148`). One instance named `pool`
 |---|---|---|---|
 | Slot inventory | `config.slots` | `applyConfig` `:355` from `PUT /v1/config` | Forever. Ordered, names match `/^slot-[a-z0-9-]{1,24}$/`, max 50 (`src/pool/config.ts:27-28,57-65`). |
 | Start defaults | `config.defaults` | `applyConfig` `:355` | Forever. Ranges enforced by `validatePoolConfig` (`src/pool/config.ts:73-81`). |
-| Config timestamp | `config.updatedAt` | `handleConfig` `:329` | Server-owned; a client cannot backdate. Not currently compared on write — see §6. |
+| Config timestamp | `config.updatedAt` | `handleConfig` `:329` | Server-owned; a client cannot backdate. Not currently compared on write; see §6. |
 | Intent | `desired[slot] {state, updatedAt}` | `setDesired` `:490-492` only, from start/stop/config add/remove | **Never pruned, never written by a runner event** (`:70-71`). Absent entry means running (`:835-836`). |
 
-### 1.2 Runtime — what the machine replaces
+### 1.2 Runtime: what the machine replaces
 
 | Atom | Field | Written by | Note |
 |---|---|---|---|
@@ -53,7 +53,7 @@ rewritten whole on every persist (`:146-148`). One instance named `pool`
 | Gateway | `slots[slot].gateway` | report `:1621` | The address the Slot's tunnel published. A Lease is issued only while it is set; a report without one loses the Slot's Leases. |
 | Hold deadline | `slots[slot].holdUntil` | report `:1622` | Epoch ms the Slot's hold ends. Bounds every Lease on the Slot from above; `null` before the hold and after it. |
 | Last seen | `slots[slot].lastSeen` | `:661, :247, :512, :745, :790` | Drives the 30-minute view prune (`:274`). The cause of `stopped → offline`. |
-| Slot view TTL | — | `prune` `:274-279`, alarm `:887-890` | Views older than `max(ttl*2, 30 min)` are dropped. Intent survives. |
+| Slot view TTL | - | `prune` `:274-279`, alarm `:887-890` | Views older than `max(ttl*2, 30 min)` are dropped. Intent survives. |
 
 ### 1.3 Exits and commands
 
@@ -80,7 +80,7 @@ refactor each becomes a transition request that the machine accepts or rejects.
 
 | Event | Entry | Currently changes |
 |---|---|---|
-| `StartAccepted` | `POST /v1/command start` `:419-448` | intent (before dispatch — a bug), command record |
+| `StartAccepted` | `POST /v1/command start` `:419-448` | intent (before dispatch, a bug), command record |
 | `StopAccepted` | `POST /v1/command stop` `:498-519` | intent, phase if no runner, command record |
 | `DrainAccepted` | `POST /v1/command drain` → `deliver` `:522-549` | command record only; phase on ack |
 | `RotateAccepted` | `POST /v1/command rotate` → `deliver` `:522-549` | command record only; allowance gate |
@@ -96,7 +96,7 @@ refactor each becomes a transition request that the machine accepts or rejects.
 One WebSocket (`web/src/feed.ts`), one snapshot holder (`web/src/use-live-feed.ts:23`), props
 downward. There is no client cache library and no second copy of slot data.
 
-### 2.1 Session — becomes a session actor
+### 2.1 Session: becomes a session actor
 
 | Atom | Where | Notes |
 |---|---|---|
@@ -105,7 +105,7 @@ downward. There is no client cache library and no second copy of slot data.
 | `isLoggingOut` | `App.tsx:17` | Request state; folds into the session actor's `signingOut`. |
 | `cancelled` ×2 | `App.tsx:28,52` | Effect-local race guards; disappear when the actor owns the check. |
 
-### 2.2 Transport — becomes a transport actor
+### 2.2 Transport: becomes a transport actor
 
 | Atom | Where | Notes |
 |---|---|---|
@@ -113,7 +113,7 @@ downward. There is no client cache library and no second copy of slot data.
 | `failures` | `feed.ts:38` | Reconnect counter → backoff. |
 | `retryTimer`, `handshakeTimer`, `socket`, `stopped`, `ws`, `down` | `feed.ts:34-38, 80, 89` | Connection mechanics; all legal values, but they have a lifecycle and deadlines, so the actor owns them and the component reads a status. |
 
-### 2.3 View state — stays `useState`
+### 2.3 View state: stays `useState`
 
 | Surface | Atoms | Where |
 |---|---|---|
@@ -122,16 +122,16 @@ downward. There is no client cache library and no second copy of slot data.
 | Exits table | `slotFilter`, `countryFilter`, `activeColumns`, `density`, `activeId`, `detailWidth`, `isCompactSurface` | `ExitTable.tsx:247-266` |
 | Config | `activeSection`, `mobileView`, `isNarrow`, `expandedRow` | `ConfigEditor.tsx:89-93` |
 
-### 2.4 Form drafts — stay `useState`
+### 2.4 Form drafts: stay `useState`
 
 | Draft | Where | Seeded from |
 |---|---|---|
-| Start popover `country/roots/branch/holdMinutes/maxCycles` | `SlotControls.tsx:150-154` | Snapshot defaults, **at mount only** — a new snapshot never reaches an open draft (intentional: don't clobber typing, but it must re-seed on open). |
+| Start popover `country/roots/branch/holdMinutes/maxCycles` | `SlotControls.tsx:150-154` | Snapshot defaults, **at mount only**; a new snapshot never reaches an open draft (intentional: don't clobber typing, but it must re-seed on open). |
 | Config `draft` | `ConfigEditor.tsx:94` | Snapshot defaults, re-synced by `configKey` (`:102-108`) and on cancel (`:167`). |
 | New slot `slotName` | `ConfigEditor.tsx:95` | Operator only. |
 | Login `token` | `LoginScreen.tsx:29` | Operator only; cleared when the request starts. |
 
-### 2.5 Request state — the six ad-hoc flags become request actors
+### 2.5 Request state: the six ad-hoc flags become request actors
 
 | Flag | Where | Replaced by |
 |---|---|---|
@@ -143,10 +143,10 @@ downward. There is no client cache library and no second copy of slot data.
 | `issued: CommandRecord[]` ×2 | `SlotControls.tsx:46`, `ExitTable.tsx:255` | The request actor holds the one record it created; dropped once the snapshot carries that id. |
 | `transportError` | `SlotControls.tsx:47` | Belongs to the request actor, not the control. |
 
-Six booleans, six error strings, two local command arrays — all expressing one shape:
+Six booleans, six error strings, two local command arrays, all expressing one shape:
 `idle → submitting → accepted | rejected | timed-out`.
 
-### 2.6 Ephemeral — stays local
+### 2.6 Ephemeral: stays local
 
 `open` (start popover, `SlotControls.tsx:149`), `isOpen` (stop dialog, `:324`), `confirm` +
 `removeTarget` (dialogs, `ExitTable.tsx:256`, `ConfigEditor.tsx:96`), `announced` dedupe maps
@@ -158,7 +158,7 @@ One defect here: `confirm` holds a **copy** of an exit row (`ExitTable.tsx:350`)
 dialog can show an exit that has already left the snapshot. It should hold the id like
 `activeId` does.
 
-### 2.7 Derived — never stored
+### 2.7 Derived: never stored
 
 Rows (`SlotTable.tsx:220-227`, `ExitTable.tsx:274-283`), phase options (`:229`), filtered sets
 (`:235`, `ExitTable.tsx:379`), recent commands (`SlotTable.tsx:456`), totals
@@ -166,7 +166,7 @@ Rows (`SlotTable.tsx:220-227`, `ExitTable.tsx:274-283`), phase options (`:229`),
 (`web/src/slot-table-model.ts:51-94`), badge count (`CockpitShell.tsx:137-140`), stale flag
 (`:141`).
 
-## 3. Relations — mirrors and rulings
+## 3. Relations: mirrors and rulings
 
 | Mirror | Where | Ruling |
 |---|---|---|
@@ -191,17 +191,17 @@ must make true.
 | Start (stopped slot) | `submitting` on click: spinner, disabled | closes on accept, stays open with reason on refuse | intent running; runtime `awaiting-supervisor` immediately, `building` on connect, `holding` on first report | new command `queued → delivered` or `failed` |
 | Start now (waiting, disconnected) | same | same | runtime re-enters `awaiting-supervisor` with a fresh deadline | new command |
 | Stop | confirm dialog names the slot | closes on accept | `stopping` → `stopped`; no decay afterwards | command |
-| Drain | disabled unless connected, reason from server | — | `draining` → `awaiting-supervisor` when the runner leaves (recycle) | command |
+| Drain | disabled unless connected, reason from server | - | `draining` → `awaiting-supervisor` when the runner leaves (recycle) | command |
 | Rotate | disabled when allowance is 0, reason from server | closes on accept | exit row unchanged until the runner rotates; command status carries the outcome | command |
-| Add slot | per-row save | — | new row `awaiting-supervisor` **with no deadline** (nothing was dispatched) | none — config does not dispatch |
-| Remove slot | confirm | — | intent stopped; `stopped` once the runner leaves | stop command only if a runner is attached (`:363-365`) |
-| Edit defaults | per-row save | — | nothing until the next dispatch | none |
+| Add slot | per-row save | - | new row `awaiting-supervisor` **with no deadline** (nothing was dispatched) | none; config does not dispatch |
+| Remove slot | confirm | - | intent stopped; `stopped` once the runner leaves | stop command only if a runner is attached (`:363-365`) |
+| Edit defaults | per-row save | - | nothing until the next dispatch | none |
 
 ## 5. Decisions taken
 
-1. **Ownership checks**: the guards that protect a slot's model — a report naming another slot,
+1. **Ownership checks**: the guards that protect a slot's model (a report naming another slot,
    an acknowledgement from a socket that did not receive the command, a second runner on a held
-   slot — are enforced in the slot's own actor. The boundary guards live in
+   slot) are enforced in the slot's own actor. The boundary guards live in
    `src/edge/pool-object.ts`: `countryRefusal` at `/v1/register`, the caller's window clamped in
    `prune`, and a server-stamped `updatedAt` on every config write.
 2. **Deadlines** live in one table, `packages/protocol/src/deadlines.ts`. The acknowledgement
