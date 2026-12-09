@@ -21,6 +21,9 @@ Single-context: `GLOSSARY.md` + `docs/adr/` at the repo root. See `docs/agents/d
 - Before implementing a spec with tickets, read `docs/agents/spec-contracts.md`.
 - Live evidence is dispatched through `.github/workflows/live-slot.yml`; see
   `docs/agents/live-runs.md`. Never copy it to a temporary workflow or push it to `main`.
+- Status tools: `npm run pool:snapshot`, `npm run relay:status`, `npm run check:tailnet`.
+  `npm run relay:push` updates the relay host, so run it only when that step is in scope.
+  The commands and their env are in `docs/agents/live-runs.md`.
 - Checks: `npm run lint`, `npm test`, `npm run check:issues`. CI also runs
   `npm run verify:worker` (local workerd + `scripts/edge-check.mts`) and `npm run e2e:browser`.
 - Deploy: `npm run deploy` (immediate Durable Object update). `npm run prod:check` asserts the

@@ -86,6 +86,33 @@ async function get(url: string, init: RequestInit = {}): Promise<Response> {
   }
 }
 
+/**
+ * Retry a read that can briefly see the previous deployment. A fresh session
+ * right after a deploy once returned 401 on /v1/snapshot, then passed minutes
+ * later. Retrying keeps a green gate trustworthy without hiding a real 401,
+ * which still fails after the deadline.
+ */
+async function getWithRetry(
+  url: string,
+  init: RequestInit,
+  label: string,
+  deadlineMs = 10_000,
+): Promise<Response> {
+  const deadline = Date.now() + deadlineMs;
+  let response = await get(url, init);
+  while (
+    (response.status === 401 || response.status === 403 || response.status >= 500) &&
+    Date.now() < deadline
+  ) {
+    await delay(500);
+    response = await get(url, init);
+  }
+  if (response.status !== 200) {
+    console.log(`note: ${label} still not ready after ${deadlineMs} ms of retries`);
+  }
+  return response;
+}
+
 async function bodyText(response: Response): Promise<string> {
   try {
     return await response.text();
@@ -258,17 +285,21 @@ async function main(): Promise<void> {
   ok("right token sets tuxpool_session with HttpOnly, Secure, SameSite=Strict, Path=/ and Max-Age=604800");
 
   // 7. The cookie is a valid session and reads the snapshot.
-  const sessionResponse = await get(`${base}/v1/session`, {
-    headers: { cookie: cookieHeader(cookie) },
-  });
+  const sessionResponse = await getWithRetry(
+    `${base}/v1/session`,
+    { headers: { cookie: cookieHeader(cookie) } },
+    "session report",
+  );
   expectStatus(sessionResponse, 200, "session report status");
   const session = await jsonBody(sessionResponse, "session report JSON");
   if (session.valid !== true) fail("session report", "cookie is not a valid session");
   ok("the cookie reports a valid session");
 
-  const snapshotResponse = await get(`${base}/v1/snapshot`, {
-    headers: { cookie: cookieHeader(cookie) },
-  });
+  const snapshotResponse = await getWithRetry(
+    `${base}/v1/snapshot`,
+    { headers: { cookie: cookieHeader(cookie) } },
+    "snapshot",
+  );
   expectStatus(snapshotResponse, 200, "snapshot status");
   let snapshot = await jsonBody(snapshotResponse, "snapshot JSON");
   // An immediate code update restarts the object lazily on its next request,

@@ -28,6 +28,7 @@ import {
   EXIT_WRONG_PASSWORD,
   EXIT_WRONG_USERNAME,
   formatEvidence,
+  formatSupply,
   main,
   type ConnectFeed,
   type ProbeLease,
@@ -181,12 +182,14 @@ async function run(options: {
   feed: FakeFeed;
   env: Record<string, string | undefined>;
   signal?: AbortSignal;
+  fetch?: typeof fetch;
 }): Promise<Run> {
   const stdout: string[] = [];
   const stderr: string[] = [];
   const code = await main({
     env: options.env,
     connectFeed: options.feed.connectFeed,
+    fetch: options.fetch,
     stdout: (line) => stdout.push(line),
     stderr: (line) => stderr.push(line),
     signal: options.signal,
@@ -204,6 +207,31 @@ function baseEnv(echo: Echo): Record<string, string | undefined> {
   };
 }
 
+interface SnapshotOptions {
+  consumers?: string[];
+  slots?: number;
+  connected?: number;
+  leasable?: number;
+  status?: number;
+}
+
+/** A snapshot response with the counts the supply line reads. */
+function snapshotFetch(options: SnapshotOptions = {}): typeof fetch {
+  const consumers = options.consumers ?? [];
+  return async () =>
+    new Response(
+      JSON.stringify({
+        counts: {
+          slots: options.slots ?? 1,
+          connectedSlots: options.connected ?? 1,
+          leasable: options.leasable ?? consumers.length,
+        },
+        leases: consumers.map((consumer) => ({ consumer })),
+      }),
+      { status: options.status ?? 200 },
+    );
+}
+
 /** The one line a tester pastes into a ticket comment. */
 function assertEvidenceLine(run: Run, expected: string): void {
   assert.deepEqual(run.stdout, [expected], "exactly one evidence line is printed");
@@ -214,6 +242,51 @@ function assertNoToken(run: Run): void {
     assert.equal(line.includes(TOKEN), false, `the token appeared in: ${line}`);
   }
 }
+
+/** The consumer token is a header only; no output stream may echo it. */
+function assertNoConsumerToken(run: Run): void {
+  for (const line of [...run.stdout, ...run.stderr]) {
+    assert.equal(line.includes("consumer-token"), false, `the consumer token appeared in: ${line}`);
+  }
+}
+
+test("formatSupply names slots, leasable exits and per-consumer holders", () => {
+  assert.equal(
+    formatSupply({
+      ok: true,
+      slots: 1,
+      connected: 1,
+      leasable: 3,
+      leases: [
+        { consumer: "consumer-1" },
+        { consumer: "consumer-1" },
+        { consumer: "consumer-1" },
+      ],
+    }),
+    "supply: slots=1 connected=1 leasable=3 leases=3 holders=consumer-1:3",
+  );
+});
+
+test("formatSupply sorts holders and reports an empty pool", () => {
+  assert.equal(
+    formatSupply({ ok: true, slots: 2, connected: 1, leasable: 0, leases: [] }),
+    "supply: slots=2 connected=1 leasable=0 leases=0 holders=none",
+  );
+  assert.equal(
+    formatSupply({
+      ok: true,
+      slots: 2,
+      connected: 2,
+      leasable: 4,
+      leases: [{ consumer: "b" }, { consumer: "a" }, { consumer: "a" }],
+    }),
+    "supply: slots=2 connected=2 leasable=4 leases=3 holders=a:2,b:1",
+  );
+});
+
+test("formatSupply keeps a failed read to one short reason", () => {
+  assert.equal(formatSupply({ ok: false, reason: "HTTP 401" }), "supply: unavailable (HTTP 401)");
+});
 
 async function withStack(
   options: { mode?: GatewayMode; echoIp?: string; lease?: ProbeLease },
@@ -296,7 +369,7 @@ test("a refused CONNECT exits non-zero with its own message and still releases",
   });
 });
 
-test("an empty Pool is a distinct no-supply result and does not hang", async () => {
+test("an empty Pool is a distinct no-supply result and names the supply", async () => {
   const feed = fakeFeed([]);
   const echo = await startEcho();
   try {
@@ -304,9 +377,17 @@ test("an empty Pool is a distinct no-supply result and does not hang", async () 
     const result = await run({
       feed,
       env: { ...baseEnv(echo), TUXPOOL_SUPPLY_TIMEOUT_MS: "20" },
+      fetch: snapshotFetch({
+        consumers: ["consumer-1", "consumer-1", "consumer-1"],
+        leasable: 3,
+      }),
     });
     assert.equal(result.code, EXIT_NO_SUPPLY);
     assert.match(result.stderr.join("\n"), /^no-supply: /);
+    assert.equal(
+      result.stderr[1],
+      "supply: slots=1 connected=1 leasable=3 leases=3 holders=consumer-1:3",
+    );
     assert.ok(Date.now() - started < 2_000, "a bounded wait, not a hang");
     assert.deepEqual(
       feed.socket.messages.filter((message) => message.type === "release"),
@@ -315,6 +396,57 @@ test("an empty Pool is a distinct no-supply result and does not hang", async () 
     );
     assert.equal(feed.socket.closed, true);
     assertNoToken(result);
+    assertNoConsumerToken(result);
+  } finally {
+    await echo.close();
+  }
+});
+
+test("the supply line prefers TUXPOOL_SNAPSHOT_TOKEN over the feed token", async () => {
+  const feed = fakeFeed([]);
+  const echo = await startEcho();
+  const seen: string[] = [];
+  try {
+    const result = await run({
+      feed,
+      env: { ...baseEnv(echo), TUXPOOL_SNAPSHOT_TOKEN: "pool-token" },
+      fetch: async (_url: string | URL | Request, init?: RequestInit) => {
+        seen.push(new Headers(init?.headers).get("authorization") ?? "");
+        return new Response(
+          JSON.stringify({
+            counts: { slots: 1, connectedSlots: 1, leasable: 0 },
+            leases: [],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    assert.equal(result.code, EXIT_NO_SUPPLY);
+    assert.deepEqual(seen, ["Bearer pool-token"]);
+    assert.equal(
+      result.stderr[1],
+      "supply: slots=1 connected=1 leasable=0 leases=0 holders=none",
+    );
+  } finally {
+    await echo.close();
+  }
+});
+
+test("a failed snapshot read keeps the no-supply exit code and prints a short reason", async () => {
+  const feed = fakeFeed([]);
+  const echo = await startEcho();
+  try {
+    const result = await run({
+      feed,
+      env: { ...baseEnv(echo), TUXPOOL_SUPPLY_TIMEOUT_MS: "20" },
+      fetch: async () => {
+        throw new Error("the network is down");
+      },
+    });
+    assert.equal(result.code, EXIT_NO_SUPPLY);
+    assert.match(result.stderr[0] ?? "", /^no-supply: /);
+    assert.equal(result.stderr[1], "supply: unavailable (request failed)");
+    assertNoConsumerToken(result);
   } finally {
     await echo.close();
   }

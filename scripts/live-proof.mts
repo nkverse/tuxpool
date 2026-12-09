@@ -16,8 +16,10 @@
  *
  * The consumer token arrives only from the environment. It is never printed,
  * never placed on a command line and never written to a file, and no failure
- * path echoes it. Exit codes separate "the Pool had nothing to lease" from
- * "the probe failed":
+ * path echoes it. A no-supply exit adds one supply line read from
+ * `GET /v1/snapshot`, so an empty lease is explained by slot and holder counts.
+ * That read uses `TUXPOOL_SNAPSHOT_TOKEN` when set and the feed token otherwise.
+ * Exit codes separate "the Pool had nothing to lease" from "the probe failed":
  *
  *   0  pass
  *   2  cannot start (configuration or the Pool feed)
@@ -51,6 +53,7 @@ export const EXIT_INTERRUPTED = 130;
 const DEFAULT_ECHO_URL = "http://ipwho.is/";
 const DEFAULT_SUPPLY_TIMEOUT_MS = 20_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 20_000;
+const SUPPLY_READ_TIMEOUT_MS = 5_000;
 
 /** A release is a queued WebSocket send; one turn lets it leave before close. */
 const RELEASE_FLUSH_MS = 25;
@@ -78,6 +81,7 @@ export type ConnectFeed = (options: LeaseClientOptions) => Promise<LeaseFeed>;
 export interface LiveProofOptions {
   env?: Record<string, string | undefined>;
   connectFeed?: ConnectFeed;
+  fetch?: typeof fetch;
   stdout?: (line: string) => void;
   stderr?: (line: string) => void;
   signal?: AbortSignal;
@@ -94,6 +98,131 @@ export function formatEvidence(
     ` gateway=${lease.gateway.host}:${lease.gateway.port}` +
     ` observed=${observedIp} echo=http://${echo.host}:${echo.port}${echo.path}`
   );
+}
+
+/** A Lease's consumer, as the snapshot publishes it. */
+export interface SupplyLease {
+  consumer: string;
+}
+
+/** What the supply line reports: a readable snapshot or why it is missing. */
+export type SupplyReport =
+  | {
+      ok: true;
+      slots: number;
+      connected: number;
+      leasable: number;
+      leases: ReadonlyArray<SupplyLease>;
+    }
+  | { ok: false; reason: string };
+
+/**
+ * One diagnostic line for a no-supply exit, for example
+ * `supply: slots=1 connected=1 leasable=3 leases=3 holders=consumer-1:3`.
+ * Holders are counted per consumer and sorted by name.
+ */
+export function formatSupply(report: SupplyReport): string {
+  if (!report.ok) return `supply: unavailable (${report.reason})`;
+  const counts = new Map<string, number>();
+  for (const lease of report.leases) {
+    counts.set(lease.consumer, (counts.get(lease.consumer) ?? 0) + 1);
+  }
+  const holders =
+    [...counts.entries()]
+      .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+      .map(([consumer, count]) => `${consumer}:${count}`)
+      .join(",") || "none";
+  return (
+    `supply: slots=${report.slots} connected=${report.connected}` +
+    ` leasable=${report.leasable} leases=${report.leases.length} holders=${holders}`
+  );
+}
+
+/** A snapshot shaped as a supply report, or null when the shape is wrong. */
+function summarizeSupply(body: unknown): SupplyReport | null {
+  if (body === null || typeof body !== "object") return null;
+  const record = body as Record<string, unknown>;
+  const counts = record.counts;
+  const leases = record.leases;
+  if (counts === null || typeof counts !== "object" || !Array.isArray(leases)) return null;
+  const { slots, connectedSlots, leasable } = counts as Record<string, unknown>;
+  if (
+    typeof slots !== "number" ||
+    typeof connectedSlots !== "number" ||
+    typeof leasable !== "number"
+  ) {
+    return null;
+  }
+  const holders: SupplyLease[] = [];
+  for (const lease of leases) {
+    if (lease === null || typeof lease !== "object") return null;
+    const consumer = (lease as Record<string, unknown>).consumer;
+    if (typeof consumer !== "string") return null;
+    holders.push({ consumer });
+  }
+  return { ok: true, slots, connected: connectedSlots, leasable, leases: holders };
+}
+
+class SupplyUnavailable extends Error {
+  override name = "SupplyUnavailable";
+}
+
+/** A short reason that never carries a URL, a header or a token. */
+function supplyReason(error: unknown): string {
+  if (error instanceof SupplyUnavailable) return error.message;
+  if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) {
+    return "timeout";
+  }
+  return "request failed";
+}
+
+async function readSupply(
+  url: string,
+  token: string,
+  fetchImpl: typeof fetch,
+): Promise<SupplyReport> {
+  try {
+    const endpoint = new URL("/v1/snapshot", url);
+    const response = await fetchImpl(endpoint, {
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(SUPPLY_READ_TIMEOUT_MS),
+    });
+    if (!response.ok) throw new SupplyUnavailable(`HTTP ${response.status}`);
+    let body: unknown;
+    try {
+      body = await response.json();
+    } catch {
+      throw new SupplyUnavailable("invalid JSON");
+    }
+    const report = summarizeSupply(body);
+    if (report === null) throw new SupplyUnavailable("unexpected snapshot");
+    return report;
+  } catch (error) {
+    return { ok: false, reason: supplyReason(error) };
+  }
+}
+
+/** Append the supply line; a diagnostic failure never escapes this function. */
+async function noteSupply(
+  err: (line: string) => void,
+  env: Record<string, string | undefined>,
+  fetchImpl: typeof fetch,
+): Promise<void> {
+  const url = env.TUXPOOL_POOL_URL ?? "";
+  // The feed credential may not read /v1/snapshot, so a proof can name a
+  // separate snapshot token. Fall back to the feed token for a Pool that
+  // grants both.
+  const token = env.TUXPOOL_SNAPSHOT_TOKEN ?? env.TUXPOOL_POOL_TOKEN ?? "";
+  let report: SupplyReport;
+  try {
+    report =
+      url === "" || token === ""
+        ? { ok: false, reason: "no pool url or token" }
+        : await readSupply(url, token, fetchImpl);
+  } catch {
+    report = { ok: false, reason: "request failed" };
+  }
+  err(formatSupply(report));
 }
 
 class Interrupted extends Error {
@@ -179,6 +308,7 @@ async function runProof(options: LiveProofOptions): Promise<number> {
 
   const connectFeed: ConnectFeed =
     options.connectFeed ?? ((config) => connectLeaseClient(config));
+  const fetchImpl = options.fetch ?? fetch;
 
   let feed: LeaseFeed | null = null;
   let lease: ProbeLease | null = null;
@@ -189,10 +319,12 @@ async function runProof(options: LiveProofOptions): Promise<number> {
       const next = await raceAbort(feed.next(supplyTimeout), signal);
       if (next.kind === "timeout") {
         err(`no-supply: the Pool sent no Lease within ${supplyTimeout} ms`);
+        await noteSupply(err, env, fetchImpl);
         return EXIT_NO_SUPPLY;
       }
       if (next.kind === "lost") {
         err(`no-supply: the feed lost ${next.id} (${next.reason}) before one was held`);
+        await noteSupply(err, env, fetchImpl);
         return EXIT_NO_SUPPLY;
       }
       lease = next.lease;

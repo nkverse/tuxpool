@@ -10,6 +10,7 @@
  * `POST /v1/route`.
  */
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import net from "node:net";
 import { once } from "node:events";
 import test from "node:test";
@@ -163,6 +164,19 @@ async function routes(adminPort: number): Promise<Array<{ slot: string; port: nu
   assert.equal(response.status, 200);
   const body = (await response.json()) as { routes: Array<{ slot: string; port: number }> };
   return body.routes;
+}
+
+function packageVersion(): string {
+  const raw = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as {
+    version: string;
+  };
+  return raw.version;
+}
+
+async function versionReport(adminPort: number, token: string | null = TOKEN): Promise<Response> {
+  const headers: Record<string, string> =
+    token === null ? {} : { authorization: `Bearer ${token}` };
+  return fetch(`http://127.0.0.1:${adminPort}/v1/version`, { headers });
 }
 
 /** A Gateway stand-in: records the exact greeting and auth bytes, then echoes. */
@@ -516,6 +530,36 @@ test("the admin listener is loopback only and reports routes and counters", asyn
   } finally {
     await router.close();
     await gateway.close();
+  }
+});
+
+test("the version report names the product, the package version, the commit and the start", async () => {
+  const router = await startRouter(testConfig());
+  try {
+    assert.equal(
+      (await versionReport(router.adminPort, null)).status,
+      401,
+      "the version report needs the bearer token",
+    );
+    assert.equal((await versionReport(router.adminPort, "wrong")).status, 401);
+
+    const response = await versionReport(router.adminPort);
+    assert.equal(response.status, 200);
+    const text = await response.text();
+    assert.equal(text.includes(TOKEN), false, "the version report never carries the token");
+    const body = JSON.parse(text) as {
+      product?: unknown;
+      version?: unknown;
+      commit?: unknown;
+      startedAt?: unknown;
+    };
+    assert.equal(body.product, "tuxpool-relay");
+    assert.equal(body.version, packageVersion());
+    assert.match(String(body.commit), /^(unknown|[0-9a-f]{7,40})$/, "the commit is read or unknown");
+    assert.equal(typeof body.startedAt, "string");
+    assert.equal(new Date(String(body.startedAt)).toISOString(), body.startedAt);
+  } finally {
+    await router.close();
   }
 });
 

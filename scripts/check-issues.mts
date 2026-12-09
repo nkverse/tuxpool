@@ -1,11 +1,12 @@
 /**
- * Structural check of the local issue tracker.
+ * Structural and prose check of the local issue tracker.
  *
  *   node --import tsx scripts/check-issues.mts
  *
  * This is the executable form of `docs/agents/spec-contracts.md`: it reads
  * `.scratch/<feature>/`, checks the spec status and every ticket's title,
- * fields, numbering and blockers, and prints one error per violation as
+ * fields, numbering and blockers, then checks the prose of every markdown file
+ * under `.scratch/`. It prints one error per violation as
  * `path:line: message`. Exit 0 when the tracker matches the contract, 1 when
  * it does not.
  */
@@ -31,10 +32,19 @@ const triageStatuses = [
 const specStatuses = new Set([...triageStatuses, "implemented"]);
 const ticketStatuses = new Set(triageStatuses);
 
-interface Issue {
+export interface Issue {
   file: string;
   line: number;
   message: string;
+}
+
+/** Product names that keep their own lower-case spelling; a heading may open with one. */
+const lowerCaseNames = new Set(["cpaa"]);
+
+/** A markdown file handed to the prose check. */
+export interface SourceFile {
+  path: string;
+  text: string;
 }
 
 interface Field {
@@ -65,6 +75,8 @@ function usage(): string {
     "  - tickets have a title, What to build, Blocked by, Status and a checkbox",
     "  - a resolved ticket has every acceptance checkbox ticked",
     "  - blockers exist, are not the ticket itself, and are lower-numbered",
+    "  - prose carries no em dash character and no tab character",
+    "  - a heading starts with a capital letter",
     "",
     "Options:",
     "  -h, --help   print this message and exit 0",
@@ -258,6 +270,62 @@ function checkTicket(ticket: Ticket, lines: string[], numbers: Set<number>): Iss
   return issues;
 }
 
+/**
+ * Check the prose of markdown files. Rules: no em dash character, no tab
+ * character, and an ATX heading opens with a capital letter. Headings inside
+ * fenced code are skipped, and a heading that opens with a digit or a product
+ * name in `lowerCaseNames` has no first letter to judge.
+ */
+export function checkProse(files: SourceFile[]): Issue[] {
+  const issues: Issue[] = [];
+  for (const file of files) {
+    issues.push(...checkProseFile(file));
+  }
+  return issues;
+}
+
+function checkProseFile(file: SourceFile): Issue[] {
+  const issues: Issue[] = [];
+  let fenced = false;
+  for (const [index, line] of file.text.split(/\r?\n/).entries()) {
+    const lineNumber = index + 1;
+    const fence = /^\s*(?:```|~~~)/.test(line);
+    if (line.includes("—")) {
+      issues.push(
+        error(
+          file.path,
+          lineNumber,
+          "contains an em dash (U+2014); use a comma, a colon or a plain hyphen",
+        ),
+      );
+    }
+    if (line.includes("\t")) {
+      issues.push(error(file.path, lineNumber, "contains a tab character; indent with spaces"));
+    }
+    if (fence) {
+      fenced = !fenced;
+      continue;
+    }
+    if (fenced) continue;
+    const heading = /^#{1,6}\s+(\S.*)$/.exec(line);
+    if (heading === null) continue;
+    const text = (heading[1] ?? "").replace(/^[`*_]+/, "");
+    const first = text.charAt(0);
+    if (!/[a-z]/.test(first)) continue;
+    const word = text.split(/\s+/)[0] ?? "";
+    const name = word.replace(/[^A-Za-z0-9-]+$/, "");
+    if (lowerCaseNames.has(name)) continue;
+    issues.push(
+      error(
+        file.path,
+        lineNumber,
+        `heading starts with lowercase "${name}"; sentence case starts with a capital`,
+      ),
+    );
+  }
+  return issues;
+}
+
 async function checkFeature(name: string): Promise<FeatureResult> {
   const directory = path.join(scratch, name);
   const specFile = path.join(directory, "spec.md");
@@ -326,36 +394,66 @@ async function features(): Promise<string[]> {
     .sort();
 }
 
-const help = process.argv.includes("--help") || process.argv.includes("-h");
-if (help) {
-  console.log(usage());
-  process.exit(0);
-}
-
-if (!(await exists(scratch))) {
-  console.log("no .scratch directory; nothing to check");
-  process.exit(0);
-}
-
-const results: FeatureResult[] = [];
-for (const name of await features()) {
-  results.push(await checkFeature(name));
-}
-
-const errors = results.flatMap((result) => result.errors);
-
-for (const result of results) {
-  const count = `${result.tickets} ticket${result.tickets === 1 ? "" : "s"}`;
-  console.log(`${result.name}: ${count}`);
-}
-for (const result of results) {
-  for (const skipped of result.skipped) {
-    console.log(`skipped: ${path.relative(root, skipped)} (not <NN>-<slug>.md)`);
+async function markdownUnder(directory: string): Promise<string[]> {
+  const found: string[] = [];
+  const entries = await readdir(directory, { withFileTypes: true });
+  for (const entry of entries) {
+    const target = path.join(directory, entry.name);
+    if (entry.isDirectory()) {
+      found.push(...(await markdownUnder(target)));
+    } else if (entry.isFile() && entry.name.endsWith(".md")) {
+      found.push(target);
+    }
   }
+  return found.sort();
 }
 
-for (const issue of errors) {
-  console.error(`${path.relative(root, issue.file)}:${issue.line}: ${issue.message}`);
+async function sourcesUnder(directory: string): Promise<SourceFile[]> {
+  const files: SourceFile[] = [];
+  for (const file of await markdownUnder(directory)) {
+    files.push({ path: file, text: await readFile(file, "utf8") });
+  }
+  return files;
 }
 
-process.exitCode = errors.length === 0 ? 0 : 1;
+async function main(): Promise<number> {
+  if (process.argv.includes("--help") || process.argv.includes("-h")) {
+    console.log(usage());
+    return 0;
+  }
+
+  if (!(await exists(scratch))) {
+    console.log("no .scratch directory; nothing to check");
+    return 0;
+  }
+
+  const results: FeatureResult[] = [];
+  for (const name of await features()) {
+    results.push(await checkFeature(name));
+  }
+
+  const errors = [
+    ...results.flatMap((result) => result.errors),
+    ...checkProse(await sourcesUnder(scratch)),
+  ];
+
+  for (const result of results) {
+    const count = `${result.tickets} ticket${result.tickets === 1 ? "" : "s"}`;
+    console.log(`${result.name}: ${count}`);
+  }
+  for (const result of results) {
+    for (const skipped of result.skipped) {
+      console.log(`skipped: ${path.relative(root, skipped)} (not <NN>-<slug>.md)`);
+    }
+  }
+
+  for (const issue of errors) {
+    console.error(`${path.relative(root, issue.file)}:${issue.line}: ${issue.message}`);
+  }
+
+  return errors.length === 0 ? 0 : 1;
+}
+
+if (process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.exitCode = await main();
+}

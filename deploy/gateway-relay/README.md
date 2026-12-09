@@ -35,4 +35,5 @@ default secret.
 | Routes | `39000-39999` | The runner's reverse forward allocates a loopback port in this range |
 
 The admin listener serves `POST /v1/route` (with `Authorization: Bearer
-$RELAY_TOKEN`), `GET /v1/routes` and `GET /metrics`.
+$RELAY_TOKEN`), `GET /v1/routes`, `GET /metrics` and `GET /v1/version` (with the
+same bearer, reporting product, version, commit and startedAt).

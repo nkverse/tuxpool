@@ -7,14 +7,19 @@
  * Fails before a test run or deploy when the machine cannot support the repo:
  * wrong Node major, too little free disk, or a missing/empty install. Every
  * failure prints the command that fixes it. The expected Node major comes from
- * `.nvmrc` unless `--expected-major` overrides it.
+ * `.nvmrc` unless `--expected-major` overrides it. When the running major is
+ * wrong but nvm has the pinned one, the script re-runs itself under it.
  */
-import { existsSync, readFileSync, statfsSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, statfsSync, statSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const MIN_FREE_BYTES = 2 * 1024 ** 3;
+const NVM_NODE_ROOT = path.join(os.homedir(), ".nvm", "versions", "node");
+const REEXEC_MARKER = "TUXPOOL_PREFLIGHT_REEXEC";
 
 const USAGE = `usage: npm run preflight [-- --expected-major <major>]
 
@@ -58,6 +63,30 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 }
 
+/** Newest installed nvm version whose major matches, or null. */
+function findNvmVersion(major: number): string | null {
+  try {
+    const versions = readdirSync(NVM_NODE_ROOT)
+      .filter((name) => new RegExp(`^v${major}(?:\\.|$)`).test(name))
+      .sort((left, right) => {
+        const a = left.slice(1).split(".").map(Number);
+        const b = right.slice(1).split(".").map(Number);
+        for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
+          const diff = (b[index] ?? 0) - (a[index] ?? 0);
+          if (diff !== 0) return diff;
+        }
+        return 0;
+      });
+    return versions[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function nvmBinLine(version: string): string {
+  return `export PATH="$HOME/.nvm/versions/node/${version}/bin:$PATH"`;
+}
+
 let override: number | undefined;
 const args = process.argv.slice(2);
 for (let index = 0; index < args.length; index += 1) {
@@ -81,6 +110,7 @@ for (let index = 0; index < args.length; index += 1) {
 
 let expected: number;
 let pin: string;
+let pinnedVersion: string | null = null;
 if (override !== undefined) {
   expected = override;
   pin = `--expected-major ${override}`;
@@ -102,15 +132,38 @@ if (override !== undefined) {
   }
   expected = parsed;
   pin = `.nvmrc (${raw.trim()})`;
+  const trimmed = raw.trim().replace(/^v/, "");
+  if (trimmed.includes(".")) pinnedVersion = `v${trimmed}`;
 }
 
 const actual = process.versions.node;
 const actualMajor = Number(actual.split(".")[0]);
 if (actualMajor !== expected) {
-  fail(
-    `expected Node ${expected} from ${pin}; found v${actual}.\n\n` +
-      `Fix: run \`nvm use\` (or \`nvm install ${expected} && nvm use ${expected}\`), then retry.`,
-  );
+  const installed = findNvmVersion(expected);
+  const binDir = installed === null ? null : path.join(NVM_NODE_ROOT, installed, "bin");
+  if (binDir !== null && existsSync(path.join(binDir, "node")) && !process.env[REEXEC_MARKER]) {
+    // Re-run under the pinned Node, keeping the loader flags and arguments.
+    const argv = [...process.execArgv, ...process.argv.slice(1)];
+    const result = spawnSync(path.join(binDir, "node"), argv, {
+      cwd: process.cwd(),
+      env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}`, [REEXEC_MARKER]: "1" },
+      stdio: "inherit",
+    });
+    if (result.error) {
+      fail(`could not re-run under Node ${expected}: ${result.error.message}`);
+    }
+    process.exit(result.status ?? 1);
+  }
+  const suggestion =
+    installed !== null
+      ? nvmBinLine(installed)
+      : nvmBinLine(pinnedVersion ?? `v${expected}.x`);
+  const cause =
+    installed === null
+      ? `No Node v${expected} install was found under $HOME/.nvm/versions/node.\n` +
+        `Install it with \`nvm install ${expected}\`, then use:\n${suggestion}`
+      : `Use:\n${suggestion}`;
+  fail(`expected Node ${expected} from ${pin}; found v${actual}.\n\n${cause}`);
 }
 
 const problems: string[] = [];

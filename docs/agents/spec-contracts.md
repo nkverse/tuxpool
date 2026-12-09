@@ -101,7 +101,8 @@ A ticket is ready for an agent when all of these hold:
 
 ## Checks
 
-- `npm run check:issues` — this contract, structurally.
+- `npm run check:issues` — this contract, structurally, plus the tracker prose rules: no em
+  dash character, no tab character, and a sentence-case heading that opens with a capital.
 - `npm run lint` — typecheck (including the web typecheck), test typecheck, and unused-code
   analysis.
 - `npm test` — unit and model tests.

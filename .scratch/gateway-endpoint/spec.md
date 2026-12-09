@@ -1,6 +1,16 @@
 # Gateway relay and Lease credentials v2
 
-**Status:** ready-for-agent
+**Status:** implemented
+
+## Contents
+
+- [Problem Statement](#problem-statement)
+- [Solution](#solution)
+- [User Stories](#user-stories)
+- [Implementation Decisions](#implementation-decisions)
+- [Testing Decisions](#testing-decisions)
+- [Out of Scope](#out-of-scope)
+- [Further Notes](#further-notes)
 
 ## Problem Statement
 

@@ -58,6 +58,32 @@ The host needs `AllowTcpForwarding remote` and `PermitListen` restricted to loop
 asks for `-R 127.0.0.1:...` with `GatewayPorts=no`, and reaches the admin listener through the
 loopback `-L`, never a public port.
 
+## Consumer machine
+
+The consumer dials the stable endpoint over the private network, so the machine that runs it
+must be on that network. Join it once:
+
+```bash
+sudo tailscale up
+tailscale status
+tailscale ip -4
+ping <relay tailscale address>
+```
+
+`tailscale up` opens a browser for approval; approve the node from the tailnet admin console,
+never from memory of an old key. `tailscale status` lists the peers, `tailscale ip -4` prints
+this machine's own `100.x` address, and `ping` proves the relay's address answers. A consumer
+that dials the public address belongs to the public-bind opt-in instead, with the risk
+recorded in runbook section 9.
+
+Gotcha: `tailscale up` can fail to create `tailscale0` when the running kernel lacks the tun
+module. Reboot into the installed kernel and check again; `uname -r` names the running kernel,
+and it differs from the installed one after a kernel upgrade.
+
+`npm run check:tailnet` runs these checks for you: tailscale login, this machine's tailscale
+address, and a TCP connection to `TUXPOOL_RELAY_STABLE_HOST:PORT` (1080 by default). It prints
+the exact fix for whichever one fails.
+
 ## Dispatch
 
 ```bash
@@ -68,6 +94,36 @@ gh workflow run live-slot.yml --ref <branch> \
 `--ref` is the branch that carries the code under test. The workflow is checked in, so any
 branch that has it can dispatch it; a run started on a feature branch recycles onto that same
 feature branch.
+
+One Slot group holds one run: concurrency is `tuxpool-slot-<slot>`, per slot index. A duplicate
+dispatch for an index that is already running queues behind it instead of starting a second
+Slot, so check `gh run list --workflow slot.yml --branch main` before dispatching; a queued
+duplicate looks like nothing happening.
+
+## Status commands
+
+- `npm run pool:snapshot [-- --json]` prints slots (`slot`, `connected`, `leasable`, `gateway`,
+  `runId`) and leases (`id`, `slot`, `exitIp`, `consumer`, `username`) from
+  `GET /v1/snapshot`, using `TUXPOOL_POOL_URL` and `TUXPOOL_POOL_TOKEN`.
+- `npm run relay:status -- --routes --metrics --version` reads `RELAY_TOKEN` on the relay host
+  and curls the loopback admin listener, so the token never reaches this machine. It takes the
+  same `TUXPOOL_RELAY_ADMIN_*` names as `relay:push`.
+- `npm run check:tailnet` checks the consumer side and prints the exact fix when it fails.
+- `npm run live:proof` adds a `supply:` line to a no-supply exit, for example
+  `supply: slots=1 connected=1 leasable=0 leases=3 holders=consumer-1:3`. When the feed
+  credential cannot read `/v1/snapshot`, set `TUXPOOL_SNAPSHOT_TOKEN` to the Pool token for
+  that read.
+
+After a code change on the relay, `npm run relay:push` (runbook section 8) deploys it and
+confirms the running commit; `npm run relay:status -- --version` reads that commit back.
+
+The cpaa side holds the Leases the pool issued. Rows registered by the pool:
+
+```bash
+docker exec syntheflow-postgres psql -U postgres -d syntheflow -c 'select username, host, port, source, status from "ProxyProfile" where source like '\''tuxpool:%'\'';'
+```
+
+The api log is `/home/cipherlogs/Repos/AI/cpaa/logs/api.log`.
 
 ## Inputs
 

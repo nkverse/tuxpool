@@ -4,11 +4,10 @@ Turns a fresh Ubuntu 24.04 host into a Gateway relay. The checked-in template is
 `deploy/gateway-relay/cloud-init.yaml`. This runbook is the rest of the build:
 the host settings, the checks that prove them, and the recovery paths.
 
-The Router unit and its start command arrive with ticket 05. This runbook
-creates the Router working directory and the mode-600 environment file it will
-read, and starts no Router. A systemd unit that starts nothing would hide a
-failure. Until 05 lands, the host is a relay base: it accepts runner tunnels and
-serves no SOCKS endpoint.
+The Router runs as the `tuxpool-router` systemd unit, with `/srv/tuxpool/relay`
+as its working directory and the mode-600 `/etc/tuxpool/relay.env` as its
+environment file. The service install is in `deploy/gateway-relay/README.md`;
+the checkout on the host is updated with `npm run relay:push` (section 8).
 
 ## What the host is
 
@@ -86,9 +85,9 @@ permitopen 127.0.0.1:8787
 ```
 
 `localhost:*` is not a loosening. OpenSSH treats a reverse forward that does not
-name a bind host as `localhost`, and the current v1 tunnel asks for `-R 0:...`.
-Ticket 06 asks for an explicit `127.0.0.1` bind. Both are loopback, and a request
-for `0.0.0.0` or `*` matches neither entry and is refused.
+name a bind host as `localhost`, and a tunnel can still ask for `-R 0:...`. Both
+are loopback, and a request for `0.0.0.0` or `*` matches neither entry and is
+refused.
 
 ## 3. Tailscale join
 
@@ -104,7 +103,7 @@ this host. Authenticate in a browser. If the host has no browser, pass
 auth key in the bootstrap or the repository.
 
 Put the tailscale0 IPv4 into the environment file. The private bind is the
-default and a blank `RELAY_BIND_HOST` fails closed in 05's Router.
+default and a blank `RELAY_BIND_HOST` makes the Router fail closed.
 
 ```bash
 sudo sed -i "s|^RELAY_BIND_HOST=.*|RELAY_BIND_HOST=$(tailscale ip -4)|" /etc/tuxpool/relay.env
@@ -145,9 +144,9 @@ nmap -Pn -p 22,1080 <public-address>
 ```
 
 Expect `22/tcp open` and `1080/tcp closed` (or `filtered`). On the host,
-`sudo ss -lntp` must show `:22` on the public interface and, once 05 runs, `1080`
-on the Tailscale address only. The provider firewall must also allow only TCP
-22; the host firewall cannot close a port the provider opens for it.
+`sudo ss -lntp` must show `:22` on the public interface and `1080` on the
+Tailscale address only. The provider firewall must also allow only TCP 22; the
+host firewall cannot close a port the provider opens for it.
 
 ## 5. Runner SSH key
 
@@ -176,7 +175,7 @@ Store the private half as the repository secret `TUXPOOL_RELAY_SSH_KEY`, and set
 ## 6. Check the tunnel account's permissions
 
 Run these from a machine that holds the runner key. They are the host half of
-ticket 02's forwarding checks.
+the tunnel permission checks.
 
 Allowed reverse forward on loopback:
 
@@ -185,8 +184,8 @@ ssh -N -R 127.0.0.1:0:127.0.0.1:8787 tunnel@relay
 # stderr: Allocated port <n> for remote forward to 127.0.0.1:8787
 ```
 
-The current v1 tunnel's form must also pass, because ticket 04 runs the v1
-tunnel before ticket 06 changes it:
+The short form must also pass, because a tunnel that names no bind host gets
+`localhost` and still asks for `-R 0:...`:
 
 ```bash
 ssh -N -R 0:127.0.0.1:8787 tunnel@relay
@@ -208,9 +207,10 @@ ssh -N -L 127.0.0.1:18787:127.0.0.1:8787 tunnel@relay
 curl -v http://127.0.0.1:18787/
 ```
 
-Before 05 runs, `curl` reports `Connection refused`. That is a pass for the
-permission check: sshd opened the channel and nothing was listening on the
-relay's 8787. `administratively prohibited` would mean the rule is wrong.
+The forward must open a channel. Any HTTP response is a pass: a `404` for `/` is
+the Router answering, which is the point of this check. `Connection refused`
+means the Router is not running, and `administratively prohibited` would mean
+the rule is wrong.
 
 Refused other local forward:
 
@@ -289,12 +289,12 @@ sudo grep -c '^RELAY_TOKEN=.\+' /etc/tuxpool/relay.env
 # 1
 ```
 
-Store the same value as the runner's route token secret (ticket 16 names the
-runner-side variable). The relay's copy lives only in this mode-600 file.
+Store the same value as the runner's route token secret, `TUXPOOL_RELAY_TOKEN`.
+The relay's copy lives only in this mode-600 file.
 
 The admin listener is loopback only and is reached through the `-L` forward in
-section 6, never through a public port. The route list and `/metrics` share it
-(05).
+section 6, never through a public port. The route list, `/metrics` and
+`/v1/version` share it.
 
 ## 8. Node 22 and the repository
 
@@ -316,11 +316,41 @@ clean checkout from the operator machine. Do not put a token or a key in the
 image or in the environment file.
 
 `preflight` refuses a Node major other than 22. The Router's `WorkingDirectory`
-will be `/srv/tuxpool/relay`.
+is `/srv/tuxpool/relay`.
 
-The Router start command and its systemd unit arrive with ticket 05. Do not
-create a placeholder unit and do not start a process by hand. After this step
-the base host still has nothing listening on 8787 or 1080, which is expected.
+The service install, the unit and the environment file are in
+`deploy/gateway-relay/README.md`. After that install the Router listens on 8787
+on loopback and on 1080 on the private address.
+
+### Update the Router
+
+A code change on the relay is only live after `npm run relay:push`, run from the
+operator machine. It packs this checkout, updates `/srv/tuxpool/relay` on the
+relay host, restarts `tuxpool-router`, then reads `GET /v1/version` and fails
+unless the reported commit equals the local `HEAD`. `--dry-run` prints the plan
+and changes nothing on the host. The push records the commit it deployed in
+`/srv/tuxpool/relay/.relay-commit`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TUXPOOL_RELAY_ADMIN_HOST` | required | The relay host's public SSH address or name |
+| `TUXPOOL_RELAY_ADMIN_USER` | `cipherlogs` | The admin account on the relay |
+| `TUXPOOL_RELAY_ADMIN_KEY` | `$HOME/.ssh/tuxpool_gcp_admin_ed25519` | The admin private key |
+| `TUXPOOL_RELAY_ADMIN_SSH_PORT` | `22` | The admin account's SSH port |
+| `TUXPOOL_RELAY_ADMIN_PORT` | `8787` | The admin listener port, read over loopback |
+| `TUXPOOL_RELAY_TOKEN` | required | The bearer for the version check |
+
+```bash
+npm run relay:push -- --dry-run
+npm run relay:push
+```
+
+A version mismatch fails the push even though the files copied and the service
+restarted, so the checkout and the running process cannot silently disagree.
+The old failure mode was a host running pre-fix code with no visible signal: the
+tunnel opened and the routes registered, and nothing said the running commit was
+behind. Read the live state later with
+`npm run relay:status -- --version --routes --metrics`.
 
 ## 9. Public bind opt-in
 
@@ -336,9 +366,10 @@ sudo sed -i 's|^RELAY_PUBLIC_BIND=.*|RELAY_PUBLIC_BIND=1|' /etc/tuxpool/relay.en
 sudo ufw allow 1080/tcp comment 'tuxpool socks PUBLIC opt-in'
 ```
 
-Restart the Router after 05 defines its unit. The Router binds a public address
-only when `RELAY_PUBLIC_BIND=1`; with `0`, a public `RELAY_BIND_HOST` is refused.
-Do not enable public mode on the throwaway proof host.
+Restart the Router after the change: `sudo systemctl restart tuxpool-router`.
+The Router binds a public address only when `RELAY_PUBLIC_BIND=1`; with `0`, a
+public `RELAY_BIND_HOST` is refused. Do not enable public mode on the throwaway
+proof host.
 
 Revert, closing the firewall before the bind:
 
@@ -401,7 +432,8 @@ new key on the next open; a pinned client must remove the old entry.
 
 1. On the relay, generate a new value and replace `RELAY_TOKEN` in the
    environment file.
-2. Restart the Router (05). The old token stops registering immediately.
+2. Restart the Router: `sudo systemctl restart tuxpool-router`. The old token
+   stops registering immediately.
 3. Update the runner's route token secret to the same value.
 4. Confirm a new registration appears in the live route list over the section 6
    admin forward, and that Leases flow.
@@ -504,29 +536,32 @@ no address.
   password login may become allowed again. Prefer restoring the file from the
   repository and fixing the directive. If a change locks you out, use the
   provider's console.
-- Router: 05 owns the unit. Stop and disable it, then fix the environment file.
+- Router: the unit is `tuxpool-router`. Stop and disable it, then fix the
+  environment file. To roll back code, check out the previous commit here and
+  run `npm run relay:push`, which restarts the unit and confirms the commit.
 - Host compromise: destroy the host, rebuild from the template, rotate the
   runner SSH key and the route token, and review the Pool for Leases issued
   while the host was untrusted. The relay holds no signing secret, so the damage
   is denial and the route token, not forged Leases.
 
-## 14. Cost and sizing: proof versus traffic
+## 15. Cost and sizing: proof versus traffic
 
 The free tier is enough to run the proof and not enough to run traffic. The proof
 is one Slot, a handful of requests and minutes of proxied bytes. A kept relay
 moves every proxied byte twice, in from the runner and out to the consumer, so
 its egress is roughly one outbound pass of the traffic.
 
-Measure rather than estimate: read bytes in and out from the Router's `/metrics`
-(05), run one Slot for an hour of real work, then multiply by the expected number
-of concurrent units. That number decides whether the kept relay is a small VPS or
+Measure rather than estimate: read bytes in and out from the Router's `/metrics`,
+run one Slot for an hour of real work, then multiply by the expected number of
+concurrent units. That number decides whether the kept relay is a small VPS or
 something larger. The kept relay is a separate sizing decision from the proof.
 
-## 15. Evidence
+## 16. Evidence
 
 - Local repository checks: `npm test` (including
   `src/relay-bootstrap.test.ts`), `npm run lint`, `npm run check:issues`.
-- On the host: sections 2, 4, 6, 7 and 8. Record the exact outputs in the ticket.
-- Awaiting the host: the host-dependent acceptance boxes in ticket 02. The
-  Router's listen sockets and the public-bind refusal are completed by ticket 05
-  and re-checked here.
+- On the host: sections 2, 4, 6, 7 and 8. Record the exact outputs with the
+  change.
+- After a deploy: `npm run relay:push` passing proves the running commit is the
+  local `HEAD`, and `npm run relay:status -- --version --routes --metrics`
+  records the live state.

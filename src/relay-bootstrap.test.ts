@@ -186,10 +186,13 @@ test("Node 22 is installed by the template", () => {
   assert.match(bootstrap, /process\.versions\.node/);
 });
 
-test("the runbook covers rebuild, Tailscale, rotation, rollback and the free tier", () => {
-  assert.match(runbook, /ticket 05/i);
-  assert.match(runbook, /Router(?:'s)?\s+(?:systemd\s+)?unit/i);
+test("the runbook covers update, rebuild, Tailscale, rotation, rollback and the free tier", () => {
+  assert.match(runbook, /npm run relay:push/i);
+  assert.match(runbook, /\/v1\/version/);
+  assert.match(runbook, /tuxpool-router/);
+  assert.match(runbook, /systemd unit/i);
   for (const topic of [
+    "Update the Router",
     "Rebuild",
     "Tailscale",
     "SSH key rotation",

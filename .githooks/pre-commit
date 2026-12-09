@@ -1,3 +1,20 @@
 #!/bin/sh
 set -e
-npm run lint
+
+# Re-run under the Node major pinned in .nvmrc when nvm has it installed.
+pin=$(sed -e 's/^v//' -e 's/[.].*$//' .nvmrc 2>/dev/null || true)
+running=$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || true)
+if [ -n "$pin" ] && [ -n "$running" ] && [ "$running" != "$pin" ]; then
+  nvm_bin=$(ls -d "$HOME/.nvm/versions/node/v$pin".*/bin 2>/dev/null | sort -V | tail -n 1)
+  if [ -n "$nvm_bin" ]; then
+    PATH="$nvm_bin:$PATH"
+    export PATH
+  fi
+fi
+
+# Only issue edits need the issue check; the rest is covered by CI.
+if git diff --cached --name-only | grep -q '^\.scratch/'; then
+  npm run check:issues
+else
+  exit 0
+fi

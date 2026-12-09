@@ -14,13 +14,17 @@
  * route table is in memory and rebuilt from runner registrations after a restart.
  *
  * The admin listener is loopback only: `POST /v1/route` registers, `/v1/routes`
- * lists live routes and `/metrics` exposes bytes, connections, refusals and live
- * routes. The SOCKS bind is private by default; a public bind is an explicit
- * opt-in because the bearer token would cross the internet in plaintext.
+ * lists live routes, `/v1/version` reports the code the process runs and
+ * `/metrics` exposes bytes, connections, refusals and live routes. The SOCKS bind
+ * is private by default; a public bind is an explicit opt-in because the bearer
+ * token would cross the internet in plaintext.
  */
 import http from "node:http";
 import net from "node:net";
 import { timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { readLeaseTokenClaims } from "@tuxpool/protocol";
 import {
@@ -176,12 +180,45 @@ export function readRouteTokenClaims(token: string): RouteTokenClaims | null {
 const GREETING_FAILURE = [SOCKS_VERSION, 0xff] as const;
 const AUTH_FAILURE = [0x01, 0x01] as const;
 const ADMIN_BODY_LIMIT = 8 * 1024;
+const RELAY_PRODUCT = "tuxpool-relay";
+const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
+
+/** The version the deployed checkout declares, or `unknown` when it is unreadable. */
+function readPackageVersion(root: string): string {
+  try {
+    const raw: unknown = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+    if (typeof raw === "object" && raw !== null) {
+      const version = (raw as { version?: unknown }).version;
+      if (typeof version === "string" && version !== "") return version;
+    }
+  } catch {
+    // A checkout without a readable package.json still answers the endpoint.
+  }
+  return "unknown";
+}
+
+/** The commit the relay host last ran, written by scripts/relay-push.mts. */
+function readRelayCommit(root: string): string {
+  try {
+    const value = readFileSync(join(root, ".relay-commit"), "utf8").trim();
+    return value === "" ? "unknown" : value;
+  } catch {
+    return "unknown";
+  }
+}
 
 function secretEquals(provided: string, expected: string): boolean {
   const left = Buffer.from(provided, "utf8");
   const right = Buffer.from(expected, "utf8");
   if (left.length !== right.length) return false;
   return timingSafeEqual(left, right);
+}
+
+/** The Bearer value an admin request carries, or an empty string. */
+function bearerToken(req: http.IncomingMessage): string {
+  const header = req.headers.authorization;
+  if (typeof header !== "string") return "";
+  return /^Bearer\s+(.+)$/i.exec(header)?.[1] ?? "";
 }
 
 function json(res: http.ServerResponse, status: number, body: unknown): void {
@@ -254,6 +291,10 @@ export async function startRouter(
       // A logger is a witness, never a participant.
     }
   };
+
+  const version = readPackageVersion(REPO_ROOT);
+  const commit = readRelayCommit(REPO_ROOT);
+  const startedAt = new Date().toISOString();
 
   const routes = new RouteTable({
     minPort: config.routePortMin,
@@ -585,10 +626,7 @@ export async function startRouter(
     const path = req.url ?? "/";
 
     if (method === "POST" && path === "/v1/route") {
-      const header = req.headers.authorization;
-      const match = typeof header === "string" ? /^Bearer\s+(.+)$/i.exec(header) : null;
-      const provided = match?.[1] ?? "";
-      if (!secretEquals(provided, config.token)) {
+      if (!secretEquals(bearerToken(req), config.token)) {
         json(res, 401, { error: `${RELAY_TOKEN_ENV} is required for route registration` });
         return;
       }
@@ -630,6 +668,15 @@ export async function startRouter(
           expiresAt: route.expiresAt,
         })),
       });
+      return;
+    }
+
+    if (method === "GET" && path === "/v1/version") {
+      if (!secretEquals(bearerToken(req), config.token)) {
+        json(res, 401, { error: `${RELAY_TOKEN_ENV} is required for the version report` });
+        return;
+      }
+      json(res, 200, { product: RELAY_PRODUCT, version, commit, startedAt });
       return;
     }
 

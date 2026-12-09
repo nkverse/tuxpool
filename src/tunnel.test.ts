@@ -197,7 +197,11 @@ test("a child that exits before accepting the requested port is refused", async 
       ...base,
       bindHost: "127.0.0.1",
       requestedPort: 39400,
-      acceptTimeoutMs: 50,
+      // The fake child exits after 5 ms in another process. A short accept
+      // window lost that race under full-suite load and the tunnel resolved,
+      // so give the exit event a wide margin; the rejection still comes from
+      // the exit, not the timeout.
+      acceptTimeoutMs: 1000,
       spawn: seam.spawn,
     }),
     /before accepting/,
