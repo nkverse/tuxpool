@@ -19,7 +19,7 @@
     "probe:dupes": "node --env-file-if-exists=.env.local --import tsx scripts/probe-dupes.mts",
     "live:proof": "node --env-file-if-exists=.env.local --import tsx scripts/live-proof.mts",
     "pool:snapshot": "node --import tsx scripts/snapshot.mts",
-    "relay:status": "node --import tsx scripts/relay-status.mts",
+    "relay:status": "node --env-file-if-exists=.env --import tsx scripts/relay-status.mts",
     "relay:push": "node --env-file-if-exists=.env --import tsx scripts/relay-push.mts",
     "check:tailnet": "node --env-file-if-exists=.env --import tsx scripts/check-tailnet.mts",
     "web:dev": "npm --prefix web run dev",
