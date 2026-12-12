@@ -10,9 +10,13 @@
  * The route is refreshed on every heartbeat. A failed refresh is retried once in
  * the same pass, and once the last success is older than the route deadline the
  * Slot reports no endpoint so the Pool stops issuing Leases it cannot route. A
- * tunnel that exits is an event: the endpoint clears, the child is replaced with
- * capped jittered backoff, and each new open registers again. A failed first
- * registration is retried in place with bounded backoff while the child is alive,
+ * report made after long runner work (a refill buys trees back-to-back) first
+ * refreshes a stale route via `refreshIfStale`, so that work cannot starve the
+ * heartbeat refresh and turn a still-refreshable route into a false
+ * no-endpoint report. A tunnel that exits is an event: the endpoint clears,
+ * the child is replaced with capped jittered backoff, and each new open
+ * registers again. A failed first registration is retried in place with
+ * bounded backoff while the child is alive,
  * because the admin forward can take a moment to come up after ssh accepts the
  * reverse forward.
  *
@@ -111,6 +115,15 @@ export interface Publisher {
   gateway: () => GatewayAddress | null;
   /** Refresh the route; the runner calls this on each heartbeat. */
   refresh: () => Promise<void>;
+  /**
+   * Refresh the route only when the last success is stale (a third of the
+   * deadline, capped at 30 s). The runner awaits this before reporting
+   * `gateway()`, so a long stretch of runner work between heartbeats cannot
+   * let a refreshable route age past the deadline before it is reported. Overlapping
+   * calls share one in-flight registration, and a genuinely failed refresh
+   * keeps the existing semantics: past the deadline `gateway()` stays null.
+   */
+  refreshIfStale: () => Promise<void>;
   /** Stop retrying and close the one child, which closes both forwards. */
   stop: () => Promise<void>;
 }
@@ -210,6 +223,7 @@ export async function startPublisher(options: PublishOptions): Promise<Publisher
     return {
       gateway: () => current,
       refresh: async () => {},
+      refreshIfStale: async () => {},
       stop: async () => {
         const child = opened;
         running = false;
@@ -225,6 +239,10 @@ export async function startPublisher(options: PublishOptions): Promise<Publisher
   const portMin = options.portMin ?? DEFAULT_ROUTE_PORT_MIN;
   const portMax = Math.max(portMin, options.portMax ?? DEFAULT_ROUTE_PORT_MAX);
   const deadlineMs = options.routeDeadlineMs ?? DEFAULT_ROUTE_DEADLINE_MS;
+  // A publish refreshes first once the last success is this old: a third of
+  // the deadline, capped at the 30 s heartbeat cadence, so the refresh lands
+  // well before the deadline even when runner work starved the heartbeat.
+  const refreshStaleMs = Math.min(30_000, deadlineMs / 3);
   const backoffBase = options.backoffBaseMs ?? DEFAULT_BACKOFF_BASE_MS;
   const backoffMax = Math.max(backoffBase, options.backoffMaxMs ?? DEFAULT_BACKOFF_MAX_MS);
   const stablePeriodMs = options.stablePeriodMs ?? DEFAULT_STABLE_PERIOD_MS;
@@ -349,17 +367,49 @@ export async function startPublisher(options: PublishOptions): Promise<Publisher
     }
   };
 
-  const refresh = async (): Promise<void> => {
-    if (stopped || !up || routePort === null || localAdminPort === null) return;
-    const port = routePort;
-    const localPort = localAdminPort;
-    let ok = (await register(port, localPort)) === "ok";
-    if (!ok && !stopped) {
-      await wait(refreshRetryMs);
-      if (!stopped) ok = (await register(port, localPort)) === "ok";
+  // One registration in flight at a time: the heartbeat refresh and a
+  // publish-triggered refreshIfStale join the same pass instead of racing
+  // duplicate registrations (and duplicate endpoint changes) through the relay.
+  let refreshInFlight: Promise<void> | null = null;
+
+  const refresh = (): Promise<void> => {
+    if (refreshInFlight !== null) return refreshInFlight;
+    const runRefresh = async (): Promise<void> => {
+      if (stopped || !up || routePort === null || localAdminPort === null) return;
+      const port = routePort;
+      const localPort = localAdminPort;
+      let ok = (await register(port, localPort)) === "ok";
+      if (!ok && !stopped) {
+        await wait(refreshRetryMs);
+        if (!stopped) ok = (await register(port, localPort)) === "ok";
+      }
+      if (ok) lastRegisteredAt = now();
+      if (!stopped) notify();
+    };
+    refreshInFlight = runRefresh().finally(() => {
+      refreshInFlight = null;
+    });
+    return refreshInFlight;
+  };
+
+  const refreshIfStale = async (): Promise<void> => {
+    // Join an in-flight pass first: it is already the registration this
+    // publish needs (including one whose notify() triggered this publish).
+    if (refreshInFlight !== null) {
+      await refreshInFlight;
+      return;
     }
-    if (ok) lastRegisteredAt = now();
-    if (!stopped) notify();
+    if (
+      stopped ||
+      !up ||
+      routePort === null ||
+      localAdminPort === null ||
+      lastRegisteredAt === null
+    ) {
+      return;
+    }
+    if (now() - lastRegisteredAt < refreshStaleMs) return;
+    await refresh();
   };
 
   const nextDelay = (): number => {
@@ -442,6 +492,7 @@ export async function startPublisher(options: PublishOptions): Promise<Publisher
   return {
     gateway: current,
     refresh,
+    refreshIfStale,
     stop: async () => {
       if (stopped) return;
       stopped = true;

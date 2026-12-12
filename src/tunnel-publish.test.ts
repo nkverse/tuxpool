@@ -364,6 +364,142 @@ test("a failed refresh is retried, and past the deadline no endpoint is reported
   }
 });
 
+test("refreshIfStale restores a route starved past the deadline by a long refill", async () => {
+  // The runner's hold loop is sequential: a refill that takes longer than the
+  // route deadline delays the heartbeat refresh, and the post-purchase publish
+  // then read gateway() past the deadline and reported no endpoint, killing the
+  // slot's leases. The publish path now awaits refreshIfStale() before reading
+  // gateway(); this is that seam, with the registration still refreshable.
+  let clock = 1_000;
+  const ssh = fakeSsh(() => ({ FAKE_SSH_EXIT_AFTER_MS: "5000" }));
+  const net = fakeNet(() => "ok");
+  const seen: (GatewayAddress | null)[] = [];
+  const publisher = await startPublisher({
+    ...base,
+    ...quiet({
+      now: () => clock,
+      routeDeadlineMs: 90_000,
+      onChange: (gateway) => seen.push(gateway),
+    }),
+    tunnel: { ...base.tunnel, requestedPort: 39100, spawn: ssh.spawn },
+    fetch: net.fetch,
+  });
+  try {
+    await until(() => publisher.gateway() !== null, "the first route");
+    assert.equal(net.calls.length, 1);
+
+    clock += 100_000;
+    assert.equal(
+      publisher.gateway(),
+      null,
+      "past the deadline a bare gateway() read reports nothing (the old publish pattern)",
+    );
+
+    await publisher.refreshIfStale();
+    assert.deepEqual(
+      publisher.gateway(),
+      STABLE,
+      "a refreshable route is restored before the publish reads it",
+    );
+    assert.equal(net.calls.length, 2, "the stale publish re-registered exactly once");
+    assert.ok(
+      seen.every((gateway) => gateway !== null),
+      "the Pool was never told the endpoint was gone, so no lease is lost",
+    );
+  } finally {
+    await publisher.stop();
+  }
+});
+
+test("refreshIfStale leaves a fresh route alone", async () => {
+  let clock = 1_000;
+  const ssh = fakeSsh(() => ({ FAKE_SSH_EXIT_AFTER_MS: "5000" }));
+  const net = fakeNet(() => "ok");
+  const publisher = await startPublisher({
+    ...base,
+    ...quiet({ now: () => clock, routeDeadlineMs: 90_000 }),
+    tunnel: { ...base.tunnel, requestedPort: 39100, spawn: ssh.spawn },
+    fetch: net.fetch,
+  });
+  try {
+    await until(() => publisher.gateway() !== null, "the first route");
+    clock += 10_000;
+    await publisher.refreshIfStale();
+    assert.equal(net.calls.length, 1, "a route younger than the stale threshold is not re-registered");
+    assert.deepEqual(publisher.gateway(), STABLE);
+  } finally {
+    await publisher.stop();
+  }
+});
+
+test("refreshIfStale still reports no endpoint when registration genuinely fails", async () => {
+  let clock = 1_000;
+  const ssh = fakeSsh(() => ({ FAKE_SSH_EXIT_AFTER_MS: "5000" }));
+  let mode: "ok" | "fail" = "ok";
+  const net = fakeNet(() => mode);
+  const seen: (GatewayAddress | null)[] = [];
+  const publisher = await startPublisher({
+    ...base,
+    ...quiet({
+      now: () => clock,
+      routeDeadlineMs: 90_000,
+      onChange: (gateway) => seen.push(gateway),
+    }),
+    tunnel: { ...base.tunnel, requestedPort: 39100, spawn: ssh.spawn },
+    fetch: net.fetch,
+  });
+  try {
+    await until(() => publisher.gateway() !== null, "the first route");
+    mode = "fail";
+    clock += 100_000;
+    await publisher.refreshIfStale();
+    assert.equal(net.calls.length, 3, "a failed refresh is retried once in the same pass");
+    assert.equal(publisher.gateway(), null, "past the deadline a refused route still reports nothing");
+    assert.equal(seen.at(-1), null);
+  } finally {
+    await publisher.stop();
+  }
+});
+
+test("concurrent refresh calls share one in-flight registration", async () => {
+  let clock = 1_000;
+  const ssh = fakeSsh(() => ({ FAKE_SSH_EXIT_AFTER_MS: "5000" }));
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const calls: RouteCall[] = [];
+  const gated = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const index = calls.length;
+    calls.push({ url: String(input), init });
+    if (index > 0) await gate;
+    return new Response("{}", { status: 200 });
+  };
+  const publisher = await startPublisher({
+    ...base,
+    ...quiet({ now: () => clock, routeDeadlineMs: 90_000 }),
+    tunnel: { ...base.tunnel, requestedPort: 39100, spawn: ssh.spawn },
+    fetch: gated as typeof fetch,
+  });
+  try {
+    await until(() => publisher.gateway() !== null, "the first route");
+    assert.equal(calls.length, 1);
+    clock += 100_000;
+    const first = publisher.refreshIfStale();
+    const second = publisher.refreshIfStale();
+    const explicit = publisher.refresh();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(calls.length, 2, "overlapping refreshes coalesce into one registration");
+    release();
+    await Promise.all([first, second, explicit]);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(publisher.gateway(), STABLE);
+  } finally {
+    release();
+    await publisher.stop();
+  }
+});
+
 test("stop closes the forwards and does not reopen the tunnel", async () => {
   const ssh = fakeSsh(() => ({ FAKE_SSH_EXIT_AFTER_MS: "5000" }));
   const net = fakeNet(() => "ok");

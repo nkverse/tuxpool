@@ -389,8 +389,24 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     return [...keys];
   };
 
-  const publish = (): void => {
+  const publish = async (): Promise<void> => {
     if (options.report === undefined) return;
+    // A long stretch of runner work (a refill buying trees back-to-back, each
+    // purchase settling and publishing) can starve the heartbeat block that
+    // held the only refreshTunnel() call: the route then aged past its
+    // deadline while still perfectly refreshable, and the post-purchase
+    // publish reported gateway:null, which the Pool treats as slot-gone and
+    // drops every Lease at once. Refresh a stale route here, before the
+    // snapshot reads gateway(), so no publish site can report that false
+    // null. A genuinely failed refresh still reports null exactly as before.
+    const livePublisher = publisher;
+    if (livePublisher !== null) {
+      try {
+        await livePublisher.refreshIfStale();
+      } catch (error) {
+        log(`tunnel: refresh before publish failed (${(error as Error).message})`);
+      }
+    }
     const now = Date.now();
     const health = supply.summary(now, reachableSupplyKeys());
     // The named reason follows the home Bucket, which pays for every new Root:
@@ -530,7 +546,12 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
           } else {
             gatewayNullReason = tunnelPublished ? "tunnel-failed" : "tunnel-not-published";
           }
-          publish();
+          // publish() is async (it may refresh a stale route first); the
+          // publisher calls this synchronously from notify(), so it cannot
+          // be awaited here. publish() never rejects from the refresh or
+          // the report itself, and refreshIfStale just joins the refresh
+          // pass that triggered this change when one is in flight.
+          void publish();
         },
         log,
       });
@@ -885,7 +906,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         if (building && (shadowedRootExitIds.get(builder)?.size ?? 0) > 0) return;
         const dropped = await settleOne(builder, exit);
         if (dropped > 0) pendingRefill = true;
-        if (!building) publish();
+        if (!building) await publish();
       });
     } else if (event.kind === "dead") {
       // Captured synchronously: a retirement emits before it drops the node,
@@ -903,7 +924,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
           }
           pendingRefill = true;
         }
-        if (!building) publish();
+        if (!building) await publish();
       });
     }
   };
@@ -990,7 +1011,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         continue;
       }
       await settleBuilder(builder);
-      publish();
+      await publish();
       await applyCommands();
       return true;
     }
@@ -1041,7 +1062,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
           purchases += 1;
           bought = true;
           await settleBuilder(builder);
-          publish();
+          await publish();
           await applyCommands();
         }
       }
@@ -1084,7 +1105,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
 
     droppedInBuild += await settleBuilder(builder);
     settledInBuild.add(builder);
-    publish();
+    await publish();
 
     if (report.ready === 0) {
       builder.stop();
@@ -1227,7 +1248,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   await startSlotGateway();
   await startSlotTunnel();
   holding = true;
-  publish();
+  await publish();
   await applyCommands();
   const tickMs = options.tickMs ?? HOLD_TICK_MS;
   const heartbeatMs = options.heartbeatMs ?? 30_000;
@@ -1254,7 +1275,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     await flushReactions();
     if (pendingRefill && !stopRequested) {
       await refill();
-      publish();
+      await publish();
       await flushReactions();
     }
 
@@ -1269,7 +1290,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       await refill();
       // Nothing bought still publishes: the cockpit must show the hole in the
       // turn the death was found, not at the next heartbeat.
-      if (retired > 0) publish();
+      if (retired > 0) await publish();
       lastProbe = Date.now();
     }
 
@@ -1289,7 +1310,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       // A cross-Slot duplicate found at the heartbeat is a death detected outside
       // the probe cadence: replace it before the next heartbeat, not a minute later.
       if (dropped > 0) await refill();
-      publish();
+      await publish();
       lastBeat = Date.now();
     }
 
@@ -1343,7 +1364,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   await stopSlotTunnel();
   await stopSlotGateway();
   holdUntil = null;
-  publish();
+  await publish();
   for (const builder of builders) builder.stop();
   await releaseRegistry();
 
