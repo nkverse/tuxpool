@@ -308,7 +308,9 @@ function printReport(options: {
       "Next steps:",
       `  cd ${options.directory}`,
       `  npx wrangler dev --port ${options.port} --persist-to ${options.persistDir}`,
-      "  npm run web:dev",
+      "  # to render the cockpit, follow the README rendering recipe (built app via",
+      "  # wrangler dev --var POOL_TOKEN:...); npm run web:dev alone cannot render it",
+      "  # (no /v1 or socket proxy in web/vite.config.ts)",
     ].join("\n"),
   );
 }
