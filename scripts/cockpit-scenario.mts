@@ -3,6 +3,15 @@
  *
  *   npm run e2e:browser
  *
+ *   npm run e2e:browser -- --list-steps                # step names only
+ *   npm run e2e:browser -- --only login,exits-picker   # named-step subset
+ *   TUXPOOL_SCENARIO_ONLY=login,config npm run e2e:browser
+ *
+ * With no selection every step runs in the order below. login always
+ * runs (it opens the browser and signs in); a selected step also runs
+ * its prerequisites (commands needs slot-commands, drawer needs
+ * commands, lease-errors needs exits-release), in the listed order.
+ *
  * Local (default) builds the cockpit, starts a throwaway `wrangler dev` on free
  * ports with a fresh persist directory, points dispatch at a local GitHub stub,
  * seeds one running slot and one exit, drives the real UI with `agent-browser`,
@@ -31,6 +40,91 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { inflateSync } from "node:zlib";
+
+/* --- step selection ---------------------------------------------------- */
+
+// Named steps partition driveBrowser below in run order. login always runs
+// (it opens the browser and signs in); selecting a step also runs its
+// prerequisites, transitively, in this order.
+const STEP_NAMES = [
+  "login",
+  "hash-nav",
+  "slots-table",
+  "exits-table",
+  "exits-lease",
+  "exits-picker",
+  "exits-release",
+  "exits-fit",
+  "destinations",
+  "slot-commands",
+  "commands",
+  "config",
+  "drawer",
+  "lease-errors",
+] as const;
+type StepName = (typeof STEP_NAMES)[number];
+const STEP_PREREQUISITES: Partial<Record<StepName, readonly StepName[]>> = {
+  commands: ["slot-commands"],
+  drawer: ["commands"],
+  "lease-errors": ["exits-release"],
+};
+
+function stepSelectionError(message: string): never {
+  console.error(message);
+  console.error(`valid steps: ${STEP_NAMES.join(", ")}`);
+  process.exit(1);
+}
+
+function requestedStepNames(argv: string[]): string[] {
+  const onlyIndex = argv.indexOf("--only");
+  const onlyEquals = argv.find(arg => arg.startsWith("--only="));
+  let raw: string | undefined;
+  if (onlyIndex >= 0) {
+    raw = argv[onlyIndex + 1];
+    if (raw === undefined || raw.startsWith("--") || raw.trim() === "") {
+      stepSelectionError("--only needs a comma-separated step list");
+    }
+  } else if (onlyEquals !== undefined) {
+    raw = onlyEquals.slice("--only=".length);
+    if (raw.trim() === "") stepSelectionError("--only needs a comma-separated step list");
+  } else {
+    raw = process.env.TUXPOOL_SCENARIO_ONLY;
+  }
+  if (raw === undefined || raw.trim() === "") return [...STEP_NAMES];
+  return raw
+    .split(",")
+    .map(name => name.trim())
+    .filter(name => name !== "");
+}
+
+if (process.argv.includes("--list-steps")) {
+  console.log(STEP_NAMES.join("\n"));
+  process.exit(0);
+}
+
+const requestedSteps = requestedStepNames(process.argv.slice(2));
+const unknownSteps = requestedSteps.filter(
+  name => !(STEP_NAMES as readonly string[]).includes(name),
+);
+if (unknownSteps.length > 0) {
+  stepSelectionError(`unknown cockpit scenario step(s): ${unknownSteps.join(", ")}`);
+}
+
+function resolveStepNames(requestedNames: readonly string[]): StepName[] {
+  const wanted = new Set<string>(["login", ...requestedNames]);
+  const addPrerequisites = (name: StepName): void => {
+    for (const prerequisite of STEP_PREREQUISITES[name] ?? []) {
+      if (!wanted.has(prerequisite)) {
+        wanted.add(prerequisite);
+        addPrerequisites(prerequisite);
+      }
+    }
+  };
+  for (const name of [...wanted] as StepName[]) addPrerequisites(name);
+  return STEP_NAMES.filter(name => wanted.has(name));
+}
+
+const ACTIVE_STEPS: readonly StepName[] = resolveStepNames(requestedSteps);
 
 /* --- configuration ------------------------------------------------------- */
 
@@ -897,6 +991,95 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   mkdirSync(path.dirname(SCREENSHOT), { recursive: true });
   mkdirSync(NOTES_SCREENS, { recursive: true });
 
+  // State shared across steps: the outcome lines main() reports, the stamp
+  // anchors whose stamps land in a later step, and the lease cells the
+  // exits steps share. Hoisting them changes no assertion or order.
+  let delivered = "";
+  let acked = "";
+  let dispatched = "";
+  let desiredRunning = "";
+  let loginStart = Date.now();
+  let tablesStart = 0;
+  let leaseStart = 0;
+  const statusSelector = `[data-testid="command-status-${SLOT}"]`;
+  const rootAddress = `${EXIT.ip}:${EXIT.port}`;
+  const childAddress = `${CHILD_EXIT.ip}:${CHILD_EXIT.port}`;
+  const rootLeaseCell = `[data-testid="exit-lease-${rootAddress}"]`;
+  const childLeaseCell = `[data-testid="exit-lease-${childAddress}"]`;
+  const rootRowId = `exit-row-${rootAddress}`;
+  const childRowId = `exit-row-${childAddress}`;
+  const heldLease = consumerLease;
+  const heldToken = consumerLeaseToken;
+
+    const rowOrder = async (): Promise<string[]> =>
+      JSON.parse(
+        JSON.parse(
+          await ab([
+            "eval",
+            `JSON.stringify(Array.from(document.querySelectorAll('[data-testid^="exit-row-"]'), row => row.getAttribute("data-testid")))`,
+          ]),
+        ) as string,
+      ) as string[];
+    const clickExitHeader = async (columnKey = "address"): Promise<void> => {
+      await ab([
+        "eval",
+        `(() => {
+          const header = document.querySelector('[data-testid="exit-sort-${columnKey}"] button');
+          if (header === null) throw new Error("sort control missing: " + ${JSON.stringify(columnKey)});
+          header.click();
+          return true;
+        })()`,
+      ]);
+    };
+    const waitForRowOrder = async (
+      expected: string[],
+      label: string,
+    ): Promise<void> => {
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        const order = await rowOrder();
+        if (
+          order.length === expected.length &&
+          order.every((id, index) => id === expected[index])
+        ) {
+          return;
+        }
+        await delay(100);
+      }
+      assert.deepEqual(await rowOrder(), expected, label);
+    };
+
+  // A step picked on its own starts from wherever login landed (#/commands),
+  // not from the previous step's destination. Navigating only when the
+  // step's marker is absent keeps the full run's path untouched.
+  const ensureOnDestination = async (
+    destination: string,
+    presentSelector: string,
+    markerSelector: string,
+  ): Promise<void> => {
+    const count = (await ab(["get", "count", presentSelector])).trim();
+    if (count !== "0") return;
+    await ab(["find", "testid", `destination-${destination}`, "click"]);
+    await browserWait(
+      markerSelector,
+      `the ${destination} destination did not render for a standalone step`,
+      20_000,
+    );
+  };
+  const ensureSlots = (): Promise<void> =>
+    ensureOnDestination(
+      "slots",
+      `[data-testid="slot-row-${SLOT}"]`,
+      `[data-testid="slot-row-${SLOT}"]`,
+    );
+  const ensureExits = (): Promise<void> =>
+    ensureOnDestination(
+      "exits",
+      '[data-testid^="exit-row-"]',
+      '[data-testid="exit-slot-filter"]',
+    );
+
+  async function stepLogin(): Promise<void> {
   // A named session keeps this run out of every other browser on the machine;
   // the name is unique per run, so there is no stale session to close first.
   // Open on the Commands deep link (ticket 10): after login the cockpit must
@@ -975,7 +1158,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   stamp("signed-out: one main, 342px card on the shell ground with its border", signedOutStart);
   await ab(["set", "viewport", "1280", "900"]);
 
-  const loginStart = Date.now();
+  loginStart = Date.now();
   // Empty submit: the message attaches to the token field (ticket 17), with
   // no card banner, and typing clears it immediately.
   await ab(["find", "testid", "login-submit", "click"]);
@@ -1028,6 +1211,9 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     "#/commands",
     "landing on Commands via the deep link did not keep the #/commands hash",
   );
+  }
+
+  async function stepHashNav(): Promise<void> {
   // A reload with the hash retains the destination (the harness reloads the
   // real page; the session cookie keeps the cockpit signed in).
   const hashStart = Date.now();
@@ -1081,9 +1267,12 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   stamp("hash deep link, reload retention, and Back/Forward", hashStart);
   await ab(["screenshot", SLOTS_DESKTOP_SCREENSHOT]);
   assertScreenshotHasPixels(SLOTS_DESKTOP_SCREENSHOT);
+  }
 
+  async function stepSlotsTable(): Promise<void> {
+  await ensureSlots();
   // Live slot data: the seeded runner's phase, bucket and allowance.
-  const tablesStart = Date.now();
+  tablesStart = Date.now();
   const slotRow = await browserText(`[data-testid="slot-row-${SLOT}"]`);
   for (const expected of [SLOT, "holding", EXIT.bucket, "50"]) {
     assert.ok(
@@ -1092,6 +1281,9 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     );
   }
 
+  }
+
+  async function stepExitsTable(): Promise<void> {
   await ab(["find", "testid", "destination-exits", "click"]);
   if (production) {
     // Production inventory is whatever the pool holds; require at least one.
@@ -1144,26 +1336,22 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     );
   }
 
+  }
+
+  async function stepExitsLease(): Promise<void> {
   // The consumer is a third role: the seeded root Exit is leased, so its row
   // names the holder and the leased total counts it. Sorting and the existing
   // exit total must keep reading the same rows. Then the consumer gives the
   // Lease back and the next snapshot returns the row to the offered view.
   if (!production) {
-    const leaseStart = Date.now();
-    const rootAddress = `${EXIT.ip}:${EXIT.port}`;
-    const childAddress = `${CHILD_EXIT.ip}:${CHILD_EXIT.port}`;
-    const rootLeaseCell = `[data-testid="exit-lease-${rootAddress}"]`;
-    const childLeaseCell = `[data-testid="exit-lease-${childAddress}"]`;
-    const rootRowId = `exit-row-${rootAddress}`;
-    const childRowId = `exit-row-${childAddress}`;
+    await ensureExits();
+    leaseStart = Date.now();
 
     await browserWait(
       rootLeaseCell,
       "the Exits table did not render the lease column",
       20_000,
     );
-    const heldLease = consumerLease;
-    const heldToken = consumerLeaseToken;
     assert.ok(
       heldLease !== null &&
         heldToken !== null &&
@@ -1218,44 +1406,12 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       "the existing exit total stopped counting rows while a Lease is shown",
     );
 
-    const rowOrder = async (): Promise<string[]> =>
-      JSON.parse(
-        JSON.parse(
-          await ab([
-            "eval",
-            `JSON.stringify(Array.from(document.querySelectorAll('[data-testid^="exit-row-"]'), row => row.getAttribute("data-testid")))`,
-          ]),
-        ) as string,
-      ) as string[];
-    const clickExitHeader = async (columnKey = "address"): Promise<void> => {
-      await ab([
-        "eval",
-        `(() => {
-          const header = document.querySelector('[data-testid="exit-sort-${columnKey}"] button');
-          if (header === null) throw new Error("sort control missing: " + ${JSON.stringify(columnKey)});
-          header.click();
-          return true;
-        })()`,
-      ]);
-    };
-    const waitForRowOrder = async (
-      expected: string[],
-      label: string,
-    ): Promise<void> => {
-      const deadline = Date.now() + 10_000;
-      while (Date.now() < deadline) {
-        const order = await rowOrder();
-        if (
-          order.length === expected.length &&
-          order.every((id, index) => id === expected[index])
-        ) {
-          return;
-        }
-        await delay(100);
-      }
-      assert.deepEqual(await rowOrder(), expected, label);
-    };
+  }
+  }
 
+  async function stepExitsPicker(): Promise<void> {
+  if (!production) {
+    await ensureExits();
     // The column picker cannot empty the table: Exit is always visible, its
     // checkbox is disabled, and Reset to default restores the five defaults.
     // One scoped finder for every column-picker checkbox: each picker item
@@ -1382,6 +1538,11 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       `the exit row's verification state is ${JSON.stringify(verifiedCell)}, not Verified`,
     );
 
+    assert.ok(
+      heldLease !== null,
+      "the scenario did not record the Lease to release",
+    );
+
     // Sorting by Exit still reorders the rows, and the holder travels with its
     // row rather than staying at a fixed position. The default sort already
     // names the address, so the first press reverses it and the second clears
@@ -1415,7 +1576,12 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     await openColumnPicker();
     await ab(["find", "testid", "exit-columns-reset", "click"]);
     await closeColumnPicker();
+  }
+  }
 
+  async function stepExitsRelease(): Promise<void> {
+  if (!production) {
+    await ensureExits();
     const held = consumerLease;
     assert.ok(held !== null, "the scenario did not record the Lease to release");
     consumer?.send(JSON.stringify({ type: "demand", parallel: 0 }));
@@ -1486,8 +1652,12 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       10_000,
       "Clear filters did not reset the exit search",
     );
-    stamp("leased Exit names its consumer and returns to offered", leaseStart);
+    stamp("leased Exit names its consumer and returns to offered", leaseStart || Date.now());
   }
+  }
+
+  async function stepExitsFit(): Promise<void> {
+  await ensureExits();
   await ab(["screenshot", EXITS_DESKTOP_SCREENSHOT]);
   assertScreenshotHasPixels(EXITS_DESKTOP_SCREENSHOT);
 
@@ -1533,6 +1703,9 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     await ab(["set", "viewport", "1280", "900"]);
     stamp("exits fit beside the inspector at 1280 and 1440", exitsFitStart);
   }
+  }
+
+  async function stepDestinations(): Promise<void> {
   // Every destination is one click from the rail.
   await ab(["find", "testid", "destination-commands", "click"]);
   await browserWait(
@@ -1552,8 +1725,11 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     `the Slots destination did not come back to ${SLOT}`,
     20_000,
   );
-  stamp("slot and exit tables render live data", tablesStart);
+  stamp("slot and exit tables render live data", tablesStart || Date.now());
+  }
 
+  async function stepSlotCommands(): Promise<void> {
+  await ensureSlots();
   // Open the slot inspector; every command is issued from inside it.
   await ab(["find", "testid", `slot-row-${SLOT}`, "click"]);
   await browserWait(
@@ -1639,13 +1815,12 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   );
   await ab(["find", "role", "button", "click", "--name", "Stop slot"]);
 
-  const statusSelector = `[data-testid="command-status-${SLOT}"]`;
   await browserWaitFn(
     `document.querySelector('${statusSelector}')?.textContent?.includes('delivered') === true`,
     15_000,
     `stop ${SLOT} never showed delivered`,
   );
-  const delivered = await browserText(statusSelector);
+  delivered = await browserText(statusSelector);
   assert.match(delivered, /delivered/, `stop status was not delivered: ${delivered}`);
 
   await browserWaitFn(
@@ -1653,7 +1828,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     ACK_TIMEOUT_MS,
     `stop ${SLOT} never showed an ack`,
   );
-  const acked = await browserText(statusSelector);
+  acked = await browserText(statusSelector);
   assert.match(acked, /acked/, `stop status was not acked: ${acked}`);
   if (!production) {
     assert.ok(
@@ -1759,7 +1934,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     DISPATCH_TIMEOUT_MS,
     `start ${SLOT} never showed a dispatched result`,
   );
-  const dispatched = await browserText(statusSelector);
+  dispatched = await browserText(statusSelector);
   assert.match(dispatched, /workflow dispatched/, `start result: ${dispatched}`);
   if (!production) {
     assert.ok(stubDispatches > 0, "the GitHub stub received no dispatch");
@@ -1770,7 +1945,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     15_000,
     `desired state for ${SLOT} did not read running after start`,
   );
-  const desiredRunning = await browserText(`[data-testid="desired-${SLOT}"]`);
+  desiredRunning = await browserText(`[data-testid="desired-${SLOT}"]`);
   assert.equal(desiredRunning.toLowerCase(), "running");
   if (!production) {
     // A slot the supervisor already wants running and that has no runner is
@@ -1995,7 +2170,9 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     await ab(["find", "role", "button", "click", "--name", "Cancel"]);
     stamp("row opens the inspector", rowActionStart);
   }
+  }
 
+  async function stepCommands(): Promise<void> {
   // Commands is the operator's audit trail: both commands issued above must be
   // there with the server's status, the runner's result and who issued them.
   const commandsStart = Date.now();
@@ -2055,7 +2232,9 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   stamp("commands timeline shows the stop and start", commandsStart);
   await ab(["screenshot", COMMANDS_DESKTOP_SCREENSHOT]);
   assertScreenshotHasPixels(COMMANDS_DESKTOP_SCREENSHOT);
+  }
 
+  async function stepConfig(): Promise<void> {
   // Config: change one default and save it from the row itself. In production
   // the panel is checked without touching the live configuration.
   const configStart = Date.now();
@@ -2327,7 +2506,9 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     );
     stamp("config typing survives inventory changes and row-scoped saves", configStart);
   }
+  }
 
+  async function stepDrawer(): Promise<void> {
   // Narrow width: every destination is reachable from the drawer, which has to
   // be reopened for each one. The drawer's own toggle is an existing Astryx
   // control with an accessible name ("Open navigation").
@@ -2511,7 +2692,9 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     }
   }
   stamp("narrow drawer reaches every destination", drawerStart);
+  }
 
+  async function stepLeaseErrors(): Promise<void> {
   // A token too long for the SOCKS5 password field is refused and counted, not
   // issued. The count is a diagnostic beside the leased total, and a zero count
   // is not rendered at all.
@@ -2524,6 +2707,11 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       "the Exits destination did not render before the Lease error check",
       20_000,
     );
+    // The full run reaches here with the seeded runner already closed by
+    // slot-commands; a standalone lease-errors run must close it first, or
+    // the reconnect socket is refused. No-op in the full run.
+    runner?.close();
+    runner = null;
     await reconnectRunner();
     // Hold the healthy Exit first, so the overlong one is the only supply the
     // next demand can reach and the refusal is the pass's only outcome.
@@ -2610,6 +2798,27 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     });
     stamp("a refused Lease token shows beside the leased total", errorCountStart);
   }
+  }
+
+  const stepFns: Record<StepName, () => Promise<void>> = {
+    login: stepLogin,
+    "hash-nav": stepHashNav,
+    "slots-table": stepSlotsTable,
+    "exits-table": stepExitsTable,
+    "exits-lease": stepExitsLease,
+    "exits-picker": stepExitsPicker,
+    "exits-release": stepExitsRelease,
+    "exits-fit": stepExitsFit,
+    destinations: stepDestinations,
+    "slot-commands": stepSlotCommands,
+    commands: stepCommands,
+    config: stepConfig,
+    drawer: stepDrawer,
+    "lease-errors": stepLeaseErrors,
+  };
+  for (const name of ACTIVE_STEPS) {
+    await stepFns[name]();
+  }
 
   await assertConsoleClean();
 
@@ -2693,6 +2902,7 @@ async function main(): Promise<void> {
     }`,
   );
   console.log(`slot: ${SLOT}`);
+  console.log(`steps: ${ACTIVE_STEPS.join(", ")}`);
 
   if (production) {
     assert.ok(base !== "", "TUXPOOL_URL is empty");

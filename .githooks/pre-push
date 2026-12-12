@@ -13,3 +13,12 @@ if [ -n "$pin" ] && [ -n "$running" ] && [ "$running" != "$pin" ]; then
 fi
 
 npm run lint
+
+# Smoke subset of the cockpit browser scenario (login form + exits column
+# picker popover form). Set SKIP_E2E_SMOKE=1
+# to skip it where no browser is available.
+if [ "${SKIP_E2E_SMOKE:-}" = "1" ]; then
+  echo "pre-push: SKIP_E2E_SMOKE=1 — skipping npm run e2e:browser:smoke"
+else
+  npm run e2e:browser:smoke
+fi
