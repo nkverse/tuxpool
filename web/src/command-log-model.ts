@@ -9,12 +9,12 @@
 
 import type { CommandRecord, CommandStatus } from "@tuxpool/protocol";
 
-type CommandStatusTone = "success" | "warning" | "error" | "accent";
+type CommandStatusTone = "success" | "warning" | "error" | "neutral";
 
 export type CommandRowModel = {
   id: string;
-  /** `HH:MM:SS` on a fixed 24-hour clock. */
-  timeLabel: string;
+  /** The instant the command was issued, in unix milliseconds. */
+  issuedAt: number;
   /** The action exactly as the server recorded it. */
   actionLabel: string;
   slotLabel: string;
@@ -22,6 +22,8 @@ export type CommandRowModel = {
   /** The exact status word, never a paraphrase. */
   statusLabel: CommandStatus;
   statusTone: CommandStatusTone;
+  /** Whether the status dot pulses: queued and delivered are in flight. */
+  isPulsing: boolean;
   /** Spoken context for the status dot; the word itself stays visible. */
   statusDescription: string;
   /** The runner's result, or `—` until one arrives. */
@@ -34,9 +36,16 @@ const NONE = "—";
 
 const TONE: Record<CommandStatus, CommandStatusTone> = {
   queued: "warning",
-  delivered: "accent",
+  delivered: "neutral",
   acked: "success",
   failed: "error",
+};
+
+const PULSING: Record<CommandStatus, boolean> = {
+  queued: true,
+  delivered: true,
+  acked: false,
+  failed: false,
 };
 
 const DESCRIPTION: Record<CommandStatus, string> = {
@@ -50,12 +59,13 @@ const DESCRIPTION: Record<CommandStatus, string> = {
 export function commandRowModel(command: CommandRecord): CommandRowModel {
   return {
     id: command.id,
-    timeLabel: formatCommandTime(command.issuedAt),
+    issuedAt: command.issuedAt,
     actionLabel: command.action,
     slotLabel: command.slot ?? NONE,
     issuerLabel: command.issuedBy,
     statusLabel: command.status,
     statusTone: TONE[command.status],
+    isPulsing: PULSING[command.status],
     statusDescription: DESCRIPTION[command.status],
     resultLabel: command.result ?? NONE,
     hasResult: command.result !== null,
@@ -71,14 +81,4 @@ export function commandRowModels(
   commands: CommandRecord[],
 ): CommandRowModel[] {
   return commands.map(commandRowModel);
-}
-
-/** Local wall-clock time as `HH:MM:SS`; a bad timestamp is a dash. */
-export function formatCommandTime(at: number): string {
-  if (!Number.isFinite(at)) return NONE;
-  const date = new Date(at);
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(
-    date.getSeconds(),
-  )}`;
 }

@@ -1,19 +1,17 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-import type { ReactNode } from "react";
-
-import { CommandLog } from "./CommandLog";
+import { CommandLog } from "./CommandLog.tsx";
 import type { PoolSnapshot } from "@tuxpool/protocol";
 
 export interface CommandsDestinationProps {
   snapshot: PoolSnapshot;
-  /** The stale-feed banner the shell owns; the page frame places it. */
-  staleBanner?: ReactNode;
+  /** Takes the operator to Slots from the empty command log. */
+  onOpenSlots?: () => void;
 }
 
 export function CommandsDestination({
   snapshot,
-  staleBanner,
+  onOpenSlots,
 }: CommandsDestinationProps) {
-  return <CommandLog snapshot={snapshot} staleBanner={staleBanner} />;
+  return <CommandLog snapshot={snapshot} onOpenSlots={onOpenSlots} />;
 }

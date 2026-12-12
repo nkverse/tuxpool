@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from "react";
-import type { HTMLAttributes, ReactNode } from "react";
+import type { HTMLAttributes } from "react";
 
 import { BottomSheet } from "@astryxdesign/core/BottomSheet";
 import { Button } from "@astryxdesign/core/Button";
@@ -47,7 +47,11 @@ import type {
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { Timestamp } from "@astryxdesign/core/Timestamp";
 import { useMediaQuery } from "@astryxdesign/core/hooks";
-import { ChevronDownIcon, XMarkIcon } from "@heroicons/react/24/outline";
+import {
+  ChevronDownIcon,
+  MagnifyingGlassIcon,
+  XMarkIcon,
+} from "@heroicons/react/24/outline";
 
 import type {
   CommandRecord,
@@ -62,7 +66,8 @@ import type { SlotRowModel } from "./slot-table-model.ts";
 import { COMPACT_SURFACE_QUERY, DENSITY_OPTIONS, densityFrom } from "./table-view.ts";
 import type { Density } from "./table-view.ts";
 import { rowTestIdPlugin } from "./table-plugins.ts";
-import type { PoolTotals } from "./totals";
+import { tableRowStyles } from "./table-row-styles.ts";
+import type { PoolTotals } from "./totals.ts";
 
 interface SlotTableProps {
   /** Runtime slots from the snapshot; config-only slots are added below. */
@@ -79,8 +84,6 @@ interface SlotTableProps {
   commands: CommandRecord[];
   /** The seven pool-wide metrics summarised in the page header. */
   totals: PoolTotals;
-  /** The shell's stale-feed banner, placed inside the page header. */
-  staleBanner?: ReactNode;
   onOpenConfig: () => void;
   /** Rotate is exit-scoped, so this hands a slot focus to Exits. */
   onOpenExits: (slot: string) => void;
@@ -154,28 +157,34 @@ const POOL_METRICS = [
   },
 ] as const;
 
+// Row cursor/highlight come from the shared table-row styles; this table
+// registers no sticky-columns plugin to read a row overlay variable.
+
 /**
  * Pool totals as one wrapping summary line in the page header. The table
  * template has no stat tiles, and a line wraps whole metrics instead of
  * breaking labels mid-word on a phone.
  */
-function PoolSummary({ totals }: { totals: PoolTotals }) {
+function PoolSummary({
+  totals,
+  hasActiveFilter,
+}: {
+  totals: PoolTotals;
+  hasActiveFilter: boolean;
+}) {
   return (
-    <HStack gap={1.5} vAlign="center" wrap="wrap" data-testid="pool-summary">
-      {POOL_METRICS.map((metric, index) => {
+    <HStack gap={3} vAlign="center" wrap="wrap" data-testid="pool-summary">
+      {hasActiveFilter ? (
+        <HStack gap={1.5} vAlign="center">
+          <Text color="secondary">Pool-wide totals:</Text>
+        </HStack>
+      ) : null}
+      {POOL_METRICS.map(metric => {
         const value = totals[metric.key];
         return (
-          <HStack key={metric.key} gap={1} vAlign="center">
-            {index > 0 ? (
-              <Text type="supporting" color="secondary">
-                ·
-              </Text>
-            ) : null}
-            <Text type="supporting" color="secondary">
-              {metric.label}
-            </Text>
+          <HStack key={metric.key} gap={1.5} vAlign="center">
+            <Text color="secondary">{metric.label}</Text>
             <Text
-              type="supporting"
               weight="semibold"
               hasTabularNumbers={typeof value === "number"}
               data-testid={metric.testId}>
@@ -197,13 +206,12 @@ export function SlotTable({
   defaults,
   commands,
   totals,
-  staleBanner,
   onOpenConfig,
   onOpenExits,
 }: SlotTableProps) {
   const isCompactSurface = useMediaQuery(COMPACT_SURFACE_QUERY);
   const detailWidth = useResizable({
-    defaultSize: 320,
+    defaultSize: 380,
     minSize: 320,
     maxSize: 560,
   });
@@ -243,6 +251,13 @@ export function SlotTable({
       );
     });
   }, [rows, query, runtimeFilter]);
+
+  const hasActiveFilter = query.trim() !== "" || runtimeFilter !== null;
+
+  function clearAll() {
+    setQuery("");
+    setRuntimeFilter(null);
+  }
 
   const comparators = useMemo<
     Partial<Record<SlotColumnKey, TableSortComparator<SlotRowModel>>>
@@ -284,6 +299,7 @@ export function SlotTable({
   );
   const rowActivation = useMemo<TablePlugin<SlotRowModel>>(
     () => ({
+      rowModel: "flat",
       transformBodyRow: (props, row) => {
         const isActive = row.slot === activeSlot;
         return {
@@ -314,6 +330,9 @@ export function SlotTable({
               },
             } as HTMLAttributes<HTMLTableRowElement>),
           },
+          xstyle: isActive
+            ? [...props.xstyle, tableRowStyles.clickableRow, tableRowStyles.activeRow]
+            : [...props.xstyle, tableRowStyles.clickableRow],
         };
       },
     }),
@@ -667,6 +686,7 @@ export function SlotTable({
             value={option.key}
             label={option.label}
             isDisabled={option.isAlwaysVisible === true}
+            data-testid={`slot-column-${option.key}`}
           />
         ))}
       </CheckboxList>
@@ -689,9 +709,7 @@ export function SlotTable({
                   </StackItem>
                 </HStack>
 
-                {staleBanner}
-
-                <PoolSummary totals={totals} />
+                <PoolSummary totals={totals} hasActiveFilter={hasActiveFilter} />
 
                 <HStack gap={3} vAlign="center" wrap="wrap">
                   <StackItem size="fill">
@@ -702,6 +720,7 @@ export function SlotTable({
                         placeholder="Slot name, bucket or country"
                         size="sm"
                         width={260}
+                        startIcon={MagnifyingGlassIcon}
                         value={query}
                         onChange={setQuery}
                         hasClear
@@ -721,6 +740,16 @@ export function SlotTable({
                         {filtered.length}{" "}
                         {filtered.length === 1 ? "slot" : "slots"}
                       </Text>
+                      {hasActiveFilter ? (
+                        <Text type="supporting" color="secondary">
+                          •
+                        </Text>
+                      ) : null}
+                      {hasActiveFilter ? (
+                        <Link type="supporting" onClick={clearAll}>
+                          Clear all
+                        </Link>
+                      ) : null}
                     </HStack>
                   </StackItem>
 
@@ -743,9 +772,10 @@ export function SlotTable({
           </LayoutHeader>
         }
         content={
-          // The template's 16px gutter is deliberate: the table bleeds to the
-          // edges and re-applies this inset to its first and last cells.
-          <LayoutContent padding={4}>
+          // LayoutContent publishes --container-padding-inline-*; Table reads
+          // it to bleed to the edges and re-insets its outer cells, so this
+          // padding is the table's gutter.
+          <LayoutContent padding={4} label="Slots">
             {visible.length === 0 ? (
               <EmptyState
                 title="No slots yet"
@@ -763,14 +793,12 @@ export function SlotTable({
               <EmptyState
                 title="No slots match these filters"
                 description="Clear the search or runtime filter to see the rest of the inventory."
+                icon={<Icon icon={MagnifyingGlassIcon} size="lg" />}
                 actions={
                   <Button
                     label="Clear filters"
-                    variant="secondary"
-                    onClick={() => {
-                      setQuery("");
-                      setRuntimeFilter(null);
-                    }}
+                    variant="primary"
+                    onClick={clearAll}
                   />
                 }
               />

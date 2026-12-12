@@ -899,8 +899,11 @@ async function driveBrowser(): Promise<BrowserOutcome> {
 
   // A named session keeps this run out of every other browser on the machine;
   // the name is unique per run, so there is no stale session to close first.
-  await ab(["open", `${base}/`]);
-  await ab(["set", "viewport", "1280", "900"]);
+  // Open on the Commands deep link (ticket 10): after login the cockpit must
+  // land there, and the signed-out screen is measured first at phone width
+  // (tickets 15/06).
+  await ab(["open", `${base}/#/commands`]);
+  await ab(["set", "viewport", "390", "844"]);
   browserOpened = true;
   await browserWait(
     '[data-testid="login-submit"]',
@@ -908,15 +911,174 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     60_000,
   );
 
+  const signedOutStart = Date.now();
+  const signedOut = JSON.parse(
+    JSON.parse(
+      await ab([
+        "eval",
+        `JSON.stringify((() => {
+          const main = document.querySelector('[role="main"]');
+          const card = document.querySelector('[data-testid="login-card"]');
+          if (main === null || card === null) {
+            return { ok: false, mains: document.querySelectorAll('[role="main"]').length };
+          }
+          const mainStyle = getComputedStyle(main);
+          const cardStyle = getComputedStyle(card);
+          const rect = card.getBoundingClientRect();
+          return {
+            ok: true,
+            mains: document.querySelectorAll('[role="main"]').length,
+            cardWidth: rect.width,
+            ground: mainStyle.backgroundColor,
+            cardBackground: cardStyle.backgroundColor,
+            borderTopWidth: cardStyle.borderTopWidth,
+            borderTopStyle: cardStyle.borderTopStyle,
+          };
+        })())`,
+      ]),
+    ) as string,
+  ) as {
+    ok: boolean;
+    mains: number;
+    cardWidth?: number;
+    ground?: string;
+    cardBackground?: string;
+    borderTopWidth?: string;
+    borderTopStyle?: string;
+  };
+  assert.ok(signedOut.ok, `the signed-out screen did not render a login card: ${JSON.stringify(signedOut)}`);
+  assert.equal(
+    signedOut.mains,
+    1,
+    `the signed-out screen exposes ${signedOut.mains} main elements, not one`,
+  );
+  assert.equal(
+    Math.round(signedOut.cardWidth ?? 0),
+    342,
+    `the login card is not 342px at 390 viewport: ${JSON.stringify(signedOut)}`,
+  );
+  assert.equal(
+    signedOut.cardBackground,
+    signedOut.ground,
+    `the login card background does not equal the shell ground: ${JSON.stringify(signedOut)}`,
+  );
+  assert.equal(
+    signedOut.borderTopWidth,
+    "1px",
+    `the login card has no 1px border: ${JSON.stringify(signedOut)}`,
+  );
+  assert.equal(
+    signedOut.borderTopStyle,
+    "solid",
+    `the login card border is not solid: ${JSON.stringify(signedOut)}`,
+  );
+  stamp("signed-out: one main, 342px card on the shell ground with its border", signedOutStart);
+  await ab(["set", "viewport", "1280", "900"]);
+
   const loginStart = Date.now();
-  await typeToken(token);
+  // Empty submit: the message attaches to the token field (ticket 17), with
+  // no card banner, and typing clears it immediately.
   await ab(["find", "testid", "login-submit", "click"]);
+  await browserWaitFn(
+    `document.querySelector('[data-testid="login-token"]')?.getAttribute('aria-invalid') === 'true'`,
+    15_000,
+    "the empty-token submit did not mark the token field invalid",
+  );
+  assert.equal(
+    (await ab(["get", "count", '[data-testid="login-error"]'])).trim(),
+    "0",
+    "the empty-token submit showed a card banner instead of the field error",
+  );
+  await typeToken("x");
+  await browserWaitFn(
+    `document.querySelector('[data-testid="login-token"]')?.getAttribute('aria-invalid') !== 'true'`,
+    15_000,
+    "typing did not clear the token field error",
+  );
+  // Wrong token: the request outcome stays in the card banner, cleared on type.
+  await typeToken("incorrect-pool-token");
+  await ab(["find", "testid", "login-submit", "click"]);
+  await browserWait(
+    '[data-testid="login-error"]',
+    "the wrong-token submit did not show the login banner",
+    15_000,
+  );
+  assert.ok(
+    (await browserText('[data-testid="login-error"]')).includes(
+      "Incorrect pool token.",
+    ),
+    "the login banner did not show the server 401 words",
+  );
+  await typeToken(token);
+  await browserWaitFn(
+    `document.querySelector('[data-testid="login-error"]') === null`,
+    15_000,
+    "typing did not clear the login error banner",
+  );
+  await ab(["find", "testid", "login-submit", "click"]);
+  // Ticket 10: the #/commands deep link the run opened on lands on Commands
+  // after login, and the hash is still the deep link.
+  await browserWait(
+    '[data-testid="command-status"], [data-testid="commands-empty"]',
+    "the #/commands deep link did not land on the Commands destination",
+    30_000,
+  );
+  assert.equal(
+    JSON.parse(await ab(["eval", "String(location.hash)"])) as string,
+    "#/commands",
+    "landing on Commands via the deep link did not keep the #/commands hash",
+  );
+  // A reload with the hash retains the destination (the harness reloads the
+  // real page; the session cookie keeps the cockpit signed in).
+  const hashStart = Date.now();
+  await ab(["reload"]);
+  await browserWait(
+    '[data-testid="command-status"], [data-testid="commands-empty"]',
+    "reloading with #/commands did not retain the Commands destination",
+    30_000,
+  );
+  assert.equal(
+    JSON.parse(await ab(["eval", "String(location.hash)"])) as string,
+    "#/commands",
+    "reloading with the hash did not retain #/commands",
+  );
+  // Clicking a rail destination updates the hash...
+  await ab(["find", "testid", "destination-slots", "click"]);
   await browserWait(
     `[data-testid="slot-row-${SLOT}"]`,
     `slot table did not render a row for ${SLOT}`,
     30_000,
   );
+  assert.equal(
+    JSON.parse(await ab(["eval", "String(location.hash)"])) as string,
+    "#/slots",
+    "clicking the Slots rail destination did not set the #/slots hash",
+  );
+  // ...and the harness's real Back/Forward move between the two destinations.
+  await ab(["back"]);
+  await browserWait(
+    '[data-testid="command-status"], [data-testid="commands-empty"]',
+    "browser Back did not return to the Commands destination",
+    30_000,
+  );
+  assert.equal(
+    JSON.parse(await ab(["eval", "String(location.hash)"])) as string,
+    "#/commands",
+    "browser Back did not restore the #/commands hash",
+  );
+  await ab(["forward"]);
+  await browserWait(
+    `[data-testid="slot-row-${SLOT}"]`,
+    `browser Forward did not return to the Slots destination`,
+    30_000,
+  );
+  assert.equal(
+    JSON.parse(await ab(["eval", "String(location.hash)"])) as string,
+    "#/slots",
+    "browser Forward did not restore the #/slots hash",
+  );
   stamp("log in", loginStart);
+  stamp("hash deep link, reload retention, and Back/Forward", hashStart);
   await ab(["screenshot", SLOTS_DESKTOP_SCREENSHOT]);
   assertScreenshotHasPixels(SLOTS_DESKTOP_SCREENSHOT);
 
@@ -951,34 +1113,17 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     );
     for (const expected of [
       `${EXIT.ip}:${EXIT.port}`,
-      EXIT.city,
       EXIT.country,
       "leasable",
-      "Verified",
     ]) {
       assert.ok(
         exitRow.includes(expected),
         `exit row does not show live data ${JSON.stringify(expected)}: ${exitRow.replace(/\s+/g, " ")}`,
       );
     }
-    // Country is the relay claim; Probe is the probe evidence. Read each cell so
-    // the run proves both columns, not just that "US" appears somewhere.
-    const probeCell = (
-      await browserText(`[data-testid="exit-probe-${EXIT.ip}:${EXIT.port}"]`)
-    ).trim();
-    assert.equal(
-      probeCell,
-      EXIT.probedCountry,
-      `the exit row's Probe cell is ${JSON.stringify(probeCell)}, not the probed country`,
-    );
-    const verifiedCell = (
-      await browserText(`[data-testid="exit-verified-${EXIT.ip}:${EXIT.port}"]`)
-    ).trim();
-    assert.equal(
-      verifiedCell,
-      "Verified",
-      `the exit row's verification state is ${JSON.stringify(verifiedCell)}, not Verified`,
-    );
+    // Country is the relay claim. Probe and Verified are not default columns
+    // (the five defaults fit beside the Inspector); the Lease block below
+    // switches them on in the picker and reads those cells there.
     // The lease type is readable without the IP: a root lease reads Root and a
     // child reads Child, so the operator never has to know the address order.
     const roleCell = (
@@ -1082,16 +1227,12 @@ async function driveBrowser(): Promise<BrowserOutcome> {
           ]),
         ) as string,
       ) as string[];
-    const clickExitHeader = async (): Promise<void> => {
+    const clickExitHeader = async (columnKey = "address"): Promise<void> => {
       await ab([
         "eval",
         `(() => {
-          const table = document.querySelector('table[aria-label="Exits"]');
-          if (table === null) throw new Error("Exits table missing");
-          const header = Array.from(table.querySelectorAll("button")).find(
-            button => (button.textContent ?? "").trim().startsWith("Exit"),
-          );
-          if (header === undefined) throw new Error("Exit sort control missing");
+          const header = document.querySelector('[data-testid="exit-sort-${columnKey}"] button');
+          if (header === null) throw new Error("sort control missing: " + ${JSON.stringify(columnKey)});
           header.click();
           return true;
         })()`,
@@ -1115,6 +1256,132 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       assert.deepEqual(await rowOrder(), expected, label);
     };
 
+    // The column picker cannot empty the table: Exit is always visible, its
+    // checkbox is disabled, and Reset to default restores the five defaults.
+    // One scoped finder for every column-picker checkbox: each picker item
+    // carries `exit-column-<key>`, and the input is inside that item. Both
+    // helpers below embed this same snippet instead of duplicated searches.
+    const columnCheckboxFinder = (key: string): string =>
+      `document.querySelector('[data-testid="exit-column-${key}"]')?.querySelector('input[type="checkbox"]')`;
+    const columnCheckboxState = async (
+      key: string,
+    ): Promise<{ found: boolean; checked: boolean; disabled: boolean }> =>
+      JSON.parse(
+        JSON.parse(
+          await ab([
+            "eval",
+            `JSON.stringify((() => {
+              const input = ${columnCheckboxFinder(key)};
+              if (input === undefined || input === null) return {found: false, checked: false, disabled: false};
+              return {found: true, checked: input.checked, disabled: input.disabled || input.getAttribute("aria-disabled") === "true"};
+            })())`,
+          ]),
+        ) as string,
+      ) as { found: boolean; checked: boolean; disabled: boolean };
+    const setColumnChecked = async (
+      key: string,
+      checked: boolean,
+    ): Promise<void> => {
+      await ab([
+        "eval",
+        `(() => {
+          const input = ${columnCheckboxFinder(key)};
+          if (input === undefined || input === null) throw new Error("column picker checkbox missing: " + ${JSON.stringify(key)});
+          if (input.checked !== ${JSON.stringify(checked)}) input.click();
+          return input.checked;
+        })()`,
+      ]);
+    };
+    const openColumnPicker = async (): Promise<void> => {
+      await ab(["find", "testid", "exit-view-options", "click"]);
+      await browserWaitFn(
+        `document.querySelectorAll('[data-testid^="exit-column-"] input[type="checkbox"]').length === 10`,
+        10_000,
+        "the column picker did not open",
+      );
+    };
+    const closeColumnPicker = async (): Promise<void> => {
+      await ab(["press", "Escape"]);
+      // A closed Astryx popover surface stays mounted but hidden, so wait
+      // for no visible checkbox rather than no checkbox in the DOM.
+      await browserWaitFn(
+        `(() => {
+          const inputs = Array.from(document.querySelectorAll('[data-testid^="exit-column-"] input[type="checkbox"]'));
+          return inputs.every(input => {
+            let element = input;
+            while (element !== null) {
+              const style = getComputedStyle(element);
+              if (style.display === "none" || style.visibility === "hidden") return true;
+              element = element.parentElement;
+            }
+            return false;
+          });
+        })()`,
+        10_000,
+        "the column picker did not close",
+      );
+    };
+
+    await openColumnPicker();
+    const exitCheckbox = await columnCheckboxState("address");
+    assert.equal(
+      exitCheckbox.disabled,
+      true,
+      "the Exit column checkbox is not disabled in the picker",
+    );
+    for (const key of ["live", "lease", "country", "role"]) {
+      await setColumnChecked(key, false);
+    }
+    await closeColumnPicker();
+    assert.equal(
+      (await ab(["get", "count", '[data-testid^="exit-row-"]'])).trim(),
+      "2",
+      "hiding every toggleable column emptied the exits table",
+    );
+    assert.equal(
+      (await ab(["get", "count", rootLeaseCell])).trim(),
+      "0",
+      "the Lease column stayed visible after hiding it in the picker",
+    );
+    await openColumnPicker();
+    await ab(["find", "testid", "exit-columns-reset", "click"]);
+    await closeColumnPicker();
+    await browserWait(
+      rootLeaseCell,
+      "Reset to default did not restore the default Lease column",
+      10_000,
+    );
+
+    // Switch City, Probe and Verified back on to read the cells the defaults
+    // no longer show; Probe is the probe evidence, Verified its verdict.
+    await openColumnPicker();
+    await setColumnChecked("city", true);
+    await setColumnChecked("probe", true);
+    await setColumnChecked("verified", true);
+    await closeColumnPicker();
+    assert.ok(
+      (await browserText(`[data-testid="exit-row-${rootAddress}"]`)).includes(
+        EXIT.city,
+      ),
+      "the exit row does not show its City once the column is switched on",
+    );
+    const probeCell = (
+      await browserText(`[data-testid="exit-probe-${rootAddress}"]`)
+    ).trim();
+    assert.equal(
+      probeCell,
+      EXIT.probedCountry,
+      `the exit row's Probe cell is ${JSON.stringify(probeCell)}, not the probed country`,
+    );
+    const verifiedCell = (
+      await browserText(`[data-testid="exit-verified-${rootAddress}"]`)
+    ).trim();
+    assert.equal(
+      verifiedCell,
+      "Verified",
+      `the exit row's verification state is ${JSON.stringify(verifiedCell)}, not Verified`,
+    );
+
     // Sorting by Exit still reorders the rows, and the holder travels with its
     // row rather than staying at a fixed position. The default sort already
     // names the address, so the first press reverses it and the second clears
@@ -1133,6 +1400,21 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       [rootRowId, childRowId],
       "clearing the Exit sort did not restore the default order",
     );
+
+    // Sorting by Probe orders by the probed country: one click establishes
+    // ascending, a second click must exactly reverse that order. Then
+    // restore the five default columns for the fit checks.
+    await clickExitHeader("probe");
+    await delay(500);
+    const probeAscending = await rowOrder();
+    await clickExitHeader("probe");
+    await waitForRowOrder(
+      [...probeAscending].reverse(),
+      "sorting by Probe a second time did not exactly reverse the ascending order",
+    );
+    await openColumnPicker();
+    await ab(["find", "testid", "exit-columns-reset", "click"]);
+    await closeColumnPicker();
 
     const held = consumerLease;
     assert.ok(held !== null, "the scenario did not record the Lease to release");
@@ -1171,10 +1453,86 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       "1",
       "the release reloaded the page instead of following the next snapshot",
     );
+
+    // Free-text search narrows by address, and a query with no matches still
+    // offers the way out through Clear filters.
+    const searchSelector =
+      '[data-testid="exit-search"] input, input[data-testid="exit-search"]';
+    await fillInput(searchSelector, childAddress);
+    await browserWaitFn(
+      `document.querySelector('[data-testid="exit-count"]')?.textContent?.includes('1 of 2') === true`,
+      10_000,
+      "the exit search did not narrow the count to the matching exit",
+    );
+    assert.equal(
+      (await ab(["get", "count", `[data-testid="${childRowId}"]`])).trim(),
+      "1",
+      "the exit search hid the matching row",
+    );
+    assert.equal(
+      (await ab(["get", "count", `[data-testid="${rootRowId}"]`])).trim(),
+      "0",
+      "the exit search kept the non-matching row",
+    );
+    await fillInput(searchSelector, "zzz-no-such-exit");
+    await browserWait(
+      '[data-testid="exits-empty"]',
+      "the no-match state did not render for a search with no matches",
+      10_000,
+    );
+    await ab(["find", "testid", "clear-exit-filters", "click"]);
+    await browserWaitFn(
+      `document.querySelector('[data-testid="exit-count"]')?.textContent?.trim() === '2 exits'`,
+      10_000,
+      "Clear filters did not reset the exit search",
+    );
     stamp("leased Exit names its consumer and returns to offered", leaseStart);
   }
   await ab(["screenshot", EXITS_DESKTOP_SCREENSHOT]);
   assertScreenshotHasPixels(EXITS_DESKTOP_SCREENSHOT);
+
+  // The five default columns fit beside the open Inspector at 1280 and 1440
+  // with Status reachable: the table must end at the panel and not scroll.
+  if (!production) {
+    const exitsFitStart = Date.now();
+    const assertExitsFit = async (width: string): Promise<void> => {
+      const fit = JSON.parse(
+        JSON.parse(
+          await ab([
+            "eval",
+            `JSON.stringify((() => {
+              const table = document.querySelector('table[aria-label="Exits"]');
+              const panel = document.querySelector('[data-testid="exit-inspector"]');
+              if (!table || !panel) return {ok: false, why: 'table or inspector missing'};
+              const t = table.getBoundingClientRect();
+              const p = panel.getBoundingClientRect();
+              const statusHeader = Array.from(table.querySelectorAll('th')).find(cell => (cell.textContent ?? '').trim().startsWith('Status'));
+              const s = statusHeader?.getBoundingClientRect();
+              const statusVisible = s !== undefined && s.left >= t.left - 1 && s.right <= p.left + 1;
+              return {ok: t.right <= p.left + 1 && table.scrollWidth <= table.clientWidth + 1 && statusVisible, tableRight: t.right, panelLeft: p.left, scrollWidth: table.scrollWidth, clientWidth: table.clientWidth, statusVisible};
+            })())`,
+          ]),
+        ) as string,
+      ) as { ok: boolean; why?: string };
+      assert.ok(
+        fit.ok,
+        `the exits table does not fit beside the inspector at ${width}: ${JSON.stringify(fit)}`,
+      );
+    };
+    await ab(["find", "testid", `exit-row-${EXIT.ip}:${EXIT.port}`, "click"]);
+    await browserWait(
+      '[data-testid="exit-inspector"]',
+      "the exit inspector did not open for the fit check",
+      10_000,
+    );
+    await assertExitsFit("1280");
+    await ab(["set", "viewport", "1440", "900"]);
+    await delay(300);
+    await assertExitsFit("1440");
+    await ab(["find", "testid", "inspector-close", "click"]);
+    await ab(["set", "viewport", "1280", "900"]);
+    stamp("exits fit beside the inspector at 1280 and 1440", exitsFitStart);
+  }
   // Every destination is one click from the rail.
   await ab(["find", "testid", "destination-commands", "click"]);
   await browserWait(
@@ -1445,6 +1803,69 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   }
   stamp("start dispatched, desired running, commands listed", startStart);
 
+  // Ticket 30 mechanism: Enter in a Start field submits exactly once, with
+  // the value typed into that field. The snapshot's command log is the count:
+  // one new start record, carrying the entered roots, and no duplicate row.
+  if (!production) {
+    const enterProofStart = Date.now();
+    interface StartRecord {
+      action: string;
+      slot: string | null;
+      params: { roots?: number } | null;
+    }
+    const startRecords = async (): Promise<StartRecord[]> =>
+      (await api<{ commands: StartRecord[] }>("/v1/snapshot")).commands.filter(
+        command => command.action === "start" && command.slot === SLOT,
+      );
+    const startsBefore = (await startRecords()).length;
+    await ab(["find", "testid", `start-${SLOT}`, "click"]);
+    await browserWait(
+      '[data-testid="confirm-start"]',
+      `the start popover for ${SLOT} did not reopen for the Enter check`,
+      20_000,
+    );
+    await fillInput(`[data-testid="start-roots-${SLOT}"]`, "7");
+    await ab(["focus", `[data-testid="start-roots-${SLOT}"]`]);
+    await ab(["press", "Enter"]);
+    await browserWaitFn(
+      `document.querySelector('[data-testid="confirm-start"]') === null`,
+      20_000,
+      "Enter in the Roots Start field did not submit and close the popover",
+    );
+    const enterDeadline = Date.now() + 20_000;
+    let entered: StartRecord[] = await startRecords();
+    while (
+      (entered.length !== startsBefore + 1 ||
+        entered[entered.length - 1]?.params?.roots !== 7) &&
+      Date.now() < enterDeadline
+    ) {
+      await delay(250);
+      entered = await startRecords();
+    }
+    assert.equal(
+      entered.length,
+      startsBefore + 1,
+      `Enter in a Start field recorded ${entered.length - startsBefore} starts, not exactly one`,
+    );
+    assert.equal(
+      entered[entered.length - 1]?.params?.roots,
+      7,
+      `the Enter-submitted start did not carry the entered roots: ${JSON.stringify(entered[entered.length - 1])}`,
+    );
+    await delay(1_000);
+    assert.equal(
+      (await startRecords()).length,
+      startsBefore + 1,
+      "a second start arrived after the Enter submission settled",
+    );
+    assert.equal(
+      (await ab(["get", "count", `[data-testid="slot-row-${SLOT}"]`])).trim(),
+      "1",
+      "the Enter submission duplicated the slot row",
+    );
+    stamp("Enter in a Start field submits once with the entered value", enterProofStart);
+  }
+
   // The full command timeline appears in miniature inside the inspector. Scroll
   // the inspector to its recent commands before capturing it for review.
   await ab([
@@ -1514,6 +1935,26 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     focusedFilter.includes(SLOT),
     `the exit slot filter was not preset to ${SLOT}: ${focusedFilter}`,
   );
+  // A set filter can be cleared from its own trigger.
+  const clearLabel = await ab([
+    "eval",
+    `(() => {
+      const trigger = document.querySelector('[data-testid="exit-slot-filter"]');
+      const button = trigger?.parentElement?.querySelector('button[aria-label^="Clear"]') ?? null;
+      if (button === null) throw new Error("the set Slot filter shows no clear control");
+      button.click();
+      return button.getAttribute("aria-label") ?? "";
+    })()`,
+  ]);
+  assert.ok(
+    clearLabel.includes("Clear"),
+    `the set Slot filter's clear control was not clicked: ${clearLabel}`,
+  );
+  await browserWaitFn(
+    `document.querySelector('[data-testid="exit-slot-filter"]')?.textContent?.includes('All slots') === true`,
+    10_000,
+    "clearing the Slot filter from its trigger did not reset it",
+  );
   await ab(["find", "testid", "destination-slots", "click"]);
   await ab(["find", "testid", "destination-exits", "click"]);
   await browserWait(
@@ -1568,28 +2009,29 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     JSON.parse(
       await ab([
         "eval",
-        `JSON.stringify(Array.from(document.querySelectorAll('[data-testid="command-row"]'), row => row.textContent ?? ""))`,
+        `JSON.stringify(Array.from(document.querySelectorAll('[data-testid="command-row"]'), row => ({ text: row.textContent ?? "", datetime: row.querySelector("time")?.getAttribute("datetime") ?? null })))`,
       ]),
     ) as string,
-  ) as string[];
+  ) as { text: string; datetime: string | null }[];
 
   const timelineHas = (action: string, result: string): boolean =>
     commandRows.some(
       row =>
-        row.includes(SLOT) &&
-        row.includes(action) &&
-        row.includes(result) &&
-        row.includes("ui") &&
-        /\d{2}:\d{2}:\d{2}/.test(row),
+        row.datetime !== null &&
+        !Number.isNaN(Date.parse(row.datetime)) &&
+        row.text.includes(SLOT) &&
+        row.text.includes(action) &&
+        row.text.includes(result) &&
+        row.text.includes("ui"),
     );
 
   assert.ok(
     commandRows.some(
       row =>
-        row.includes(SLOT) &&
-        row.includes("stop") &&
-        row.includes("acked") &&
-        row.includes(ACK_RESULT),
+        row.text.includes(SLOT) &&
+        row.text.includes("stop") &&
+        row.text.includes("acked") &&
+        row.text.includes(ACK_RESULT),
     ),
     `the Commands timeline is missing the acked stop and its result: ${JSON.stringify(commandRows)}`,
   );
@@ -1600,9 +2042,9 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   assert.ok(
     commandRows.some(
       row =>
-        row.includes(SLOT) &&
-        row.includes("start") &&
-        row.includes("workflow dispatched"),
+        row.text.includes(SLOT) &&
+        row.text.includes("start") &&
+        row.text.includes("workflow dispatched"),
     ),
     `the Commands timeline is missing the dispatched start: ${JSON.stringify(commandRows)}`,
   );
@@ -1611,14 +2053,6 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     `the start row does not show time, action, slot, issuer, status and result: ${JSON.stringify(commandRows)}`,
   );
   stamp("commands timeline shows the stop and start", commandsStart);
-  const railCount = Number(
-    (await ab(["get", "count", '[data-testid="command-rail"]'])).trim(),
-  );
-  assert.equal(
-    railCount,
-    commandRows.length - 1,
-    `the Commands timeline should show one rail per gap between ${commandRows.length} rows, found ${railCount}`,
-  );
   await ab(["screenshot", COMMANDS_DESKTOP_SCREENSHOT]);
   assertScreenshotHasPixels(COMMANDS_DESKTOP_SCREENSHOT);
 
@@ -1687,6 +2121,11 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       "Configuration saved",
       "the config save toast did not say Configuration saved",
     );
+    await browserWaitFn(
+      `document.querySelector('button[aria-label="Dismiss notification"]') !== null`,
+      10_000,
+      "the config save toast has no dismiss control",
+    );
     await ab(["screenshot", ACCEPTANCE_DESKTOP_SCREENSHOT]);
     assertScreenshotHasPixels(ACCEPTANCE_DESKTOP_SCREENSHOT);
     // The save closes the row; reopen it so the desktop capture shows the
@@ -1700,6 +2139,193 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     await ab(["screenshot", CONFIG_DESKTOP_SCREENSHOT]);
     assertScreenshotHasPixels(CONFIG_DESKTOP_SCREENSHOT);
     stamp("config row save acknowledged", configStart);
+
+    // Config audit checks: the nav panel sizes to its content as a named
+    // navigation landmark with the heading inset, a refused slot name marks
+    // its field without leaking a banner into Defaults, bounds clamp at the
+    // field, and unsaved typing survives an add and another row's save.
+    await ab(["find", "testid", "config-default-hold-minutes-cancel", "click"]);
+    await browserWait(
+      '[data-testid="config-default-hold-minutes-edit"]',
+      "the Hold minutes row did not collapse on Cancel",
+      10_000,
+    );
+    const navPanel = JSON.parse(
+      JSON.parse(
+        await ab([
+          "eval",
+          `JSON.stringify((() => {
+            const panel = document.querySelector('[role="navigation"][aria-label="Configuration sections"]');
+            if (!panel) return {ok: false};
+            const heading = [...panel.querySelectorAll("h1, h2, h3")].find(element => element.textContent?.trim() === "Configuration");
+            const pill = [...panel.querySelectorAll("li")].find(item => item.querySelector('[aria-current="page"]') !== null || item.getAttribute("aria-current") === "page");
+            return {
+              ok: true,
+              width: panel.getBoundingClientRect().width,
+              headingOffset: heading && pill ? heading.getBoundingClientRect().left - pill.getBoundingClientRect().left : null,
+              labelFits: panel.scrollWidth <= panel.clientWidth + 1,
+            };
+          })())`,
+        ]),
+      ) as string,
+    ) as { ok: boolean; width?: number; headingOffset?: number | null; labelFits?: boolean };
+    assert.ok(
+      navPanel.ok &&
+        (navPanel.width ?? 0) > 100 &&
+        (navPanel.width ?? 999) < 220 &&
+        navPanel.labelFits === true,
+      `the Config nav panel did not size to its content: ${JSON.stringify(navPanel)}`,
+    );
+    assert.ok(
+      (navPanel.headingOffset ?? -1) >= 12 && (navPanel.headingOffset ?? 999) <= 28,
+      `the Config nav heading inset left the list icons: ${JSON.stringify(navPanel)}`,
+    );
+
+    await ab(["find", "role", "button", "click", "--name", "Inventory"]);
+    await browserWait(
+      '[data-testid="config-slot-input"]',
+      "the Inventory panel did not render for the slot-name check",
+      20_000,
+    );
+    const slotInput = JSON.parse(
+      JSON.parse(
+        await ab([
+          "eval",
+          `JSON.stringify((() => {
+            const input = document.querySelector('[data-testid="config-slot-input"]');
+            if (!input) return {ok: false, width: 0};
+            return {ok: true, width: input.getBoundingClientRect().width};
+          })())`,
+        ]),
+      ) as string,
+    ) as { ok: boolean; width: number };
+    assert.ok(
+      slotInput.ok && slotInput.width > 350,
+      `the add-slot field did not span the content column: ${JSON.stringify(slotInput)}`,
+    );
+    await fillInput('[data-testid="config-slot-input"]', "Slot-10");
+    await ab(["find", "testid", "config-add-slot", "click"]);
+    await browserWaitFn(
+      `document.querySelector('[data-testid="config-slot-input"]')?.getAttribute("aria-invalid") === "true"`,
+      10_000,
+      "the refused slot name did not mark the add field",
+    );
+    assert.equal(
+      (await ab(["get", "count", '[data-testid="config-error"]'])).trim(),
+      "0",
+      "a client slot-name refusal showed the panel banner",
+    );
+    await ab(["find", "role", "button", "click", "--name", "Defaults"]);
+    await browserWait(
+      '[data-testid="config-default-hold-minutes-edit"]',
+      "the Defaults panel did not render after the slot-name refusal",
+      20_000,
+    );
+    assert.equal(
+      (await ab(["get", "count", '[data-testid="config-error"]'])).trim(),
+      "0",
+      "the Inventory slot-name refusal leaked into the Defaults banner",
+    );
+
+    await ab(["find", "testid", "config-default-country-edit", "click"]);
+    await browserWait(
+      '[data-testid="config-default-country"]',
+      "the Country row did not open for editing",
+      10_000,
+    );
+    await fillInput('[data-testid="config-default-country"]', "D");
+    await browserWaitFn(
+      `document.querySelector('[data-testid="config-default-country"]')?.value === "D"`,
+      10_000,
+      "the typed Country value did not commit to the draft",
+    );
+    await ab(["find", "testid", "config-default-roots-edit", "click"]);
+    await browserWait(
+      '[data-testid="config-default-roots"]',
+      "the Roots row did not open for editing",
+      10_000,
+    );
+    await fillInput('[data-testid="config-default-roots"]', "99");
+    await ab(["focus", '[data-testid="config-default-roots"]']);
+    await ab(["press", "Enter"]);
+    await browserWaitFn(
+      `document.querySelector('[data-testid="config-default-roots"]')?.value === "10"`,
+      10_000,
+      "Roots 99 did not clamp to the field maximum",
+    );
+    await fillInput('[data-testid="config-default-roots"]', "5");
+    await ab(["focus", '[data-testid="config-default-roots"]']);
+    await ab(["press", "Enter"]);
+    await browserWaitFn(
+      `document.querySelector('[data-testid="config-default-roots"]')?.value === "5"`,
+      10_000,
+      "the typed Roots value did not commit to the draft",
+    );
+    await ab(["find", "role", "button", "click", "--name", "Inventory"]);
+    await browserWait(
+      '[data-testid="config-slot-input"]',
+      "the Inventory panel did not render for the add check",
+      20_000,
+    );
+    await fillInput('[data-testid="config-slot-input"]', "slot-9");
+    await ab(["find", "testid", "config-add-slot", "click"]);
+    await browserWait(
+      '[data-testid="config-remove-slot-9"]',
+      "adding a slot with unsaved defaults typing did not reach the next snapshot",
+      20_000,
+    );
+    await ab(["find", "role", "button", "click", "--name", "Defaults"]);
+    await browserWait(
+      '[data-testid="config-default-roots"]',
+      "the Roots row did not stay open after the add snapshot",
+      20_000,
+    );
+    assert.equal(
+      (await ab(["get", "value", '[data-testid="config-default-roots"]'])).trim(),
+      "5",
+      "unsaved Roots typing did not survive the add snapshot",
+    );
+    await ab(["find", "testid", "config-default-country-edit", "click"]);
+    await browserWait(
+      '[data-testid="config-default-country"]',
+      "the Country row did not reopen after the add snapshot",
+      10_000,
+    );
+    assert.equal(
+      (await ab(["get", "value", '[data-testid="config-default-country"]'])).trim(),
+      "D",
+      "typed Country did not survive the add snapshot",
+    );
+    await ab(["find", "testid", "config-default-roots-edit", "click"]);
+    await browserWait(
+      '[data-testid="config-default-roots"]',
+      "the Roots row did not reopen for its save",
+      10_000,
+    );
+    await ab(["find", "testid", "config-default-roots-save", "click"]);
+    await browserWait(
+      '[data-testid="config-default-roots-edit"]',
+      "saving Roots was refused by the unsaved Country value or did not close its row",
+      20_000,
+    );
+    await ab(["find", "testid", "config-default-country-edit", "click"]);
+    await browserWait(
+      '[data-testid="config-default-country"]',
+      "the Country row did not reopen after the Roots save",
+      10_000,
+    );
+    assert.equal(
+      (await ab(["get", "value", '[data-testid="config-default-country"]'])).trim(),
+      "D",
+      "unsaved Country typing did not survive the Roots save snapshot",
+    );
+    await ab(["find", "testid", "config-default-country-cancel", "click"]);
+    await browserWait(
+      '[data-testid="config-default-country-edit"]',
+      "the Country row did not collapse on Cancel",
+      10_000,
+    );
+    stamp("config typing survives inventory changes and row-scoped saves", configStart);
   }
 
   // Narrow width: every destination is reachable from the drawer, which has to
@@ -1804,8 +2430,8 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       20_000,
     );
     if (entry.destination === "exits") {
-      // The compact table keeps Exit, Status and Slot; it must not fall back to
-      // a sideways-scrolling row on a phone.
+      // The compact table keeps Exit and Status from the defaults; it must
+      // not fall back to a sideways-scrolling row on a phone.
       await ab(["screenshot", EXITS_NARROW_SCREENSHOT]);
       assertScreenshotHasPixels(EXITS_NARROW_SCREENSHOT);
       const exitFit = JSON.parse(
@@ -1826,7 +2452,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       );
     }
     if (entry.destination === "commands") {
-      // The anchored marker column must not push the timeline past the phone's
+      // The command rows must not push the timeline past the phone's
       // content width; the region and every ancestor up to the page must fit.
       await ab(["screenshot", COMMANDS_NARROW_SCREENSHOT]);
       assertScreenshotHasPixels(COMMANDS_NARROW_SCREENSHOT);
@@ -1925,6 +2551,53 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       "1",
       "the Lease error count moved the leased total",
     );
+    // Ticket 62: the seeded 220-character address wraps in its cell instead
+    // of truncating: the full text fits the cell width (no sideways clip)
+    // and the cell is taller than one line.
+    const longAddress = `${LEASE_ERROR_EXIT.ip}:${LEASE_ERROR_EXIT.port}`;
+    const wrap = JSON.parse(
+      JSON.parse(
+        await ab([
+          "eval",
+          `JSON.stringify((() => {
+            const cell = document.querySelector('[data-testid="exit-address-${longAddress}"]');
+            if (cell === null) return { ok: false, why: "address cell missing" };
+            const lineHeight = parseFloat(getComputedStyle(cell).lineHeight);
+            return {
+              ok: true,
+              text: cell.textContent ?? "",
+              scrollWidth: cell.scrollWidth,
+              clientWidth: cell.clientWidth,
+              height: cell.getBoundingClientRect().height,
+              lineHeight,
+            };
+          })())`,
+        ]),
+      ) as string,
+    ) as {
+      ok: boolean;
+      why?: string;
+      text?: string;
+      scrollWidth?: number;
+      clientWidth?: number;
+      height?: number;
+      lineHeight?: number;
+    };
+    assert.ok(wrap.ok, `the long-address cell did not render: ${JSON.stringify(wrap)}`);
+    assert.equal(
+      wrap.text,
+      longAddress,
+      "the long-address cell does not carry the full address text",
+    );
+    assert.ok(
+      (wrap.scrollWidth ?? 9999) <= (wrap.clientWidth ?? 0) + 1,
+      `the long address clips sideways instead of wrapping: ${JSON.stringify(wrap)}`,
+    );
+    assert.ok(
+      (wrap.height ?? 0) > (wrap.lineHeight ?? 9999) * 1.5,
+      `the long address fits on one line instead of wrapping: ${JSON.stringify(wrap)}`,
+    );
+    stamp("the 220-character address wraps in the Exits table", errorCountStart);
     consumer?.send(JSON.stringify({ type: "demand", parallel: 0 }));
     const active = await api<SeedLeaseSnapshot>("/v1/snapshot");
     for (const lease of active.leases) {

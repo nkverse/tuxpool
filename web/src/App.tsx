@@ -4,9 +4,9 @@ import { useCallback, useEffect, useState } from "react";
 
 import { useAnnounce } from "@astryxdesign/core/hooks";
 
-import { CockpitShell } from "./CockpitShell";
-import type { Phase } from "./CockpitShell";
-import { SESSION_EXPIRED_EVENT, checkSession, logOut } from "./session";
+import { CockpitShell } from "./CockpitShell.tsx";
+import type { Phase } from "./CockpitShell.tsx";
+import { SESSION_EXPIRED_EVENT, checkSession, logOut } from "./session.ts";
 
 const SESSION_ENDED = "Your session ended. Log in again.";
 
@@ -96,6 +96,7 @@ export default function Cockpit() {
         setNotice(null);
         setPhase("signedIn");
       }}
+      onDismissNotice={() => setNotice(null)}
     />
   );
 }

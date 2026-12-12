@@ -3,7 +3,6 @@ import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Divider } from "@astryxdesign/core/Divider";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
-import { Heading } from "@astryxdesign/core/Heading";
 import { Icon } from "@astryxdesign/core/Icon";
 import {
   HStack,
@@ -16,11 +15,12 @@ import {
 import { Link } from "@astryxdesign/core/Link";
 import { List, ListItem } from "@astryxdesign/core/List";
 import { NumberInput } from "@astryxdesign/core/NumberInput";
-import { Text } from "@astryxdesign/core/Text";
+import { Heading, Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { useToast } from "@astryxdesign/core/Toast";
 import { Toolbar } from "@astryxdesign/core/Toolbar";
 import { useAnnounce, useMediaQuery } from "@astryxdesign/core/hooks";
+import { rtlStyles } from "@astryxdesign/core/utils";
 import {
   AdjustmentsHorizontalIcon,
   ArrowLeftIcon,
@@ -40,10 +40,11 @@ import {
   removeSlot,
 } from "./config-editor-model.ts";
 import type { PoolConfig } from "@tuxpool/protocol";
-import { requestErrorText } from "./request-model.ts";
+import { REQUEST_TIMED_OUT_REASON, requestErrorText } from "./request-model.ts";
+import { CONFIG_NARROW_QUERY } from "./table-view.ts";
 import { useRequest, type RequestController } from "./use-request.ts";
 import type { BoundsField } from "./validation-bounds.ts";
-import { boundsError, boundsText } from "./validation-bounds.ts";
+import { FIELD_BOUNDS, boundsError, boundsText } from "./validation-bounds.ts";
 
 interface ConfigEditorProps {
   /** The authoritative document from the snapshot; `updatedAt` 0 is the default. */
@@ -88,15 +89,19 @@ const DEFAULT_BOUND_FIELDS: ReadonlyArray<{
 export function ConfigEditor({ config }: ConfigEditorProps) {
   const showToast = useToast();
   const announce = useAnnounce();
-  const isNarrow = useMediaQuery("(max-width: 768px)");
+  const isNarrow = useMediaQuery(CONFIG_NARROW_QUERY);
 
   const [mobileView, setMobileView] = useState<"nav" | "detail">("nav");
   const [activeSection, setActiveSection] = useState<SectionLabel>("Inventory");
   const [expandedRow, setExpandedRow] = useState<string | null>(null);
   const [draft, setDraft] = useState<DefaultsDraft>(() => defaultsDraft(config));
   const [slotName, setSlotName] = useState("");
+  const [slotError, setSlotError] = useState<string | null>(null);
   const [removeTarget, setRemoveTarget] = useState<string | null>(null);
-  const [validationError, setValidationError] = useState<string | null>(null);
+  const [validationError, setValidationError] = useState<{
+    section: SectionLabel;
+    message: string;
+  } | null>(null);
   const addRequest = useRequest();
   const saveRequest = useRequest();
   const removeRequest = useRequest();
@@ -116,6 +121,8 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
   function selectSection(section: SectionLabel) {
     setActiveSection(section);
     setMobileView("detail");
+    setValidationError(null);
+    setSlotError(null);
   }
 
   function updateDraft(patch: Partial<DefaultsDraft>) {
@@ -133,8 +140,12 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
     setDraft(current => ({ ...current, [field]: value }));
   }
 
-  async function persist(request: RequestController, write: ConfigWrite): Promise<boolean> {
-    if (request.isPending) return false;
+  async function persist(
+    request: RequestController,
+    write: ConfigWrite,
+    options?: { announceRefusal?: boolean },
+  ): Promise<{ saved: boolean; reason: string | null }> {
+    if (request.isPending) return { saved: false, reason: null };
     setValidationError(null);
 
     const outcome = await request.submit({
@@ -148,35 +159,41 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
     });
 
     if (outcome.status === "accepted") {
-      dirty.current = false;
-      return true;
+      return { saved: true, reason: null };
     }
     const reason =
-      outcome.status === "rejected"
-        ? outcome.reason
-        : "The pool did not answer the save; try again.";
-    announce(reason, "assertive");
-    return false;
+      outcome.status === "rejected" ? outcome.reason : REQUEST_TIMED_OUT_REASON;
+    if (options?.announceRefusal !== false) {
+      announce(reason, "assertive");
+    }
+    return { saved: false, reason };
   }
 
-  async function handleSave() {
-    const invalid = defaultsError(draft);
+  async function handleSave(field: "country" | BoundsField) {
+    const invalid =
+      field === "country"
+        ? null
+        : boundsError("defaults", { [field]: draft[field] });
     if (invalid !== null) {
-      setValidationError(invalid);
+      setValidationError({ section: "Defaults", message: invalid });
       announce(invalid, "assertive");
       return;
     }
 
-    const saved = await persist(saveRequest, configWrite(config, draft));
-    if (!saved) return;
+    const written = { ...defaultsDraft(config) };
+    if (field === "country") {
+      written.country = draft.country;
+    } else {
+      written[field] = draft[field];
+    }
+    const result = await persist(saveRequest, configWrite(config, written));
+    if (!result.saved) return;
 
+    dirty.current = JSON.stringify(draft) !== JSON.stringify(written);
     setExpandedRow(null);
     showToast({
-      body: "Configuration saved",
+      body: <Text data-testid="config-saved">Configuration saved</Text>,
       uniqueID: "config-row-save",
-      renderContent: ({ body }) => (
-        <Text data-testid="config-saved">{body}</Text>
-      ),
     });
   }
 
@@ -188,18 +205,31 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
   }
 
   async function handleAdd() {
-    const change = addSlot(config, draft, slotName);
+    setSlotError(null);
+    // The add writes the stored defaults, so guard those before the round
+    // trip with the same check a row Save runs. Typed values are clamped by
+    // the NumberInputs, so this covers a server-offered stored draft that is
+    // already out of range; the refusal names its defaults field and rides
+    // the add field's error status instead of a backend reply.
+    const invalidDefaults = defaultsError(defaultsDraft(config));
+    if (invalidDefaults !== null) {
+      setSlotError(invalidDefaults);
+      announce(invalidDefaults, "assertive");
+      return;
+    }
+    const change = addSlot(config, defaultsDraft(config), slotName);
     if (!change.ok) {
-      setValidationError(change.message);
+      setSlotError(change.message);
       announce(change.message, "assertive");
       return;
     }
 
     const name = slotName.trim();
-    const saved = await persist(addRequest, change.write);
-    if (!saved) return;
+    const result = await persist(addRequest, change.write);
+    if (!result.saved) return;
 
     setSlotName("");
+    setSlotError(null);
     showToast({
       body: `Slot ${name} saved. It appears as waiting for supervisor.`,
       uniqueID: `config-add-${name}`,
@@ -209,8 +239,19 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
   async function handleRemove() {
     if (removeTarget === null) return;
     const slot = removeTarget;
-    const saved = await persist(removeRequest, removeSlot(config, draft, slot));
-    if (!saved) return;
+    const result = await persist(
+      removeRequest,
+      removeSlot(config, defaultsDraft(config), slot),
+      { announceRefusal: false },
+    );
+    if (!result.saved) {
+      if (result.reason === null) return;
+      // Close first, keeping the request state for the Inventory banner, so
+      // the announcement lands in the exposed page region, not behind the modal.
+      setRemoveTarget(null);
+      announce(result.reason, "assertive");
+      return;
+    }
 
     setRemoveTarget(null);
     showToast({
@@ -221,9 +262,11 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
 
   const navList = (
     <VStack gap={4} paddingBlock={4} paddingInline={3}>
-      <Heading level={2} accessibilityLevel={1}>
-        Configuration
-      </Heading>
+      <VStack paddingInlineStart={4}>
+        <Heading level={2} accessibilityLevel={1}>
+          Configuration
+        </Heading>
+      </VStack>
       <List density="spacious">
         {SECTIONS.map(section => (
           <ListItem
@@ -231,7 +274,14 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
             label={section.label}
             startContent={<Icon icon={section.icon} />}
             endContent={
-              isNarrow ? <Icon icon={ChevronRightIcon} size="sm" color="secondary" /> : undefined
+              isNarrow ? (
+                <Icon
+                  icon={ChevronRightIcon}
+                  size="sm"
+                  color="secondary"
+                  xstyle={rtlStyles.mirror}
+                />
+              ) : undefined
             }
             isSelected={!isNarrow && activeSection === section.label}
             aria-current={!isNarrow && activeSection === section.label ? "page" : undefined}
@@ -254,6 +304,13 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
     );
   }
 
+  const slotInputStatus =
+    slotError !== null
+      ? { type: "error" as const, message: slotError }
+      : addRequest.state.status === "rejected"
+        ? { type: "error" as const }
+        : undefined;
+
   const inventoryPanel = (
     <VStack gap={6}>
       {!isNarrow && <Heading level={2}>Inventory</Heading>}
@@ -263,15 +320,21 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
           it waits for the next supervisor cycle, or start it now.
         </Text>
         <HStack gap={2} vAlign="end" wrap="wrap">
-          <TextInput
-            label="New slot name"
-            value={slotName}
-            onChange={setSlotName}
-            description="Lowercase, for example slot-10."
-            placeholder="slot-10"
-            onEnter={() => void handleAdd()}
-            data-testid="config-slot-input"
-          />
+          <StackItem size="fill">
+            <TextInput
+              label="New slot name"
+              value={slotName}
+              onChange={value => {
+                setSlotName(value);
+                setSlotError(null);
+              }}
+              description="Lowercase, for example slot-10. Must match slot-[a-z0-9-]{1,24}."
+              placeholder="slot-10"
+              status={slotInputStatus}
+              onEnter={() => void handleAdd()}
+              data-testid="config-slot-input"
+            />
+          </StackItem>
           <Button
             label={addRequest.isPending ? "Adding…" : "Add slot"}
             variant="secondary"
@@ -281,8 +344,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
           />
         </HStack>
         {errorBanner(
-          validationError ??
-            requestErrorText(addRequest.state) ??
+          requestErrorText(addRequest.state) ??
             requestErrorText(removeRequest.state),
         )}
       </VStack>
@@ -294,45 +356,51 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
           description="Add a slot above so the supervisor knows what to fill."
         />
       ) : (
-        <List
-          density="compact"
-          hasDividers
-          edge="padded"
-          header={
-            <Text type="label" color="secondary">
-              {`Current slots (${config.slots.length} of ${MAX_SLOTS})`}
-            </Text>
-          }>
-          {config.slots.map(slot => {
-            const isRemoving = removeRequest.isPending && removeTarget === slot;
-            return (
-              <ListItem
-                key={slot}
-                itemKey={slot}
-                label={
-                  <Text weight="semibold" hasTabularNumbers>
-                    {slot}
-                  </Text>
-                }
-                endContent={
-                  <Button
-                    label={isRemoving ? "Removing…" : "Remove"}
-                    aria-label={`Remove ${slot}`}
-                    size="sm"
-                    variant="ghost"
-                    isDisabled={removeRequest.isPending}
-                    isLoading={isRemoving}
-                    onClick={() => {
-                      removeRequest.reset();
-                      setRemoveTarget(slot);
-                    }}
-                    data-testid={`config-remove-${slot}`}
-                  />
-                }
-              />
-            );
-          })}
-        </List>
+        <VStack gap={0}>
+          <List
+            density="compact"
+            hasDividers
+            edge="flush"
+            header={
+              <VStack gap={0}>
+                <Heading level={3}>
+                  {`Current slots (${config.slots.length} of ${MAX_SLOTS})`}
+                </Heading>
+                <Divider />
+              </VStack>
+            }>
+            {config.slots.map(slot => {
+              const isRemoving = removeRequest.isPending && removeTarget === slot;
+              return (
+                <ListItem
+                  key={slot}
+                  itemKey={slot}
+                  label={
+                    <Text weight="semibold" hasTabularNumbers>
+                      {slot}
+                    </Text>
+                  }
+                  endContent={
+                    <Button
+                      label={isRemoving ? "Removing…" : "Remove"}
+                      aria-label={`Remove ${slot}`}
+                      size="sm"
+                      variant="ghost"
+                      isDisabled={removeRequest.isPending}
+                      isLoading={isRemoving}
+                      onClick={() => {
+                        removeRequest.reset();
+                        setRemoveTarget(slot);
+                      }}
+                      data-testid={`config-remove-${slot}`}
+                    />
+                  }
+                />
+              );
+            })}
+          </List>
+          <Divider />
+        </VStack>
       )}
     </VStack>
   );
@@ -345,7 +413,10 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
           Every start and supervisor fill uses these values unless the start
           popover overrides them.
         </Text>
-        {errorBanner(validationError ?? requestErrorText(saveRequest.state))}
+        {errorBanner(
+          (validationError?.section === "Defaults" ? validationError.message : null) ??
+            requestErrorText(saveRequest.state),
+        )}
         <VStack gap={0}>
           <SettingsRow
             label="Country"
@@ -353,7 +424,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
             value={draft.country === "" ? "—" : draft.country}
             isExpanded={expandedRow === "country"}
             onEdit={() => setExpandedRow("country")}
-            onSave={() => void handleSave()}
+            onSave={() => void handleSave("country")}
             onCancel={handleCancel}
             isSaving={saveRequest.isPending}>
             <TextInput
@@ -374,7 +445,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
               value={draft[field] === null ? "—" : String(draft[field])}
               isExpanded={expandedRow === field}
               onEdit={() => setExpandedRow(field)}
-              onSave={() => void handleSave()}
+              onSave={() => void handleSave(field)}
               onCancel={handleCancel}
               isSaving={saveRequest.isPending}>
               <NumberInput
@@ -383,6 +454,8 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
                 onChange={value => updateDefault(field, value)}
                 description={boundsText(field)}
                 status={fieldStatus(field)}
+                min={FIELD_BOUNDS[field].min}
+                max={FIELD_BOUNDS[field].max}
                 units={units}
                 isIntegerOnly
                 isRequired
@@ -404,6 +477,30 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
       </VStack>
     </VStack>
   );
+
+  function renderRemoveDialog() {
+    return removeTarget === null ? null : (
+      <AlertDialog
+        isOpen
+        onOpenChange={next => {
+          if (!next) {
+            setRemoveTarget(null);
+            removeRequest.reset();
+          }
+        }}
+        title={`Remove ${removeTarget}?`}
+        description={
+          requestErrorText(removeRequest.state) ??
+          "The slot leaves the inventory and stays stopped across supervisor cycles. A connected runner is stopped now. Add it back and start it to bring it up again."
+        }
+        actionLabel="Remove slot"
+        actionVariant="destructive"
+        isActionLoading={removeRequest.isPending}
+        onAction={() => void handleRemove()}
+        data-testid="confirm-remove-slot"
+      />
+    );
+  }
 
   if (isNarrow && mobileView === "nav") {
     return (
@@ -431,7 +528,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
             <LayoutPanel
               hasDivider
               padding={0}
-              width={220}
+              role="navigation"
               label="Configuration sections">
               {navList}
             </LayoutPanel>
@@ -451,7 +548,9 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
                         variant="ghost"
                         size="sm"
                         isIconOnly
-                        icon={<Icon icon={ArrowLeftIcon} size="sm" />}
+                        icon={
+                          <Icon icon={ArrowLeftIcon} size="sm" xstyle={rtlStyles.mirror} />
+                        }
                         onClick={() => setMobileView("nav")}
                       />
                       <Heading level={2} accessibilityLevel={1}>
@@ -470,30 +569,6 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
       {renderRemoveDialog()}
     </>
   );
-
-  function renderRemoveDialog() {
-    return removeTarget === null ? null : (
-      <AlertDialog
-        isOpen
-        onOpenChange={next => {
-          if (!next) {
-            setRemoveTarget(null);
-            removeRequest.reset();
-          }
-        }}
-        title={`Remove ${removeTarget}?`}
-        description={
-          requestErrorText(removeRequest.state) ??
-          "The slot leaves the inventory and stays stopped across supervisor cycles. A connected runner is stopped now. Add it back and start it to bring it up again."
-        }
-        actionLabel="Remove slot"
-        actionVariant="destructive"
-        isActionLoading={removeRequest.isPending}
-        onAction={() => void handleRemove()}
-        data-testid="confirm-remove-slot"
-      />
-    );
-  }
 }
 
 /** One row in the defaults panel: value first, field editor while expanded. */
