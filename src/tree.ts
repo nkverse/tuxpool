@@ -1469,6 +1469,9 @@ export class TreeBuilder {
    */
   private async retire(node: TreeNode): Promise<RemovedExit[]> {
     const old = node.ip !== null && node.port !== null ? { ip: node.ip, port: node.port } : null;
+    // The definitive-death event: emitted while the node is still held, so a
+    // listener can capture the exit it must unregister in the same turn.
+    if (old !== null) this.emit(node.id, "dead", node.probeFailure ?? "probe:retired");
 
     if (node.children.length === 0 && node.parent !== null) {
       const allowance = this.options.changes?.remainingFor(this.payingBucket(node)) ?? null;
