@@ -31,6 +31,7 @@ import {
   ChangeLedger,
   TreeBuilder,
   type ProbeFn,
+  type TreeEvent,
   type TreeReport,
 } from "./tree.ts";
 import { HOME_SUPPLY_KEY, SupplyTracker } from "./supply.ts";
@@ -66,9 +67,11 @@ export interface SlotOptions {
   /** How often held exits are probed; defaults to 60 s. */
   probeIntervalMs?: number;
   /**
-   * How often the hold loop applies commands and probes; defaults to 5 s. It is a
-   * test/ops knob: tests shrink it so a two-sweep death is quick, production keeps
-   * the cadence that makes `stop` feel immediate.
+   * The hold loop's backstop tick; defaults to 5 s. Tree ready/dead events and
+   * inbox commands wake the loop immediately, so this only bounds how long a
+   * missed event can hide. It is a test/ops knob: tests shrink it so a
+   * two-sweep death is quick, production keeps the cadence that makes `stop`
+   * feel immediate even if a wake is lost.
    */
   tickMs?: number;
   /** The commands and registry heartbeat cadence; defaults to 30 s. */
@@ -158,15 +161,13 @@ export interface SlotResult {
   changesSpent: number;
 }
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
 /** Default cadence for the hold-time live probe. */
 const EXIT_PROBE_INTERVAL_MS = 60_000;
 
 /** Default hold-loop tick: command latency and the floor between probe sweeps. */
 const HOLD_TICK_MS = 5_000;
 
-/** A refill pass buys at most this many trees by default; growth continues on later sweeps. */
+/** A refill pass buys at most this many trees by default; growth continues on later passes. */
 const REFILL_PASS_BUDGET = 10;
 
 /** The Root and Child caps live in `limits.ts`; re-exported here for `runner.ts` importers. */
@@ -192,6 +193,62 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         : REFILL_PASS_BUDGET,
     ),
   );
+
+  // ---- Event-driven reactions (ticket 04) ----
+  //
+  // Exit-ready and exit-dead events from the trees, and commands landing in
+  // the inbox, wake the hold loop at once instead of waiting for the tick.
+  // The tick, probe sweep, and heartbeat remain only as backstop sweeps that
+  // reconcile anything an event missed. Reactions themselves run on one
+  // serialized chain (settle/unregister/publish only); refill passes stay on
+  // the slot-loop thread, requested via `pendingRefill`.
+  let wakeGeneration = 0;
+  let wakeWaiters: Array<() => void> = [];
+  const signalWake = (): void => {
+    wakeGeneration += 1;
+    const waiters = wakeWaiters;
+    wakeWaiters = [];
+    for (const resolve of waiters) resolve();
+  };
+  const waitForWakeOrTick = (ms: number): Promise<void> =>
+    new Promise((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const waiter = (): void => {
+        if (timer !== undefined) clearTimeout(timer);
+        resolve();
+      };
+      timer = setTimeout(() => {
+        wakeWaiters = wakeWaiters.filter((candidate) => candidate !== waiter);
+        resolve();
+      }, ms);
+      wakeWaiters.push(waiter);
+    });
+  if (options.inbox !== undefined) options.inbox.setPushListener(signalWake);
+
+  let reactionChain: Promise<void> = Promise.resolve();
+  let pendingRefill = false;
+  /** Builders mid-`build()`: reactions settle silently, Roots probe-only. */
+  const buildingBuilders = new Set<TreeBuilder>();
+  /** `ip:port` keys whose unregister the exit-dead reaction owns. */
+  const reactorUnregisterKeys = new Set<string>();
+  /** Root exit ids a mid-build probe settle found shadowed, per builder. */
+  const shadowedRootExitIds = new Map<TreeBuilder, Set<string>>();
+  /** The probe instant each exit was last settled at, per builder. */
+  const settledProbeMarkers = new Map<TreeBuilder, Map<string, number>>();
+  let treeEventReactor: ((builder: TreeBuilder, event: TreeEvent) => void) | null = null;
+
+  const enqueueReaction = (task: () => Promise<void>): void => {
+    signalWake();
+    reactionChain = reactionChain.then(task, task).then(
+      () => undefined,
+      (error: unknown) => {
+        log(`event reaction failed (${(error as Error).message})`);
+      },
+    );
+  };
+  const flushReactions = async (): Promise<void> => {
+    await reactionChain;
+  };
 
   let bucket: BucketState;
   try {
@@ -579,8 +636,9 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
    * slot shares the duplicate-IP ledger and the change ledger, so a refilled tree
    * cannot re-hand an address or spend a bucket another tree already spent.
    */
-  const createBuilder = (): TreeBuilder =>
-    new TreeBuilder({
+  const createBuilder = (): TreeBuilder => {
+    let builderRef!: TreeBuilder;
+    const builder = new TreeBuilder({
       email: options.email,
       password: options.password,
       ...(options.relayHost === undefined ? {} : { relayHost: options.relayHost }),
@@ -604,8 +662,81 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         if (event.kind === "ready" || event.kind === "dead") {
           log(`${event.kind} [${event.node}] ${event.detail}`);
         }
+        treeEventReactor?.(builderRef, event);
       },
     });
+    builderRef = builder;
+    return builder;
+  };
+
+  /**
+   * Whether this exit was already settled at its current probe instant. The
+   * ready-event reaction and the loop's settle passes use this to settle each
+   * probe state exactly once: a second register of a shadowed exit would
+   * charge the paying Bucket a second strike for one purchase. The heartbeat
+   * passes `force` to re-settle regardless, refreshing the record.
+   */
+  const alreadySettledAtProbe = (
+    builder: TreeBuilder,
+    exit: TreeReport["exits"][number],
+  ): boolean =>
+    settledProbeMarkers.get(builder)?.get(exit.id) === (exit.lastProbeAt ?? -1);
+
+  const noteSettledAtProbe = (
+    builder: TreeBuilder,
+    exit: TreeReport["exits"][number],
+  ): void => {
+    let byExit = settledProbeMarkers.get(builder);
+    if (byExit === undefined) {
+      byExit = new Map<string, number>();
+      settledProbeMarkers.set(builder, byExit);
+    }
+    byExit.set(exit.id, exit.lastProbeAt ?? -1);
+  };
+
+  /**
+   * Drop an exit the registry shadowed: charge the paying Bucket, drop the
+   * node (or its whole subtree for a parent), and unregister every address
+   * that left. Shared by the settle that discovers the shadow and by the
+   * tree-end settle of a Root a mid-build probe already found shadowed, so
+   * the register attempt — and the strike — happen exactly once either way.
+   * Returns how many exits left the pool.
+   */
+  const dropShadowedExit = async (
+    builder: TreeBuilder,
+    exit: TreeReport["exits"][number],
+  ): Promise<number> => {
+    log(`registry: duplicate ${exit.ip}:${exit.port} shadowed — dropping it`);
+    shadowedRootExitIds.get(builder)?.delete(exit.id);
+    // A metered Change bought an address another live Slot already holds: an
+    // empty purchase on the Bucket that paid for it, charged before the exit
+    // leaves so a repeated shadow eventually stops the spend.
+    const payer = builder.payingSupplyKey(exit.id);
+    if (payer !== null) supply.noteMeteredEmpty(payer, Date.now());
+    if (options.registry === undefined) return 0;
+    if (exit.children > 0) {
+      // A productive root: its children are reachable only through it, so the
+      // whole subtree leaves the pool and every held address is unregistered.
+      const removed = builder.dropSubtree(exit.id);
+      for (const droppedExit of removed) {
+        try {
+          await options.registry.unregister(droppedExit.ip, droppedExit.port, slotName);
+        } catch (error) {
+          log(
+            `registry: unregister ${droppedExit.ip} failed (${(error as Error).message})`,
+          );
+        }
+      }
+      return removed.length;
+    }
+    builder.dropNode(exit.id);
+    try {
+      await options.registry.unregister(exit.ip, exit.port, slotName);
+    } catch (error) {
+      log(`registry: unregister ${exit.ip} failed (${(error as Error).message})`);
+    }
+    return 1;
+  };
 
   /**
    * Settle one exit against the shared registry. A duplicate this runner loses is
@@ -620,8 +751,17 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   const settleOne = async (
     builder: TreeBuilder,
     exit: TreeReport["exits"][number],
+    settleOptions: { force?: boolean; deferShadowDrop?: boolean } = {},
   ): Promise<number> => {
     if (options.registry === undefined) return 0;
+    const force = settleOptions.force ?? false;
+    const deferShadowDrop = settleOptions.deferShadowDrop ?? false;
+    if (!force && alreadySettledAtProbe(builder, exit)) return 0;
+    // Marked synchronously, before the register await: a reaction and a loop
+    // settle racing the same exit cannot both register it. A deferred shadow
+    // is the exception: the tree-end settle must re-attempt the register so
+    // the drop (and its strike) happens exactly once, there.
+    if (!deferShadowDrop) noteSettledAtProbe(builder, exit);
     try {
       const result = await options.registry.register({
         ip: exit.ip,
@@ -649,34 +789,25 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       });
       const payer = builder.payingSupplyKey(exit.id);
       if (result.status === "shadowed") {
-        log(`registry: duplicate ${exit.ip}:${exit.port} shadowed — dropping it`);
-        // A metered Change bought an address another live Slot already holds: an
-        // empty purchase on the Bucket that paid for it, charged before the exit
-        // leaves so a repeated shadow eventually stops the spend.
-        if (payer !== null) supply.noteMeteredEmpty(payer, Date.now());
-        if (exit.children > 0) {
-          // A productive root: its children are reachable only through it, so the
-          // whole subtree leaves the pool and every held address is unregistered.
-          const removed = builder.dropSubtree(exit.id);
-          for (const dropped of removed) {
-            try {
-              await options.registry.unregister(dropped.ip, dropped.port, slotName);
-            } catch (error) {
-              log(`registry: unregister ${dropped.ip} failed (${(error as Error).message})`);
-            }
+        if (deferShadowDrop) {
+          // Mid-build Root probe only: the Children are still being bought
+          // through this Root's session, so nothing is dropped or charged
+          // here. The Root is marked so no Child settles behind it, and the
+          // tree-end settle drops the subtree and charges the strike —
+          // without registering it a second time.
+          let shadowed = shadowedRootExitIds.get(builder);
+          if (shadowed === undefined) {
+            shadowed = new Set<string>();
+            shadowedRootExitIds.set(builder, shadowed);
           }
-          return removed.length;
+          shadowed.add(exit.id);
+          return 0;
         }
-        builder.dropNode(exit.id);
-        try {
-          await options.registry.unregister(exit.ip, exit.port, slotName);
-        } catch (error) {
-          log(`registry: unregister ${exit.ip} failed (${(error as Error).message})`);
-        }
-        return 1;
+        return dropShadowedExit(builder, exit);
       }
       // The registry is the authority on a productive purchase: only a kept exit
       // resets the Bucket's streak, and only the first time it is kept.
+      if (result.status === "kept") noteSettledAtProbe(builder, exit);
       if (result.status === "kept" && payer !== null) {
         let confirmed = confirmedProductive.get(builder);
         if (confirmed === undefined) {
@@ -699,7 +830,10 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
    * refilled tree must be visible the moment it is bought, exactly like the build.
    * Returns how many exits the settle dropped as shadowed.
    */
-  const settleBuilder = async (builder: TreeBuilder): Promise<number> => {
+  const settleBuilder = async (
+    builder: TreeBuilder,
+    force = false,
+  ): Promise<number> => {
     if (options.registry === undefined) return 0;
     // One snapshot per exit, and an id that a shadowed parent dropped is simply
     // absent from the next read, so its children are never put back.
@@ -709,15 +843,69 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       const next = builder.snapshot().exits.find((exit) => !seen.has(exit.id));
       if (next === undefined) break;
       seen.add(next.id);
-      dropped += await settleOne(builder, next);
+      // A Root the mid-build probe found shadowed was already registered
+      // once; drop it now without registering it again.
+      if (shadowedRootExitIds.get(builder)?.has(next.id) === true) {
+        dropped += await dropShadowedExit(builder, next);
+        continue;
+      }
+      dropped += await settleOne(builder, next, { force });
     }
     return dropped;
   };
 
-  const settle = async (): Promise<number> => {
+  const settle = async (force = false): Promise<number> => {
     let dropped = 0;
-    for (const builder of builders) dropped += await settleBuilder(builder);
+    for (const builder of builders) dropped += await settleBuilder(builder, force);
     return dropped;
+  };
+
+  /**
+   * The same-turn reaction to a tree event. A ready exit settles (and, outside
+   * the build, publishes) now instead of at the next heartbeat; a definitive
+   * death unregisters now and requests a refill pass on the loop thread.
+   *
+   * Mid-build the reaction is deliberately narrower: a Root is probe-settled
+   * the turn it becomes ready, but a shadowed verdict drops nothing until
+   * the tree completes (dropping then would stop the session the remaining
+   * Children dial through), and no Child settles behind a shadowed Root.
+   * The per-Root publish at tree completion stays the build's report
+   * contract; registration is what becomes immediate.
+   */
+  treeEventReactor = (builder, event) => {
+    if (event.kind === "ready") {
+      enqueueReaction(async () => {
+        const exit = builder.snapshot().exits.find((candidate) => candidate.id === event.node);
+        if (exit === undefined) return;
+        const building = buildingBuilders.has(builder);
+        if (building && exit.depth === 0) {
+          await settleOne(builder, exit, { deferShadowDrop: true });
+          return;
+        }
+        if (building && (shadowedRootExitIds.get(builder)?.size ?? 0) > 0) return;
+        const dropped = await settleOne(builder, exit);
+        if (dropped > 0) pendingRefill = true;
+        if (!building) publish();
+      });
+    } else if (event.kind === "dead") {
+      // Captured synchronously: a retirement emits before it drops the node,
+      // so the held exit is still in the snapshot in this same call stack.
+      // Spawn failures were never held or registered, and capture nothing.
+      const held = builder.snapshot().exits.find((candidate) => candidate.id === event.node);
+      if (held !== undefined) reactorUnregisterKeys.add(`${held.ip}:${held.port}`);
+      const building = buildingBuilders.has(builder);
+      enqueueReaction(async () => {
+        if (held !== undefined && options.registry !== undefined) {
+          try {
+            await options.registry.unregister(held.ip, held.port, slotName);
+          } catch (error) {
+            log(`registry: unregister ${held.ip} failed (${(error as Error).message})`);
+          }
+          pendingRefill = true;
+        }
+        if (!building) publish();
+      });
+    }
   };
 
   // The sequential build settles and publishes after every Root, so exits are
@@ -732,15 +920,18 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
 
     const builder = createBuilder();
     builders.push(builder);
+    buildingBuilders.add(builder);
 
     let report: TreeReport;
     try {
       report = await builder.build();
     } catch (error) {
+      buildingBuilders.delete(builder);
       log(`root ${root + 1}/${roots} failed: ${(error as Error).message}`);
       builder.stop();
       break;
     }
+    buildingBuilders.delete(builder);
     reports.push(report);
 
     log(
@@ -784,8 +975,10 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   const buyRootTree = async (): Promise<TreeBuilder | null> => {
     const builder = createBuilder();
     builders.push(builder);
+    buildingBuilders.add(builder);
     try {
       const report = await builder.build();
+      buildingBuilders.delete(builder);
       reports.push(report);
       log(
         `refill: new root tree ${report.ready} ready, ${report.leasable} leasable, ` +
@@ -793,6 +986,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       );
       return report.ready === 0 ? null : builder;
     } catch (error) {
+      buildingBuilders.delete(builder);
       log(`refill: root tree failed: ${(error as Error).message}`);
       builder.stop();
       builders.splice(builders.indexOf(builder), 1);
@@ -862,11 +1056,14 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
    * first: a productive home Bucket opens new Root Buckets and a productive Root
    * Bucket fills its Children in the same pass, so per-Root Allowance is spent
    * alongside home rather than after it. Every purchase settles, publishes and
-   * applies commands, and both sides share `REFILL_PASS_BUDGET`. A pass with
+   * applies commands, bounded by the configured pass budget. A pass with
    * nothing to buy returns at once: the next attempt is the next probe sweep or
    * command, never a spin.
    */
   const refill = async (): Promise<void> => {
+    // This pass is the refill decision the pending request asked for; events
+    // during the pass itself may request a further one.
+    pendingRefill = false;
     await applyCommands();
     const skip = new Set<TreeBuilder>();
     let purchases = 0;
@@ -945,6 +1142,9 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       for (const exit of round.removed) {
         removed += 1;
         if (options.registry === undefined) continue;
+        // The exit-dead reaction already unregisters the exit whose death it
+        // observed; the rest of a dropped subtree leaves from here.
+        if (reactorUnregisterKeys.delete(`${exit.ip}:${exit.port}`)) continue;
         try {
           await options.registry.unregister(exit.ip, exit.port, slotName);
         } catch (error) {
@@ -971,7 +1171,10 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     if (settledInBuild.has(builder)) continue;
     droppedBeforeHold += await settleBuilder(builder);
   }
-  if (droppedBeforeHold > 0) await refill();
+  // An exit the ready reaction settled and dropped mid-build is absent from
+  // the snapshots above, so its drop is visible only as a pending request.
+  await flushReactions();
+  if (droppedBeforeHold > 0 || pendingRefill) await refill();
 
   const snapshots = builders.map((builder) => builder.snapshot());
   const uniqueIps = new Set(snapshots.flatMap((snap) => snap.exits.map((exit) => exit.ip))).size;
@@ -984,6 +1187,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   log(`ip ledger: ${JSON.stringify(ledger.report())}`);
 
   if (leasable === 0) {
+    await flushReactions();
     options.inbox?.failAll("slot ended before the command was applied");
     for (const builder of builders) builder.stop();
     await releaseRegistry();
@@ -1011,12 +1215,28 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   let lastBeat = Date.now();
   let lastProbe = Date.now();
   let rotated = false;
-  // Commands are checked every few seconds even though the registry heartbeat is
-  // slower: stop should feel immediate, not wait out a 30 s tick.
+  let wakeGenerationAtWait = wakeGeneration;
+  // The loop sleeps until the tick or the next event (a tree ready/dead event
+  // or a command landing in the inbox), whichever comes first: events are the
+  // normal path, the tick only a backstop. Commands are still applied at the
+  // top of every turn, so stop feels immediate rather than waiting 30 s.
   while (Date.now() < until && !stopRequested) {
-    await sleep(tickMs);
+    if (wakeGeneration === wakeGenerationAtWait) {
+      await waitForWakeOrTick(tickMs);
+    }
+    wakeGenerationAtWait = wakeGeneration;
     await applyCommands();
     if (stopRequested) break;
+
+    // Reactions observed while the loop was busy (or waking it) settle and
+    // publish before any cadence block runs; a death or a dropped ready exit
+    // then gets its refill decision in this same turn.
+    await flushReactions();
+    if (pendingRefill && !stopRequested) {
+      await refill();
+      publish();
+      await flushReactions();
+    }
 
     if (Date.now() - lastProbe >= probeInterval) {
       const retired = await probeHeldExits();
@@ -1027,11 +1247,14 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       // their Root, a Root as a whole new tree. A pass with nothing to do returns
       // immediately, so an idle slot does not spend.
       await refill();
+      // Nothing bought still publishes: the cockpit must show the hole in the
+      // turn the death was found, not at the next heartbeat.
+      if (retired > 0) publish();
       lastProbe = Date.now();
     }
 
     if (Date.now() - lastBeat >= heartbeatMs) {
-      const dropped = await settle();
+      const dropped = await settle(true);
       if (options.registry !== undefined) {
         try {
           await options.registry.heartbeat(slotName);
@@ -1080,6 +1303,9 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     }
   }
 
+  // Reactions still in flight settle/unregister against live builders before
+  // teardown stops them; the final totals below then read the settled forest.
+  await flushReactions();
   options.inbox?.failAll("slot ended before the command was applied");
   // Report what the slot holds now, including trees a refill bought, rather than
   // the forest as it stood before the hold began.
