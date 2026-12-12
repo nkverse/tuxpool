@@ -1149,12 +1149,13 @@ async function driveBrowser(): Promise<BrowserOutcome> {
               const inputs = Array.from(document.querySelectorAll('input[type="checkbox"]'));
               const input = inputs.find(candidate => {
                 if (candidate.getAttribute("aria-label") === ${JSON.stringify(label)}) return true;
+                if (candidate.labels?.[0]?.textContent?.trim() === ${JSON.stringify(label)}) return true;
                 const labelledBy = candidate.getAttribute("aria-labelledby");
                 if (labelledBy === null) return false;
                 return labelledBy.split(/\\s+/).some(id => document.getElementById(id)?.textContent?.trim() === ${JSON.stringify(label)});
               });
               if (input === undefined) return {found: false, checked: false, disabled: false};
-              return {found: true, checked: input.checked, disabled: input.disabled};
+              return {found: true, checked: input.checked, disabled: input.disabled || input.getAttribute("aria-disabled") === "true"};
             })())`,
           ]),
         ) as string,
@@ -1169,6 +1170,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
           const inputs = Array.from(document.querySelectorAll('input[type="checkbox"]'));
           const input = inputs.find(candidate => {
             if (candidate.getAttribute("aria-label") === ${JSON.stringify(label)}) return true;
+            if (candidate.labels?.[0]?.textContent?.trim() === ${JSON.stringify(label)}) return true;
             const labelledBy = candidate.getAttribute("aria-labelledby");
             if (labelledBy === null) return false;
             return labelledBy.split(/\\s+/).some(id => document.getElementById(id)?.textContent?.trim() === ${JSON.stringify(label)});
@@ -1189,8 +1191,21 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     };
     const closeColumnPicker = async (): Promise<void> => {
       await ab(["press", "Escape"]);
+      // A closed Astryx popover surface stays mounted but hidden, so wait
+      // for no visible checkbox rather than no checkbox in the DOM.
       await browserWaitFn(
-        `document.querySelectorAll('input[type="checkbox"]').length === 0`,
+        `(() => {
+          const inputs = Array.from(document.querySelectorAll('input[type="checkbox"]'));
+          return inputs.every(input => {
+            let element = input;
+            while (element !== null) {
+              const style = getComputedStyle(element);
+              if (style.display === "none" || style.visibility === "hidden") return true;
+              element = element.parentElement;
+            }
+            return false;
+          });
+        })()`,
         10_000,
         "the column picker did not close",
       );
