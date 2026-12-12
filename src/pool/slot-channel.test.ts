@@ -146,9 +146,12 @@ interface Harness {
   fetch: FakeFetch;
 }
 
-function harness(over: Partial<SlotChannelOptions> = {}): Harness {
+function harness(
+  over: Partial<SlotChannelOptions> = {},
+  ticketHandler?: Parameters<typeof fakeFetch>[0],
+): Harness {
   const sockets: FakeSocket[] = [];
-  const fetch = fakeFetch();
+  const fetch = fakeFetch(ticketHandler);
   const channel = new SlotChannel({
     url: "https://pool.example",
     token: "secret-token",
@@ -255,9 +258,18 @@ test("a throwing onCommand is acked as a failure and leaves the socket open", as
   }
 });
 
-test("report sends when open and is dropped when closed", async () => {
+test("report sends when open, is retained while closed, and is delivered on connect", async () => {
   const { channel, sockets } = harness();
+  const healthy = {
+    status: "connected",
+    firstDialFailed: false,
+    attempts: 1,
+    retrying: false,
+    lastError: null,
+    nextRetryAt: null,
+  } as const;
   try {
+    // Produced before the channel ever connects: retained, not dropped.
     channel.report(report());
     assert.equal(sockets.length, 0);
 
@@ -267,8 +279,16 @@ test("report sends when open and is dropped when closed", async () => {
     socket.open();
     await started;
 
+    assert.deepEqual(socket.messages[1], {
+      type: "report",
+      report: { ...report(), channel: healthy },
+    });
+
     channel.report(report({ phase: "draining" }));
-    assert.deepEqual(socket.messages[1], { type: "report", report: report({ phase: "draining" }) });
+    assert.deepEqual(socket.messages[2], {
+      type: "report",
+      report: { ...report({ phase: "draining" }), channel: healthy },
+    });
 
     channel.stop();
     const sentBefore = socket.sent.length;
@@ -304,6 +324,209 @@ test("a close reconnects with a fresh ticket, and stop prevents any further reco
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(sockets.length, 2);
     assert.equal(channel.isOpen, false);
+  } finally {
+    channel.stop();
+  }
+});
+
+test("a first dial that fails before opening is retried and eventually connects", async () => {
+  const { channel, sockets, fetch } = harness();
+  try {
+    const started = channel.start();
+    const rejection = assert.rejects(started, /socket closed/);
+    await waitFor(() => sockets.length === 1);
+    const first = sockets[0]!;
+
+    // The first dial dies before opening: start() settles, but the channel
+    // must not go permanently silent — it retries on its own.
+    first.close();
+    await rejection;
+
+    await waitFor(() => sockets.length === 2);
+    assert.equal(fetch.calls.length, 2);
+    const second = sockets[1]!;
+    assert.ok(second.url.includes(encodeURIComponent("ticket-2")));
+
+    second.open();
+    assert.equal(channel.isOpen, true);
+    assert.deepEqual(second.messages, [{ type: "hello", role: "runner" }]);
+  } finally {
+    channel.stop();
+  }
+});
+
+test("a ticket failure on the first attempt is retried until a dial connects", async () => {
+  const { channel, sockets, fetch } = harness({}, (_call, index) =>
+    index === 0 ? { status: 500 } : { body: { ticket: "ticket-2", expiresAt: 1 } },
+  );
+  try {
+    const started = channel.start();
+    const rejection = assert.rejects(started, /ticket request failed: 500/);
+
+    await waitFor(() => sockets.length === 1);
+    await rejection;
+    assert.equal(fetch.calls.length, 2);
+
+    const socket = sockets[0]!;
+    socket.open();
+    assert.equal(channel.isOpen, true);
+    assert.deepEqual(socket.messages, [{ type: "hello", role: "runner" }]);
+  } finally {
+    channel.stop();
+  }
+});
+
+test("a failed first dial is observable as retrying health, and reports carry it once connected", async () => {
+  const clock = 1_700_000_000_000;
+  const { channel, sockets } = harness({ now: () => clock });
+  try {
+    const started = channel.start();
+    const rejection = assert.rejects(started, /dial refused/);
+    await waitFor(() => sockets.length === 1);
+
+    assert.deepEqual(channel.channelHealth, {
+      status: "connecting",
+      firstDialFailed: false,
+      attempts: 1,
+      retrying: false,
+      lastError: null,
+      nextRetryAt: null,
+    });
+
+    sockets[0]!.emit("error", { error: new Error("dial refused") });
+    await rejection;
+
+    // Observable while the retry is pending: named error, attempt count,
+    // and exactly when the next dial is due (500→1ms harness backoff base).
+    assert.deepEqual(channel.channelHealth, {
+      status: "retrying",
+      firstDialFailed: true,
+      attempts: 1,
+      retrying: true,
+      lastError: "dial refused",
+      nextRetryAt: clock + 1,
+    });
+
+    await waitFor(() => sockets.length === 2);
+    assert.deepEqual(channel.channelHealth, {
+      status: "retrying",
+      firstDialFailed: true,
+      attempts: 2,
+      retrying: true,
+      lastError: "dial refused",
+      nextRetryAt: null,
+    });
+
+    const second = sockets[1]!;
+    second.open();
+    assert.deepEqual(channel.channelHealth, {
+      status: "connected",
+      firstDialFailed: true,
+      attempts: 2,
+      retrying: false,
+      lastError: null,
+      nextRetryAt: null,
+    });
+
+    channel.report(report());
+    const sent = second.messages.at(-1);
+    assert.equal(sent.type, "report");
+    assert.deepEqual(sent.report.channel, {
+      status: "connected",
+      firstDialFailed: true,
+      attempts: 2,
+      retrying: false,
+      lastError: null,
+      nextRetryAt: null,
+    });
+  } finally {
+    channel.stop();
+  }
+});
+
+test("a clean first dial reports connected health with one attempt and no failure", async () => {
+  const { channel, sockets } = harness();
+  try {
+    const started = channel.start();
+    await waitFor(() => sockets.length === 1);
+    sockets[0]!.open();
+    await started;
+
+    assert.deepEqual(channel.channelHealth, {
+      status: "connected",
+      firstDialFailed: false,
+      attempts: 1,
+      retrying: false,
+      lastError: null,
+      nextRetryAt: null,
+    });
+  } finally {
+    channel.stop();
+  }
+});
+
+test("the latest report produced while disconnected is delivered on reconnect, superseding earlier ones", async () => {
+  const { channel, sockets } = harness();
+  try {
+    const started = channel.start();
+    await waitFor(() => sockets.length === 1);
+    const first = sockets[0]!;
+    first.open();
+    await started;
+
+    first.close();
+    // Produced while the channel is down: neither may vanish silently, and
+    // only the newest survives — reports are superseding snapshots.
+    channel.report(report({ phase: "draining", leasable: 7 }));
+    channel.report(report({ phase: "stopped", leasable: 0 }));
+
+    await waitFor(() => sockets.length === 2);
+    const second = sockets[1]!;
+    assert.deepEqual(second.messages, []);
+    assert.deepEqual(
+      first.messages.filter((m) => m.type === "report"),
+      [],
+    );
+
+    second.open();
+    assert.equal(second.messages.length, 2);
+    assert.deepEqual(second.messages[0], { type: "hello", role: "runner" });
+    const delivered: any = second.messages[1];
+    assert.equal(delivered.type, "report");
+    assert.equal(delivered.report.phase, "stopped");
+    assert.equal(delivered.report.leasable, 0);
+    assert.deepEqual(delivered.report.channel, {
+      status: "connected",
+      firstDialFailed: false,
+      attempts: 2,
+      retrying: false,
+      lastError: null,
+      nextRetryAt: null,
+    });
+  } finally {
+    channel.stop();
+  }
+});
+
+test("repeated first-dial failures back off by doubling to the cap, like post-open reconnects", async () => {
+  const clock = 1_700_000_000_000;
+  const { channel, sockets } = harness({ now: () => clock });
+  try {
+    const started = channel.start();
+    const rejection = assert.rejects(started, /dial refused/);
+
+    // Delays: min 1ms doubling 1, 2, 4 then capped at max 5ms — the same
+    // schedule a post-open drop uses, starting from the first failed dial.
+    const expectedDelays = [1, 2, 4, 5];
+    for (const [index, delay] of expectedDelays.entries()) {
+      await waitFor(() => sockets.length === index + 1);
+      sockets[index]!.emit("error", { error: new Error("dial refused") });
+      if (index === 0) await rejection;
+      const health = channel.channelHealth;
+      assert.equal(health.status, "retrying");
+      assert.equal(health.attempts, index + 1);
+      assert.equal(health.nextRetryAt, clock + delay);
+    }
   } finally {
     channel.stop();
   }
