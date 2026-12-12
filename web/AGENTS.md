@@ -34,3 +34,5 @@ RULES:
   upgrade --from <old version> --apply   run after a dependency bump
 To remove this block, run `astryx init --remove-agents`, which removes it from the agent files at the project root and in the folder you run it in; from any other file it leaves, delete everything from ASTRYX:START to ASTRYX:END.
 <!-- ASTRYX:END -->
+
+`<X>Destination` wrappers adapt the snapshot and shell callbacks to their screen component; the shell renders wrappers, never screen components directly.

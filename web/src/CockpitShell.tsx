@@ -309,6 +309,7 @@ function SignedInCockpit({
       ) : view === "commands" ? (
         <CommandsDestination
           snapshot={snapshot}
+          onOpenSlots={() => setView("slots")}
           staleBanner={
             isStale ? (
               <StaleFeedBanner
