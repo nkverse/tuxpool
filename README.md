@@ -71,10 +71,12 @@ egress IP)` bucket.
    needed, the relay is the ledger.
 2. Otherwise it buys `roots` root exits from that bucket, fans each into `branch`
    children (depth 1), and holds the forest.
-3. When the hold ends or the bucket is spent, it exits. The workflow re-dispatches
-   the same slot, so a new VM with a new address takes over.
-4. The pool object's alarm replaces a slot that died without recycling; the
-   `.github/workflows/supervisor.yml` script remains a manual safety net.
+3. When the hold ends or the bucket is spent, it exits without re-dispatching
+   itself. The pool sees the socket close and its alarm starts the same slot
+   again, so a new VM with a new address takes over.
+4. The pool object's alarm is the sole scheduled dispatcher; it also replaces a
+   slot that died without finishing. The `.github/workflows/supervisor.yml`
+   script remains a manual-only safety net, with no schedule of its own.
 
 Concurrency is grouped **per slot**, so every slot the pool config declares (one
 by default) runs in parallel. The demo's

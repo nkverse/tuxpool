@@ -83,7 +83,7 @@ function lost(): SlotState {
 
 test("the deadline table is the only copy of each window", () => {
   assert.deepEqual(SLOT_DEADLINES, {
-    awaitingSupervisor: 180_000,
+    awaitingSupervisor: 600_000,
     building: 1_200_000,
     stopping: 120_000,
     draining: 600_000,
@@ -97,6 +97,9 @@ test("the deadline table is the only copy of each window", () => {
   assert.equal(runtimeDeadlineMs("draining"), SLOT_DEADLINES.draining);
   assert.equal(runtimeDeadlineMs("stopped"), null);
   assert.equal(runtimeDeadlineMs("lost"), null);
+  assert.equal(runtimeDeadlineMs("awaiting-supervisor", 1, 123_000), 123_000);
+  assert.equal(runtimeDeadlineMs("awaiting-supervisor", 0.5, 123_000), 61_500);
+  assert.equal(runtimeDeadlineMs("building", 1, 123_000), SLOT_DEADLINES.building);
   assert.equal(deliveryDeadlineMs("holding"), SLOT_DEADLINES.deliveryInHolding);
   assert.equal(deliveryDeadlineMs("building"), SLOT_DEADLINES.deliveryInBuilding);
   assert.equal(deliveryDeadlineMs("awaiting-supervisor"), SLOT_DEADLINES.deliveryInHolding);
@@ -241,9 +244,20 @@ const legalEdges: EdgeCase[] = [
     deadlineAt: null,
   },
   {
-    name: "draining + runner disconnected → awaiting-supervisor with a fresh deadline",
+    // No deadline: nothing was dispatched for the replacement yet, so the pool
+    // dispatcher owes the slot a start on its next pass instead of waiting
+    // out a dispatch window that never began.
+    name: "draining + runner disconnected → awaiting-supervisor without a deadline",
     from: draining(),
     event: { type: "RUNNER_DISCONNECTED", at: AT },
+    to: "awaiting-supervisor",
+    intent: "running",
+    deadlineAt: null,
+  },
+  {
+    name: "awaiting-supervisor (dispatched) + run observed → awaiting-supervisor with a fresh deadline",
+    from: dispatched(),
+    event: { type: "RUN_OBSERVED", at: AT },
     to: "awaiting-supervisor",
     intent: "running",
     deadlineAt: AT + SLOT_DEADLINES.awaitingSupervisor,
@@ -562,6 +576,16 @@ const illegalCases: IllegalCase[] = [
     event: { type: "DEADLINE_ELAPSED", at: NOW + 1 },
   },
   {
+    name: "run observed while holding",
+    from: holding(),
+    event: { type: "RUN_OBSERVED", at: AT },
+  },
+  {
+    name: "run observed while stopped",
+    from: stopped(),
+    event: { type: "RUN_OBSERVED", at: AT },
+  },
+  {
     name: "config added while running",
     from: holding(),
     event: { type: "CONFIG_ADDED", at: AT },
@@ -738,6 +762,26 @@ test("a deadline scale shortens every computed window uniformly", () => {
     slotState(actor.getSnapshot()).deadlineAt,
     AT + SLOT_DEADLINES.building * scale,
   );
+});
+
+test("a configured awaiting window replaces the table window for a dispatch", () => {
+  const started = applySlotEvent(stopped(), { type: "START_ACCEPTED" }, AT, {
+    awaitingMs: 123_000,
+  });
+  assert.equal(started.accepted, true);
+  assert.equal(started.state.deadlineAt, AT + 123_000);
+
+  const observed = applySlotEvent(dispatched(), { type: "RUN_OBSERVED", at: AT }, AT, {
+    awaitingMs: 123_000,
+  });
+  assert.equal(observed.accepted, true);
+  assert.equal(observed.state.deadlineAt, AT + 123_000);
+
+  // An invalid override falls back to the table window, never to no deadline.
+  const fallback = applySlotEvent(stopped(), { type: "START_ACCEPTED" }, AT, {
+    awaitingMs: Number.NaN,
+  });
+  assert.equal(fallback.state.deadlineAt, AT + SLOT_DEADLINES.awaitingSupervisor);
 });
 
 test("a stopped slot has no deadline and ignores DEADLINE_ELAPSED", () => {

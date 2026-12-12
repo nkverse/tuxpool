@@ -36,8 +36,17 @@ export function isRuntimeState(value: unknown): value is RuntimeState {
 /** What the operator wants for a slot. Runner events never change it. */
 export type SlotIntent = "running" | "stopped";
 
+/**
+ * `awaitingSupervisor` covers dispatch-to-runner-connect: the dispatch call
+ * itself, GitHub's queue and provisioning wait, then checkout, setup and
+ * `npm ci` before the runner process opens its socket (about 12 s to a
+ * visible run was measured; the queue and install are the long tail that
+ * flapped slots to `lost` at the old 180 s). It is the no-evidence window
+ * only: while GitHub reports the run queued or starting, the pool rolls
+ * this window forward instead of declaring the slot lost.
+ */
 export const SLOT_DEADLINES = {
-  awaitingSupervisor: 180_000,
+  awaitingSupervisor: 600_000,
   building: 1_200_000,
   stopping: 120_000,
   draining: 600_000,
@@ -62,17 +71,29 @@ export function normaliseDeadlineScale(value: number | undefined): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 1;
 }
 
+/** A pool-configured awaiting window, or `undefined` for the table value. */
+export function normaliseAwaitingMs(value: number | undefined): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
 /**
  * The window for a runtime state, or `null` when the state has no inherent one.
  * `awaiting-supervisor` answers with its dispatch window; the caller must only
  * use it when a runner is expected, because an added slot has no deadline.
  * `scale` is the test-only multiplier the machine also applies.
  */
-export function runtimeDeadlineMs(runtime: RuntimeState, scale = 1): number | null {
+export function runtimeDeadlineMs(
+  runtime: RuntimeState,
+  scale = 1,
+  awaitingMs?: number,
+): number | null {
   const kind = RUNTIME_DEADLINE_KIND[runtime];
-  return kind === undefined
-    ? null
-    : SLOT_DEADLINES[kind] * normaliseDeadlineScale(scale);
+  if (kind === undefined) return null;
+  const window =
+    kind === "awaitingSupervisor"
+      ? (normaliseAwaitingMs(awaitingMs) ?? SLOT_DEADLINES.awaitingSupervisor)
+      : SLOT_DEADLINES[kind];
+  return window * normaliseDeadlineScale(scale);
 }
 
 /**

@@ -28,10 +28,15 @@ function runStep(text: string): string {
  * The recycle guard is a contract between two files: the workflow compares the
  * run step's `recycle` output to a literal, and the runner script writes it. A
  * `true`/`yes` mismatch silently disables every recycle, so the two are checked
- * against each other rather than each against its own memory.
+ * against each other rather than each against its own memory. The manual
+ * live-evidence workflow keeps the guard; the pool slot workflow does not
+ * re-dispatch itself any more (see the single-dispatcher checks below).
  */
-test("the runner's recycle output matches the workflow's guard", () => {
-  const workflowText = readFileSync(workflow, "utf8");
+test("the runner's recycle output matches the live-evidence workflow's guard", () => {
+  const workflowText = readFileSync(
+    join(here, "..", ".github", "workflows", "live-slot.yml"),
+    "utf8",
+  );
   const guard = /steps\.run\.outputs\.recycle\s*==\s*'([^']+)'/.exec(workflowText);
   assert.ok(guard, "the recycle step must compare the run step's recycle output");
   const expected = guard[1];
@@ -40,8 +45,41 @@ test("the runner's recycle output matches the workflow's guard", () => {
   assert.ok(
     script.includes(`output("recycle", result.recycle ? "${expected}" : "no")`),
     `scripts/runner.mts must write recycle=${expected} when a Slot should recycle, ` +
-      `because slot.yml only re-dispatches on recycle == '${expected}'`,
+      `because live-slot.yml only re-dispatches on recycle == '${expected}'`,
   );
+});
+
+test("the slot workflow never re-dispatches itself", () => {
+  const text = readFileSync(workflow, "utf8");
+
+  assert.doesNotMatch(
+    text,
+    /gh workflow run/,
+    "slot.yml must not dispatch a replacement run: the pool's alarm is the sole " +
+      "dispatcher and replaces a finishing slot when its runner leaves",
+  );
+  assert.doesNotMatch(
+    text,
+    /Recycle this slot/,
+    "the self-recycle step must stay gone; a finishing slot is replaced by the pool",
+  );
+  assert.doesNotMatch(
+    text,
+    /actions:\s*write/,
+    "slot.yml needs no actions: write permission once it dispatches nothing",
+  );
+});
+
+test("the supervisor workflow carries no schedule", () => {
+  const text = readFileSync(join(here, "..", ".github", "workflows", "supervisor.yml"), "utf8");
+
+  assert.doesNotMatch(
+    text,
+    /^\s*schedule:/m,
+    "the supervisor must not fire on a cron: the pool alarm is the sole scheduled " +
+      "dispatcher, and this workflow remains a manual-only safety net",
+  );
+  assert.doesNotMatch(text, /cron:/, "no cron trigger may remain in the supervisor workflow");
 });
 
 test("the slot workflow probes held exits every 30 seconds", () => {

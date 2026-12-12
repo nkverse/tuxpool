@@ -24,7 +24,7 @@ import {
   type ServerMessage,
 } from "../pool/protocol.ts";
 import { MAX_LEASE_MS } from "./leases.ts";
-import { PoolObject, RECONCILE_MS } from "./pool-object.ts";
+import { DISPATCH_TIMEOUT_MS, PoolObject, RECONCILE_MS } from "./pool-object.ts";
 
 const NOW = Date.now();
 const MINUTE = 60_000;
@@ -1034,7 +1034,12 @@ test("a slot that just lost its dispatch window is reported lost before it is re
   const calls: string[] = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async (input: RequestInfo | URL) => {
-    calls.push(String(input));
+    const url = String(input);
+    // The expiry evidence read finds no live run; only a dispatch is counted.
+    if (url.includes("/runs")) {
+      return new Response(JSON.stringify({ workflow_runs: [] }), { status: 200 });
+    }
+    calls.push(url);
     return new Response(null, { status: 204 });
   }) as typeof fetch;
 
@@ -1052,6 +1057,351 @@ test("a slot that just lost its dispatch window is reported lost before it is re
   }
 
   assert.equal(calls.length, 1, "the next tick dispatches the replacement");
+  assert.equal(
+    pool.snapshot().slots.find((slot) => slot.slot === "slot-a")?.runtime,
+    "awaiting-supervisor",
+  );
+});
+
+test("a queued run at the awaiting deadline rolls the window forward instead of losing the slot", async () => {
+  const dispatchEnv = {
+    ...env,
+    GITHUB_DISPATCH_TOKEN: "dispatch-token",
+    GITHUB_API_BASE: "https://github.test",
+  };
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-a"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
+      slots: {
+        "slot-a": storedView("slot-a", {
+          runtime: "awaiting-supervisor",
+          connected: false,
+          deadlineAt: NOW - 1,
+        }),
+      },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  await settle();
+
+  const calls: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    calls.push(url);
+    if (url.includes("/runs")) {
+      return new Response(
+        JSON.stringify({
+          workflow_runs: [{ name: "tuxpool slot a c1", status: "queued" }],
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+
+  try {
+    await pool.alarm();
+    const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
+    assert.equal(slot?.runtime, "awaiting-supervisor", "a credibly queued run is not lost");
+    assert.ok(
+      (slot?.runtimeDeadlineAt ?? 0) > Date.now(),
+      "the deadline rolled forward past the evidence read",
+    );
+    assert.equal(
+      calls.filter((url) => url.includes("/dispatches")).length,
+      0,
+      "no duplicate run is dispatched while the first is queued",
+    );
+
+    // Inside the rolled window the alarm does not even re-read the runs.
+    const reads = calls.filter((url) => url.includes("/runs")).length;
+    await pool.alarm();
+    assert.equal(calls.filter((url) => url.includes("/runs")).length, reads);
+    assert.equal(
+      pool.snapshot().slots.find((entry) => entry.slot === "slot-a")?.runtime,
+      "awaiting-supervisor",
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("an awaiting slot with no live run at its deadline is lost, then replaced", async () => {
+  const dispatchEnv = {
+    ...env,
+    GITHUB_DISPATCH_TOKEN: "dispatch-token",
+    GITHUB_API_BASE: "https://github.test",
+  };
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-a"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
+      slots: {
+        "slot-a": storedView("slot-a", {
+          runtime: "awaiting-supervisor",
+          connected: false,
+          deadlineAt: NOW - 1,
+        }),
+      },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  await settle();
+
+  const dispatches: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("/runs")) {
+      return new Response(
+        JSON.stringify({
+          workflow_runs: [{ name: "tuxpool slot a c1", status: "completed" }],
+        }),
+        { status: 200 },
+      );
+    }
+    dispatches.push(url);
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+
+  try {
+    await pool.alarm();
+    assert.equal(
+      pool.snapshot().slots.find((slot) => slot.slot === "slot-a")?.runtime,
+      "lost",
+      "a finished run is no evidence of a queued one",
+    );
+    assert.deepEqual(dispatches, [], "the loss is visible before the replacement");
+
+    await pool.alarm();
+    assert.equal(dispatches.length, 1, "the next pass dispatches the replacement");
+    assert.equal(
+      pool.snapshot().slots.find((slot) => slot.slot === "slot-a")?.runtime,
+      "awaiting-supervisor",
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("a failed run-evidence read is no evidence, so the slot is lost at its deadline", async () => {
+  const dispatchEnv = {
+    ...env,
+    GITHUB_DISPATCH_TOKEN: "dispatch-token",
+    GITHUB_API_BASE: "https://github.test",
+  };
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-a"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
+      slots: {
+        "slot-a": storedView("slot-a", {
+          runtime: "awaiting-supervisor",
+          connected: false,
+          deadlineAt: NOW - 1,
+        }),
+      },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  await settle();
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response("no", { status: 500 })) as typeof fetch;
+  try {
+    await pool.alarm();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.equal(
+    pool.snapshot().slots.find((slot) => slot.slot === "slot-a")?.runtime,
+    "lost",
+  );
+});
+
+test("a hung dispatch times out and the same pass still dispatches the next slot", async (t) => {
+  const dispatchEnv = {
+    ...env,
+    GITHUB_DISPATCH_TOKEN: "dispatch-token",
+    GITHUB_API_BASE: "https://github.test",
+  };
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-a", "slot-b"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
+      slots: {
+        "slot-a": storedView("slot-a", { runtime: "lost", connected: false, deadlineAt: null }),
+        "slot-b": storedView("slot-b", { runtime: "lost", connected: false, deadlineAt: null }),
+      },
+      desired: {
+        "slot-a": { state: "running", updatedAt: NOW },
+        "slot-b": { state: "running", updatedAt: NOW },
+      },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  await settle();
+
+  const attempted: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { inputs?: { slot?: string } };
+    const slot = body.inputs?.slot ?? "";
+    attempted.push(slot);
+    if (slot === "a") {
+      // Hung until the caller's timeout aborts it, the way a stalled API does.
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () =>
+          reject(new DOMException("aborted", "AbortError")),
+        );
+      });
+    }
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const running = pool.alarm();
+    // Let the pass reach the hung dispatch on microtasks, then fire its timer.
+    for (let i = 0; i < 100 && attempted.length === 0; i += 1) await Promise.resolve();
+    assert.deepEqual(attempted, ["a"], "the first dispatch is in flight");
+    t.mock.timers.tick(DISPATCH_TIMEOUT_MS);
+    await running;
+  } finally {
+    t.mock.timers.reset();
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.deepEqual(attempted, ["a", "b"], "the next slot is dispatched in the same pass");
+  const commands = pool.snapshot().commands;
+  assert.match(
+    commands.find((c) => c.slot === "slot-a")?.result ?? "",
+    /timed out/,
+    "the hung dispatch names its timeout",
+  );
+  assert.equal(
+    commands.find((c) => c.slot === "slot-b")?.result,
+    "workflow dispatched",
+  );
+  assert.equal(
+    pool.snapshot().slots.find((slot) => slot.slot === "slot-b")?.runtime,
+    "awaiting-supervisor",
+  );
+});
+
+test("the configured awaiting window is the deadline a dispatch lands with", async () => {
+  const dispatchEnv = {
+    ...env,
+    GITHUB_DISPATCH_TOKEN: "dispatch-token",
+    GITHUB_API_BASE: "https://github.test",
+    SLOT_AWAITING_TIMEOUT_MS: "120000",
+  };
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-a"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
+      slots: {
+        "slot-a": storedView("slot-a", { runtime: "lost", connected: false, deadlineAt: null }),
+      },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  await settle();
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(null, { status: 204 })) as typeof fetch;
+  try {
+    await pool.alarm();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
+  assert.equal(slot?.runtime, "awaiting-supervisor");
+  assert.equal(slot?.runtimeDeadlineMs, 120_000, "the published window is the configured one");
+  assert.equal(
+    (slot?.runtimeDeadlineAt ?? 0) - (slot?.runtimeSince ?? 0),
+    120_000,
+    "the applied deadline is the configured window",
+  );
+});
+
+test("a drained runner that leaves is replaced by the pool dispatcher", async () => {
+  const dispatchEnv = {
+    ...env,
+    GITHUB_DISPATCH_TOKEN: "dispatch-token",
+    GITHUB_API_BASE: "https://github.test",
+  };
+  const runner = fakeSocket({
+    role: "runner",
+    slot: "slot-a",
+    runId: "run-1",
+    socketId: "socket-a",
+  });
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-a"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
+      slots: {
+        "slot-a": storedView("slot-a", {
+          runtime: "draining",
+          ownerSocketId: "socket-a",
+          deadlineAt: NOW + MINUTE,
+        }),
+      },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  await settle();
+
+  await pool.webSocketClose(runner as unknown as WebSocket);
+  const left = pool.snapshot().slots.find((slot) => slot.slot === "slot-a");
+  assert.equal(left?.runtime, "awaiting-supervisor");
+  assert.equal(left?.runtimeDeadlineAt, null, "no phantom dispatch window guards the slot");
+
+  const dispatches: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    dispatches.push(String(input));
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+  try {
+    await pool.alarm();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.equal(dispatches.length, 1, "the pool dispatches the drained slot's replacement");
+  const command = pool
+    .snapshot()
+    .commands.find((entry) => entry.slot === "slot-a" && entry.action === "start");
+  assert.equal(command?.issuedBy, "alarm", "the replacement came from the pool, not the runner");
   assert.equal(
     pool.snapshot().slots.find((slot) => slot.slot === "slot-a")?.runtime,
     "awaiting-supervisor",

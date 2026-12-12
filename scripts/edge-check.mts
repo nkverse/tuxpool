@@ -1161,8 +1161,8 @@ async function main(): Promise<void> {
     if (windowMs > 30_000) {
       console.log("  --  lost deadline check skipped: POOL_DEADLINE_SCALE is not set");
     } else {
-      // 180_000 * 0.02: the worker runs with POOL_DEADLINE_SCALE:0.02.
-      assert.equal(dispatchedView?.runtimeDeadlineMs, 3_600);
+      // 600_000 * 0.02: the worker runs with POOL_DEADLINE_SCALE:0.02.
+      assert.equal(dispatchedView?.runtimeDeadlineMs, 12_000);
       const lost = (await waitFor(
         intentUi.state,
         (m) =>

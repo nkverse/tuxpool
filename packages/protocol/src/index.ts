@@ -31,6 +31,7 @@ export const SNAPSHOT_SCHEMA = 6;
 export type { RuntimeState, SlotIntent } from "./deadlines.ts";
 export {
   isRuntimeState,
+  normaliseAwaitingMs,
   normaliseDeadlineScale,
   runtimeDeadlineMs,
 } from "./deadlines.ts";

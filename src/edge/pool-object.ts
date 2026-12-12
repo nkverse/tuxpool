@@ -28,6 +28,7 @@ import type { RelayHop } from "@tuxpool/protocol";
 import { reconcile, type ExitRecord, type RegisterResult } from "../pool/registry.ts";
 import {
   aliveRun,
+  isSlotRunAlive,
   planSupervisor,
   type LiveRun,
   type SupervisorSnapshot,
@@ -104,6 +105,11 @@ export interface PoolEnv {
   GITHUB_API_BASE?: string;
   /** Test-only window multiplier for local workerd and CI; absent in production. */
   POOL_DEADLINE_SCALE?: string;
+  /**
+   * Operator-configured no-evidence awaiting window in ms (clamped to
+   * 60s..30min); absent or invalid means the protocol table value.
+   */
+  SLOT_AWAITING_TIMEOUT_MS?: string;
   /** Most Leases one consumer may hold at once; default 64, clamped to 1..1000. */
   MAX_CONSUMER_PARALLEL?: string;
 }
@@ -199,6 +205,16 @@ const MAX_COMMANDS = 50;
  * arm the alarm at a slot deadline instead.
  */
 export const RECONCILE_MS = 30_000;
+/**
+ * How long one GitHub dispatch (or run-evidence read) may take before it is
+ * abandoned. Dispatches run one after another in a reconcile pass, so a hung
+ * call would otherwise stall every slot behind it; the bound turns it into a
+ * named failed command and the pass moves on.
+ */
+export const DISPATCH_TIMEOUT_MS = 15_000;
+/** Bounds for the operator-configured awaiting window. */
+const MIN_AWAITING_MS = 60_000;
+const MAX_AWAITING_MS = 1_800_000;
 /** A slot that has not reported for this long is forgotten, not just hidden. */
 const SLOT_TTL_MS = 30 * 60_000;
 const DEFAULT_EXIT_TTL_MS = 180_000;
@@ -230,6 +246,8 @@ export class PoolObject implements DurableObject {
   private state: StoredState = emptyState();
   private loaded = false;
   private readonly deadlineScale: number;
+  /** The configured awaiting window, or undefined for the protocol table value. */
+  private readonly awaitingMs: number | undefined;
   /** How long a Lease may live; a test injects a shorter ceiling. */
   private readonly leaseMaxMs: number;
   /**
@@ -263,6 +281,7 @@ export class PoolObject implements DurableObject {
     leaseMaxMs: number = MAX_LEASE_MS,
   ) {
     this.deadlineScale = readDeadlineScale(env.POOL_DEADLINE_SCALE);
+    this.awaitingMs = readAwaitingMs(env.SLOT_AWAITING_TIMEOUT_MS);
     this.leaseMaxMs = leaseMaxMs;
     this.maxConsumerParallel = readMaxConsumerParallel(env.MAX_CONSUMER_PARALLEL);
     this.ctx.blockConcurrencyWhile(async () => {
@@ -1006,6 +1025,7 @@ export class PoolObject implements DurableObject {
     if (existing !== undefined) return existing;
     const actor = createSlotActor(this.slotStateFor(slot, now), {
       deadlineScale: this.deadlineScale,
+      awaitingMs: this.awaitingMs,
     });
     this.slotActors.set(slot, actor);
     return actor;
@@ -1166,7 +1186,7 @@ export class PoolObject implements DurableObject {
     );
     const apiBase = (this.env.GITHUB_API_BASE ?? "https://api.github.com").replace(/\/+$/, "");
     try {
-      const response = await fetch(
+      const response = await this.githubFetch(
         `${apiBase}/repos/${repo}/actions/workflows/${workflow}/dispatches`,
         {
           method: "POST",
@@ -1193,7 +1213,61 @@ export class PoolObject implements DurableObject {
       command.result = "workflow dispatched";
       command.ackDeadlineAt = null;
     } catch (error) {
-      this.failCommand(command, `dispatch failed (${(error as Error).message})`);
+      this.failCommand(
+        command,
+        isAbortError(error)
+          ? `dispatch failed (timed out after ${DISPATCH_TIMEOUT_MS}ms)`
+          : `dispatch failed (${(error as Error).message})`,
+      );
+    }
+  }
+
+  /** One GitHub call with a bound, so a hung request cannot stall a pass. */
+  private async githubFetch(url: string, init: RequestInit): Promise<Response> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), DISPATCH_TIMEOUT_MS);
+    try {
+      return await fetch(url, { ...init, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * The slot workflow's recent runs as GitHub sees them now, or `null` when
+   * that cannot be known (no transport, a refusal, a timeout, bad shape).
+   * `null` is no evidence: the awaiting deadline decides on its own.
+   */
+  private async liveGitHubRuns(): Promise<LiveRun[] | null> {
+    if (!this.canDispatch()) return null;
+    const token = this.env.GITHUB_DISPATCH_TOKEN as string;
+    const repo = this.env.GITHUB_REPO as string;
+    const workflow = this.env.SLOT_WORKFLOW ?? "slot.yml";
+    const apiBase = (this.env.GITHUB_API_BASE ?? "https://api.github.com").replace(/\/+$/, "");
+    try {
+      const response = await this.githubFetch(
+        `${apiBase}/repos/${repo}/actions/workflows/${workflow}/runs?per_page=100`,
+        {
+          method: "GET",
+          headers: {
+            authorization: `Bearer ${token}`,
+            accept: "application/vnd.github+json",
+            "x-github-api-version": "2022-11-28",
+            "user-agent": "tuxpool-edge",
+          },
+        },
+      );
+      if (!response.ok) return null;
+      const parsed = (await response.json()) as { workflow_runs?: unknown };
+      if (!Array.isArray(parsed.workflow_runs)) return null;
+      return parsed.workflow_runs.flatMap((run): LiveRun[] => {
+        if (run === null || typeof run !== "object") return [];
+        const entry = run as Record<string, unknown>;
+        if (typeof entry.name !== "string" || typeof entry.status !== "string") return [];
+        return [{ displayTitle: entry.name, status: entry.status }];
+      });
+    } catch {
+      return null;
     }
   }
 
@@ -1953,7 +2027,9 @@ export class PoolObject implements DurableObject {
       // A state can have a table window and still be waiting without one: an
       // added slot is awaiting-supervisor with no expected runner.
       runtimeDeadlineMs:
-        view.deadlineAt === null ? null : runtimeDeadlineMs(view.runtime, this.deadlineScale),
+        view.deadlineAt === null
+          ? null
+          : runtimeDeadlineMs(view.runtime, this.deadlineScale, this.awaitingMs),
       runtimeDeadlineAt: view.deadlineAt,
       actions: this.actionsFor(slot, now),
     };
@@ -2066,9 +2142,32 @@ export class PoolObject implements DurableObject {
     let changed = this.expireLeases(now);
     const justLost = new Set<string>();
 
+    // One evidence read serves every expired awaiting slot in this pass.
+    let evidenceRead = false;
+    let evidence: LiveRun[] | null = null;
     for (const slot of Object.keys(this.state.slots)) {
       const view = this.state.slots[slot];
       if (view === undefined || view.deadlineAt === null || now < view.deadlineAt) continue;
+      // A live GitHub run proves provisioning, however slow: roll the
+      // awaiting window forward instead of flipping a queued run to lost
+      // and dispatching a duplicate behind it. No evidence (a completed or
+      // absent run, an unreadable read) keeps the deadline as the backstop.
+      if (
+        view.runtime === "awaiting-supervisor" &&
+        (this.state.desired[slot]?.state ?? "running") === "running"
+      ) {
+        if (!evidenceRead) {
+          evidence = await this.liveGitHubRuns();
+          evidenceRead = true;
+        }
+        const workflowSlot = slot.replace(/^slot-/, "");
+        if (evidence?.some((run) => isSlotRunAlive(run, workflowSlot))) {
+          if (this.applySlotTransition(slot, { type: "RUN_OBSERVED", at: now }, now)) {
+            changed = true;
+          }
+          continue;
+        }
+      }
       if (this.applySlotTransition(slot, { type: "DEADLINE_ELAPSED", at: now }, now)) {
         changed = true;
         justLost.add(slot);
@@ -2120,6 +2219,23 @@ function canAcceptRunnerConnection(runtime: RuntimeState): boolean {
 function readDeadlineScale(value: string | undefined): number {
   if (value === undefined || value === "") return 1;
   return normaliseDeadlineScale(Number(value));
+}
+
+/** The configured awaiting window, clamped; invalid means the table value. */
+function readAwaitingMs(value: string | undefined): number | undefined {
+  if (value === undefined || value === "") return undefined;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) return undefined;
+  return Math.min(Math.max(Math.round(parsed), MIN_AWAITING_MS), MAX_AWAITING_MS);
+}
+
+function isAbortError(error: unknown): boolean {
+  return (
+    error !== null &&
+    typeof error === "object" &&
+    "name" in error &&
+    (error as { name?: unknown }).name === "AbortError"
+  );
 }
 
 /** Keep the wire `CommandRecord` shape and order; drop pool bookkeeping. */
