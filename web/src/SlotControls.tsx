@@ -331,99 +331,99 @@ function StartControl({
           if (!isOpen) request.reset();
         }}
         content={
-          <form
-            onSubmit={event => {
-              event.preventDefault();
-              void submit();
-            }}>
-            <VStack gap={3}>
-              <TextInput
-                label="Country"
-                value={country}
-                onChange={setCountryCommitted}
-                description='ISO-2 code, or "any".'
+          <VStack gap={3}>
+            <TextInput
+              label="Country"
+              value={country}
+              onChange={setCountryCommitted}
+              onEnter={() => void submit()}
+              description='ISO-2 code, or "any".'
+              isRequired
+              data-testid={`start-country-${slot}`}
+            />
+            <HStack gap={2} wrap="wrap">
+              <NumberInput
+                label="Roots"
+                value={roots}
+                onChange={setRootsCommitted}
+                onEnter={() => void submit()}
+                description={boundsText("roots")}
+                min={FIELD_BOUNDS.roots.min}
+                max={FIELD_BOUNDS.roots.max}
+                isIntegerOnly
                 isRequired
-                data-testid={`start-country-${slot}`}
+                data-testid={`start-roots-${slot}`}
               />
-              <HStack gap={2} wrap="wrap">
-                <NumberInput
-                  label="Roots"
-                  value={roots}
-                  onChange={setRootsCommitted}
-                  description={boundsText("roots")}
-                  min={FIELD_BOUNDS.roots.min}
-                  max={FIELD_BOUNDS.roots.max}
-                  isIntegerOnly
-                  isRequired
-                  data-testid={`start-roots-${slot}`}
-                />
-                <NumberInput
-                  label="Branch"
-                  value={branch}
-                  onChange={setBranchCommitted}
-                  description={boundsText("branch")}
-                  min={FIELD_BOUNDS.branch.min}
-                  max={FIELD_BOUNDS.branch.max}
-                  isIntegerOnly
-                  isRequired
-                  data-testid={`start-branch-${slot}`}
-                />
-              </HStack>
-              <HStack gap={2} wrap="wrap">
-                <NumberInput
-                  label="Hold minutes"
-                  value={holdMinutes}
-                  onChange={setHoldMinutesCommitted}
-                  description={boundsText("holdMinutes")}
-                  min={FIELD_BOUNDS.holdMinutes.min}
-                  max={FIELD_BOUNDS.holdMinutes.max}
-                  units="min"
-                  isIntegerOnly
-                  isRequired
-                  data-testid={`start-hold-${slot}`}
-                />
-                <NumberInput
-                  label="Max cycles"
-                  value={maxCycles}
-                  onChange={setMaxCyclesCommitted}
-                  description={boundsText("maxCycles")}
-                  min={FIELD_BOUNDS.maxCycles.min}
-                  max={FIELD_BOUNDS.maxCycles.max}
-                  isIntegerOnly
-                  isRequired
-                  data-testid={`start-max-cycles-${slot}`}
-                />
-              </HStack>
-              {error !== null && isCompactSurface ? (
-                <Banner
-                  status="error"
-                  title={error}
-                  container="card"
-                  data-testid={`start-error-${slot}`}
-                />
-              ) : null}
-              <HStack gap={2} hAlign="end">
-                <Button
-                  label="Cancel"
-                  type="button"
-                  variant="secondary"
-                  isDisabled={request.isPending}
-                  onClick={() => {
-                    setOpen(false);
-                    request.reset();
-                  }}
-                />
-                <Button
-                  label="Start slot"
-                  type="submit"
-                  variant="primary"
-                  isLoading={request.isPending}
-                  isDisabled={request.isPending}
-                  data-testid={open ? "confirm-start" : undefined}
-                />
-              </HStack>
-            </VStack>
-          </form>
+              <NumberInput
+                label="Branch"
+                value={branch}
+                onChange={setBranchCommitted}
+                onEnter={() => void submit()}
+                description={boundsText("branch")}
+                min={FIELD_BOUNDS.branch.min}
+                max={FIELD_BOUNDS.branch.max}
+                isIntegerOnly
+                isRequired
+                data-testid={`start-branch-${slot}`}
+              />
+            </HStack>
+            <HStack gap={2} wrap="wrap">
+              <NumberInput
+                label="Hold minutes"
+                value={holdMinutes}
+                onChange={setHoldMinutesCommitted}
+                onEnter={() => void submit()}
+                description={boundsText("holdMinutes")}
+                min={FIELD_BOUNDS.holdMinutes.min}
+                max={FIELD_BOUNDS.holdMinutes.max}
+                units="min"
+                isIntegerOnly
+                isRequired
+                data-testid={`start-hold-${slot}`}
+              />
+              <NumberInput
+                label="Max cycles"
+                value={maxCycles}
+                onChange={setMaxCyclesCommitted}
+                onEnter={() => void submit()}
+                description={boundsText("maxCycles")}
+                min={FIELD_BOUNDS.maxCycles.min}
+                max={FIELD_BOUNDS.maxCycles.max}
+                isIntegerOnly
+                isRequired
+                data-testid={`start-max-cycles-${slot}`}
+              />
+            </HStack>
+            {error !== null && isCompactSurface ? (
+              <Banner
+                status="error"
+                title={error}
+                container="card"
+                data-testid={`start-error-${slot}`}
+              />
+            ) : null}
+            <HStack gap={2} hAlign="end">
+              <Button
+                label="Cancel"
+                type="button"
+                variant="secondary"
+                isDisabled={request.isPending}
+                onClick={() => {
+                  setOpen(false);
+                  request.reset();
+                }}
+              />
+              <Button
+                label="Start slot"
+                type="button"
+                variant="primary"
+                isLoading={request.isPending}
+                isDisabled={request.isPending}
+                onClick={() => void submit()}
+                data-testid={open ? "confirm-start" : undefined}
+              />
+            </HStack>
+          </VStack>
         }>
         <Button
           label={request.isPending ? actionProgressLabel("start") : action.label}

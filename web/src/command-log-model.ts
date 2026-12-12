@@ -22,6 +22,8 @@ export type CommandRowModel = {
   /** The exact status word, never a paraphrase. */
   statusLabel: CommandStatus;
   statusTone: CommandStatusTone;
+  /** Whether the status dot pulses: queued and delivered are in flight. */
+  isPulsing: boolean;
   /** Spoken context for the status dot; the word itself stays visible. */
   statusDescription: string;
   /** The runner's result, or `—` until one arrives. */
@@ -37,6 +39,13 @@ const TONE: Record<CommandStatus, CommandStatusTone> = {
   delivered: "neutral",
   acked: "success",
   failed: "error",
+};
+
+const PULSING: Record<CommandStatus, boolean> = {
+  queued: true,
+  delivered: true,
+  acked: false,
+  failed: false,
 };
 
 const DESCRIPTION: Record<CommandStatus, string> = {
@@ -56,6 +65,7 @@ export function commandRowModel(command: CommandRecord): CommandRowModel {
     issuerLabel: command.issuedBy,
     statusLabel: command.status,
     statusTone: TONE[command.status],
+    isPulsing: PULSING[command.status],
     statusDescription: DESCRIPTION[command.status],
     resultLabel: command.result ?? NONE,
     hasResult: command.result !== null,

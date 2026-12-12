@@ -77,7 +77,8 @@ import {
   densityFrom,
 } from "./table-view.ts";
 import type { Density } from "./table-view.ts";
-import { rowTestIdPlugin } from "./table-plugins.ts";
+import { headerTestIdPlugin, rowTestIdPlugin } from "./table-plugins.ts";
+import { tableRowStyles } from "./table-row-styles.ts";
 
 const ALL = "all";
 const UNKNOWN_COUNTRY = "unknown";
@@ -168,19 +169,18 @@ const styles = stylex.create({
     height: "100%",
     minHeight: 0,
   },
-  clickableRow: {
-    cursor: "pointer",
-  },
-  // One step past hover in the same neutral ramp, so the open row stays legible
-  // when the table is scrolled under the pointer.
-  activeRow: {
-    backgroundColor: colorVars["--color-overlay-pressed"],
-  },
   filterFill: {
     backgroundColor: colorVars["--color-overlay-pressed"],
   },
   detailPanel: {
     minWidth: 0,
+  },
+  // A long address is one token: let it break inside the token so the cell
+  // wraps (ticket 62) instead of clipping mid-string.
+  addressCell: {
+    whiteSpace: "normal",
+    overflowWrap: "anywhere",
+    wordBreak: "break-all",
   },
 });
 
@@ -253,7 +253,13 @@ function columnsFor(): Record<ExitColumnKey, TableColumn<ExitRow>> {
       width: proportional(2, { minWidth: 120 }),
       sortable: true,
       renderCell: row => (
-        <Text hasTabularNumbers display="block">
+        <Text
+          hasTabularNumbers
+          display="block"
+          textWrap="wrap"
+          wordBreak="break-all"
+          xstyle={styles.addressCell}
+          data-testid={`exit-address-${row.address}`}>
           {row.address}
         </Text>
       ),
@@ -374,6 +380,9 @@ function columnsFor(): Record<ExitColumnKey, TableColumn<ExitRow>> {
 }
 
 const rowTestId = rowTestIdPlugin<ExitRow>(row => `exit-row-${row.address}`);
+const headerTestId = headerTestIdPlugin<ExitRow>(
+  column => `exit-sort-${column.key}`,
+);
 
 /** The slot/country selectors plus the free-text query, as one predicate. */
 function rowMatchesFilters(
@@ -644,8 +653,8 @@ export function ExitTable({
             },
           },
           xstyle: isActive
-            ? [...props.xstyle, styles.clickableRow, styles.activeRow]
-            : [...props.xstyle, styles.clickableRow],
+            ? [...props.xstyle, tableRowStyles.clickableRow, tableRowStyles.activeRow]
+            : [...props.xstyle, tableRowStyles.clickableRow],
         };
       },
     }),
@@ -657,6 +666,7 @@ export function ExitTable({
       sort: sortPlugin,
       columnSettings: columnPlugin,
       rowTestId,
+      headerTestId,
       rowActivation: rowActivationPlugin,
     }),
     [sortPlugin, columnPlugin, rowActivationPlugin],
@@ -829,6 +839,7 @@ export function ExitTable({
             value={option.key}
             label={option.label}
             isDisabled={option.isAlwaysVisible === true}
+            data-testid={`exit-column-${option.key}`}
           />
         ))}
       </CheckboxList>

@@ -36,6 +36,7 @@ import {
   addSlot,
   configWrite,
   defaultsDraft,
+  defaultsError,
   removeSlot,
 } from "./config-editor-model.ts";
 import type { PoolConfig } from "@tuxpool/protocol";
@@ -205,6 +206,17 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
 
   async function handleAdd() {
     setSlotError(null);
+    // The add writes the stored defaults, so guard those before the round
+    // trip with the same check a row Save runs. Typed values are clamped by
+    // the NumberInputs, so this covers a server-offered stored draft that is
+    // already out of range; the refusal names its defaults field and rides
+    // the add field's error status instead of a backend reply.
+    const invalidDefaults = defaultsError(defaultsDraft(config));
+    if (invalidDefaults !== null) {
+      setSlotError(invalidDefaults);
+      announce(invalidDefaults, "assertive");
+      return;
+    }
     const change = addSlot(config, defaultsDraft(config), slotName);
     if (!change.ok) {
       setSlotError(change.message);

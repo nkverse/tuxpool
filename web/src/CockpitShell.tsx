@@ -40,17 +40,23 @@ export type Phase = "checking" | "signedOut" | "signedIn";
 /** Hash-addressed destinations; no router library. */
 type View = "slots" | "exits" | "commands" | "config";
 
+/**
+ * The one destination-to-hash map. Rail hrefs read their hash from here and
+ * `goToView` writes the same hash; neither sets view state directly, so the
+ * hashchange handler (plus the initial hash read) is the only view source.
+ */
+const DESTINATIONS = {
+  slots: "#/slots",
+  exits: "#/exits",
+  commands: "#/commands",
+  config: "#/config",
+} as const satisfies Record<View, string>;
+
 function viewFromHash(): View {
-  switch (window.location.hash) {
-    case "#/exits":
-      return "exits";
-    case "#/commands":
-      return "commands";
-    case "#/config":
-      return "config";
-    default:
-      return "slots";
-  }
+  const view = (
+    Object.entries(DESTINATIONS) as Array<[View, string]>
+  ).find(([, href]) => window.location.hash === href)?.[0];
+  return view ?? "slots";
 }
 
 const FEED_LABEL: Record<FeedStatus, string> = {
@@ -191,9 +197,10 @@ function SignedInCockpit({
     }
   }, [snapshot, announce]);
 
+  // Programmatic navigation only writes the hash; the hashchange handler
+  // above is the sole view-state writer after the initial read.
   const goToView = (next: View) => {
-    setView(next);
-    const hash = `#/${next}`;
+    const hash = DESTINATIONS[next];
     if (window.location.hash !== hash) {
       window.location.hash = hash;
     }
@@ -259,37 +266,31 @@ function SignedInCockpit({
             <SideNavItem
               label="Slots"
               icon={ServerStackIcon}
-              href="#/slots"
+              href={DESTINATIONS.slots}
               isSelected={view === "slots"}
-              onClick={() => goToView("slots")}
               endContent={<Badge label={slotCount} />}
               data-testid="destination-slots"
             />
             <SideNavItem
               label="Exits"
               icon={GlobeAltIcon}
-              href="#/exits"
+              href={DESTINATIONS.exits}
               isSelected={view === "exits"}
-              onClick={() => {
-                setExitFocus(null);
-                goToView("exits");
-              }}
+              onClick={() => setExitFocus(null)}
               data-testid="destination-exits"
             />
             <SideNavItem
               label="Commands"
               icon={CommandLineIcon}
-              href="#/commands"
+              href={DESTINATIONS.commands}
               isSelected={view === "commands"}
-              onClick={() => goToView("commands")}
               data-testid="destination-commands"
             />
             <SideNavItem
               label="Config"
               icon={Cog6ToothIcon}
-              href="#/config"
+              href={DESTINATIONS.config}
               isSelected={view === "config"}
-              onClick={() => goToView("config")}
               data-testid="destination-config"
             />
           </SideNavSection>

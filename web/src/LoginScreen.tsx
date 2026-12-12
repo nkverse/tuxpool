@@ -81,7 +81,7 @@ export function LoginScreen({ notice, onSignedIn, onDismissNotice }: LoginScreen
         </VStack>
 
         {/* Card */}
-        <Card padding={8} width="100%">
+        <Card padding={8} width="100%" data-testid="login-card">
           <VStack gap={4} hAlign="stretch">
             <VStack gap={1} hAlign="center">
               <Heading level={2} accessibilityLevel={1}>

@@ -37,9 +37,7 @@ export function CommandTimeline({
             <StatusDot
               variant={row.statusTone}
               label={row.statusDescription}
-              isPulsing={
-                row.statusLabel === "queued" || row.statusLabel === "delivered"
-              }
+              isPulsing={row.isPulsing}
             />
           }
           label={

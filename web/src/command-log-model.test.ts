@@ -52,6 +52,11 @@ test("each status renders its exact word and a distinct tone", () => {
     ["warning", "neutral", "success", "error"],
   );
   assert.equal(new Set(rows.map(row => row.statusTone)).size, 4);
+  assert.deepEqual(
+    rows.map(row => row.isPulsing),
+    [true, true, false, false],
+    "queued and delivered pulse; acked and failed do not",
+  );
 });
 
 test("a result is shown exactly, and an absent one stays visible as a dash", () => {

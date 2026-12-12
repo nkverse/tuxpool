@@ -1,8 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import type { HTMLAttributes } from "react";
 
-import * as stylex from "@stylexjs/stylex";
-
 import { BottomSheet } from "@astryxdesign/core/BottomSheet";
 import { Button } from "@astryxdesign/core/Button";
 import {
@@ -49,7 +47,6 @@ import type {
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { Timestamp } from "@astryxdesign/core/Timestamp";
 import { useMediaQuery } from "@astryxdesign/core/hooks";
-import { colorVars } from "@astryxdesign/core/theme/tokens.stylex";
 import {
   ChevronDownIcon,
   MagnifyingGlassIcon,
@@ -69,6 +66,7 @@ import type { SlotRowModel } from "./slot-table-model.ts";
 import { COMPACT_SURFACE_QUERY, DENSITY_OPTIONS, densityFrom } from "./table-view.ts";
 import type { Density } from "./table-view.ts";
 import { rowTestIdPlugin } from "./table-plugins.ts";
+import { tableRowStyles } from "./table-row-styles.ts";
 import type { PoolTotals } from "./totals.ts";
 
 interface SlotTableProps {
@@ -159,17 +157,8 @@ const POOL_METRICS = [
   },
 ] as const;
 
-const styles = stylex.create({
-  clickableRow: {
-    cursor: "pointer",
-  },
-  // One step past hover in the same neutral ramp, so the open row stays legible
-  // when the table is scrolled under the pointer. No `--table-row-overlay`
-  // write: this table registers no sticky-columns plugin to read it.
-  activeRow: {
-    backgroundColor: colorVars["--color-overlay-pressed"],
-  },
-});
+// Row cursor/highlight come from the shared table-row styles; this table
+// registers no sticky-columns plugin to read a row overlay variable.
 
 /**
  * Pool totals as one wrapping summary line in the page header. The table
@@ -342,8 +331,8 @@ export function SlotTable({
             } as HTMLAttributes<HTMLTableRowElement>),
           },
           xstyle: isActive
-            ? [...props.xstyle, styles.clickableRow, styles.activeRow]
-            : [...props.xstyle, styles.clickableRow],
+            ? [...props.xstyle, tableRowStyles.clickableRow, tableRowStyles.activeRow]
+            : [...props.xstyle, tableRowStyles.clickableRow],
         };
       },
     }),
@@ -697,6 +686,7 @@ export function SlotTable({
             value={option.key}
             label={option.label}
             isDisabled={option.isAlwaysVisible === true}
+            data-testid={`slot-column-${option.key}`}
           />
         ))}
       </CheckboxList>
