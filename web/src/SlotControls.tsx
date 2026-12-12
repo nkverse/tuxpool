@@ -6,7 +6,7 @@ import { Popover } from "@astryxdesign/core/Popover";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
-import { useAnnounce } from "@astryxdesign/core/hooks";
+import { useAnnounce, useMediaQuery } from "@astryxdesign/core/hooks";
 import { useEffect, useRef, useState } from "react";
 
 import type { CommandRequest, CommandSendResult } from "./commands.ts";
@@ -23,6 +23,7 @@ import {
   latestSlotCommand,
 } from "./slot-controls-model.ts";
 import { requestErrorText, requestProgressText } from "./request-model.ts";
+import { COMPACT_SURFACE_QUERY } from "./table-view.ts";
 import { useRequest } from "./use-request.ts";
 import type { RequestController } from "./use-request.ts";
 import { FIELD_BOUNDS, boundsText } from "./validation-bounds.ts";
@@ -55,6 +56,8 @@ export function SlotControls({
   const drainRequest = useRequest(commands);
   const announce = useAnnounce();
   const announced = useRef(new Map<string, string>());
+  const recordlessAnnounced = useRef(new Set<string>());
+  const suppressedRecords = useRef(new Set<string>());
 
   const start = actions.find(action => action.action === "start") ?? null;
   const stop = actions.find(action => action.action === "stop") ?? null;
@@ -67,18 +70,56 @@ export function SlotControls({
   ] as const;
 
   const latest = latestSlotCommand(commands, slot);
-  // Every rejected request gets the same visible error treatment. The start
-  // banner stays inside its popover, next to the values that caused it.
+  // Every rejected request gets the same visible error treatment. On a wide
+  // surface the start banner is a sibling below StartControl, like stop and
+  // drain, so the popover keeps its clean-open height on refusal; on a compact
+  // surface it stays inside the sheet beside the values.
   const stopError = requestErrorText(stopRequest.state);
   const drainError = requestErrorText(drainRequest.state);
 
   useEffect(() => {
     if (latest === null) return;
     const key = `${latest.status}|${latest.result ?? ""}`;
+    if (suppressedRecords.current.has(latest.id)) {
+      // A timeout already announced this outcome; a late-arriving snapshot
+      // record for it must not announce it a second time.
+      announced.current.set(latest.id, key);
+      return;
+    }
     if (announced.current.get(latest.id) === key) return;
     announced.current.set(latest.id, key);
     announce(`${actionWord(latest.action)} ${slot} ${commandStatusText(latest)}`);
   }, [latest, slot, announce]);
+
+  // A refusal or timeout that never produced a snapshot record has no
+  // `latest` to announce from, and a Banner is not a live region, so announce
+  // it here exactly once per settlement. The dedupe entry clears when the
+  // request next goes pending, so a repeat refusal re-announces.
+  useEffect(() => {
+    for (const entry of requests) {
+      const { state, serverId } = entry.request;
+      const prefix = `${entry.action}|`;
+      if (state.status === "submitting" || state.status === "idle") {
+        for (const key of [...recordlessAnnounced.current]) {
+          if (key.startsWith(prefix)) recordlessAnnounced.current.delete(key);
+        }
+        continue;
+      }
+      const recordless =
+        (state.status === "rejected" && serverId === null) ||
+        state.status === "timed-out";
+      if (!recordless) continue;
+      const text = requestErrorText(state);
+      if (text === null) continue;
+      const key = `${entry.action}|${state.status}|${text}`;
+      if (recordlessAnnounced.current.has(key)) continue;
+      recordlessAnnounced.current.add(key);
+      if (state.status === "timed-out" && serverId !== null) {
+        suppressedRecords.current.add(serverId);
+      }
+      announce(text, "assertive");
+    }
+  }, [requests, announce]);
 
   const pending = requests.find(entry => entry.request.isPending) ?? null;
   const failedWithoutRecord =
@@ -207,6 +248,43 @@ function StartControl({
   const [branch, setBranch] = useState(defaults.branch);
   const [holdMinutes, setHoldMinutes] = useState(defaults.holdMinutes);
   const [maxCycles, setMaxCycles] = useState(defaults.maxCycles);
+  const isCompactSurface = useMediaQuery(COMPACT_SURFACE_QUERY);
+
+  // NumberInput only calls onChange when it commits (blur or Enter), and it
+  // commits synchronously before any submit handling runs, but the parent
+  // state those calls set has not re-rendered yet at that point. Mirroring
+  // each committed value into a ref as onChange fires lets submit() read the
+  // committed values even when Enter is the keystroke that committed them.
+  const countryRef = useRef(defaults.country);
+  const rootsRef = useRef(defaults.roots);
+  const branchRef = useRef(defaults.branch);
+  const holdMinutesRef = useRef(defaults.holdMinutes);
+  const maxCyclesRef = useRef(defaults.maxCycles);
+
+  function setCountryCommitted(value: string) {
+    countryRef.current = value;
+    setCountry(value);
+  }
+
+  function setRootsCommitted(value: number) {
+    rootsRef.current = value;
+    setRoots(value);
+  }
+
+  function setBranchCommitted(value: number) {
+    branchRef.current = value;
+    setBranch(value);
+  }
+
+  function setHoldMinutesCommitted(value: number) {
+    holdMinutesRef.current = value;
+    setHoldMinutes(value);
+  }
+
+  function setMaxCyclesCommitted(value: number) {
+    maxCyclesRef.current = value;
+    setMaxCycles(value);
+  }
 
   const error = requestErrorText(request.state);
 
@@ -219,130 +297,153 @@ function StartControl({
           {
             action: "start",
             slot,
-            arg: country.trim(),
-            params: { roots, branch, holdMinutes, maxCycles },
+            arg: countryRef.current.trim(),
+            params: {
+              roots: rootsRef.current,
+              branch: branchRef.current,
+              holdMinutes: holdMinutesRef.current,
+              maxCycles: maxCyclesRef.current,
+            },
           },
           onSend,
         ),
     });
     // A refused or unanswered start keeps the popover open so the server's
-    // exact reason sits next to the values that caused it.
+    // exact reason stays with the values that caused it.
     if (outcome.status === "accepted") setOpen(false);
   }
 
   return (
-    <Popover
-      label={`Start ${slot}`}
-      width={320}
-      padding={3}
-      placement="below"
-      alignment="start"
-      isEnabled={action.enabled}
-      isOpen={open}
-      onOpenChange={isOpen => {
-        // A request in flight owns the dialog until it resolves.
-        if (!isOpen && request.isPending) return;
-        setOpen(isOpen);
-        if (!isOpen) request.reset();
-      }}
-      content={
-        <VStack gap={3}>
-          <TextInput
-            label="Country"
-            value={country}
-            onChange={setCountry}
-            description='ISO-2 code, or "any".'
-            isRequired
-            data-testid={`start-country-${slot}`}
-          />
-          <HStack gap={2} wrap="wrap">
-            <NumberInput
-              label="Roots"
-              value={roots}
-              onChange={setRoots}
-              description={boundsText("roots")}
-              min={FIELD_BOUNDS.roots.min}
-              max={FIELD_BOUNDS.roots.max}
-              isIntegerOnly
-              isRequired
-              data-testid={`start-roots-${slot}`}
-            />
-            <NumberInput
-              label="Branch"
-              value={branch}
-              onChange={setBranch}
-              description={boundsText("branch")}
-              min={FIELD_BOUNDS.branch.min}
-              max={FIELD_BOUNDS.branch.max}
-              isIntegerOnly
-              isRequired
-              data-testid={`start-branch-${slot}`}
-            />
-          </HStack>
-          <HStack gap={2} wrap="wrap">
-            <NumberInput
-              label="Hold minutes"
-              value={holdMinutes}
-              onChange={setHoldMinutes}
-              description={boundsText("holdMinutes")}
-              min={FIELD_BOUNDS.holdMinutes.min}
-              max={FIELD_BOUNDS.holdMinutes.max}
-              units="min"
-              isIntegerOnly
-              isRequired
-              data-testid={`start-hold-${slot}`}
-            />
-            <NumberInput
-              label="Max cycles"
-              value={maxCycles}
-              onChange={setMaxCycles}
-              description={boundsText("maxCycles")}
-              min={FIELD_BOUNDS.maxCycles.min}
-              max={FIELD_BOUNDS.maxCycles.max}
-              isIntegerOnly
-              isRequired
-              data-testid={`start-max-cycles-${slot}`}
-            />
-          </HStack>
-          {error !== null ? (
-            <Banner
-              status="error"
-              title={error}
-              container="card"
-              data-testid={`start-error-${slot}`}
-            />
-          ) : null}
-          <HStack gap={2} hAlign="end">
-            <Button
-              label="Cancel"
-              variant="secondary"
-              isDisabled={request.isPending}
-              onClick={() => {
-                setOpen(false);
-                request.reset();
-              }}
-            />
-            <Button
-              label="Start slot"
-              variant="primary"
-              isLoading={request.isPending}
-              isDisabled={request.isPending}
-              onClick={() => void submit()}
-              data-testid={open ? "confirm-start" : undefined}
-            />
-          </HStack>
-        </VStack>
-      }>
-      <Button
-        label={request.isPending ? actionProgressLabel("start") : action.label}
-        size="sm"
-        variant="primary"
-        isLoading={request.isPending}
-        isDisabled={!action.enabled}
-        tooltip={action.reason ?? undefined}
-        data-testid={`start-${slot}`}
-      />
-    </Popover>
+    <VStack gap={1}>
+      <Popover
+        label={`Start ${slot}`}
+        width={320}
+        padding={3}
+        placement="below"
+        alignment="start"
+        presentation="adaptive"
+        isEnabled={action.enabled}
+        isOpen={open}
+        onOpenChange={isOpen => {
+          // A request in flight owns the dialog until it resolves.
+          if (!isOpen && request.isPending) return;
+          setOpen(isOpen);
+          if (!isOpen) request.reset();
+        }}
+        content={
+          <form
+            onSubmit={event => {
+              event.preventDefault();
+              void submit();
+            }}>
+            <VStack gap={3}>
+              <TextInput
+                label="Country"
+                value={country}
+                onChange={setCountryCommitted}
+                description='ISO-2 code, or "any".'
+                isRequired
+                data-testid={`start-country-${slot}`}
+              />
+              <HStack gap={2} wrap="wrap">
+                <NumberInput
+                  label="Roots"
+                  value={roots}
+                  onChange={setRootsCommitted}
+                  description={boundsText("roots")}
+                  min={FIELD_BOUNDS.roots.min}
+                  max={FIELD_BOUNDS.roots.max}
+                  isIntegerOnly
+                  isRequired
+                  data-testid={`start-roots-${slot}`}
+                />
+                <NumberInput
+                  label="Branch"
+                  value={branch}
+                  onChange={setBranchCommitted}
+                  description={boundsText("branch")}
+                  min={FIELD_BOUNDS.branch.min}
+                  max={FIELD_BOUNDS.branch.max}
+                  isIntegerOnly
+                  isRequired
+                  data-testid={`start-branch-${slot}`}
+                />
+              </HStack>
+              <HStack gap={2} wrap="wrap">
+                <NumberInput
+                  label="Hold minutes"
+                  value={holdMinutes}
+                  onChange={setHoldMinutesCommitted}
+                  description={boundsText("holdMinutes")}
+                  min={FIELD_BOUNDS.holdMinutes.min}
+                  max={FIELD_BOUNDS.holdMinutes.max}
+                  units="min"
+                  isIntegerOnly
+                  isRequired
+                  data-testid={`start-hold-${slot}`}
+                />
+                <NumberInput
+                  label="Max cycles"
+                  value={maxCycles}
+                  onChange={setMaxCyclesCommitted}
+                  description={boundsText("maxCycles")}
+                  min={FIELD_BOUNDS.maxCycles.min}
+                  max={FIELD_BOUNDS.maxCycles.max}
+                  isIntegerOnly
+                  isRequired
+                  data-testid={`start-max-cycles-${slot}`}
+                />
+              </HStack>
+              {error !== null && isCompactSurface ? (
+                <Banner
+                  status="error"
+                  title={error}
+                  container="card"
+                  data-testid={`start-error-${slot}`}
+                />
+              ) : null}
+              <HStack gap={2} hAlign="end">
+                <Button
+                  label="Cancel"
+                  type="button"
+                  variant="secondary"
+                  isDisabled={request.isPending}
+                  onClick={() => {
+                    setOpen(false);
+                    request.reset();
+                  }}
+                />
+                <Button
+                  label="Start slot"
+                  type="submit"
+                  variant="primary"
+                  isLoading={request.isPending}
+                  isDisabled={request.isPending}
+                  data-testid={open ? "confirm-start" : undefined}
+                />
+              </HStack>
+            </VStack>
+          </form>
+        }>
+        <Button
+          label={request.isPending ? actionProgressLabel("start") : action.label}
+          size="sm"
+          variant="primary"
+          isLoading={request.isPending}
+          isDisabled={!action.enabled}
+          tooltip={action.reason ?? undefined}
+          data-testid={`start-${slot}`}
+        />
+      </Popover>
+      {error !== null && !isCompactSurface ? (
+        <Banner
+          status="error"
+          title={error}
+          container="card"
+          data-testid={`start-error-${slot}`}
+        />
+      ) : null}
+    </VStack>
   );
 }
 
@@ -419,7 +520,6 @@ function StopControl({
         variant="secondary"
         isLoading={request.isPending}
         isDisabled={!action.enabled}
-        tooltip={action.reason ?? undefined}
         onClick={() => {
           if (action.enabled) setIsOpen(true);
         }}
