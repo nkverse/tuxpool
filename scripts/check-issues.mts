@@ -354,7 +354,13 @@ async function checkFeature(name: string): Promise<FeatureResult> {
     if (!entry.isFile()) continue;
     const match = /^(\d{2})-(.+)\.md$/.exec(entry.name);
     if (match === null) {
-      result.skipped.push(path.join(issuesDirectory, entry.name));
+      result.errors.push(
+        error(
+          path.join(issuesDirectory, entry.name),
+          1,
+          "file inside `issues/` must be named `<NN>-<slug>.md`; move it out of `issues/` or rename it",
+        ),
+      );
       continue;
     }
     tickets.push({

@@ -3,8 +3,7 @@
 Project-specific guidance for AI coding agents.
 
 <!-- ASTRYX:START -->
-Astryx v0.7.17 · 174 components
-CLI: run every command as `npx astryx <cmd>` (shown below as `astryx ...`).
+CLI: run every command as `npm run astryx -- <cmd>` from `web/` (from the repo root: `npm --prefix web run astryx -- <cmd>`; shown below as `astryx ...`).
 
 SETUP (once, in app entry e.g. main.tsx) — without these, components render unstyled:
   import "@astryxdesign/core/reset.css";
@@ -34,5 +33,7 @@ RULES:
   upgrade --from <old version> --apply   run after a dependency bump
 To remove this block, run `astryx init --remove-agents`, which removes it from the agent files at the project root and in the folder you run it in; from any other file it leaves, delete everything from ASTRYX:START to ASTRYX:END.
 <!-- ASTRYX:END -->
+
+Installed Astryx 0.7.17 sources and templates in `web/node_modules` are truth and beat hosted docs: verify props there.
 
 `<X>Destination` wrappers adapt the snapshot and shell callbacks to their screen component; the shell renders wrappers, never screen components directly.

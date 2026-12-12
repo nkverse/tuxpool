@@ -1,5 +1,8 @@
 name: tuxpool change probe
 
+# Informational diagnostic only: green by design, not a gate. A passing run
+# proves nothing on its own; read the JSON lines in the log.
+#
 # Diagnostic: does a GitHub-hosted runner (Azure datacenter egress) get a reply to
 # CHANGE_IP_COUNTRY_CITY when it warms up first, or when the change is also sent on
 # the second socket? Silence is the result being measured, so the job is green
