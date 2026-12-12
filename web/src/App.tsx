@@ -96,6 +96,7 @@ export default function Cockpit() {
         setNotice(null);
         setPhase("signedIn");
       }}
+      onDismissNotice={() => setNotice(null)}
     />
   );
 }

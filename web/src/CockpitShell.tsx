@@ -73,6 +73,7 @@ interface CockpitShellProps {
   isLoggingOut: boolean;
   onLogout: () => void;
   onSignedIn: () => void;
+  onDismissNotice: () => void;
 }
 
 /** The shell for the session screens that have no navigation rail. */
@@ -82,6 +83,7 @@ export function CockpitShell({
   isLoggingOut,
   onLogout,
   onSignedIn,
+  onDismissNotice,
 }: CockpitShellProps) {
   if (phase === "signedIn") {
     return <SignedInCockpit isLoggingOut={isLoggingOut} onLogout={onLogout} />;
@@ -89,13 +91,17 @@ export function CockpitShell({
 
   return (
     <AppShell variant="surface" contentPadding={6}>
-      <VStack width="100%" height="100%" hAlign="center">
-        {phase === "checking" ? (
+      {phase === "checking" ? (
+        <VStack width="100%" height="100%" hAlign="center">
           <Text type="supporting">Checking session…</Text>
-        ) : (
-          <LoginScreen notice={notice} onSignedIn={onSignedIn} />
-        )}
-      </VStack>
+        </VStack>
+      ) : (
+        <LoginScreen
+          notice={notice}
+          onSignedIn={onSignedIn}
+          onDismissNotice={onDismissNotice}
+        />
+      )}
     </AppShell>
   );
 }

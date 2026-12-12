@@ -7,6 +7,7 @@ import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
 import { Center } from "@astryxdesign/core/Center";
+import { FormLayout } from "@astryxdesign/core/FormLayout";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Icon } from "@astryxdesign/core/Icon";
 import { VStack } from "@astryxdesign/core/Stack";
@@ -23,11 +24,13 @@ interface LoginScreenProps {
   /** Set when an authenticated session ended; shown as a banner on the card. */
   notice: string | null;
   onSignedIn: () => void;
+  onDismissNotice: () => void;
 }
 
-export function LoginScreen({ notice, onSignedIn }: LoginScreenProps) {
+export function LoginScreen({ notice, onSignedIn, onDismissNotice }: LoginScreenProps) {
   const [token, setToken] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [isTokenMissing, setIsTokenMissing] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const announce = useAnnounce();
 
@@ -36,13 +39,14 @@ export function LoginScreen({ notice, onSignedIn }: LoginScreenProps) {
     if (isSubmitting) return;
 
     if (token === "") {
-      setError("Enter the pool token.");
+      setIsTokenMissing(true);
       announce("Enter the pool token.", "assertive");
       return;
     }
 
     setIsSubmitting(true);
     setError(null);
+    setIsTokenMissing(false);
 
     // Start the request, then clear the field copy of the secret. The message
     // below never includes what was submitted.
@@ -66,12 +70,7 @@ export function LoginScreen({ notice, onSignedIn }: LoginScreenProps) {
   }
 
   return (
-    <Center
-      role="main"
-      axis="both"
-      padding={6}
-      width="100%"
-      minHeight="100%">
+    <Center axis="both" width="100%" minHeight="100%">
       <VStack gap={4} hAlign="center" width="100%" maxWidth={400}>
         {/* Logo */}
         <VStack gap={2} hAlign="center">
@@ -94,24 +93,44 @@ export function LoginScreen({ notice, onSignedIn }: LoginScreenProps) {
             </VStack>
 
             {notice !== null && (
-              <Banner status="warning" title={notice} container="card" />
+              <Banner
+                status="info"
+                title={notice}
+                container="card"
+                isDismissable
+                onDismiss={onDismissNotice}
+              />
             )}
 
             {error !== null && (
-              <Banner status="error" title={error} container="card" />
+              <Banner
+                status="error"
+                title={error}
+                container="card"
+                data-testid="login-error"
+              />
             )}
 
             <form onSubmit={handleSubmit}>
-              <VStack gap={4}>
+              <FormLayout>
                 <TextInput
                   label="Pool token"
                   type="password"
                   value={token}
-                  onChange={setToken}
+                  onChange={value => {
+                    setToken(value);
+                    setIsTokenMissing(false);
+                    setError(null);
+                  }}
                   size="lg"
-                  isRequired
                   hasAutoFocus
-                  autoComplete="off"
+                  htmlName="pool-token"
+                  autoComplete="current-password"
+                  status={
+                    isTokenMissing
+                      ? { type: "error", message: "Enter the pool token." }
+                      : undefined
+                  }
                   data-testid="login-token"
                 />
                 <Button
@@ -122,7 +141,7 @@ export function LoginScreen({ notice, onSignedIn }: LoginScreenProps) {
                   isLoading={isSubmitting}
                   data-testid="login-submit"
                 />
-              </VStack>
+              </FormLayout>
             </form>
           </VStack>
         </Card>
