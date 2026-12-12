@@ -7,24 +7,32 @@
  * start popover.
  */
 
-import type { PoolConfig, PoolDefaults } from "@tuxpool/protocol";
+import {
+  DEFAULT_REFILL_BUDGET,
+  DEFAULT_RUNNER_MINUTES_CEILING,
+  DEFAULT_RUNNER_MINUTES_RESERVE,
+  HARD_MAX_CONCURRENT_RUNNERS,
+  REFILL_BUDGET_MAX,
+  RUNNER_MINUTES_CEILING_MAX,
+  RUNNER_MINUTES_RESERVE_MAX,
+  type PoolConfig,
+  type PoolDefaults,
+} from "@tuxpool/protocol";
 import { DAILY_ROOT_CHANGES, MAX_BRANCH } from "../limits.ts";
 
 export type { PoolConfig, PoolDefaults };
+export {
+  DEFAULT_REFILL_BUDGET,
+  DEFAULT_RUNNER_MINUTES_CEILING,
+  DEFAULT_RUNNER_MINUTES_RESERVE,
+  HARD_MAX_CONCURRENT_RUNNERS,
+};
 
 const SLOT_NAME_PATTERN = /^slot-[a-z0-9-]{1,24}$/;
 export const MAX_SLOTS = 50;
 
 /** The baseline inventory: two concurrent runners need no yield confidence. */
 const DEFAULT_SLOTS = 2;
-/** The hard concurrent-runner maximum no configuration may exceed. */
-export const HARD_MAX_CONCURRENT_RUNNERS = 5;
-/** Provisional daily runner-minutes backstop ceiling. */
-export const DEFAULT_RUNNER_MINUTES_CEILING = 720;
-/** Provisional per-cycle runner-minutes reserve. */
-export const DEFAULT_RUNNER_MINUTES_RESERVE = 55;
-/** Raised refill pass budget: trees one refill pass may buy. */
-export const DEFAULT_REFILL_BUDGET = 10;
 
 /** The pool every fresh Durable Object reports until the operator writes a config. */
 export function defaultPoolConfig(updatedAt = 0): PoolConfig {
@@ -55,6 +63,46 @@ export function withSpawnDefaults(defaults: PoolDefaults): PoolDefaults {
     runnerMinutesReserveMinutes:
       defaults.runnerMinutesReserveMinutes ?? DEFAULT_RUNNER_MINUTES_RESERVE,
     refillBudget: defaults.refillBudget ?? DEFAULT_REFILL_BUDGET,
+  };
+}
+
+/**
+ * The pre-spawn-caps default document, fingerprint and all: the one-slot
+ * inventory with the original start defaults and none of the later fields.
+ * A stored document matching it exactly was never deliberately shaped by an
+ * operator, so loading it raises the inventory to the two-slot baseline.
+ * Any other field, or any spawn-cap field (the version marker every later
+ * write carries), marks the document operator-set and it loads unchanged.
+ */
+const LEGACY_DEFAULT_SLOTS: readonly string[] = ["slot-0"];
+const LEGACY_DEFAULTS: PoolDefaults = {
+  country: "US",
+  roots: 10,
+  branch: 10,
+  holdMinutes: 30,
+  maxCycles: 500,
+};
+
+/** Raise a stored legacy default document to the baseline; touch nothing else. */
+export function migrateLegacyDefaultPoolConfig(config: PoolConfig): PoolConfig {
+  const defaults = config.defaults;
+  const isLegacyDefault =
+    config.slots.length === LEGACY_DEFAULT_SLOTS.length &&
+    config.slots.every((slot, index) => slot === LEGACY_DEFAULT_SLOTS[index]) &&
+    defaults.country === LEGACY_DEFAULTS.country &&
+    defaults.roots === LEGACY_DEFAULTS.roots &&
+    defaults.branch === LEGACY_DEFAULTS.branch &&
+    defaults.holdMinutes === LEGACY_DEFAULTS.holdMinutes &&
+    defaults.maxCycles === LEGACY_DEFAULTS.maxCycles &&
+    defaults.maxConcurrentRunners === undefined &&
+    defaults.runnerMinutesCeilingMinutes === undefined &&
+    defaults.runnerMinutesReserveMinutes === undefined &&
+    defaults.refillBudget === undefined;
+  if (!isLegacyDefault) return config;
+  return {
+    ...config,
+    slots: Array.from({ length: DEFAULT_SLOTS }, (_, index) => `slot-${index}`),
+    defaults: { ...defaults },
   };
 }
 
@@ -98,17 +146,17 @@ export function validatePoolConfig(value: unknown): string | null {
       "defaults.runnerMinutesCeilingMinutes",
       fields.runnerMinutesCeilingMinutes,
       1,
-      10080,
+      RUNNER_MINUTES_CEILING_MAX,
       true,
     ) ??
     rangeError(
       "defaults.runnerMinutesReserveMinutes",
       fields.runnerMinutesReserveMinutes,
       1,
-      1440,
+      RUNNER_MINUTES_RESERVE_MAX,
       true,
     ) ??
-    rangeError("defaults.refillBudget", fields.refillBudget, 1, 50, true)
+    rangeError("defaults.refillBudget", fields.refillBudget, 1, REFILL_BUDGET_MAX, true)
   );
 }
 

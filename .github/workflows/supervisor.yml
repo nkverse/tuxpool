@@ -9,7 +9,8 @@ name: tuxpool supervisor
 # the pool cannot be read, this job fails and dispatches nothing: resurrecting a
 # slot the operator stopped on purpose is worse than a visible failed run. A slot
 # whose desired state is `stopped` is skipped, and a slot that is already building
-# is not dispatched twice.
+# is not dispatched twice. Approved starts go to the pool as start commands, so
+# the pool stays the sole dispatcher and its spawn policy gates every start.
 
 on:
   # Manual run: a forced refill after a dispatch outage.
@@ -22,7 +23,7 @@ on:
 
 permissions:
   contents: read
-  actions: write
+  actions: read
 
 jobs:
   ensure:
