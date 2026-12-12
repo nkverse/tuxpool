@@ -3426,3 +3426,157 @@ test("the legacy contract-fixture report without new fields behaves as today", a
   assert.equal(slot?.changesSpent, 3);
   assert.equal(slot?.allowance, 9);
 });
+
+// ---------------------------------------------------------------------------
+// Slot channel health in the snapshot (live-proxy-funnel ticket 03).
+// The report's channel view is stored and published; a slot whose runner
+// socket is gone shows disconnected with its last known reason, and a
+// gateway-less slot always carries the named reason, never a blank.
+// ---------------------------------------------------------------------------
+
+test("the rich fixture's channel health flows onto the slot snapshot", async () => {
+  const slot = await poolExpectingFixtureReport("runnerReport");
+  assert.deepEqual(slot?.channel, {
+    status: "connected",
+    firstDialFailed: false,
+    attempts: 1,
+    retrying: false,
+    lastError: null,
+  });
+  assert.equal(slot?.gatewayReason, null);
+});
+
+test("the channel-down fixture's retrying health and gateway reason flow onto the snapshot", async () => {
+  const slot = await poolExpectingFixtureReport("runnerReportChannelDown");
+  assert.deepEqual(slot?.channel, {
+    status: "retrying",
+    firstDialFailed: true,
+    attempts: 2,
+    retrying: true,
+    lastError: "first dial failed: connect ECONNREFUSED gw.tuxpool.test:1080",
+    nextRetryAt: 1760000060000,
+  });
+  assert.equal(slot?.gateway, null);
+  assert.equal(slot?.gatewayReason, "channel-disconnected");
+});
+
+test("a legacy report leaves channel unknown but gateway explained", async () => {
+  const slot = await poolExpectingFixtureReport("runnerReportLegacy");
+  assert.equal(slot?.channel ?? null, null);
+  assert.equal(slot?.gatewayReason, null);
+});
+
+test("a slot whose runner socket is gone shows disconnected with its last known channel health", async () => {
+  const runner = runnerSocket("slot-1");
+  const fake = fakeContext(
+    storedState({
+      slots: { "slot-1": storedView("slot-1", { ownerSocketId: "socket-slot-1" }) },
+      desired: { "slot-1": { state: "running", updatedAt: NOW } },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  await pool.webSocketMessage(runner as unknown as WebSocket, JSON.stringify(contractFixtures.runnerReport));
+
+  // The socket vanishes (hibernation restart, redeploy): no close handler
+  // runs, so the snapshot must derive disconnected from the live socket set
+  // while keeping the last reported attempts/error as the reason.
+  runner.closed = true;
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-1");
+  assert.equal(slot?.connected, false);
+  assert.deepEqual(slot?.channel, {
+    status: "disconnected",
+    firstDialFailed: false,
+    attempts: 1,
+    retrying: false,
+    lastError: null,
+    nextRetryAt: null,
+  });
+  assert.deepEqual(slot?.gateway, { host: "gw.tuxpool.test", port: 1080 });
+});
+
+test("exits registered while the channel is down show gateway-null with the channel-disconnected reason", async () => {
+  const fake = fakeContext(
+    storedState({
+      exits: {
+        "198.51.100.50:30050": {
+          ip: "198.51.100.50",
+          port: 30_050,
+          country: "US",
+          city: "Springfield",
+          slot: "slot-1",
+          bucket: "203.0.113.9",
+          live: true,
+          firstSeen: NOW - MINUTE,
+          lastSeen: NOW,
+        },
+      },
+      slots: {
+        "slot-1": storedView("slot-1", { gateway: null, ownerSocketId: "socket-slot-1" }),
+      },
+      desired: { "slot-1": { state: "running", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const snapshot = pool.snapshot();
+  assert.equal(snapshot.exits.length, 1);
+  const slot = snapshot.slots.find((entry) => entry.slot === "slot-1");
+  assert.equal(slot?.connected, false);
+  assert.equal(slot?.gateway, null);
+  assert.equal(slot?.gatewayReason, "channel-disconnected");
+  assert.equal(slot?.channel ?? null, null);
+});
+
+test("a connected slot with no gateway yet is explained as tunnel-not-published", async () => {
+  const runner = runnerSocket("slot-1");
+  const fake = fakeContext(
+    storedState({
+      slots: { "slot-1": storedView("slot-1", { ownerSocketId: "socket-slot-1" }) },
+      desired: { "slot-1": { state: "running", updatedAt: NOW } },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({ type: "report", report: report("slot-1", { gateway: null }) }),
+  );
+
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-1");
+  assert.equal(slot?.connected, true);
+  assert.equal(slot?.gateway, null);
+  assert.equal(slot?.gatewayReason, "tunnel-not-published");
+});
+
+test("a malformed channel view in a report is ignored, not stored or crashed on", async () => {
+  const runner = runnerSocket("slot-1");
+  const fake = fakeContext(
+    storedState({
+      slots: { "slot-1": storedView("slot-1", { ownerSocketId: "socket-slot-1" }) },
+      desired: { "slot-1": { state: "running", updatedAt: NOW } },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-1", {
+        gateway: { host: "gw.tuxpool.test", port: 1080 },
+        channel: { status: "bogus", attempts: "many" },
+        gatewayReason: "bogus",
+      }),
+    }),
+  );
+
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-1");
+  assert.equal(slot?.channel ?? null, null);
+  assert.equal(slot?.gatewayReason, null);
+  assert.deepEqual(slot?.gateway, { host: "gw.tuxpool.test", port: 1080 });
+});

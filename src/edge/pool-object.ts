@@ -44,11 +44,13 @@ import {
 } from "@tuxpool/protocol/machines";
 
 import type {
+  ChannelHealthView,
   ClientMessage,
   CommandAction,
   CommandRecord,
   CommandRequest,
   GatewayAddress,
+  GatewayNullReason,
   Lease,
   LeaseLostReason,
   LeaseView,
@@ -127,6 +129,10 @@ interface RuntimeSlotView {
   runId: string | null;
   /** The Gateway the Slot last published, or null when it runs none. */
   gateway: GatewayAddress | null;
+  /** The runner's last reported channel health, or null when none was reported. */
+  channel: ChannelHealthView | null;
+  /** The runner's last reported reason for a null gateway, or null when none was. */
+  gatewayReason: GatewayNullReason | null;
   /** Epoch ms when the Slot's hold ends; null before the hold and after it. */
   holdUntil: number | null;
   connectedAt: number | null;
@@ -984,6 +990,8 @@ export class PoolObject implements DurableObject {
       allowance: null,
       runId: null,
       gateway: null,
+      channel: null,
+      gatewayReason: null,
       holdUntil: null,
       connectedAt: null,
       lastSeen: now,
@@ -1771,6 +1779,18 @@ export class PoolObject implements DurableObject {
     view.allowance = report.allowance;
     view.runId = report.runId ?? view.runId ?? null;
     view.gateway = nextGateway;
+    // Channel health and the gateway-null reason are the runner's to name.
+    // A report that omits them (a runner predating ticket 03) leaves the
+    // last known values in place rather than blanking them, and a malformed
+    // view is ignored at this boundary, never stored.
+    const channel = readChannelHealth(report.channel);
+    if (channel !== null) view.channel = channel;
+    if (nextGateway !== null) {
+      view.gatewayReason = null;
+    } else {
+      const gatewayReason = readGatewayReason(report.gatewayReason);
+      if (gatewayReason !== null) view.gatewayReason = gatewayReason;
+    }
     view.holdUntil = typeof report.holdUntil === "number" ? report.holdUntil : null;
     view.connected = true;
     view.connectedAt = view.connectedAt ?? now;
@@ -1914,6 +1934,8 @@ export class PoolObject implements DurableObject {
         allowance: null,
         runId: null,
         gateway: null,
+        channel: null,
+        gatewayReason: "channel-disconnected",
         holdUntil: null,
         connectedAt: null,
         lastSeen: intent?.updatedAt ?? now,
@@ -1931,6 +1953,21 @@ export class PoolObject implements DurableObject {
     // is no runner left to report one.
     const connected = this.runnerSockets(slot).length > 0;
     const presentation = runtimePresentation(view.runtime);
+    // A gateway-less slot always names why: the runner's own reason when it
+    // reported one, else the pool's derivation from the live socket set —
+    // channel down when no runner is attached (exits may still register
+    // over HTTP in that state), tunnel not yet published when one is.
+    const gatewayReason: GatewayNullReason | null =
+      view.gateway !== null
+        ? null
+        : (view.gatewayReason ?? (connected ? "tunnel-not-published" : "channel-disconnected"));
+    // Last known channel health, with the live socket set as truth: a stored
+    // `connected` with no socket reads disconnected, attempts and last
+    // error retained as the reason.
+    const channel: ChannelHealthView | null =
+      view.channel === null || connected || view.channel.status !== "connected"
+        ? view.channel
+        : { ...view.channel, status: "disconnected", retrying: false, nextRetryAt: null };
     return {
       slot: view.slot,
       desired,
@@ -1943,6 +1980,8 @@ export class PoolObject implements DurableObject {
       allowance: view.allowance,
       runId: view.runId,
       gateway: view.gateway,
+      channel,
+      gatewayReason,
       holdUntil: view.holdUntil,
       connectedAt: view.connectedAt,
       lastSeen: view.lastSeen,
@@ -2263,6 +2302,8 @@ function migrateSlot(
     allowance: typeof record.allowance === "number" ? record.allowance : null,
     runId: typeof record.runId === "string" ? record.runId : null,
     gateway: readGateway(record.gateway),
+    channel: readChannelHealth(record.channel),
+    gatewayReason: readGatewayReason(record.gatewayReason),
     holdUntil: typeof record.holdUntil === "number" ? record.holdUntil : null,
     connectedAt: typeof record.connectedAt === "number" ? record.connectedAt : null,
     lastSeen: typeof record.lastSeen === "number" ? record.lastSeen : now,
@@ -2476,6 +2517,57 @@ function readGateway(value: unknown): GatewayAddress | null {
     return null;
   }
   return { host: address.host, port: address.port };
+}
+
+const CHANNEL_STATUSES = ["connected", "connecting", "retrying", "disconnected"] as const;
+const GATEWAY_NULL_REASONS = [
+  "channel-disconnected",
+  "tunnel-not-published",
+  "tunnel-failed",
+  "lease-credential-missing",
+] as const;
+
+/**
+ * A runner's channel-health view, kept only when every field is well-typed.
+ * Anything else (a runner predating the field, or a malformed view) reads
+ * as unknown, never as a guessed status.
+ */
+function readChannelHealth(value: unknown): ChannelHealthView | null {
+  if (value === null || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  const status = record.status;
+  if (typeof status !== "string" || !(CHANNEL_STATUSES as readonly string[]).includes(status)) {
+    return null;
+  }
+  if (typeof record.firstDialFailed !== "boolean" || typeof record.retrying !== "boolean") {
+    return null;
+  }
+  if (typeof record.attempts !== "number" || !Number.isInteger(record.attempts) || record.attempts < 0) {
+    return null;
+  }
+  if (record.lastError !== null && typeof record.lastError !== "string") return null;
+  if (
+    record.nextRetryAt !== undefined &&
+    record.nextRetryAt !== null &&
+    typeof record.nextRetryAt !== "number"
+  ) {
+    return null;
+  }
+  return {
+    status: status as ChannelHealthView["status"],
+    firstDialFailed: record.firstDialFailed,
+    attempts: record.attempts,
+    retrying: record.retrying,
+    lastError: record.lastError as string | null,
+    ...(record.nextRetryAt === undefined ? {} : { nextRetryAt: record.nextRetryAt as number | null }),
+  };
+}
+
+/** A named gateway-null reason, kept only when it is one of the known four. */
+function readGatewayReason(value: unknown): GatewayNullReason | null {
+  return typeof value === "string" && (GATEWAY_NULL_REASONS as readonly string[]).includes(value)
+    ? (value as GatewayNullReason)
+    : null;
 }
 
 /** Two reports name the same endpoint; a different loopback port is a move. */

@@ -189,6 +189,19 @@ export interface SlotView {
   /** The Gateway this Slot published, or null while it runs none. */
   gateway: GatewayAddress | null;
   /**
+   * The runner's last reported channel health (ticket 03), or null when no
+   * report has carried one. While no runner socket is attached a stored
+   * `connected` reads as `disconnected` here; attempts and last error stay
+   * as the last known reason.
+   */
+  channel?: ChannelHealthView | null;
+  /**
+   * Why `gateway` is null, named so a blank gateway is never unexplained.
+   * `null` exactly when a gateway is published. Optional for snapshots
+   * written before the field existed.
+   */
+  gatewayReason?: GatewayNullReason | null;
+  /**
    * Epoch ms when the runner's hold ends, set from the same deadline its hold
    * loop uses. A Lease never outlives it; null before the hold and after it.
    */
@@ -321,7 +334,11 @@ export type ChannelStatus = "connected" | "connecting" | "retrying" | "disconnec
 /** The runner's channel-health view: first-dial failure and retry state, kept with the report. */
 export interface ChannelHealthView {
   status: ChannelStatus;
-  /** True when the first dial failed and the channel is still working to connect. */
+  /**
+   * True once the first dial failed before the channel ever opened. Retained
+   * as history (with `attempts`) after a later dial succeeds, so a recovered
+   * slot still shows that its first dial failed.
+   */
   firstDialFailed: boolean;
   /** Connection attempts made so far. */
   attempts: number;

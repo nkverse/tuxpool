@@ -140,8 +140,12 @@ if (poolReady) {
     await channel.start();
     log(`pool channel: connected as ${slot}`);
   } catch (error) {
-    // A control-plane outage must not stop the pool from building.
-    log(`pool channel unavailable (${(error as Error).message})`);
+    // A control-plane outage must not stop the pool from building. The
+    // channel keeps retrying in the background and delivers the latest
+    // report when it connects, so this line is a delay, never a death.
+    log(
+      `pool channel unavailable (${(error as Error).message}); retrying in the background`,
+    );
   }
 }
 
