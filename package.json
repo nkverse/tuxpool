@@ -38,7 +38,7 @@
     "deploy": "node --env-file-if-exists=.env --import tsx scripts/deploy.mts",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
     "pretest": "npm run preflight",
-    "test": "node --import tsx --test --test-timeout=60000 'src/**/*.test.ts' 'web/src/**/*.test.ts' 'packages/**/*.test.ts' 'scripts/**/*.test.ts'"
+    "test": "node --import tsx --test --test-timeout=180000 'src/**/*.test.ts' 'web/src/**/*.test.ts' 'packages/**/*.test.ts' 'scripts/**/*.test.ts'"
   },
   "dependencies": {
     "xstate": "^5.33.4"

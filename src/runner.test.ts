@@ -5,6 +5,13 @@
  * root's egress address (docs/measurements.md §2), so `roots × branch` leasable
  * exits cost `roots` home changes. Sharing one home allowance with the children
  * was the bug these tests pin: `roots: 10, branch: 5` stopped at ten changes.
+ *
+ * This file takes about a minute end to end: most cases hold a Slot for a
+ * fraction of a minute of real time (`holdMinutes` 0.005-0.1) while refill and
+ * cooldown choreography plays out over real loopback sockets, and several
+ * cases assert on real elapsed time. The holds are the behaviour under test,
+ * so they stay real-time; the suite's per-file `--test-timeout` in
+ * `package.json` is 180 s to leave margin over that runtime.
  */
 import assert from "node:assert/strict";
 import test from "node:test";
