@@ -255,6 +255,18 @@ export interface PoolCounts {
   duplicatesRemoved: number;
 }
 
+/**
+ * The spawn caps, single-sourced: the pool config and the cockpit editor both
+ * read these bounds and defaults instead of mirroring literals.
+ */
+export const HARD_MAX_CONCURRENT_RUNNERS = 5;
+export const DEFAULT_RUNNER_MINUTES_CEILING = 720;
+export const DEFAULT_RUNNER_MINUTES_RESERVE = 55;
+export const DEFAULT_REFILL_BUDGET = 10;
+export const RUNNER_MINUTES_CEILING_MAX = 10_080;
+export const RUNNER_MINUTES_RESERVE_MAX = 1_440;
+export const REFILL_BUDGET_MAX = 50;
+
 export interface PoolDefaults {
   /** ISO-2 country code, or `any`. */
   country: string;
@@ -270,7 +282,12 @@ export interface PoolDefaults {
   maxConcurrentRunners?: number;
   /** Daily runner-minutes backstop ceiling; absent means the provisional 720. */
   runnerMinutesCeilingMinutes?: number;
-  /** Per-cycle runner-minutes reserve taken before dispatch; absent means 55. */
+  /**
+   * Per-cycle runner-minutes reserve floor taken before dispatch; absent
+   * means 55. The reserve actually held is at least the derived
+   * build-window-plus-hold estimate for the dispatch, so a long hold can
+   * never reserve less than its cycle can burn.
+   */
   runnerMinutesReserveMinutes?: number;
   /** Trees one refill pass may buy; absent means the raised default of ten. */
   refillBudget?: number;

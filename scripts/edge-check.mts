@@ -1428,11 +1428,22 @@ async function main(): Promise<void> {
         body: JSON.stringify(body),
       });
 
-    // The fresh-pool document is one slot; keep the checks on that document.
+    // The fresh-pool document is the raised two-slot baseline with the spawn
+    // caps filled; keep the checks on that document.
     const baseSlots = ["slot-0"];
     const defaultDoc: PoolConfig = {
-      slots: baseSlots,
-      defaults: { country: "US", roots: 10, branch: 10, holdMinutes: 30, maxCycles: 500 },
+      slots: ["slot-0", "slot-1"],
+      defaults: {
+        country: "US",
+        roots: 10,
+        branch: 10,
+        holdMinutes: 30,
+        maxCycles: 500,
+        maxConcurrentRunners: 5,
+        runnerMinutesCeilingMinutes: 720,
+        runnerMinutesReserveMinutes: 55,
+        refillBudget: 10,
+      },
       updatedAt: 0,
     };
 
@@ -1458,7 +1469,13 @@ async function main(): Promise<void> {
     assert.equal(written.status, 200, `PUT /v1/config failed: ${writtenText.slice(0, 200)}`);
     const stored = JSON.parse(writtenText) as PoolConfig;
     assert.deepEqual(stored.slots, custom.slots);
-    assert.deepEqual(stored.defaults, custom.defaults);
+    assert.deepEqual(stored.defaults, {
+      ...custom.defaults,
+      maxConcurrentRunners: 5,
+      runnerMinutesCeilingMinutes: 720,
+      runnerMinutesReserveMinutes: 55,
+      refillBudget: 10,
+    });
     assert.ok(typeof stored.updatedAt === "number" && stored.updatedAt > 0);
     assert.deepEqual(await readConfig(), stored);
     ok("PUT stores the complete document and GET reads it back");

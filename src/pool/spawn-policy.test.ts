@@ -15,6 +15,8 @@ import type { FreshYieldView } from "./protocol.ts";
 import {
   decideSpawn,
   deriveFreshYield,
+  derivedRunnerMinutesReserve,
+  effectiveRunnerMinutesReserve,
   emptyRunnerMinutesLedger,
   isSupplyHealthy,
   reconcileRunnerMinutes,
@@ -366,12 +368,57 @@ test("the ledger rolls over at the UTC day boundary and drops stale reservations
   assert.equal(view.headroomMinutes, 665);
 });
 
+test("a long reservation (derived reserve plus buffer) survives the day roll", () => {
+  const now = Date.UTC(2026, 11, 12, 0, 30);
+  // A hold=180 cycle derives a 205-minute reserve; dispatched three hours
+  // ago it is still legitimate (20 build + 180 hold + allowance), so the
+  // roll must keep reserving it instead of overstating headroom.
+  const longAgo = now - 180 * MINUTE;
+  const tooAgo = now - 240 * MINUTE;
+  let ledger = reserveRunnerMinutes(emptyRunnerMinutesLedger(longAgo), "slot-a", 205, longAgo);
+  ledger = reserveRunnerMinutes(ledger, "slot-b", 205, tooAgo);
+  ledger = { ...ledger, consumedMinutes: 600 };
+  const view = runnerMinutesView(ledger, 720, now);
+  assert.equal(view.consumedMinutes, 0, "yesterday's spend does not carry into today");
+  assert.equal(view.reservedMinutes, 205, "only the still-legitimate long reservation carries over");
+  assert.equal(view.headroomMinutes, 515);
+});
+
 test("headroom never reads negative when actuals pass the ceiling", () => {
   const ledger = reserveRunnerMinutes(emptyRunnerMinutesLedger(T0), "slot-a", 55, T0);
   const { ledger: settled } = reconcileRunnerMinutes(ledger, "slot-a", T0 + 800 * MINUTE);
   const view = runnerMinutesView(settled, 720, T0);
   assert.equal(view.consumedMinutes, 800);
   assert.equal(view.headroomMinutes, 0);
+});
+
+test("the reserve derives from the build window, the hold and a setup allowance", () => {
+  assert.equal(derivedRunnerMinutesReserve(30), 55, "20 build + 30 hold + 5 setup is the raised-default reserve");
+  assert.equal(derivedRunnerMinutesReserve(180), 205, "a 180-minute hold reserves 205, not the fixed 55");
+  assert.equal(effectiveRunnerMinutesReserve(30), 55);
+  assert.equal(
+    effectiveRunnerMinutesReserve(180, 55),
+    205,
+    "the derived hold reserve wins over the configured floor",
+  );
+  assert.equal(
+    effectiveRunnerMinutesReserve(30, 100),
+    100,
+    "an operator reserve above the derived floor still holds",
+  );
+});
+
+test("the effective config reserve reflects a 180-minute configured hold", () => {
+  const base = { country: "US", roots: 10, branch: 10, holdMinutes: 180, maxCycles: 500 };
+  assert.equal(spawnPolicyConfig(base).runnerMinutesReserveMinutes, 205);
+});
+
+test("a dispatch whose derived reserve would breach the ceiling after projection is paced", () => {
+  const decision = decideSpawn(
+    input({ concurrentRunners: 0, inventory: 0, demand: 3, consumedMinutes: 600, holdMinutes: 180 }),
+  );
+  assert.equal(decision.outcome, "paced", "600 consumed plus the 205 derived reserve breaches 720");
+  assert.equal(decision.reason, "runner-minutes-backstop");
 });
 
 test("inventory above demand refuses a spawn inside the baseline as speculative", () => {

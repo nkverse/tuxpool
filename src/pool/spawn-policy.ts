@@ -41,6 +41,38 @@ export interface SpawnPolicyConfig {
   runnerMinutesReserveMinutes: number;
 }
 
+/** Build window reserved per cycle: the building deadline, worst case. */
+const BUILD_WINDOW_MINUTES = 20;
+/** Setup and teardown allowance reserved per cycle, on top of build and hold. */
+const SETUP_ALLOWANCE_MINUTES = 5;
+/**
+ * Slack past a reservation's own minutes before a day roll may drop it as
+ * stale. A legitimate cycle is build (at most the window above) plus hold
+ * (at most the configured cap), so derived reserve plus this buffer is the
+ * longest a real reservation can live.
+ */
+const RESERVATION_BUFFER_MINUTES = 30;
+
+/** The reserve a cycle with this hold can burn: build window + hold + setup. */
+export function derivedRunnerMinutesReserve(holdMinutes: number): number {
+  return BUILD_WINDOW_MINUTES + holdMinutes + SETUP_ALLOWANCE_MINUTES;
+}
+
+/**
+ * The reserve actually held for one dispatch: the derived estimate for its
+ * hold, floored at the operator-configured reserve. At the raised defaults
+ * (30-minute hold) the derived figure is the familiar 55; at a 180-minute
+ * hold it is 205, so no reachable hold can outrun the ceiling check.
+ */
+export function effectiveRunnerMinutesReserve(
+  holdMinutes: number | undefined,
+  configuredReserveMinutes?: number,
+): number {
+  const floor = configuredReserveMinutes ?? DEFAULT_RUNNER_MINUTES_RESERVE;
+  if (holdMinutes === undefined || !Number.isFinite(holdMinutes)) return floor;
+  return Math.max(floor, derivedRunnerMinutesReserve(holdMinutes));
+}
+
 /** The pool facts one spawn decision is made from. */
 export interface SpawnPolicyInput {
   concurrentRunners: number;
@@ -50,6 +82,10 @@ export interface SpawnPolicyInput {
   consumedMinutes: number;
   reservedMinutes: number;
   config: SpawnPolicyConfig;
+  /** The dispatch's hold; when present the reserve derives from it. */
+  holdMinutes?: number;
+  /** An already-derived per-dispatch reserve, when the caller computed one. */
+  reserveMinutes?: number;
 }
 
 /** Effective caps for a pool document; the maximum can never pass the hard five. */
@@ -63,8 +99,10 @@ export function spawnPolicyConfig(defaults: PoolDefaults): SpawnPolicyConfig {
     maxConcurrentRunners: max,
     runnerMinutesCeilingMinutes:
       defaults.runnerMinutesCeilingMinutes ?? DEFAULT_RUNNER_MINUTES_CEILING,
-    runnerMinutesReserveMinutes:
-      defaults.runnerMinutesReserveMinutes ?? DEFAULT_RUNNER_MINUTES_RESERVE,
+    runnerMinutesReserveMinutes: effectiveRunnerMinutesReserve(
+      defaults.holdMinutes,
+      defaults.runnerMinutesReserveMinutes,
+    ),
   };
 }
 
@@ -143,9 +181,6 @@ export interface RunnerMinutesLedger {
   reservations: RunnerMinuteReservation[];
 }
 
-/** How long a reservation may outlive its dispatch day before it is stale. */
-const STALE_RESERVATION_MS = 2 * 60 * 60_000;
-
 function ledgerDay(now: number): string {
   return new Date(now).toISOString().slice(0, 10);
 }
@@ -155,9 +190,13 @@ export function emptyRunnerMinutesLedger(now: number): RunnerMinutesLedger {
 }
 
 /**
- * The ledger as of `now`: a new UTC day zeroes consumption. Reservations
- * from the last two hours carry over (a legitimate cycle crossing midnight);
- * older ones are stale holds whose cycle is certainly over.
+ * The ledger as of `now`: a new UTC day zeroes consumption. A reservation
+ * carries over while its own lifetime runs: its derived minutes (build +
+ * hold + setup, at least the configured floor) plus a buffer. A legitimate
+ * long cycle crossing midnight (build at most 20 minutes, hold at most
+ * 180) therefore still reserves after the roll, so headroom is never
+ * overstated by dropping it; only a reservation older than any cycle it
+ * could belong to is stale.
  */
 export function rollRunnerMinutesLedger(
   ledger: RunnerMinutesLedger,
@@ -169,7 +208,9 @@ export function rollRunnerMinutesLedger(
     day,
     consumedMinutes: 0,
     reservations: ledger.reservations.filter(
-      (reservation) => reservation.dispatchedAt > now - STALE_RESERVATION_MS,
+      (reservation) =>
+        reservation.dispatchedAt >
+        now - (reservation.reservedMinutes + RESERVATION_BUFFER_MINUTES) * 60_000,
     ),
   };
 }
@@ -297,9 +338,14 @@ export function decideSpawn(input: SpawnPolicyInput): SpawnDecisionView {
   }
 
   // The backstop last: it paces an approved spawn whose new reserve would
-  // breach the ceiling, and never decides on minutes alone.
+  // breach the ceiling, and never decides on minutes alone. The reserve is
+  // the dispatch's own derived figure (its hold projected), so a long hold
+  // paces now instead of blowing the ceiling at reconciliation.
+  const reserveMinutes =
+    input.reserveMinutes ??
+    effectiveRunnerMinutesReserve(input.holdMinutes, config.runnerMinutesReserveMinutes);
   const wouldExceed =
-    input.consumedMinutes + input.reservedMinutes + config.runnerMinutesReserveMinutes >
+    input.consumedMinutes + input.reservedMinutes + reserveMinutes >
     config.runnerMinutesCeilingMinutes;
   if (wouldExceed) {
     return { outcome: "paced", reason: "runner-minutes-backstop", ...base };

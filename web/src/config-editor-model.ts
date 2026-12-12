@@ -9,7 +9,16 @@
  * that passes them is still validated again by `PUT /v1/config`.
  */
 
-import type { PoolConfig } from "@tuxpool/protocol";
+import {
+  DEFAULT_REFILL_BUDGET,
+  DEFAULT_RUNNER_MINUTES_CEILING,
+  DEFAULT_RUNNER_MINUTES_RESERVE,
+  HARD_MAX_CONCURRENT_RUNNERS,
+  REFILL_BUDGET_MAX,
+  RUNNER_MINUTES_CEILING_MAX,
+  RUNNER_MINUTES_RESERVE_MAX,
+  type PoolConfig,
+} from "@tuxpool/protocol";
 import { boundsError } from "./validation-bounds.ts";
 
 export const MAX_SLOTS = 50;
@@ -44,10 +53,10 @@ const SPAWN_CAP_FIELDS: readonly SpawnCapField[] = [
 ];
 
 const SPAWN_CAP_BOUNDS: Record<SpawnCapField, { min: number; max: number }> = {
-  maxConcurrentRunners: { min: 1, max: 5 },
-  runnerMinutesCeilingMinutes: { min: 1, max: 10080 },
-  runnerMinutesReserveMinutes: { min: 1, max: 1440 },
-  refillBudget: { min: 1, max: 50 },
+  maxConcurrentRunners: { min: 1, max: HARD_MAX_CONCURRENT_RUNNERS },
+  runnerMinutesCeilingMinutes: { min: 1, max: RUNNER_MINUTES_CEILING_MAX },
+  runnerMinutesReserveMinutes: { min: 1, max: RUNNER_MINUTES_RESERVE_MAX },
+  refillBudget: { min: 1, max: REFILL_BUDGET_MAX },
 };
 
 /** The operator-facing range for one spawn cap, for example `1–5`. */
@@ -67,7 +76,7 @@ export function spawnCapFieldError(field: SpawnCapField, value: number | null): 
     Number.isInteger(value) &&
     value > SPAWN_CAP_BOUNDS.maxConcurrentRunners.max
   ) {
-    return "defaults.maxConcurrentRunners must be no more than the hard maximum of 5 concurrent runners";
+    return `defaults.maxConcurrentRunners must be no more than the hard maximum of ${HARD_MAX_CONCURRENT_RUNNERS} concurrent runners`;
   }
   const { min, max } = SPAWN_CAP_BOUNDS[field];
   return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max
@@ -183,9 +192,12 @@ export function defaultsDraft(config: PoolConfig): DefaultsDraft {
     branch: config.defaults.branch,
     holdMinutes: config.defaults.holdMinutes,
     maxCycles: config.defaults.maxCycles,
-    maxConcurrentRunners: config.defaults.maxConcurrentRunners ?? 5,
-    runnerMinutesCeilingMinutes: config.defaults.runnerMinutesCeilingMinutes ?? 720,
-    runnerMinutesReserveMinutes: config.defaults.runnerMinutesReserveMinutes ?? 55,
-    refillBudget: config.defaults.refillBudget ?? 10,
+    maxConcurrentRunners:
+      config.defaults.maxConcurrentRunners ?? HARD_MAX_CONCURRENT_RUNNERS,
+    runnerMinutesCeilingMinutes:
+      config.defaults.runnerMinutesCeilingMinutes ?? DEFAULT_RUNNER_MINUTES_CEILING,
+    runnerMinutesReserveMinutes:
+      config.defaults.runnerMinutesReserveMinutes ?? DEFAULT_RUNNER_MINUTES_RESERVE,
+    refillBudget: config.defaults.refillBudget ?? DEFAULT_REFILL_BUDGET,
   };
 }

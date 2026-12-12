@@ -436,6 +436,22 @@ test("the row names runner-minutes consumed, reserved, ceiling and headroom", ()
     "120 consumed · 110 reserved · ceiling 720 · headroom 490 min",
   );
   assert.equal(slotRowModel(slot({}), NOW).runnerMinutesLabel, null);
+  const fresh = slotRowModel(
+    slot({
+      runnerMinutes: {
+        consumedMinutes: 0,
+        reservedMinutes: 0,
+        ceilingMinutes: 720,
+        headroomMinutes: 720,
+      },
+    }),
+    NOW,
+  );
+  assert.equal(
+    fresh.runnerMinutesLabel,
+    "0 consumed · 0 reserved · ceiling 720 · headroom 720 min",
+    "a fresh day shows the zero view as numbers, not a blank",
+  );
 });
 
 test("formatAge is compact and never negative", () => {

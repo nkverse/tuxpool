@@ -13,6 +13,7 @@ import {
   MAX_SLOTS,
   buildDispatchInputs,
   defaultPoolConfig,
+  migrateLegacyDefaultPoolConfig,
   validatePoolConfig,
   validateStartParams,
   type PoolConfig,
@@ -106,6 +107,48 @@ test("a document written before the spawn caps existed still validates", () => {
     updatedAt: 7,
   };
   assert.equal(validatePoolConfig(legacy), null);
+});
+
+test("a stored legacy default document raises to the two-slot baseline on load", () => {
+  const legacy: PoolConfig = {
+    slots: ["slot-0"],
+    defaults: { country: "US", roots: 10, branch: 10, holdMinutes: 30, maxCycles: 500 },
+    updatedAt: 7,
+  };
+  const migrated = migrateLegacyDefaultPoolConfig(legacy);
+  assert.deepEqual(migrated.slots, ["slot-0", "slot-1"]);
+  assert.deepEqual(migrated.defaults, legacy.defaults);
+  assert.equal(migrated.updatedAt, 7);
+});
+
+test("a customized one-slot document is untouched by the baseline migration", () => {
+  const customized: PoolConfig = {
+    slots: ["slot-0"],
+    defaults: { country: "DE", roots: 10, branch: 10, holdMinutes: 30, maxCycles: 500 },
+    updatedAt: 7,
+  };
+  assert.deepEqual(migrateLegacyDefaultPoolConfig(customized), customized);
+});
+
+test("a one-slot document carrying spawn caps is operator-set and untouched", () => {
+  // Spawn-cap fields are the version marker: every document written since
+  // they existed carries them, so its slot count is a deliberate choice.
+  const current: PoolConfig = {
+    slots: ["slot-0"],
+    defaults: {
+      country: "US",
+      roots: 10,
+      branch: 10,
+      holdMinutes: 30,
+      maxCycles: 500,
+      maxConcurrentRunners: 5,
+      runnerMinutesCeilingMinutes: 720,
+      runnerMinutesReserveMinutes: 55,
+      refillBudget: 10,
+    },
+    updatedAt: 9,
+  };
+  assert.deepEqual(migrateLegacyDefaultPoolConfig(current), current);
 });
 
 test("valid documents pass validation, including an empty slot list", () => {

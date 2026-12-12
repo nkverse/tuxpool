@@ -180,6 +180,70 @@ test("an exit-ready event settles the exit before its tree finishes building", a
   }
 });
 
+test("a shadowed ready exit during the build triggers a refill before the build completes", async () => {
+  // Home bucket pays for exactly the two build Roots; each Root bucket pays
+  // for its two build Children plus one replacement. Root 0's first Child
+  // (.11) is shadowed by an older live record, so its ready reaction drops
+  // it mid-build and requests a refill. With a one-purchase pass budget the
+  // refill buys the replacement Child (.13) before Root 1 builds: Root 1's
+  // first Child probe (.15) must already see the refill's building reports
+  // on top of Root 0's, not Root 0's alone.
+  const relay = await FakeRelay.start({
+    changes: distinctChanges(12),
+    changesUsed: 0,
+    changesLimit: 10,
+    viaExitChangesUsed: 7,
+    tunnelHosts: TUNNELS,
+  });
+  const registry = new RecordingRegistry();
+  const reports: RunnerReport[] = [];
+  let buildingReportsAtProbe15: number | null = null;
+  try {
+    await registry.register({
+      ip: "198.51.100.11",
+      port: 40_000,
+      country: "US",
+      city: null,
+      slot: "other",
+      bucket: null,
+      live: true,
+      firstSeen: Date.now() - 60_000,
+      lastSeen: Date.now(),
+    } as never);
+    const result = await runSlot({
+      ...slotOptions(relay, {
+        roots: 2,
+        branch: 2,
+        refillBudget: 1,
+        bucketReader: async () => freshBucket(2),
+        probeIntervalMs: 60_000,
+        heartbeatMs: 60_000,
+      }),
+      registry,
+      slot: "local",
+      probe: async (input) => {
+        if (input.ip === "198.51.100.15" && buildingReportsAtProbe15 === null) {
+          buildingReportsAtProbe15 = reports.filter(
+            (report) => report.phase === "building",
+          ).length;
+        }
+        return { kind: "ok", ip: input.ip, country: "US" };
+      },
+      report: (report) => {
+        reports.push(report);
+      },
+    });
+    assert.equal(result.reason, "hold-complete");
+    assert.ok(
+      (buildingReportsAtProbe15 ?? 0) >= 2,
+      "the refill bought and published between Root 0 and Root 1",
+    );
+    assert.equal(relay.stats().changeRequests, 7);
+  } finally {
+    await relay.close();
+  }
+});
+
 test("a definitive exit death publishes in the same turn, with no heartbeat advancing", async () => {
   // Two Changes on the Root Bucket: the two build Children. One home Change:
   // the build Root. After the build neither bucket can pay, so the refill

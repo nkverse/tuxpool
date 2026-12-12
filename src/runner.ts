@@ -908,52 +908,6 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     }
   };
 
-  // The sequential build settles and publishes after every Root, so exits are
-  // visible as they register instead of only once the whole forest is built.
-  // Builders settled here are not settled again by the post-build pass below;
-  // the heartbeat re-settle still runs in hold, as before.
-  const settledInBuild = new Set<TreeBuilder>();
-  let droppedInBuild = 0;
-  for (let root = 0; root < roots; root += 1) {
-    await applyCommands();
-    if (stopRequested || draining) break;
-
-    const builder = createBuilder();
-    builders.push(builder);
-    buildingBuilders.add(builder);
-
-    let report: TreeReport;
-    try {
-      report = await builder.build();
-    } catch (error) {
-      buildingBuilders.delete(builder);
-      log(`root ${root + 1}/${roots} failed: ${(error as Error).message}`);
-      builder.stop();
-      break;
-    }
-    buildingBuilders.delete(builder);
-    reports.push(report);
-
-    log(
-      `root ${root + 1}/${roots}: ${report.ready} ready, ${report.leasable} leasable, ` +
-        `${report.changesSpent} changes`,
-    );
-
-    droppedInBuild += await settleBuilder(builder);
-    settledInBuild.add(builder);
-    publish();
-
-    if (report.ready === 0) {
-      builder.stop();
-      budgetHit = true;
-      break;
-    }
-  }
-
-  // Refill restores up to this floor. A build that came up short is still the
-  // budget-exhausted outcome, not a hold.
-  const builtRoots = reports.length;
-
   /** Trees with a live depth-0 exit: the productive shape a refill pass restores. */
   const liveRootCount = (): number =>
     builders.filter((builder) => builder.snapshot().exits.some((exit) => exit.depth === 0)).length;
@@ -1096,6 +1050,71 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     }
   };
 
+  // The sequential build settles and publishes after every Root, so exits are
+  // visible as they register instead of only once the whole forest is built.
+  // Builders settled here are not settled again by the post-build pass below;
+  // the heartbeat re-settle still runs in hold, as before.
+  const settledInBuild = new Set<TreeBuilder>();
+  let droppedInBuild = 0;
+  let flushedDroppedInBuild = 0;
+  for (let root = 0; root < roots; root += 1) {
+    await applyCommands();
+    if (stopRequested || draining) break;
+
+    const builder = createBuilder();
+    builders.push(builder);
+    buildingBuilders.add(builder);
+
+    let report: TreeReport;
+    try {
+      report = await builder.build();
+    } catch (error) {
+      buildingBuilders.delete(builder);
+      log(`root ${root + 1}/${roots} failed: ${(error as Error).message}`);
+      builder.stop();
+      break;
+    }
+    buildingBuilders.delete(builder);
+    reports.push(report);
+
+    log(
+      `root ${root + 1}/${roots}: ${report.ready} ready, ${report.leasable} leasable, ` +
+        `${report.changesSpent} changes`,
+    );
+
+    droppedInBuild += await settleBuilder(builder);
+    settledInBuild.add(builder);
+    publish();
+
+    if (report.ready === 0) {
+      builder.stop();
+      budgetHit = true;
+      break;
+    }
+
+    // Reactions from events during this build (a ready exit dropped as
+    // shadowed, a definitive death) requested a refill while `pendingRefill`
+    // waited for the post-build pass. Run that pass now, between Roots, so
+    // the replacement is bought before the rest of the build rather than
+    // after it. The per-Root publish above already happened, and the
+    // shadowed-root deferral settled with this Root, so neither invariant
+    // changes; the pass itself keeps its budget, allowance and supply gates.
+    await flushReactions();
+    if (
+      (pendingRefill || droppedInBuild > flushedDroppedInBuild) &&
+      !stopRequested &&
+      !draining
+    ) {
+      flushedDroppedInBuild = droppedInBuild;
+      await refill();
+      await flushReactions();
+    }
+  }
+
+  // Refill restores up to this floor. A build that came up short is still the
+  // budget-exhausted outcome, not a hold.
+  const builtRoots = reports.length;
+
   /**
    * Hand every held exit back when the slot ends. A crashed runner is covered by
    * the registry's TTL; a graceful stop must not leave dead addresses in the pool
@@ -1173,8 +1192,9 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   }
   // An exit the ready reaction settled and dropped mid-build is absent from
   // the snapshots above, so its drop is visible only as a pending request.
+  // Drops the between-Roots pass already flushed do not buy a second time.
   await flushReactions();
-  if (droppedBeforeHold > 0 || pendingRefill) await refill();
+  if (droppedBeforeHold > flushedDroppedInBuild || pendingRefill) await refill();
 
   const snapshots = builders.map((builder) => builder.snapshot());
   const uniqueIps = new Set(snapshots.flatMap((snap) => snap.exits.map((exit) => exit.ip))).size;

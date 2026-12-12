@@ -1778,12 +1778,12 @@ test("a finishing cycle reconciles to actual minutes, and its pool replacement f
   assert.deepEqual(
     finished?.runnerMinutes,
     {
-      consumedMinutes: 710,
-      reservedMinutes: 0,
+      consumedMinutes: 700,
+      reservedMinutes: 55,
       ceilingMinutes: 720,
-      headroomMinutes: 10,
+      headroomMinutes: 0,
     },
-    "the early finish returns the unused reserve to headroom",
+    "the close alone settles nothing: only a replacement dispatch proves the cycle finished",
   );
 
   runner.closed = true;
@@ -1797,6 +1797,265 @@ test("a finishing cycle reconciles to actual minutes, and its pool replacement f
   const replaced = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
   assert.equal(replaced?.spawnDecision?.outcome, "paced");
   assert.equal(replaced?.spawnDecision?.reason, "runner-minutes-backstop");
+});
+
+test("a replacement dispatch reconciles the finished cycle before reserving, so actuals face the backstop", async () => {
+  const today = new Date().toISOString().slice(0, 10);
+  const runner = runnerSocketFor("slot-a");
+  const fake = fakeContext(
+    storedState({
+      config: { slots: ["slot-a"], defaults: defaultPoolConfig(0).defaults, updatedAt: 1 },
+      slots: { "slot-a": holdingSlot("slot-a") },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+      spawnLedger: {
+        day: today,
+        consumedMinutes: 655,
+        reservations: [
+          { slot: "slot-a", reservedMinutes: 55, dispatchedAt: Date.now() - 10 * MINUTE + 5_000 },
+        ],
+      },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  await settle();
+  await pool.webSocketClose(runner as unknown as WebSocket);
+  runner.closed = true;
+
+  const stub = stubDispatchFetch();
+  try {
+    await pool.alarm();
+  } finally {
+    stub.restore();
+  }
+  // Projected: 655 + 10 actual = 665 consumed, + 55 new reserve = 720 exactly.
+  assert.equal(stub.calls.length, 1, "the replacement fits exactly once the finished cycle reconciles");
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
+  assert.deepEqual(slot?.runnerMinutes, {
+    consumedMinutes: 665,
+    reservedMinutes: 55,
+    ceilingMinutes: 720,
+    headroomMinutes: 0,
+  });
+});
+
+test("a transient socket close does not settle the reservation; the channel reconnects the same cycle", async () => {
+  const today = new Date().toISOString().slice(0, 10);
+  const runner = runnerSocketFor("slot-a");
+  const fake = fakeContext(
+    storedState({
+      config: { slots: ["slot-a"], defaults: defaultPoolConfig(0).defaults, updatedAt: 1 },
+      slots: { "slot-a": holdingSlot("slot-a") },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+      spawnLedger: {
+        day: today,
+        consumedMinutes: 700,
+        reservations: [
+          { slot: "slot-a", reservedMinutes: 55, dispatchedAt: Date.now() - 10 * MINUTE + 5_000 },
+        ],
+      },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  await settle();
+
+  await pool.webSocketClose(runner as unknown as WebSocket);
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
+  assert.deepEqual(
+    slot?.runnerMinutes,
+    {
+      consumedMinutes: 700,
+      reservedMinutes: 55,
+      ceilingMinutes: 720,
+      headroomMinutes: 0,
+    },
+    "a holding slot's socket close is a transient channel drop, not a finished cycle",
+  );
+});
+
+test("an owner close after the slot is draining settles the reservation to actual minutes", async () => {
+  const today = new Date().toISOString().slice(0, 10);
+  const runner = runnerSocketFor("slot-a");
+  const fake = fakeContext(
+    storedState({
+      config: { slots: ["slot-a"], defaults: defaultPoolConfig(0).defaults, updatedAt: 1 },
+      slots: { "slot-a": holdingSlot("slot-a", { runtime: "draining" }) },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+      spawnLedger: {
+        day: today,
+        consumedMinutes: 700,
+        reservations: [
+          { slot: "slot-a", reservedMinutes: 55, dispatchedAt: Date.now() - 10 * MINUTE + 5_000 },
+        ],
+      },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  await settle();
+
+  await pool.webSocketClose(runner as unknown as WebSocket);
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
+  assert.deepEqual(slot?.runnerMinutes, {
+    consumedMinutes: 710,
+    reservedMinutes: 0,
+    ceilingMinutes: 720,
+    headroomMinutes: 10,
+  });
+});
+
+test("a fresh day with a configured ceiling shows a real zero quota view, not a blank", async () => {
+  const fake = fakeContext(
+    storedState({
+      config: { slots: ["slot-a"], defaults: defaultPoolConfig(0).defaults, updatedAt: 1 },
+      slots: { "slot-a": lostSlot("slot-a") },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  await settle();
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
+  assert.deepEqual(slot?.runnerMinutes, {
+    consumedMinutes: 0,
+    reservedMinutes: 0,
+    ceilingMinutes: 720,
+    headroomMinutes: 720,
+  });
+});
+
+test("a dispatch under a 180-minute hold reserves the derived 205 minutes at the pool gate", async () => {
+  const defaults = { ...defaultPoolConfig(0).defaults, holdMinutes: 180 };
+  const fake = fakeContext(
+    storedState({
+      config: { slots: ["slot-a"], defaults, updatedAt: 1 },
+      slots: { "slot-a": lostSlot("slot-a") },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  await settle();
+  const stub = stubDispatchFetch();
+  try {
+    await pool.alarm();
+  } finally {
+    stub.restore();
+  }
+  assert.equal(stub.calls.length, 1);
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
+  assert.equal(slot?.runnerMinutes?.reservedMinutes, 205);
+  assert.equal(slot?.runnerMinutes?.headroomMinutes, 515);
+});
+
+test("a stored legacy one-slot default config loads raised to the two-slot baseline", async () => {
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-0"],
+        defaults: { country: "US", roots: 10, branch: 10, holdMinutes: 30, maxCycles: 500 },
+        updatedAt: 7,
+      },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  assert.deepEqual(pool.config().slots, ["slot-0", "slot-1"]);
+});
+
+test("a customized stored one-slot config loads unchanged", async () => {
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-0"],
+        defaults: { country: "DE", roots: 10, branch: 10, holdMinutes: 30, maxCycles: 500 },
+        updatedAt: 7,
+      },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  assert.deepEqual(pool.config().slots, ["slot-0"]);
+  assert.equal(pool.config().defaults.country, "DE");
+});
+
+test("an IP that expired and re-registers inside the yield window counts as a duplicate", async () => {
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-a", "slot-b"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
+      slots: {
+        "slot-a": holdingSlot("slot-a"),
+        "slot-b": holdingSlot("slot-b"),
+      },
+      desired: {
+        "slot-a": { state: "running", updatedAt: NOW },
+        "slot-b": { state: "running", updatedAt: NOW },
+      },
+    }),
+    [runnerSocketFor("slot-a"), runnerSocketFor("slot-b")],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const root = (ip: string, port: number, slot: string) => ({
+    ip,
+    relayHost: "server1.test",
+    port,
+    depth: 0,
+    via: [],
+    country: "US",
+    city: null,
+    slot,
+    bucket: null,
+    live: true,
+    probeOk: true,
+    probeExpiresAt: Date.now() + 60 * MINUTE,
+    firstSeen: Date.now(),
+    lastSeen: Date.now(),
+  });
+  await pool.register(root("203.0.113.77", 1, "slot-a") as never);
+  await pool.unregister("203.0.113.77", 1, "slot-a");
+  await pool.register(root("203.0.113.77", 9, "slot-b") as never);
+  const observations = (fake.state().rootYieldObservations ?? []) as Array<{ outcome: string }>;
+  assert.equal(observations.at(-1)?.outcome, "duplicate");
+});
+
+test("an IP re-registering after the yield window counts as fresh again", async () => {
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-a"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
+      slots: { "slot-a": holdingSlot("slot-a") },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+      recentRootIps: [{ ip: "203.0.113.78", at: Date.now() - 31 * MINUTE }],
+    }),
+    [runnerSocketFor("slot-a")],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  await pool.register({
+    ip: "203.0.113.78",
+    relayHost: "server1.test",
+    port: 3,
+    depth: 0,
+    via: [],
+    country: "US",
+    city: null,
+    slot: "slot-a",
+    bucket: null,
+    live: true,
+    probeOk: true,
+    probeExpiresAt: Date.now() + 60 * MINUTE,
+    firstSeen: Date.now(),
+    lastSeen: Date.now(),
+  } as never);
+  const observations = (fake.state().rootYieldObservations ?? []) as Array<{ outcome: string }>;
+  assert.equal(observations.at(-1)?.outcome, "fresh");
 });
 
 test("the pool arms its replacement check within a named interval shorter than the old cron", async () => {
@@ -4217,7 +4476,12 @@ test("the legacy contract-fixture report without new fields behaves as today", a
   assert.equal(slot?.channel, null);
   assert.equal(slot?.gatewayReason, null);
   assert.equal(slot?.spawnDecision, null);
-  assert.equal(slot?.runnerMinutes, null);
+  assert.deepEqual(slot?.runnerMinutes, {
+    consumedMinutes: 0,
+    reservedMinutes: 0,
+    ceilingMinutes: 720,
+    headroomMinutes: 720,
+  });
 });
 
 test("a mid-build report becomes snapshot state showing partial build progress", async () => {

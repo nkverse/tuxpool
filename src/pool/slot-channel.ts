@@ -90,12 +90,12 @@ export class SlotChannel {
   #stopped = false;
   #timer: ReturnType<typeof setTimeout> | null = null;
   /** Backoff exponent; reset on open. Distinct from the attempt count below. */
-  #attempt = 0;
+  #backoffExponent = 0;
   #startPromise: Promise<void> | null = null;
   // Channel health, reported verbatim onto every report this channel sends.
   #status: ChannelStatus = "disconnected";
   /** Connection attempts started (ticket fetch plus dial), reconnects included. */
-  #attempts = 0;
+  #attemptCount = 0;
   #everOpened = false;
   #firstDialFailed = false;
   #lastError: string | null = null;
@@ -133,7 +133,7 @@ export class SlotChannel {
     return {
       status: this.#status,
       firstDialFailed: this.#firstDialFailed,
-      attempts: this.#attempts,
+      attempts: this.#attemptCount,
       retrying: this.#status === "retrying",
       lastError: this.#lastError,
       nextRetryAt: this.#nextRetryAt,
@@ -179,7 +179,7 @@ export class SlotChannel {
 
   /** One connection attempt begins: count it, and mark a retry as retrying. */
   #beginAttempt(): void {
-    this.#attempts += 1;
+    this.#attemptCount += 1;
     if (this.#status !== "retrying") this.#status = "connecting";
   }
 
@@ -244,7 +244,7 @@ export class SlotChannel {
       if (this.#socket !== socket) return;
       opened = true;
       this.#open = true;
-      this.#attempt = 0;
+      this.#backoffExponent = 0;
       this.#everOpened = true;
       this.#lastError = null;
       this.#nextRetryAt = null;
@@ -298,8 +298,8 @@ export class SlotChannel {
 
   #scheduleReconnect(): void {
     if (this.#stopped || this.#timer !== null) return;
-    const delay = Math.min(this.#maxMs, this.#minMs * 2 ** this.#attempt);
-    this.#attempt += 1;
+    const delay = Math.min(this.#maxMs, this.#minMs * 2 ** this.#backoffExponent);
+    this.#backoffExponent += 1;
     this.#nextRetryAt = this.#now() + delay;
     this.#status = "retrying";
     this.#log(`reconnecting in ${delay}ms`);
