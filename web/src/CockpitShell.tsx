@@ -151,6 +151,7 @@ function SignedInCockpit({
   return (
     <AppShell
       contentPadding={0}
+      mobileNav={{ breakpoint: "md" }}
       sideNav={
         <SideNav
           aria-label="Cockpit navigation"
