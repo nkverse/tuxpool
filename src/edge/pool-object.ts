@@ -44,21 +44,26 @@ import {
 } from "@tuxpool/protocol/machines";
 
 import type {
+  ChannelHealthView,
   ClientMessage,
   CommandAction,
   CommandRecord,
   CommandRequest,
   GatewayAddress,
+  GatewayNullReason,
   Lease,
   LeaseLostReason,
   LeaseView,
   PoolSnapshot,
+  RunnerMinutesQuotaView,
   RunnerReport,
   RuntimeState,
   ServerMessage,
   SlotActionView,
   SlotView,
+  SpawnDecisionView,
   StartParams,
+  SupplyReason,
 } from "../pool/protocol.ts";
 import {
   LEASE_TOKEN_VERSION,
@@ -129,6 +134,20 @@ interface RuntimeSlotView {
   gateway: GatewayAddress | null;
   /** Epoch ms when the Slot's hold ends; null before the hold and after it. */
   holdUntil: number | null;
+  /** The latest report's named supply/saturation reason; null when none was carried. */
+  supplyReason: SupplyReason | null;
+  /** Epoch ms the current saturation cooldown ends; null when none runs. */
+  cooldownEndsAt: number | null;
+  /** Saturation cooldowns the home Bucket has entered in this episode. */
+  cooldownsUsed: number;
+  /** The latest report's channel health; null when none was carried. */
+  channel: ChannelHealthView | null;
+  /** The latest report's own gateway-null reason, before pool derivation. */
+  gatewayReason: GatewayNullReason | null;
+  /** The latest spawn decision a runner reported; null when none was carried. */
+  spawnDecision: SpawnDecisionView | null;
+  /** Runner-minutes quota state a runner reported; null when none was carried. */
+  runnerMinutes: RunnerMinutesQuotaView | null;
   connectedAt: number | null;
   lastSeen: number;
   runtime: RuntimeState;
@@ -985,6 +1004,13 @@ export class PoolObject implements DurableObject {
       runId: null,
       gateway: null,
       holdUntil: null,
+      supplyReason: null,
+      cooldownEndsAt: null,
+      cooldownsUsed: 0,
+      channel: null,
+      gatewayReason: null,
+      spawnDecision: null,
+      runnerMinutes: null,
       connectedAt: null,
       lastSeen: now,
       runtime: intent === "stopped" ? "stopped" : "awaiting-supervisor",
@@ -1772,6 +1798,21 @@ export class PoolObject implements DurableObject {
     view.runId = report.runId ?? view.runId ?? null;
     view.gateway = nextGateway;
     view.holdUntil = typeof report.holdUntil === "number" ? report.holdUntil : null;
+    // Ticket 02: the reasons a report carries are stored, not dropped. Every
+    // report supersedes the last, so an absent field clears that reason.
+    view.supplyReason = readSupplyReason(report.supplyReason);
+    view.cooldownEndsAt =
+      typeof report.cooldownEndsAt === "number" && Number.isFinite(report.cooldownEndsAt)
+        ? report.cooldownEndsAt
+        : null;
+    view.cooldownsUsed =
+      typeof report.cooldownsUsed === "number" && Number.isFinite(report.cooldownsUsed)
+        ? Math.max(0, Math.floor(report.cooldownsUsed))
+        : 0;
+    view.channel = readChannel(report.channel);
+    view.gatewayReason = readGatewayReason(report.gatewayReason);
+    view.spawnDecision = readSpawnDecision(report.spawnDecision);
+    view.runnerMinutes = readRunnerMinutes(report.runnerMinutes);
     view.connected = true;
     view.connectedAt = view.connectedAt ?? now;
     view.lastSeen = now;
@@ -1915,6 +1956,13 @@ export class PoolObject implements DurableObject {
         runId: null,
         gateway: null,
         holdUntil: null,
+        supplyReason: null,
+        cooldownEndsAt: null,
+        cooldownsUsed: 0,
+        channel: null,
+        gatewayReason: null,
+        spawnDecision: null,
+        runnerMinutes: null,
         connectedAt: null,
         lastSeen: intent?.updatedAt ?? now,
         runtime,
@@ -1930,6 +1978,15 @@ export class PoolObject implements DurableObject {
     // The live socket set is the truth; the phase follows the intent when there
     // is no runner left to report one.
     const connected = this.runnerSockets(slot).length > 0;
+    // A null gateway always carries its reason: a published gateway has none,
+    // a missing socket is the channel, and a connected runner that reported no
+    // reason (a legacy report, or one still building) has not published yet.
+    const gatewayReason: GatewayNullReason | null =
+      view.gateway !== null
+        ? null
+        : !connected
+          ? "channel-disconnected"
+          : (view.gatewayReason ?? "tunnel-not-published");
     const presentation = runtimePresentation(view.runtime);
     return {
       slot: view.slot,
@@ -1944,6 +2001,13 @@ export class PoolObject implements DurableObject {
       runId: view.runId,
       gateway: view.gateway,
       holdUntil: view.holdUntil,
+      supplyReason: view.supplyReason,
+      cooldownEndsAt: view.cooldownEndsAt,
+      cooldownsUsed: view.cooldownsUsed,
+      channel: view.channel,
+      gatewayReason,
+      spawnDecision: view.spawnDecision,
+      runnerMinutes: view.runnerMinutes,
       connectedAt: view.connectedAt,
       lastSeen: view.lastSeen,
       runtime: view.runtime,
@@ -2264,6 +2328,19 @@ function migrateSlot(
     runId: typeof record.runId === "string" ? record.runId : null,
     gateway: readGateway(record.gateway),
     holdUntil: typeof record.holdUntil === "number" ? record.holdUntil : null,
+    supplyReason: readSupplyReason(record.supplyReason),
+    cooldownEndsAt:
+      typeof record.cooldownEndsAt === "number" && Number.isFinite(record.cooldownEndsAt)
+        ? record.cooldownEndsAt
+        : null,
+    cooldownsUsed:
+      typeof record.cooldownsUsed === "number" && Number.isFinite(record.cooldownsUsed)
+        ? Math.max(0, Math.floor(record.cooldownsUsed))
+        : 0,
+    channel: readChannel(record.channel),
+    gatewayReason: readGatewayReason(record.gatewayReason),
+    spawnDecision: readSpawnDecision(record.spawnDecision),
+    runnerMinutes: readRunnerMinutes(record.runnerMinutes),
     connectedAt: typeof record.connectedAt === "number" ? record.connectedAt : null,
     lastSeen: typeof record.lastSeen === "number" ? record.lastSeen : now,
     runtime,
@@ -2476,6 +2553,123 @@ function readGateway(value: unknown): GatewayAddress | null {
     return null;
   }
   return { host: address.host, port: address.port };
+}
+
+/** A finite stored/report number, floored for counts; null when not one. */
+function readCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.max(0, Math.floor(value))
+    : null;
+}
+
+/** The named supply reason a report carried, or null when it carried none. */
+function readSupplyReason(value: unknown): SupplyReason | null {
+  return value === "filling" || value === "saturated" || value === "exhausted" || value === "cooling-down"
+    ? value
+    : null;
+}
+
+/** The gateway-null reason a report carried, or null when it carried none. */
+function readGatewayReason(value: unknown): GatewayNullReason | null {
+  return value === "channel-disconnected" ||
+    value === "tunnel-not-published" ||
+    value === "tunnel-failed" ||
+    value === "lease-credential-missing"
+    ? value
+    : null;
+}
+
+/** Channel health from a report, kept only when its status is a known one. */
+function readChannel(value: unknown): ChannelHealthView | null {
+  if (value === null || typeof value !== "object") return null;
+  const channel = value as Record<string, unknown>;
+  if (
+    channel.status !== "connected" &&
+    channel.status !== "connecting" &&
+    channel.status !== "retrying" &&
+    channel.status !== "disconnected"
+  ) {
+    return null;
+  }
+  const nextRetryAt =
+    typeof channel.nextRetryAt === "number" && Number.isFinite(channel.nextRetryAt)
+      ? channel.nextRetryAt
+      : null;
+  return {
+    status: channel.status,
+    firstDialFailed: channel.firstDialFailed === true,
+    attempts: readCount(channel.attempts) ?? 0,
+    retrying: channel.retrying === true,
+    lastError: typeof channel.lastError === "string" ? channel.lastError : null,
+    ...(nextRetryAt === null ? {} : { nextRetryAt }),
+  };
+}
+
+/** The fresh-yield signal inside a spawn decision, or null when malformed. */
+function readFreshYield(value: unknown): SpawnDecisionView["freshYield"] | undefined {
+  if (value === null || typeof value !== "object") return undefined;
+  const yield_ = value as Record<string, unknown>;
+  const recentRoots = readCount(yield_.recentRoots);
+  const freshIps = readCount(yield_.freshIps);
+  const duplicateIps = readCount(yield_.duplicateIps);
+  if (recentRoots === null || freshIps === null || duplicateIps === null) return undefined;
+  const lastFreshAt =
+    typeof yield_.lastFreshAt === "number" && Number.isFinite(yield_.lastFreshAt)
+      ? yield_.lastFreshAt
+      : null;
+  return {
+    recentRoots,
+    freshIps,
+    duplicateIps,
+    healthy: yield_.healthy === true,
+    ...(yield_.lastFreshAt === undefined ? {} : { lastFreshAt }),
+  };
+}
+
+/** A spawn decision from a report, kept only with a known outcome and a reason. */
+function readSpawnDecision(value: unknown): SpawnDecisionView | null {
+  if (value === null || typeof value !== "object") return null;
+  const decision = value as Record<string, unknown>;
+  if (
+    decision.outcome !== "approved" &&
+    decision.outcome !== "refused" &&
+    decision.outcome !== "paced"
+  ) {
+    return null;
+  }
+  if (typeof decision.reason !== "string" || decision.reason.trim() === "") return null;
+  const baseline = readCount(decision.baselineConcurrentRunners);
+  const max = readCount(decision.maxConcurrentRunners);
+  const freshYield = readFreshYield(decision.freshYield);
+  return {
+    outcome: decision.outcome,
+    reason: decision.reason,
+    concurrentRunners: readCount(decision.concurrentRunners) ?? 0,
+    ...(baseline === null ? {} : { baselineConcurrentRunners: baseline }),
+    ...(max === null ? {} : { maxConcurrentRunners: max }),
+    inventory: readCount(decision.inventory) ?? 0,
+    demand: readCount(decision.demand) ?? 0,
+    ...(freshYield === undefined ? {} : { freshYield }),
+  };
+}
+
+/** Runner-minutes quota state from a report, kept only when all figures are. */
+function readRunnerMinutes(value: unknown): RunnerMinutesQuotaView | null {
+  if (value === null || typeof value !== "object") return null;
+  const minutes = value as Record<string, unknown>;
+  const consumed = readCount(minutes.consumedMinutes);
+  const reserved = readCount(minutes.reservedMinutes);
+  const ceiling = readCount(minutes.ceilingMinutes);
+  const headroom = readCount(minutes.headroomMinutes);
+  if (consumed === null || reserved === null || ceiling === null || headroom === null) {
+    return null;
+  }
+  return {
+    consumedMinutes: consumed,
+    reservedMinutes: reserved,
+    ceilingMinutes: ceiling,
+    headroomMinutes: headroom,
+  };
 }
 
 /** Two reports name the same endpoint; a different loopback port is a move. */

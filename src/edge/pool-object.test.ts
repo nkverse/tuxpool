@@ -3411,12 +3411,57 @@ test("the rich contract-fixture report lands its core fields on the slot snapsho
   assert.equal(slot?.allowance, 6);
   assert.deepEqual(slot?.gateway, { host: "gw.tuxpool.test", port: 1080 });
   assert.equal(slot?.holdUntil, 1_760_003_600_000);
+  // Ticket 02: the named saturation/cooldown, channel, spawn and quota fields
+  // a runner reports are stored and published, never dropped by the pool.
+  assert.equal(slot?.supplyReason, "cooling-down");
+  assert.equal(slot?.cooldownEndsAt, 1_760_001_200_000);
+  assert.equal(slot?.cooldownsUsed, 1);
+  assert.deepEqual(slot?.channel, {
+    status: "connected",
+    firstDialFailed: false,
+    attempts: 1,
+    retrying: false,
+    lastError: null,
+  });
+  assert.equal(slot?.gatewayReason, null);
+  assert.equal(slot?.spawnDecision?.outcome, "refused");
+  assert.equal(slot?.spawnDecision?.reason, "speculative-spawn-refused");
+  assert.equal(slot?.spawnDecision?.concurrentRunners, 2);
+  assert.equal(slot?.spawnDecision?.inventory, 4);
+  assert.equal(slot?.spawnDecision?.demand, 3);
+  assert.equal(slot?.spawnDecision?.freshYield?.healthy, true);
+  assert.deepEqual(slot?.runnerMinutes, {
+    consumedMinutes: 120,
+    reservedMinutes: 110,
+    ceilingMinutes: 720,
+    headroomMinutes: 490,
+  });
 });
 
 test("the channel-down contract-fixture report is accepted with no gateway", async () => {
   const slot = await poolExpectingFixtureReport("runnerReportChannelDown");
   assert.equal(slot?.leasable, 0);
   assert.equal(slot?.gateway, null);
+  assert.equal(slot?.supplyReason, "filling");
+  assert.equal(slot?.cooldownEndsAt, null);
+  assert.equal(slot?.cooldownsUsed, 0);
+  assert.equal(slot?.gatewayReason, "channel-disconnected");
+  assert.equal(slot?.channel?.status, "retrying");
+  assert.equal(slot?.channel?.firstDialFailed, true);
+  assert.equal(slot?.channel?.attempts, 2);
+  assert.equal(slot?.channel?.retrying, true);
+  assert.equal(
+    slot?.channel?.lastError,
+    "first dial failed: connect ECONNREFUSED gw.tuxpool.test:1080",
+  );
+  assert.equal(slot?.channel?.nextRetryAt, 1_760_000_060_000);
+  assert.equal(slot?.spawnDecision?.reason, "channel-down");
+  assert.deepEqual(slot?.runnerMinutes, {
+    consumedMinutes: 230,
+    reservedMinutes: 55,
+    ceilingMinutes: 720,
+    headroomMinutes: 435,
+  });
 });
 
 test("the legacy contract-fixture report without new fields behaves as today", async () => {
@@ -3425,4 +3470,191 @@ test("the legacy contract-fixture report without new fields behaves as today", a
   assert.equal(slot?.uniqueIps, 2);
   assert.equal(slot?.changesSpent, 3);
   assert.equal(slot?.allowance, 9);
+  assert.equal(slot?.supplyReason, null);
+  assert.equal(slot?.cooldownEndsAt, null);
+  assert.equal(slot?.cooldownsUsed, 0);
+  assert.equal(slot?.channel, null);
+  assert.equal(slot?.gatewayReason, null);
+  assert.equal(slot?.spawnDecision, null);
+  assert.equal(slot?.runnerMinutes, null);
+});
+
+test("a mid-build report becomes snapshot state showing partial build progress", async () => {
+  const runner = runnerSocket("slot-a");
+  const fake = fakeContext(
+    storedState({
+      slots: {
+        "slot-a": storedView("slot-a", {
+          runtime: "building",
+          ownerSocketId: "socket-slot-a",
+          gateway: null,
+        }),
+      },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", {
+        phase: "building",
+        leasable: 2,
+        uniqueIps: 2,
+        changesSpent: 2,
+        allowance: 18,
+        gateway: null,
+        supplyReason: "filling",
+        gatewayReason: "tunnel-not-published",
+      }),
+    }),
+  );
+
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
+  assert.equal(slot?.runtime, "building", "the partial build is the slot's runtime");
+  assert.equal(slot?.leasable, 2, "roots built so far are visible during the build");
+  assert.equal(slot?.changesSpent, 2, "spend so far is visible during the build");
+  assert.equal(slot?.allowance, 18);
+  assert.equal(slot?.gateway, null);
+  assert.equal(slot?.gatewayReason, "tunnel-not-published");
+  assert.equal(slot?.supplyReason, "filling");
+});
+
+test("each gateway-null reason is its own named snapshot state", async () => {
+  const runner = runnerSocket("slot-a");
+  const fake = fakeContext(
+    storedState({
+      slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-slot-a" }) },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  for (const gatewayReason of [
+    "channel-disconnected",
+    "tunnel-not-published",
+    "tunnel-failed",
+    "lease-credential-missing",
+  ] as const) {
+    await pool.webSocketMessage(
+      runner as unknown as WebSocket,
+      JSON.stringify({
+        type: "report",
+        report: report("slot-a", { gateway: null, gatewayReason }),
+      }),
+    );
+    const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
+    assert.equal(slot?.gateway, null);
+    assert.equal(slot?.gatewayReason, gatewayReason, `${gatewayReason} is named, not blank`);
+  }
+
+  // A published gateway has no null reason, whatever an earlier report said.
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", {
+        gateway: { host: "127.0.0.1", port: 41_000 },
+        gatewayReason: "tunnel-failed",
+      }),
+    }),
+  );
+  assert.equal(
+    pool.snapshot().slots.find((entry) => entry.slot === "slot-a")?.gatewayReason,
+    null,
+    "a published gateway carries no null reason",
+  );
+});
+
+test("a later report supersedes the saturation and gateway reasons of an earlier one", async () => {
+  const runner = runnerSocket("slot-a");
+  const fake = fakeContext(
+    storedState({
+      slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-slot-a" }) },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const send = (over: Record<string, unknown>) =>
+    pool.webSocketMessage(
+      runner as unknown as WebSocket,
+      JSON.stringify({ type: "report", report: report("slot-a", over) }),
+    );
+
+  await send({
+    phase: "holding",
+    gateway: null,
+    supplyReason: "cooling-down",
+    cooldownEndsAt: NOW + 60_000,
+    cooldownsUsed: 2,
+    gatewayReason: "tunnel-failed",
+  });
+  let slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
+  assert.equal(slot?.supplyReason, "cooling-down");
+  assert.equal(slot?.gatewayReason, "tunnel-failed");
+
+  await send({
+    phase: "holding",
+    gateway: null,
+    supplyReason: "filling",
+    cooldownEndsAt: null,
+    cooldownsUsed: 0,
+    gatewayReason: "tunnel-not-published",
+  });
+  slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
+  assert.equal(slot?.supplyReason, "filling", "the latest supply reason wins");
+  assert.equal(slot?.cooldownEndsAt, null, "a cleared cooldown does not linger");
+  assert.equal(slot?.cooldownsUsed, 0);
+  assert.equal(slot?.gatewayReason, "tunnel-not-published", "the latest gateway reason wins");
+
+  // A legacy-shaped later report supersedes with no reasons at all.
+  await send({ phase: "holding", gateway: { host: "127.0.0.1", port: 41_000 } });
+  slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
+  assert.equal(slot?.supplyReason, null, "no field in the latest report means no stored reason");
+  assert.equal(slot?.gatewayReason, null);
+});
+
+test("losing the runner socket explains a null gateway as channel-disconnected", async () => {
+  const runner = runnerSocket("slot-a");
+  const fake = fakeContext(
+    storedState({
+      slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-slot-a" }) },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", { gateway: null, gatewayReason: "tunnel-failed" }),
+    }),
+  );
+  assert.equal(
+    pool.snapshot().slots.find((entry) => entry.slot === "slot-a")?.gatewayReason,
+    "tunnel-failed",
+    "while connected, the runner's own gateway reason is shown",
+  );
+
+  runner.closed = true;
+  await pool.webSocketClose(runner as unknown as WebSocket);
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
+  assert.equal(slot?.connected, false);
+  assert.equal(slot?.gateway, null);
+  assert.equal(
+    slot?.gatewayReason,
+    "channel-disconnected",
+    "with no runner socket, the channel is the named reason no leases can issue",
+  );
 });

@@ -260,6 +260,99 @@ test("no configured and no runtime slots is the only empty table", () => {
   assert.deepEqual(deriveSlotRows([], [], NOW), []);
 });
 
+test("the row names the supply reason a slot reported, including cooling down", () => {
+  const filling = slotRowModel(
+    slot({ connected: true, runtime: "building", supplyReason: "filling", gatewayReason: "tunnel-not-published" }),
+    NOW,
+  );
+  assert.equal(filling.supplyReasonLabel, "filling");
+  assert.equal(filling.supplyReason, "filling");
+  assert.equal(filling.cooldownLabel, null);
+
+  const cooling = slotRowModel(
+    slot({
+      connected: true,
+      runtime: "holding",
+      supplyReason: "cooling-down",
+      cooldownEndsAt: NOW + 120_000,
+      cooldownsUsed: 2,
+      gateway: { host: "127.0.0.1", port: 41_000 },
+    }),
+    NOW,
+  );
+  assert.equal(cooling.supplyReasonLabel, "cooling-down");
+  assert.equal(cooling.cooldownLabel, "cooldown ends in 2m · 2 used");
+});
+
+test("each gateway-null reason renders as its own named row state", () => {
+  const reasons = [
+    ["channel-disconnected", "channel disconnected"],
+    ["tunnel-not-published", "tunnel not published"],
+    ["tunnel-failed", "tunnel failed"],
+    ["lease-credential-missing", "lease credential missing"],
+  ] as const;
+  const labels = new Set<string>();
+  for (const [gatewayReason, label] of reasons) {
+    const row = slotRowModel(slot({ connected: true, gateway: null, gatewayReason }), NOW);
+    assert.equal(row.gatewayReason, gatewayReason);
+    assert.equal(row.gatewayReasonLabel, label);
+    assert.equal(row.gatewayLabel, label, "no gateway shows its reason, never a blank");
+    labels.add(row.gatewayReasonLabel ?? "");
+  }
+  assert.equal(labels.size, reasons.length, "every reason has a distinct label");
+
+  const published = slotRowModel(
+    slot({
+      connected: true,
+      gateway: { host: "gw.example.test", port: 1080 },
+      gatewayReason: null,
+    }),
+    NOW,
+  );
+  assert.equal(published.gatewayReasonLabel, null);
+  assert.equal(published.gatewayLabel, "gw.example.test:1080");
+});
+
+test("the row names channel health, including a retrying first dial", () => {
+  const row = slotRowModel(
+    slot({
+      connected: true,
+      gateway: null,
+      gatewayReason: "channel-disconnected",
+      channel: {
+        status: "retrying",
+        firstDialFailed: true,
+        attempts: 2,
+        retrying: true,
+        lastError: "first dial failed: connect ECONNREFUSED gw.example.test:1080",
+        nextRetryAt: NOW + 60_000,
+      },
+    }),
+    NOW,
+  );
+  assert.equal(
+    row.channelLabel,
+    "retrying · first dial failed · attempt 2 · first dial failed: connect ECONNREFUSED gw.example.test:1080",
+  );
+
+  const connected = slotRowModel(
+    slot({
+      connected: true,
+      channel: {
+        status: "connected",
+        firstDialFailed: false,
+        attempts: 1,
+        retrying: false,
+        lastError: null,
+      },
+    }),
+    NOW,
+  );
+  assert.equal(connected.channelLabel, "connected · attempt 1");
+
+  assert.equal(slotRowModel(slot({ connected: true }), NOW).channelLabel, null);
+});
+
 test("formatAge is compact and never negative", () => {
   assert.equal(formatAge(0), "0s");
   assert.equal(formatAge(45_000), "45s");

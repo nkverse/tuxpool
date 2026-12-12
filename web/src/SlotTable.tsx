@@ -94,6 +94,7 @@ type SlotColumnKey =
   | "country"
   | "spent"
   | "allowance"
+  | "supply"
   | "age"
   | "run";
 
@@ -124,6 +125,7 @@ const COLUMN_OPTIONS: ReadonlyArray<ColumnSettingsOption<SlotColumnKey>> = [
   { key: "country", label: "Country" },
   { key: "spent", label: "Spent" },
   { key: "allowance", label: "Allowance" },
+  { key: "supply", label: "Supply" },
   { key: "age", label: "Age" },
   { key: "run", label: "Run" },
 ];
@@ -239,7 +241,9 @@ export function SlotTable({
       return (
         row.slot.toLowerCase().includes(needle) ||
         row.bucketLabel.toLowerCase().includes(needle) ||
-        row.countryLabel.toLowerCase().includes(needle)
+        row.countryLabel.toLowerCase().includes(needle) ||
+        row.supplyReasonLabel.toLowerCase().includes(needle) ||
+        row.gatewayLabel.toLowerCase().includes(needle)
       );
     });
   }, [rows, query, runtimeFilter]);
@@ -368,6 +372,11 @@ export function SlotTable({
                     {`waited ${row.waitedLabel}${remaining}`}
                   </Text>
                 ) : null}
+                {row.gatewayReasonLabel !== null ? (
+                  <Text type="supporting" color="secondary">
+                    {row.gatewayReasonLabel}
+                  </Text>
+                ) : null}
               </VStack>
             </HStack>
           );
@@ -416,6 +425,22 @@ export function SlotTable({
         sortable: true,
         renderCell: row => (
           <Text hasTabularNumbers>{row.allowanceLabel}</Text>
+        ),
+      },
+      supply: {
+        key: "supply",
+        header: "Supply",
+        width: proportional(1, { minWidth: 110 }),
+        sortable: true,
+        renderCell: row => (
+          <VStack gap={0}>
+            <Text>{row.supplyReasonLabel}</Text>
+            {row.cooldownLabel !== null ? (
+              <Text type="supporting" color="secondary">
+                {row.cooldownLabel}
+              </Text>
+            ) : null}
+          </VStack>
         ),
       },
       age: {
@@ -579,6 +604,24 @@ export function SlotTable({
             </MetadataListItem>
             <MetadataListItem label="Allowance">
               <Text hasTabularNumbers>{activeRow.allowanceLabel}</Text>
+            </MetadataListItem>
+            <MetadataListItem label="Supply">
+              <VStack gap={0.5}>
+                <Text data-testid="slot-detail-supply">{activeRow.supplyReasonLabel}</Text>
+                {activeRow.cooldownLabel !== null ? (
+                  <Text type="supporting" color="secondary">
+                    {activeRow.cooldownLabel}
+                  </Text>
+                ) : null}
+              </VStack>
+            </MetadataListItem>
+            <MetadataListItem label="Gateway">
+              <Text data-testid="slot-detail-gateway">{activeRow.gatewayLabel}</Text>
+            </MetadataListItem>
+            <MetadataListItem label="Channel">
+              <Text data-testid="slot-detail-channel">
+                {activeRow.channelLabel ?? "—"}
+              </Text>
             </MetadataListItem>
             <MetadataListItem label="Age">
               <Text hasTabularNumbers>{activeRow.ageLabel}</Text>

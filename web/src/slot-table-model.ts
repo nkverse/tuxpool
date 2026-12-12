@@ -10,9 +10,11 @@
 import { formatAge } from "./format.ts";
 import {
   runtimePresentation,
+  type GatewayNullReason,
   type RuntimeState,
   type SlotTone,
   type SlotView,
+  type SupplyReason,
 } from "@tuxpool/protocol";
 
 export type SlotRowModel = {
@@ -37,6 +39,20 @@ export type SlotRowModel = {
   allowanceLabel: string;
   /** Numeric allowance rank: real numbers first, then unmetered, then none. */
   allowanceRankValue: number;
+  /** The exact supply/saturation reason the runner reported, or `null`. */
+  supplyReason: SupplyReason | null;
+  /** The supply reason as the cockpit words it: the exact reason, or `—`. */
+  supplyReasonLabel: string;
+  /** Cooldown countdown while cooling down, or `null`. */
+  cooldownLabel: string | null;
+  /** Why no gateway is published, or `null` when one is. */
+  gatewayReason: GatewayNullReason | null;
+  /** Distinct wording for each gateway-null reason, or `null`. */
+  gatewayReasonLabel: string | null;
+  /** The published gateway address, or its named null reason — never blank. */
+  gatewayLabel: string;
+  /** Channel health wording (status, first-dial failure, attempts), or `null`. */
+  channelLabel: string | null;
   /** How long the slot has been in this runtime state. */
   waitedLabel: string;
   /** Time remaining on the published runtime window, or `null` when it has none. */
@@ -47,6 +63,14 @@ export type SlotRowModel = {
 }
 
 const NONE = "—";
+
+/** Distinct cockpit wording for every gateway-null reason. */
+const GATEWAY_REASON_LABELS: Record<GatewayNullReason, string> = {
+  "channel-disconnected": "channel disconnected",
+  "tunnel-not-published": "tunnel not published",
+  "tunnel-failed": "tunnel failed",
+  "lease-credential-missing": "lease credential missing",
+};
 
 /** Build the display model for one slot. */
 export function slotRowModel(
@@ -61,6 +85,35 @@ export function slotRowModel(
   const since = slot.connected
     ? (slot.connectedAt ?? slot.lastSeen)
     : slot.lastSeen;
+
+  const supplyReason = slot.supplyReason ?? null;
+  const cooldownEndsAt = slot.cooldownEndsAt ?? null;
+  const cooldownsUsed = slot.cooldownsUsed ?? 0;
+  const cooldownLabel =
+    supplyReason !== "cooling-down"
+      ? null
+      : `${
+          cooldownEndsAt !== null && cooldownEndsAt > now
+            ? `cooldown ends in ${formatAge(cooldownEndsAt - now)}`
+            : "cooling down"
+        }${cooldownsUsed > 0 ? ` · ${cooldownsUsed} used` : ""}`;
+  const gatewayReason = slot.gateway === null ? (slot.gatewayReason ?? null) : null;
+  const gatewayReasonLabel =
+    gatewayReason === null ? null : GATEWAY_REASON_LABELS[gatewayReason];
+  const gatewayLabel =
+    slot.gateway === null
+      ? (gatewayReasonLabel ?? NONE)
+      : `${slot.gateway.host}:${slot.gateway.port}`;
+  const channel = slot.channel ?? null;
+  const channelLabel =
+    channel === null
+      ? null
+      : [
+          channel.status,
+          ...(channel.firstDialFailed ? ["first dial failed"] : []),
+          ...(channel.attempts > 0 ? [`attempt ${channel.attempts}`] : []),
+          ...(channel.lastError === null ? [] : [channel.lastError]),
+        ].join(" · ");
 
   return {
     slot: slot.slot,
@@ -84,6 +137,13 @@ export function slotRowModel(
       : slot.allowance === null
         ? Number.MAX_SAFE_INTEGER - 1
         : slot.allowance,
+    supplyReason,
+    supplyReasonLabel: supplyReason ?? NONE,
+    cooldownLabel,
+    gatewayReason,
+    gatewayReasonLabel,
+    gatewayLabel,
+    channelLabel,
     waitedLabel: formatAge(now - slot.runtimeSince),
     deadlineLabel:
       slot.runtimeDeadlineAt === null
@@ -131,6 +191,13 @@ export function deriveSlotRows(
       runId: null,
       gateway: null,
       holdUntil: null,
+      supplyReason: null,
+      cooldownEndsAt: null,
+      cooldownsUsed: 0,
+      channel: null,
+      gatewayReason: null,
+      spawnDecision: null,
+      runnerMinutes: null,
       connectedAt: null,
       lastSeen: now,
       runtime: "awaiting-supervisor",

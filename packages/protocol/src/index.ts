@@ -193,6 +193,27 @@ export interface SlotView {
    * loop uses. A Lease never outlives it; null before the hold and after it.
    */
   holdUntil: number | null;
+  /**
+   * The runner's named supply reason from its latest report, or `null` when
+   * that report carried none (or no runner has reported). Never dropped: this
+   * is the cockpit's answer to "why is nothing new spawning".
+   */
+  supplyReason?: SupplyReason | null;
+  /** Epoch ms the current saturation cooldown ends, or `null` when none runs. */
+  cooldownEndsAt?: number | null;
+  /** Saturation cooldowns the home Bucket has entered in this episode. */
+  cooldownsUsed?: number;
+  /** The runner's channel health from its latest report, or `null`. */
+  channel?: ChannelHealthView | null;
+  /**
+   * Why `gateway` is null, named distinctly; `null` exactly when a gateway is
+   * published (and for a slot no runner has ever reported on).
+   */
+  gatewayReason?: GatewayNullReason | null;
+  /** The latest spawn decision a runner reported, or `null`. */
+  spawnDecision?: SpawnDecisionView | null;
+  /** Runner-minutes quota state a runner reported, or `null`. */
+  runnerMinutes?: RunnerMinutesQuotaView | null;
   connectedAt: number | null;
   lastSeen: number;
   /** What the slot is actually doing now; independent of `desired`. */
