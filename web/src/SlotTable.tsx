@@ -1,6 +1,8 @@
 import { useMemo, useRef, useState } from "react";
 import type { HTMLAttributes } from "react";
 
+import * as stylex from "@stylexjs/stylex";
+
 import { BottomSheet } from "@astryxdesign/core/BottomSheet";
 import { Button } from "@astryxdesign/core/Button";
 import {
@@ -47,7 +49,12 @@ import type {
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { Timestamp } from "@astryxdesign/core/Timestamp";
 import { useMediaQuery } from "@astryxdesign/core/hooks";
-import { ChevronDownIcon, XMarkIcon } from "@heroicons/react/24/outline";
+import { colorVars } from "@astryxdesign/core/theme/tokens.stylex";
+import {
+  ChevronDownIcon,
+  MagnifyingGlassIcon,
+  XMarkIcon,
+} from "@heroicons/react/24/outline";
 
 import type {
   CommandRecord,
@@ -152,28 +159,43 @@ const POOL_METRICS = [
   },
 ] as const;
 
+const styles = stylex.create({
+  clickableRow: {
+    cursor: "pointer",
+  },
+  // One step past hover in the same neutral ramp, so the open row stays legible
+  // when the table is scrolled under the pointer. No `--table-row-overlay`
+  // write: this table registers no sticky-columns plugin to read it.
+  activeRow: {
+    backgroundColor: colorVars["--color-overlay-pressed"],
+  },
+});
+
 /**
  * Pool totals as one wrapping summary line in the page header. The table
  * template has no stat tiles, and a line wraps whole metrics instead of
  * breaking labels mid-word on a phone.
  */
-function PoolSummary({ totals }: { totals: PoolTotals }) {
+function PoolSummary({
+  totals,
+  hasActiveFilter,
+}: {
+  totals: PoolTotals;
+  hasActiveFilter: boolean;
+}) {
   return (
-    <HStack gap={1.5} vAlign="center" wrap="wrap" data-testid="pool-summary">
-      {POOL_METRICS.map((metric, index) => {
+    <HStack gap={3} vAlign="center" wrap="wrap" data-testid="pool-summary">
+      {hasActiveFilter ? (
+        <HStack gap={1.5} vAlign="center">
+          <Text color="secondary">Pool-wide totals:</Text>
+        </HStack>
+      ) : null}
+      {POOL_METRICS.map(metric => {
         const value = totals[metric.key];
         return (
-          <HStack key={metric.key} gap={1} vAlign="center">
-            {index > 0 ? (
-              <Text type="supporting" color="secondary">
-                ·
-              </Text>
-            ) : null}
-            <Text type="supporting" color="secondary">
-              {metric.label}
-            </Text>
+          <HStack key={metric.key} gap={1.5} vAlign="center">
+            <Text color="secondary">{metric.label}</Text>
             <Text
-              type="supporting"
               weight="semibold"
               hasTabularNumbers={typeof value === "number"}
               data-testid={metric.testId}>
@@ -200,7 +222,7 @@ export function SlotTable({
 }: SlotTableProps) {
   const isCompactSurface = useMediaQuery(COMPACT_SURFACE_QUERY);
   const detailWidth = useResizable({
-    defaultSize: 320,
+    defaultSize: 380,
     minSize: 320,
     maxSize: 560,
   });
@@ -240,6 +262,13 @@ export function SlotTable({
       );
     });
   }, [rows, query, runtimeFilter]);
+
+  const hasActiveFilter = query.trim() !== "" || runtimeFilter !== null;
+
+  function clearAll() {
+    setQuery("");
+    setRuntimeFilter(null);
+  }
 
   const comparators = useMemo<
     Partial<Record<SlotColumnKey, TableSortComparator<SlotRowModel>>>
@@ -281,6 +310,7 @@ export function SlotTable({
   );
   const rowActivation = useMemo<TablePlugin<SlotRowModel>>(
     () => ({
+      rowModel: "flat",
       transformBodyRow: (props, row) => {
         const isActive = row.slot === activeSlot;
         return {
@@ -311,6 +341,9 @@ export function SlotTable({
               },
             } as HTMLAttributes<HTMLTableRowElement>),
           },
+          xstyle: isActive
+            ? [...props.xstyle, styles.clickableRow, styles.activeRow]
+            : [...props.xstyle, styles.clickableRow],
         };
       },
     }),
@@ -686,7 +719,7 @@ export function SlotTable({
                   </StackItem>
                 </HStack>
 
-                <PoolSummary totals={totals} />
+                <PoolSummary totals={totals} hasActiveFilter={hasActiveFilter} />
 
                 <HStack gap={3} vAlign="center" wrap="wrap">
                   <StackItem size="fill">
@@ -697,6 +730,7 @@ export function SlotTable({
                         placeholder="Slot name, bucket or country"
                         size="sm"
                         width={260}
+                        startIcon={MagnifyingGlassIcon}
                         value={query}
                         onChange={setQuery}
                         hasClear
@@ -716,6 +750,16 @@ export function SlotTable({
                         {filtered.length}{" "}
                         {filtered.length === 1 ? "slot" : "slots"}
                       </Text>
+                      {hasActiveFilter ? (
+                        <Text type="supporting" color="secondary">
+                          •
+                        </Text>
+                      ) : null}
+                      {hasActiveFilter ? (
+                        <Link type="supporting" onClick={clearAll}>
+                          Clear all
+                        </Link>
+                      ) : null}
                     </HStack>
                   </StackItem>
 
@@ -738,9 +782,10 @@ export function SlotTable({
           </LayoutHeader>
         }
         content={
-          // The template's 16px gutter is deliberate: the table bleeds to the
-          // edges and re-applies this inset to its first and last cells.
-          <LayoutContent padding={4}>
+          // LayoutContent publishes --container-padding-inline-*; Table reads
+          // it to bleed to the edges and re-insets its outer cells, so this
+          // padding is the table's gutter.
+          <LayoutContent padding={4} label="Slots">
             {visible.length === 0 ? (
               <EmptyState
                 title="No slots yet"
@@ -758,14 +803,12 @@ export function SlotTable({
               <EmptyState
                 title="No slots match these filters"
                 description="Clear the search or runtime filter to see the rest of the inventory."
+                icon={<Icon icon={MagnifyingGlassIcon} size="lg" />}
                 actions={
                   <Button
                     label="Clear filters"
-                    variant="secondary"
-                    onClick={() => {
-                      setQuery("");
-                      setRuntimeFilter(null);
-                    }}
+                    variant="primary"
+                    onClick={clearAll}
                   />
                 }
               />
