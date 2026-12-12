@@ -1,6 +1,4 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { ReactNode } from "react";
-
 import * as stylex from "@stylexjs/stylex";
 
 import { Banner } from "@astryxdesign/core/Banner";
@@ -387,8 +385,6 @@ export interface ExitTableProps {
   snapshot: PoolSnapshot;
   /** A slot focus handed over by the slot inspector. */
   initialSlotFilter?: string;
-  /** The shell's stale-feed banner, placed inside the page header. */
-  staleBanner?: ReactNode;
 }
 
 /**
@@ -399,7 +395,6 @@ export interface ExitTableProps {
 export function ExitTable({
   snapshot,
   initialSlotFilter,
-  staleBanner,
 }: ExitTableProps) {
   const [slotFilter, setSlotFilter] = useState<string>(
     initialSlotFilter ?? ALL,
@@ -1004,8 +999,6 @@ export function ExitTable({
                     <Heading level={1}>Exits</Heading>
                   </StackItem>
                 </HStack>
-
-                {staleBanner}
 
                 <HStack gap={3} vAlign="center" wrap="wrap">
                   <StackItem size="fill">{filterBar}</StackItem>

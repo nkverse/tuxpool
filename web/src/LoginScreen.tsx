@@ -15,7 +15,7 @@ import { TextInput } from "@astryxdesign/core/TextInput";
 import { useAnnounce } from "@astryxdesign/core/hooks";
 import { ServerStackIcon } from "@heroicons/react/24/outline";
 
-import { logIn } from "./session";
+import { logIn } from "./session.ts";
 
 const UNREACHABLE = "Could not reach the pool. Try again.";
 
