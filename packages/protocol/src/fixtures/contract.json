@@ -1,0 +1,162 @@
+{
+  "lease": {
+    "type": "lease",
+    "lease": {
+      "id": "lease-1",
+      "slot": "slot-1",
+      "exitIp": "203.0.113.7",
+      "gateway": {
+        "host": "gw.tuxpool.test",
+        "port": 1080
+      },
+      "username": "lease-1",
+      "password": "signed-token-1",
+      "country": "DE",
+      "issuedAt": 1760000000000,
+      "expiresAt": 1760001800000
+    }
+  },
+  "leaseLost": {
+    "type": "lease-lost",
+    "id": "lease-1",
+    "reason": "dead"
+  },
+  "demand": {
+    "type": "demand",
+    "parallel": 3,
+    "country": "DE"
+  },
+  "runnerReport": {
+    "type": "report",
+    "report": {
+      "slot": "slot-1",
+      "bucket": "198.51.100.9",
+      "country": "DE",
+      "phase": "holding",
+      "leasable": 4,
+      "uniqueIps": 4,
+      "changesSpent": 11,
+      "allowance": 6,
+      "runId": "run-123",
+      "gateway": {
+        "host": "gw.tuxpool.test",
+        "port": 1080
+      },
+      "holdUntil": 1760003600000,
+      "supply": "saturated",
+      "emptyPurchases": 3,
+      "emptyChanges": 3,
+      "lastProductiveAt": 1759999000000,
+      "supplyReason": "cooling-down",
+      "cooldownEndsAt": 1760001200000,
+      "cooldownsUsed": 1,
+      "channel": {
+        "status": "connected",
+        "firstDialFailed": false,
+        "attempts": 1,
+        "retrying": false,
+        "lastError": null
+      },
+      "gatewayReason": null,
+      "spawnDecision": {
+        "outcome": "refused",
+        "reason": "speculative-spawn-refused",
+        "concurrentRunners": 2,
+        "baselineConcurrentRunners": 2,
+        "maxConcurrentRunners": 5,
+        "inventory": 4,
+        "demand": 3,
+        "freshYield": {
+          "recentRoots": 10,
+          "freshIps": 8,
+          "duplicateIps": 2,
+          "healthy": true,
+          "lastFreshAt": 1759999000000
+        }
+      },
+      "runnerMinutes": {
+        "consumedMinutes": 120,
+        "reservedMinutes": 110,
+        "ceilingMinutes": 720,
+        "headroomMinutes": 490
+      }
+    }
+  },
+  "runnerReportChannelDown": {
+    "type": "report",
+    "report": {
+      "slot": "slot-1",
+      "bucket": "198.51.100.9",
+      "country": "DE",
+      "phase": "building",
+      "leasable": 0,
+      "uniqueIps": 0,
+      "changesSpent": 2,
+      "allowance": 18,
+      "runId": "run-124",
+      "gateway": null,
+      "holdUntil": null,
+      "supply": "filling",
+      "emptyPurchases": 0,
+      "emptyChanges": 0,
+      "lastProductiveAt": null,
+      "supplyReason": "filling",
+      "cooldownEndsAt": null,
+      "cooldownsUsed": 0,
+      "channel": {
+        "status": "retrying",
+        "firstDialFailed": true,
+        "attempts": 2,
+        "retrying": true,
+        "lastError": "first dial failed: connect ECONNREFUSED gw.tuxpool.test:1080",
+        "nextRetryAt": 1760000060000
+      },
+      "gatewayReason": "channel-disconnected",
+      "spawnDecision": {
+        "outcome": "paced",
+        "reason": "channel-down",
+        "concurrentRunners": 1,
+        "baselineConcurrentRunners": 2,
+        "maxConcurrentRunners": 5,
+        "inventory": 0,
+        "demand": 3,
+        "freshYield": {
+          "recentRoots": 0,
+          "freshIps": 0,
+          "duplicateIps": 0,
+          "healthy": false,
+          "lastFreshAt": null
+        }
+      },
+      "runnerMinutes": {
+        "consumedMinutes": 230,
+        "reservedMinutes": 55,
+        "ceilingMinutes": 720,
+        "headroomMinutes": 435
+      }
+    }
+  },
+  "runnerReportLegacy": {
+    "type": "report",
+    "report": {
+      "slot": "slot-1",
+      "bucket": "198.51.100.9",
+      "country": "DE",
+      "phase": "holding",
+      "leasable": 2,
+      "uniqueIps": 2,
+      "changesSpent": 3,
+      "allowance": 9,
+      "runId": "run-123",
+      "gateway": {
+        "host": "gw.tuxpool.test",
+        "port": 1080
+      },
+      "holdUntil": 1760003600000,
+      "supply": "filling",
+      "emptyPurchases": 0,
+      "emptyChanges": 0,
+      "lastProductiveAt": 1759999000000
+    }
+  }
+}

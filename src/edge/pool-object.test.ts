@@ -8,6 +8,7 @@
  * stop command, and only the socket a command was delivered to can ack it.
  */
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { defaultPoolConfig, type PoolConfig } from "../pool/config.ts";
@@ -3366,4 +3367,62 @@ test("a demand-reduced Exit is offered to another consumer in the same pass", as
     pool.snapshot().leases.map((entry) => entry.id).sort(),
     [oldest.id, offered.id].sort(),
   );
+});
+
+// ---------------------------------------------------------------------------
+// Shared cross-repo contract fixtures (live-proxy-funnel ticket 01).
+// The same fixture payloads drive the fake feed in cpaa. Ticket 01 is
+// additive only, so these pin that today's pool handling accepts every
+// fixture report — new fields present or absent — unchanged.
+// ---------------------------------------------------------------------------
+
+const contractFixtures = JSON.parse(
+  readFileSync(
+    new URL("../../packages/protocol/src/fixtures/contract.json", import.meta.url),
+    "utf8",
+  ),
+) as Record<string, unknown>;
+
+async function poolExpectingFixtureReport(fixtureKey: string) {
+  const runner = runnerSocket("slot-1");
+  const fake = fakeContext(
+    storedState({
+      slots: { "slot-1": storedView("slot-1", { ownerSocketId: "socket-slot-1" }) },
+      desired: { "slot-1": { state: "running", updatedAt: NOW } },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  await pool.webSocketMessage(runner as unknown as WebSocket, JSON.stringify(contractFixtures[fixtureKey]));
+  assert.equal(
+    runner.sent.some((raw) => (JSON.parse(raw) as { type: string }).type === "error"),
+    false,
+    "the fixture report is accepted without an error",
+  );
+  return pool.snapshot().slots.find((slot) => slot.slot === "slot-1");
+}
+
+test("the rich contract-fixture report lands its core fields on the slot snapshot", async () => {
+  const slot = await poolExpectingFixtureReport("runnerReport");
+  assert.equal(slot?.leasable, 4);
+  assert.equal(slot?.uniqueIps, 4);
+  assert.equal(slot?.changesSpent, 11);
+  assert.equal(slot?.allowance, 6);
+  assert.deepEqual(slot?.gateway, { host: "gw.tuxpool.test", port: 1080 });
+  assert.equal(slot?.holdUntil, 1_760_003_600_000);
+});
+
+test("the channel-down contract-fixture report is accepted with no gateway", async () => {
+  const slot = await poolExpectingFixtureReport("runnerReportChannelDown");
+  assert.equal(slot?.leasable, 0);
+  assert.equal(slot?.gateway, null);
+});
+
+test("the legacy contract-fixture report without new fields behaves as today", async () => {
+  const slot = await poolExpectingFixtureReport("runnerReportLegacy");
+  assert.equal(slot?.leasable, 2);
+  assert.equal(slot?.uniqueIps, 2);
+  assert.equal(slot?.changesSpent, 3);
+  assert.equal(slot?.allowance, 9);
 });
