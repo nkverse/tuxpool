@@ -61,6 +61,44 @@ snapshot is schema 6, so an object still on old code fails the release gate
 instead of passing. It exits non-zero with a named failed check. Run it after
 `npm run deploy`; it does not deploy anything.
 
+### Live proxy funnel deploy (tickets 01–06, branch `live-proxy-funnel`)
+
+The single source of truth for order, compatibility, rollback, and the
+post-deploy checklist is the cpaa runbook
+(`docs/live-proxy-funnel-deploy.md` in the cpaa repo): **tuxpool deploys
+first** (additive contract changes only; snapshot schema stays 6, no
+migration), then cpaa. Deploy only after the live campaign ends: ticket 05
+removes the slot workflow's self-recycle step, so worker and workflow must
+land together. Tuxpool-side steps:
+
+```bash
+git checkout lp-funnel/11-integration-runbook   # branched from live-proxy-funnel @ 5c6e4eb7
+# First, confirm the Worker secret exists (the pool alarm is now the sole
+# dispatcher; without it every spawn fails "workflow dispatch is not configured"):
+npx wrangler secret list                        # look for GITHUB_DISPATCH_TOKEN
+npx wrangler secret put GITHUB_DISPATCH_TOKEN   # set if missing
+
+# The pool dispatches slot.yml at ref=main, so the new workflow (no
+# self-recycle, refillBudget input) must be on main before the worker deploys:
+git checkout main && git merge --ff-only lp-funnel/11-integration-runbook
+git push origin main
+
+npm run deploy                                  # preflight, web build, Astryx doctor, wrangler
+npm run prod:check                              # post-deploy gate
+```
+
+Config deltas on this branch: `SLOT_AWAITING_TIMEOUT_MS=600000` ships in
+`wrangler.jsonc` `vars` (no manual step); the pool config gains optional
+`PoolDefaults` fields: `maxConcurrentRunners` (hard max 5, baseline 2
+without yield confidence), `runnerMinutesCeilingMinutes` (720),
+`runnerMinutesReserveMinutes` (55 floor, derived up from each dispatch's
+hold), `refillBudget` (10), all defaulted when
+absent from a stored config. Refused spawns are named in the cockpit
+`spawnDecision` / `runnerMinutes` views. Rollback: revert the `main` merge
+and push, then redeploy `a55bc95e` with `npm run deploy`; no schema
+migration is involved. Full detail, env table, and live-check list: see the
+cpaa runbook above.
+
 ## Runner model
 
 A **slot** is one GitHub runner with one egress IP, and therefore one `(account,
@@ -71,10 +109,12 @@ egress IP)` bucket.
    needed, the relay is the ledger.
 2. Otherwise it buys `roots` root exits from that bucket, fans each into `branch`
    children (depth 1), and holds the forest.
-3. When the hold ends or the bucket is spent, it exits. The workflow re-dispatches
-   the same slot, so a new VM with a new address takes over.
-4. The pool object's alarm replaces a slot that died without recycling; the
-   `.github/workflows/supervisor.yml` script remains a manual safety net.
+3. When the hold ends or the bucket is spent, it exits without re-dispatching
+   itself. The pool sees the socket close and its alarm starts the same slot
+   again, so a new VM with a new address takes over.
+4. The pool object's alarm is the sole scheduled dispatcher; it also replaces a
+   slot that died without finishing. The `.github/workflows/supervisor.yml`
+   script remains a manual-only safety net, with no schedule of its own.
 
 Concurrency is grouped **per slot**, so every slot the pool config declares (one
 by default) runs in parallel. The demo's

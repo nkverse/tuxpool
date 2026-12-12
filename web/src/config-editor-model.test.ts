@@ -6,8 +6,10 @@ import {
   MAX_SLOTS,
   addSlot,
   configWrite,
+  defaultsDraft,
   defaultsError,
   removeSlot,
+  spawnCapFieldError,
 } from "./config-editor-model.ts";
 import {
   FIELD_BOUNDS,
@@ -23,6 +25,10 @@ const DEFAULTS = {
   branch: 10,
   holdMinutes: 30,
   maxCycles: 500,
+  maxConcurrentRunners: 5,
+  runnerMinutesCeilingMinutes: 720,
+  runnerMinutesReserveMinutes: 55,
+  refillBudget: 10,
 };
 
 function config(overrides: Partial<PoolConfig> = {}): PoolConfig {
@@ -135,6 +141,49 @@ test("roots above the daily change allowance are refused by name", () => {
   );
   assert.equal(defaultsError({ ...DEFAULTS, roots: 10 }), null);
   assert.equal(boundsText("roots"), "1–10");
+});
+
+test("a legacy config draft fills the spawn caps with their defaults", () => {
+  const legacy = config({
+    defaults: { country: "US", roots: 10, branch: 10, holdMinutes: 30, maxCycles: 500 },
+  });
+  assert.deepEqual(defaultsDraft(legacy), {
+    country: "US",
+    roots: 10,
+    branch: 10,
+    holdMinutes: 30,
+    maxCycles: 500,
+    maxConcurrentRunners: 5,
+    runnerMinutesCeilingMinutes: 720,
+    runnerMinutesReserveMinutes: 55,
+    refillBudget: 10,
+  });
+});
+
+test("spawn caps above their bounds are refused with the server's exact words", () => {
+  assert.equal(
+    defaultsError({ ...DEFAULTS, maxConcurrentRunners: 6 }),
+    "defaults.maxConcurrentRunners must be no more than the hard maximum of 5 concurrent runners",
+  );
+  assert.equal(
+    spawnCapFieldError("maxConcurrentRunners", 0),
+    "defaults.maxConcurrentRunners must be an integer between 1 and 5",
+  );
+  assert.equal(
+    spawnCapFieldError("runnerMinutesCeilingMinutes", 10081),
+    "defaults.runnerMinutesCeilingMinutes must be an integer between 1 and 10080",
+  );
+  assert.equal(
+    spawnCapFieldError("runnerMinutesReserveMinutes", 1441),
+    "defaults.runnerMinutesReserveMinutes must be an integer between 1 and 1440",
+  );
+  assert.equal(
+    spawnCapFieldError("refillBudget", 51),
+    "defaults.refillBudget must be an integer between 1 and 50",
+  );
+  assert.equal(spawnCapFieldError("refillBudget", null), "defaults.refillBudget must be an integer between 1 and 50");
+  assert.equal(spawnCapFieldError("maxConcurrentRunners", 5), null);
+  assert.equal(defaultsError({ ...DEFAULTS, runnerMinutesCeilingMinutes: 720 }), null);
 });
 
 test("a missing or fractional default is refused before it reaches the server", () => {

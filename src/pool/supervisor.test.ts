@@ -15,9 +15,11 @@ import {
   aliveRun,
   isSlotRunAlive,
   parseSupervisorSnapshot,
+  planManualSupervisor,
   planSupervisor,
   type LiveRun,
   type SupervisorSnapshot,
+  type SupervisorSpawnState,
 } from "./supervisor.ts";
 
 function config(over: Partial<PoolConfig> = {}): PoolConfig {
@@ -67,6 +69,7 @@ test("fills exactly the configured slots with the configured defaults", () => {
       country: "DE",
       holdMinutes: 30,
       maxCycles: 25,
+      refillBudget: 10,
       cycle: 1,
     },
     {
@@ -77,6 +80,7 @@ test("fills exactly the configured slots with the configured defaults", () => {
       country: "DE",
       holdMinutes: 30,
       maxCycles: 25,
+      refillBudget: 10,
       cycle: 1,
     },
   ]);
@@ -105,8 +109,11 @@ test("a slot whose desired state is stopped is skipped and never dispatched", ()
 test("a config slot with no runtime or intent view defaults to running", () => {
   const plan = planSupervisor(snapshot([]), noRuns);
 
-  assert.equal(plan.dispatches.length, 1);
-  assert.equal(plan.dispatches[0]?.slot, "slot-0");
+  assert.deepEqual(
+    plan.dispatches.map((dispatch) => dispatch.slot),
+    ["slot-0", "slot-1"],
+    "the default inventory is the two-slot baseline, both meant to be filled",
+  );
 });
 
 test("a slot absent from config is never dispatched, even when the snapshot has it", () => {
@@ -172,6 +179,146 @@ test("a snapshot that is not the promised shape is refused", () => {
       }),
     /desired/i,
   );
+});
+
+function spawnState(over: Partial<SupervisorSpawnState> = {}): SupervisorSpawnState {
+  return {
+    concurrentRunners: 0,
+    inventory: 0,
+    demand: 3,
+    consumedMinutes: 0,
+    reservedMinutes: 0,
+    ...over,
+  };
+}
+
+function manualSnapshot(
+  slots: Array<{ slot: string; desired?: "running" | "stopped" }>,
+  spawn: SupervisorSpawnState,
+  over: Partial<PoolConfig> = {},
+): SupervisorSnapshot {
+  return { ...snapshot(slots, over), spawn };
+}
+
+test("the manual path refuses at the hard maximum of five concurrent runners", () => {
+  const plan = planManualSupervisor(
+    manualSnapshot([{ slot: "slot-0" }], spawnState({ concurrentRunners: 5 }), {
+      slots: ["slot-0"],
+    }),
+    noRuns,
+  );
+  assert.deepEqual(plan.dispatches, []);
+  assert.deepEqual(plan.skipped, [{ slot: "slot-0", reason: "concurrency-cap-reached" }]);
+});
+
+test("the manual path never counts past five when approving several slots in one run", () => {
+  const plan = planManualSupervisor(
+    manualSnapshot(
+      [{ slot: "slot-0" }, { slot: "slot-1" }],
+      spawnState({
+        concurrentRunners: 4,
+        demand: 9,
+        freshYield: { recentRoots: 10, freshIps: 8, duplicateIps: 2, healthy: true, lastFreshAt: 1 },
+      }),
+      { slots: ["slot-0", "slot-1"] },
+    ),
+    noRuns,
+  );
+  assert.deepEqual(
+    plan.dispatches.map((dispatch) => dispatch.slot),
+    ["slot-0"],
+    "the second approval would be the sixth concurrent runner",
+  );
+  assert.deepEqual(plan.skipped, [{ slot: "slot-1", reason: "concurrency-cap-reached" }]);
+});
+
+test("the manual path refuses a speculative spawn above demand", () => {
+  const plan = planManualSupervisor(
+    manualSnapshot([{ slot: "slot-0" }], spawnState({ inventory: 4, demand: 3 }), {
+      slots: ["slot-0"],
+    }),
+    noRuns,
+  );
+  assert.deepEqual(plan.dispatches, []);
+  assert.deepEqual(plan.skipped, [{ slot: "slot-0", reason: "speculative-spawn-refused" }]);
+});
+
+test("the manual path paces when the derived reserve would breach the ceiling", () => {
+  const plan = planManualSupervisor(
+    manualSnapshot([{ slot: "slot-0" }], spawnState({ consumedMinutes: 600 }), {
+      slots: ["slot-0"],
+      defaults: { country: "US", roots: 10, branch: 10, holdMinutes: 180, maxCycles: 500 },
+    }),
+    noRuns,
+  );
+  assert.deepEqual(plan.dispatches, [], "600 consumed plus the 205 derived reserve breaches 720");
+  assert.deepEqual(plan.skipped, [{ slot: "slot-0", reason: "runner-minutes-backstop" }]);
+});
+
+test("the manual path fails closed when the snapshot carries no spawn state", () => {
+  const plan = planManualSupervisor(snapshot([{ slot: "slot-0" }], { slots: ["slot-0"] }), noRuns);
+  assert.deepEqual(plan.dispatches, []);
+  assert.deepEqual(plan.skipped, [{ slot: "slot-0", reason: "spawn-state-unavailable" }]);
+});
+
+test("parsing a snapshot extracts the pool spawn state the manual gate relies on", () => {
+  const parsed = parseSupervisorSnapshot({
+    now: 1_800_000_000_000,
+    counts: { leasable: 2 },
+    config: config({ slots: ["slot-0", "slot-1"] }),
+    slots: [
+      {
+        slot: "slot-0",
+        desired: "running",
+        connected: true,
+        runtime: "holding",
+        runtimeDeadlineAt: null,
+        runnerMinutes: {
+          consumedMinutes: 100,
+          reservedMinutes: 55,
+          ceilingMinutes: 720,
+          headroomMinutes: 565,
+        },
+        spawnDecision: {
+          outcome: "refused",
+          reason: "yield-too-low",
+          concurrentRunners: 1,
+          inventory: 2,
+          demand: 3,
+          freshYield: {
+            recentRoots: 4,
+            freshIps: 1,
+            duplicateIps: 3,
+            healthy: false,
+            lastFreshAt: null,
+          },
+        },
+      },
+      {
+        slot: "slot-1",
+        desired: "running",
+        connected: false,
+        runtime: "awaiting-supervisor",
+        runtimeDeadlineAt: 1_800_000_600_000,
+        runnerMinutes: null,
+        spawnDecision: null,
+      },
+    ],
+  });
+  assert.deepEqual(parsed.spawn, {
+    concurrentRunners: 2,
+    inventory: 2,
+    demand: 3,
+    consumedMinutes: 100,
+    reservedMinutes: 55,
+    freshYield: {
+      recentRoots: 4,
+      freshIps: 1,
+      duplicateIps: 3,
+      healthy: false,
+      lastFreshAt: null,
+    },
+  });
 });
 
 test("a valid snapshot is narrowed to the config and per-slot desired state", () => {

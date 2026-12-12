@@ -13,6 +13,7 @@ import {
   MAX_SLOTS,
   buildDispatchInputs,
   defaultPoolConfig,
+  migrateLegacyDefaultPoolConfig,
   validatePoolConfig,
   validateStartParams,
   type PoolConfig,
@@ -34,17 +35,120 @@ function config(over: ConfigOverrides = {}): PoolConfig {
   };
 }
 
-test("the default pool is one slot with the documented start defaults", () => {
+test("the default pool is the two-slot baseline with the documented start defaults", () => {
   const defaults = defaultPoolConfig(0);
-  assert.deepEqual(defaults.slots, ["slot-0"]);
+  assert.deepEqual(defaults.slots, ["slot-0", "slot-1"]);
   assert.deepEqual(defaults.defaults, {
     country: "US",
     roots: 10,
     branch: 10,
     holdMinutes: 30,
     maxCycles: 500,
+    maxConcurrentRunners: 5,
+    runnerMinutesCeilingMinutes: 720,
+    runnerMinutesReserveMinutes: 55,
+    refillBudget: 10,
   });
   assert.equal(defaults.updatedAt, 0);
+});
+
+test("spawn caps are operator-configurable inside their hard bounds", () => {
+  assert.equal(
+    validatePoolConfig(
+      config({
+        defaults: {
+          maxConcurrentRunners: 5,
+          runnerMinutesCeilingMinutes: 720,
+          runnerMinutesReserveMinutes: 55,
+          refillBudget: 10,
+        },
+      }),
+    ),
+    null,
+  );
+  assert.equal(
+    validatePoolConfig(config({ defaults: { maxConcurrentRunners: 6 } })),
+    "defaults.maxConcurrentRunners must be no more than the hard maximum of 5 concurrent runners",
+  );
+  assert.equal(
+    validatePoolConfig(config({ defaults: { maxConcurrentRunners: 0 } })),
+    "defaults.maxConcurrentRunners must be an integer between 1 and 5",
+  );
+  assert.equal(
+    validatePoolConfig(config({ defaults: { runnerMinutesCeilingMinutes: 0 } })),
+    "defaults.runnerMinutesCeilingMinutes must be an integer between 1 and 10080",
+  );
+  assert.equal(
+    validatePoolConfig(config({ defaults: { runnerMinutesCeilingMinutes: 10081 } })),
+    "defaults.runnerMinutesCeilingMinutes must be an integer between 1 and 10080",
+  );
+  assert.equal(
+    validatePoolConfig(config({ defaults: { runnerMinutesReserveMinutes: 0 } })),
+    "defaults.runnerMinutesReserveMinutes must be an integer between 1 and 1440",
+  );
+  assert.equal(
+    validatePoolConfig(config({ defaults: { runnerMinutesReserveMinutes: 1441 } })),
+    "defaults.runnerMinutesReserveMinutes must be an integer between 1 and 1440",
+  );
+  assert.equal(
+    validatePoolConfig(config({ defaults: { refillBudget: 0 } })),
+    "defaults.refillBudget must be an integer between 1 and 50",
+  );
+  assert.equal(
+    validatePoolConfig(config({ defaults: { refillBudget: 51 } })),
+    "defaults.refillBudget must be an integer between 1 and 50",
+  );
+});
+
+test("a document written before the spawn caps existed still validates", () => {
+  const legacy = {
+    slots: ["slot-0"],
+    defaults: { country: "US", roots: 10, branch: 10, holdMinutes: 30, maxCycles: 500 },
+    updatedAt: 7,
+  };
+  assert.equal(validatePoolConfig(legacy), null);
+});
+
+test("a stored legacy default document raises to the two-slot baseline on load", () => {
+  const legacy: PoolConfig = {
+    slots: ["slot-0"],
+    defaults: { country: "US", roots: 10, branch: 10, holdMinutes: 30, maxCycles: 500 },
+    updatedAt: 7,
+  };
+  const migrated = migrateLegacyDefaultPoolConfig(legacy);
+  assert.deepEqual(migrated.slots, ["slot-0", "slot-1"]);
+  assert.deepEqual(migrated.defaults, legacy.defaults);
+  assert.equal(migrated.updatedAt, 7);
+});
+
+test("a customized one-slot document is untouched by the baseline migration", () => {
+  const customized: PoolConfig = {
+    slots: ["slot-0"],
+    defaults: { country: "DE", roots: 10, branch: 10, holdMinutes: 30, maxCycles: 500 },
+    updatedAt: 7,
+  };
+  assert.deepEqual(migrateLegacyDefaultPoolConfig(customized), customized);
+});
+
+test("a one-slot document carrying spawn caps is operator-set and untouched", () => {
+  // Spawn-cap fields are the version marker: every document written since
+  // they existed carries them, so its slot count is a deliberate choice.
+  const current: PoolConfig = {
+    slots: ["slot-0"],
+    defaults: {
+      country: "US",
+      roots: 10,
+      branch: 10,
+      holdMinutes: 30,
+      maxCycles: 500,
+      maxConcurrentRunners: 5,
+      runnerMinutesCeilingMinutes: 720,
+      runnerMinutesReserveMinutes: 55,
+      refillBudget: 10,
+    },
+    updatedAt: 9,
+  };
+  assert.deepEqual(migrateLegacyDefaultPoolConfig(current), current);
 });
 
 test("valid documents pass validation, including an empty slot list", () => {
@@ -232,6 +336,7 @@ test("dispatch inputs fall back to the config defaults", () => {
     branch: "3",
     holdMinutes: "30",
     maxCycles: "25",
+    refillBudget: "10",
   });
   assert.deepEqual(buildDispatchInputs("slot-4", null, {}, defaults), {
     slot: "4",
@@ -240,6 +345,7 @@ test("dispatch inputs fall back to the config defaults", () => {
     branch: "3",
     holdMinutes: "30",
     maxCycles: "25",
+    refillBudget: "10",
   });
 });
 
@@ -260,6 +366,7 @@ test("dispatch inputs prefer command values over the config defaults", () => {
       branch: "10",
       holdMinutes: "180",
       maxCycles: "500",
+      refillBudget: "10",
     },
   );
   assert.deepEqual(
@@ -271,6 +378,7 @@ test("dispatch inputs prefer command values over the config defaults", () => {
       branch: "2",
       holdMinutes: "30",
       maxCycles: "500",
+      refillBudget: "10",
     },
   );
   assert.deepEqual(
@@ -282,6 +390,7 @@ test("dispatch inputs prefer command values over the config defaults", () => {
       branch: "10",
       holdMinutes: "30",
       maxCycles: "500",
+      refillBudget: "10",
     },
     "a start with no arguments sends exactly the documented defaults",
   );

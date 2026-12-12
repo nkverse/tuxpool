@@ -257,6 +257,12 @@ test("a slot that holds an exit reports the gateway that serves it", async () =>
       .map((report) => report.gateway ?? null)
       .find((gateway) => gateway !== null);
     assert.ok(served !== null && served !== undefined, "a holding report publishes an address");
+    assert.ok(
+      reports
+        .filter((report) => report.gateway !== null)
+        .every((report) => report.gatewayReason === null),
+      "a published gateway carries no gateway-null reason",
+    );
     assert.equal(served.host, "127.0.0.1");
     assert.ok(served.port > 0);
     assert.equal(await listening, true, "the published port accepts a connection while held");
@@ -335,6 +341,10 @@ test("a blank lease secret starts no gateway and reports no address", async () =
       reports.every((report) => report.gateway === null),
       "no lease key means no address",
     );
+    assert.ok(
+      reports.every((report) => report.gatewayReason === "lease-credential-missing"),
+      "a blank lease secret is named as the reason no address is published",
+    );
   } finally {
     await relay.close();
   }
@@ -367,6 +377,10 @@ test("a tunnel that dies publishes no gateway and the slot keeps holding", async
       reports.slice(died).every((report) => report.gateway === null),
       "no address is published after the tunnel died",
     );
+    assert.ok(
+      reports.slice(died).every((report) => report.gatewayReason === "tunnel-failed"),
+      "a died tunnel is named as the reason no address is published",
+    );
     assert.ok(result.leasable > 0, "the slot still holds its exits");
   } finally {
     await relay.close();
@@ -394,6 +408,10 @@ test("blank relay config leaves the local gateway unpublished", async () => {
       reports.every((report) => report.gateway === null),
       "no tunnel config means no published address",
     );
+    assert.ok(
+      reports.every((report) => report.gatewayReason === "tunnel-not-published"),
+      "an unconfigured tunnel is named as not yet published, not failed",
+    );
     assert.ok(result.leasable > 0, "the slot still holds its exits");
   } finally {
     await relay.close();
@@ -419,6 +437,10 @@ test("an invalid tunnel is no supply without ending the cycle", async () => {
     assert.ok(
       reports.every((report) => report.gateway === null),
       "a refused tunnel publishes no address",
+    );
+    assert.ok(
+      reports.at(-1)?.gatewayReason === "tunnel-failed",
+      "a tunnel that could not start is named as failed",
     );
     assert.ok(result.leasable > 0, "the cycle continues with its exits");
   } finally {

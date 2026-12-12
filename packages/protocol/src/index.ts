@@ -31,6 +31,7 @@ export const SNAPSHOT_SCHEMA = 6;
 export type { RuntimeState, SlotIntent } from "./deadlines.ts";
 export {
   isRuntimeState,
+  normaliseAwaitingMs,
   normaliseDeadlineScale,
   runtimeDeadlineMs,
 } from "./deadlines.ts";
@@ -189,10 +190,37 @@ export interface SlotView {
   /** The Gateway this Slot published, or null while it runs none. */
   gateway: GatewayAddress | null;
   /**
+   * The runner's last reported channel health (ticket 03), or null when no
+   * report has carried one. While no runner socket is attached a stored
+   * `connected` reads as `disconnected` here; attempts and last error stay
+   * as the last known reason.
+   */
+  channel?: ChannelHealthView | null;
+  /**
+   * Why `gateway` is null, named so a blank gateway is never unexplained.
+   * `null` exactly when a gateway is published. Optional for snapshots
+   * written before the field existed.
+   */
+  gatewayReason?: GatewayNullReason | null;
+  /**
    * Epoch ms when the runner's hold ends, set from the same deadline its hold
    * loop uses. A Lease never outlives it; null before the hold and after it.
    */
   holdUntil: number | null;
+  /**
+   * The runner's named supply reason from its latest report, or `null` when
+   * that report carried none (or no runner has reported). Never dropped: this
+   * is the cockpit's answer to "why is nothing new spawning".
+   */
+  supplyReason?: SupplyReason | null;
+  /** Epoch ms the current saturation cooldown ends, or `null` when none runs. */
+  cooldownEndsAt?: number | null;
+  /** Saturation cooldowns the home Bucket has entered in this episode. */
+  cooldownsUsed?: number;
+  /** The latest spawn decision a runner reported, or `null`. */
+  spawnDecision?: SpawnDecisionView | null;
+  /** Runner-minutes quota state a runner reported, or `null`. */
+  runnerMinutes?: RunnerMinutesQuotaView | null;
   connectedAt: number | null;
   lastSeen: number;
   /** What the slot is actually doing now; independent of `desired`. */
@@ -227,6 +255,18 @@ export interface PoolCounts {
   duplicatesRemoved: number;
 }
 
+/**
+ * The spawn caps, single-sourced: the pool config and the cockpit editor both
+ * read these bounds and defaults instead of mirroring literals.
+ */
+export const HARD_MAX_CONCURRENT_RUNNERS = 5;
+export const DEFAULT_RUNNER_MINUTES_CEILING = 720;
+export const DEFAULT_RUNNER_MINUTES_RESERVE = 55;
+export const DEFAULT_REFILL_BUDGET = 10;
+export const RUNNER_MINUTES_CEILING_MAX = 10_080;
+export const RUNNER_MINUTES_RESERVE_MAX = 1_440;
+export const REFILL_BUDGET_MAX = 50;
+
 export interface PoolDefaults {
   /** ISO-2 country code, or `any`. */
   country: string;
@@ -234,6 +274,23 @@ export interface PoolDefaults {
   branch: number;
   holdMinutes: number;
   maxCycles: number;
+  /**
+   * Hard concurrent-runner ceiling the spawn policy dispatches against,
+   * operator-configurable at or below five. Optional so a document written
+   * before the field existed still loads; absent means five.
+   */
+  maxConcurrentRunners?: number;
+  /** Daily runner-minutes backstop ceiling; absent means the provisional 720. */
+  runnerMinutesCeilingMinutes?: number;
+  /**
+   * Per-cycle runner-minutes reserve floor taken before dispatch; absent
+   * means 55. The reserve actually held is at least the derived
+   * build-window-plus-hold estimate for the dispatch, so a long hold can
+   * never reserve less than its cycle can burn.
+   */
+  runnerMinutesReserveMinutes?: number;
+  /** Trees one refill pass may buy; absent means the raised default of ten. */
+  refillBudget?: number;
 }
 
 export interface PoolConfig {
@@ -302,6 +359,89 @@ export interface CommandRecord {
   result: string | null;
 }
 
+/**
+ * Why supply is or is not producing new Exits, named for the cockpit. Additive
+ * in live-proxy-funnel ticket 01: older reports omit it and load unchanged.
+ */
+export type SupplyReason = "filling" | "saturated" | "exhausted" | "cooling-down";
+
+/** Why a Slot has no Gateway address, or `null` when it does. Distinct states, never a blank. */
+export type GatewayNullReason =
+  | "channel-disconnected"
+  | "tunnel-not-published"
+  | "tunnel-failed"
+  | "lease-credential-missing";
+
+/** How the Slot's channel to the Pool is doing, including a retrying first dial. */
+export type ChannelStatus = "connected" | "connecting" | "retrying" | "disconnected";
+
+/** The runner's channel-health view: first-dial failure and retry state, kept with the report. */
+export interface ChannelHealthView {
+  status: ChannelStatus;
+  /**
+   * True once the first dial failed before the channel ever opened. Retained
+   * as history (with `attempts`) after a later dial succeeds, so a recovered
+   * slot still shows that its first dial failed.
+   */
+  firstDialFailed: boolean;
+  /** Connection attempts made so far. */
+  attempts: number;
+  /** True while a failed dial is scheduled to retry. */
+  retrying: boolean;
+  /** The last dial error, or `null` when the last attempt succeeded. */
+  lastError: string | null;
+  /** Epoch ms of the next scheduled retry, when one is scheduled. */
+  nextRetryAt?: number | null;
+}
+
+/** Recent fresh-egress yield: whether new runners would bring new IPs, not duplicates. */
+export interface FreshYieldView {
+  /** Roots built in the recent window. */
+  recentRoots: number;
+  /** Of those, roots that produced a fresh, non-duplicate IP. */
+  freshIps: number;
+  /** Of those, roots that produced a duplicate IP. */
+  duplicateIps: number;
+  /** Overall read: yielding fresh egress with a healthy supply signal. */
+  healthy: boolean;
+  /** Epoch ms of the last fresh IP, or `null` when none has arrived. */
+  lastFreshAt?: number | null;
+}
+
+/** Whether a spawn was approved, refused, or paced — and the named reason, always. */
+export type SpawnDecisionOutcome = "approved" | "refused" | "paced";
+
+/** One spawn decision, cockpit-visible: concurrency, outcome and reason, inventory versus demand. */
+export interface SpawnDecisionView {
+  outcome: SpawnDecisionOutcome;
+  /** Named reason, e.g. `speculative-spawn-refused`, `channel-down`, `quota-paced`. */
+  reason: string;
+  /** Runners currently concurrent. */
+  concurrentRunners: number;
+  /** Baseline concurrency that needs no yield confidence. */
+  baselineConcurrentRunners?: number;
+  /** Hard maximum concurrency the decision was made against. */
+  maxConcurrentRunners?: number;
+  /** Usable fresh-IP inventory now. */
+  inventory: number;
+  /** Consumer demand now. */
+  demand: number;
+  /** The recent fresh-yield signal the decision relied on. */
+  freshYield?: FreshYieldView;
+}
+
+/** Runner-minutes quota backstop state for the current day, in minutes. */
+export interface RunnerMinutesQuotaView {
+  /** Minutes already consumed, reconciled from finished cycles. */
+  consumedMinutes: number;
+  /** Minutes reserved by running or queued cycles. */
+  reservedMinutes: number;
+  /** The configurable daily ceiling. */
+  ceilingMinutes: number;
+  /** Ceiling minus consumed minus reserved. */
+  headroomMinutes: number;
+}
+
 /** A runner's periodic self-report; the cockpit shows it without guessing. */
 export interface RunnerReport {
   slot: string;
@@ -335,6 +475,24 @@ export interface RunnerReport {
   emptyChanges?: number;
   /** When supply last produced an accepted exit; `null` when none did. */
   lastProductiveAt?: number | null;
+  /**
+   * Named supply/cooldown reason (ticket 01, additive). Optional so a report
+   * from a runner predating it still loads; `allowance` and `changesSpent`
+   * above remain the bucket allowance and spend numbers.
+   */
+  supplyReason?: SupplyReason;
+  /** Epoch ms when the current saturation cooldown ends; `null` when none runs. */
+  cooldownEndsAt?: number | null;
+  /** How many saturation cooldowns the home Bucket has entered in this episode. */
+  cooldownsUsed?: number;
+  /** Channel health, including a failed first dial still retrying. */
+  channel?: ChannelHealthView;
+  /** Why `gateway` is null; `null` exactly when a gateway is published. */
+  gatewayReason?: GatewayNullReason | null;
+  /** The latest spawn decision with its named reason (ticket 01, additive). */
+  spawnDecision?: SpawnDecisionView;
+  /** Runner-minutes quota backstop state (ticket 01, additive). */
+  runnerMinutes?: RunnerMinutesQuotaView;
 }
 
 export type ClientMessage =

@@ -30,7 +30,11 @@ import {
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 
 import { saveConfig } from "./config-api.ts";
-import type { ConfigWrite, DefaultsDraft } from "./config-editor-model.ts";
+import type {
+  ConfigWrite,
+  DefaultsDraft,
+  SpawnCapField,
+} from "./config-editor-model.ts";
 import {
   MAX_SLOTS,
   addSlot,
@@ -38,6 +42,8 @@ import {
   defaultsDraft,
   defaultsError,
   removeSlot,
+  spawnCapBoundsText,
+  spawnCapFieldError,
 } from "./config-editor-model.ts";
 import type { PoolConfig } from "@tuxpool/protocol";
 import { REQUEST_TIMED_OUT_REASON, requestErrorText } from "./request-model.ts";
@@ -75,6 +81,40 @@ const DEFAULT_BOUND_FIELDS: ReadonlyArray<{
   },
   { field: "maxCycles", label: "Max cycles", testId: "config-default-max-cycles" },
 ];
+
+/** The spawn-policy caps rendered below the start defaults. */
+const SPAWN_CAP_ROWS: ReadonlyArray<{
+  field: SpawnCapField;
+  label: string;
+  testId: string;
+  units?: string;
+}> = [
+  {
+    field: "maxConcurrentRunners",
+    label: "Max concurrent runners",
+    testId: "config-default-max-concurrent-runners",
+  },
+  {
+    field: "runnerMinutesCeilingMinutes",
+    label: "Runner-minutes ceiling",
+    testId: "config-default-runner-minutes-ceiling",
+    units: "min",
+  },
+  {
+    field: "runnerMinutesReserveMinutes",
+    label: "Runner-minutes reserve",
+    testId: "config-default-runner-minutes-reserve",
+    units: "min",
+  },
+  { field: "refillBudget", label: "Refill budget", testId: "config-default-refill-budget" },
+];
+
+/** Whether a defaults field is one of the spawn-policy caps. */
+function isSpawnCapField(
+  field: "country" | BoundsField | SpawnCapField,
+): field is SpawnCapField {
+  return SPAWN_CAP_ROWS.some(row => row.field === field);
+}
 
 /**
  * The inventory and start defaults, edited as one complete replacement.
@@ -140,6 +180,16 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
     setDraft(current => ({ ...current, [field]: value }));
   }
 
+  function capFieldStatus(field: SpawnCapField) {
+    const message = spawnCapFieldError(field, draft[field]);
+    return message === null ? undefined : { type: "error" as const, message };
+  }
+
+  function updateCap(field: SpawnCapField, value: number | null) {
+    dirty.current = true;
+    setDraft(current => ({ ...current, [field]: value }));
+  }
+
   async function persist(
     request: RequestController,
     write: ConfigWrite,
@@ -169,11 +219,13 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
     return { saved: false, reason };
   }
 
-  async function handleSave(field: "country" | BoundsField) {
+  async function handleSave(field: "country" | BoundsField | SpawnCapField) {
     const invalid =
       field === "country"
         ? null
-        : boundsError("defaults", { [field]: draft[field] });
+        : isSpawnCapField(field)
+          ? spawnCapFieldError(field, draft[field])
+          : boundsError("defaults", { [field]: draft[field] });
     if (invalid !== null) {
       setValidationError({ section: "Defaults", message: invalid });
       announce(invalid, "assertive");
@@ -456,6 +508,35 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
                 status={fieldStatus(field)}
                 min={FIELD_BOUNDS[field].min}
                 max={FIELD_BOUNDS[field].max}
+                units={units}
+                isIntegerOnly
+                isRequired
+                data-testid={testId}
+              />
+            </SettingsRow>
+          ))}
+
+          {SPAWN_CAP_ROWS.map(({ field, label, testId, units }) => (
+            <SettingsRow
+              key={field}
+              label={label}
+              editTestId={testId}
+              value={draft[field] === null ? "—" : String(draft[field])}
+              isExpanded={expandedRow === field}
+              onEdit={() => setExpandedRow(field)}
+              onSave={() => void handleSave(field)}
+              onCancel={handleCancel}
+              isSaving={saveRequest.isPending}>
+              <NumberInput
+                label={label}
+                value={draft[field]}
+                onChange={value => updateCap(field, value)}
+                description={
+                  field === "maxConcurrentRunners"
+                    ? `${spawnCapBoundsText(field)} (hard maximum)`
+                    : spawnCapBoundsText(field)
+                }
+                status={capFieldStatus(field)}
                 units={units}
                 isIntegerOnly
                 isRequired

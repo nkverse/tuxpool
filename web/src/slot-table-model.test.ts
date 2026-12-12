@@ -260,6 +260,200 @@ test("no configured and no runtime slots is the only empty table", () => {
   assert.deepEqual(deriveSlotRows([], [], NOW), []);
 });
 
+test("the row names the supply reason a slot reported, including cooling down", () => {
+  const filling = slotRowModel(
+    slot({ connected: true, runtime: "building", supplyReason: "filling", gatewayReason: "tunnel-not-published" }),
+    NOW,
+  );
+  assert.equal(filling.supplyReasonLabel, "filling");
+  assert.equal(filling.supplyReason, "filling");
+  assert.equal(filling.cooldownLabel, null);
+
+  const cooling = slotRowModel(
+    slot({
+      connected: true,
+      runtime: "holding",
+      supplyReason: "cooling-down",
+      cooldownEndsAt: NOW + 120_000,
+      cooldownsUsed: 2,
+      gateway: { host: "127.0.0.1", port: 41_000 },
+    }),
+    NOW,
+  );
+  assert.equal(cooling.supplyReasonLabel, "cooling-down");
+  assert.equal(cooling.cooldownLabel, "cooldown ends in 2m · 2 used");
+});
+
+test("each gateway-null reason renders as its own named row state", () => {
+  const reasons = [
+    ["channel-disconnected", "channel disconnected"],
+    ["tunnel-not-published", "tunnel not published"],
+    ["tunnel-failed", "tunnel failed"],
+    ["lease-credential-missing", "lease credential missing"],
+  ] as const;
+  const labels = new Set<string>();
+  for (const [gatewayReason, label] of reasons) {
+    const row = slotRowModel(slot({ connected: true, gateway: null, gatewayReason }), NOW);
+    assert.equal(row.gatewayReason, gatewayReason);
+    assert.equal(row.gatewayReasonLabel, label);
+    assert.equal(row.gatewayLabel, label, "no gateway shows its reason, never a blank");
+    labels.add(row.gatewayReasonLabel ?? "");
+  }
+  assert.equal(labels.size, reasons.length, "every reason has a distinct label");
+
+  const published = slotRowModel(
+    slot({
+      connected: true,
+      gateway: { host: "gw.example.test", port: 1080 },
+      gatewayReason: null,
+    }),
+    NOW,
+  );
+  assert.equal(published.gatewayReasonLabel, null);
+  assert.equal(published.gatewayLabel, "gw.example.test:1080");
+});
+
+test("the row names channel health, including a retrying first dial", () => {
+  const row = slotRowModel(
+    slot({
+      connected: true,
+      gateway: null,
+      gatewayReason: "channel-disconnected",
+      channel: {
+        status: "retrying",
+        firstDialFailed: true,
+        attempts: 2,
+        retrying: true,
+        lastError: "first dial failed: connect ECONNREFUSED gw.example.test:1080",
+        nextRetryAt: NOW + 60_000,
+      },
+    }),
+    NOW,
+  );
+  assert.equal(
+    row.channelLabel,
+    "retrying · first dial failed · attempt 2 · first dial failed: connect ECONNREFUSED gw.example.test:1080",
+  );
+
+  const connected = slotRowModel(
+    slot({
+      connected: true,
+      channel: {
+        status: "connected",
+        firstDialFailed: false,
+        attempts: 1,
+        retrying: false,
+        lastError: null,
+      },
+    }),
+    NOW,
+  );
+  assert.equal(connected.channelLabel, "connected · attempt 1");
+
+  assert.equal(slotRowModel(slot({ connected: true }), NOW).channelLabel, null);
+});
+
+test("the row names the latest spawn decision, its reason, and inventory versus demand", () => {
+  const row = slotRowModel(
+    slot({
+      spawnDecision: {
+        outcome: "refused",
+        reason: "speculative-spawn-refused",
+        concurrentRunners: 2,
+        baselineConcurrentRunners: 2,
+        maxConcurrentRunners: 5,
+        inventory: 4,
+        demand: 3,
+        freshYield: {
+          recentRoots: 10,
+          freshIps: 8,
+          duplicateIps: 2,
+          healthy: true,
+          lastFreshAt: NOW - 60_000,
+        },
+      },
+    }),
+    NOW,
+  );
+  assert.equal(
+    row.spawnDecisionLabel,
+    "refused · speculative-spawn-refused · 2 concurrent · inventory 4 vs demand 3",
+  );
+  assert.equal(row.freshYieldLabel, "8 fresh · 2 duplicate · 10 recent roots · healthy");
+  assert.equal(slotRowModel(slot({}), NOW).spawnDecisionLabel, null);
+  assert.equal(slotRowModel(slot({}), NOW).freshYieldLabel, null);
+});
+
+test("the row names paced decisions and unhealthy yield distinctly", () => {
+  const row = slotRowModel(
+    slot({
+      spawnDecision: {
+        outcome: "paced",
+        reason: "runner-minutes-backstop",
+        concurrentRunners: 1,
+        inventory: 0,
+        demand: 3,
+        freshYield: { recentRoots: 6, freshIps: 1, duplicateIps: 5, healthy: false, lastFreshAt: null },
+      },
+    }),
+    NOW,
+  );
+  assert.equal(
+    row.spawnDecisionLabel,
+    "paced · runner-minutes-backstop · 1 concurrent · inventory 0 vs demand 3",
+  );
+  assert.equal(row.freshYieldLabel, "1 fresh · 5 duplicate · 6 recent roots · not healthy");
+
+  const noYield = slotRowModel(
+    slot({
+      spawnDecision: {
+        outcome: "approved",
+        reason: "inventory-below-demand",
+        concurrentRunners: 0,
+        inventory: 0,
+        demand: 3,
+      },
+    }),
+    NOW,
+  );
+  assert.equal(noYield.freshYieldLabel, null, "a decision without a yield signal shows none");
+});
+
+test("the row names runner-minutes consumed, reserved, ceiling and headroom", () => {
+  const row = slotRowModel(
+    slot({
+      runnerMinutes: {
+        consumedMinutes: 120,
+        reservedMinutes: 110,
+        ceilingMinutes: 720,
+        headroomMinutes: 490,
+      },
+    }),
+    NOW,
+  );
+  assert.equal(
+    row.runnerMinutesLabel,
+    "120 consumed · 110 reserved · ceiling 720 · headroom 490 min",
+  );
+  assert.equal(slotRowModel(slot({}), NOW).runnerMinutesLabel, null);
+  const fresh = slotRowModel(
+    slot({
+      runnerMinutes: {
+        consumedMinutes: 0,
+        reservedMinutes: 0,
+        ceilingMinutes: 720,
+        headroomMinutes: 720,
+      },
+    }),
+    NOW,
+  );
+  assert.equal(
+    fresh.runnerMinutesLabel,
+    "0 consumed · 0 reserved · ceiling 720 · headroom 720 min",
+    "a fresh day shows the zero view as numbers, not a blank",
+  );
+});
+
 test("formatAge is compact and never negative", () => {
   assert.equal(formatAge(0), "0s");
   assert.equal(formatAge(45_000), "45s");

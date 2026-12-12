@@ -8,11 +8,18 @@
  *
  * The socket is deliberately disposable. A dropped runner is normal — the
  * tunnel process restarts, the workflow cancels, the edge redeploys — so a
- * close re-fetches a ticket and dials again with exponential backoff. Reports
- * are fire-and-forget: a dropped report is superseded by the next one, so
- * buffering them would only replay stale state.
+ * close re-fetches a ticket and dials again with exponential backoff. That
+ * discipline also covers a first dial that fails before opening (and a first
+ * ticket fetch that fails): the attempt settles `start()`, but the channel
+ * keeps retrying in the background until `stop()`, so a transient failure
+ * cannot silently disable the slot for its whole cycle. Every report is
+ * stamped with the channel's health at send time, and the latest report is
+ * retained while disconnected and delivered on (re)connect: reports are
+ * superseding snapshots, so only the newest one is ever replayed.
  */
 import type {
+  ChannelHealthView,
+  ChannelStatus,
   ClientMessage,
   CommandRecord,
   PoolSnapshot,
@@ -37,6 +44,8 @@ export interface SlotChannelOptions {
   /** Injectable for tests. Default: (url) => new WebSocket(url). */
   connect?: (url: string) => WebSocketLike;
   fetchImpl?: typeof fetch;
+  /** Clock for retry deadlines (`nextRetryAt`). Default: Date.now. */
+  now?: () => number;
   log?: (line: string) => void;
 }
 
@@ -71,6 +80,7 @@ export class SlotChannel {
   readonly #onSnapshot: ((snapshot: PoolSnapshot) => void) | undefined;
   readonly #connect: (url: string) => WebSocketLike;
   readonly #fetch: typeof fetch;
+  readonly #now: () => number;
   readonly #log: (line: string) => void;
   readonly #minMs: number;
   readonly #maxMs: number;
@@ -79,8 +89,19 @@ export class SlotChannel {
   #open = false;
   #stopped = false;
   #timer: ReturnType<typeof setTimeout> | null = null;
-  #attempt = 0;
+  /** Backoff exponent; reset on open. Distinct from the attempt count below. */
+  #backoffExponent = 0;
   #startPromise: Promise<void> | null = null;
+  // Channel health, reported verbatim onto every report this channel sends.
+  #status: ChannelStatus = "disconnected";
+  /** Connection attempts started (ticket fetch plus dial), reconnects included. */
+  #attemptCount = 0;
+  #everOpened = false;
+  #firstDialFailed = false;
+  #lastError: string | null = null;
+  #nextRetryAt: number | null = null;
+  /** The newest report, kept while disconnected so (re)connect can deliver it. */
+  #latestReport: RunnerReport | null = null;
 
   constructor(options: SlotChannelOptions) {
     this.#baseUrl = options.url.replace(/\/+$/, "");
@@ -93,6 +114,7 @@ export class SlotChannel {
     this.#onSnapshot = options.onSnapshot;
     this.#connect = options.connect ?? defaultConnect;
     this.#fetch = options.fetchImpl ?? ((input, init) => fetch(input, init));
+    this.#now = options.now ?? Date.now;
     this.#log = options.log ?? (() => {});
     this.#minMs = options.reconnect?.minMs ?? DEFAULT_MIN_MS;
     this.#maxMs = options.reconnect?.maxMs ?? DEFAULT_MAX_MS;
@@ -102,20 +124,43 @@ export class SlotChannel {
     return this.#open && this.#socket !== null;
   }
 
+  /**
+   * How connecting is going right now: attempts made, whether the first dial
+   * failed, the last error, and when the next retry is due. Stamped onto
+   * every report this channel sends, so the pool can show it in the cockpit.
+   */
+  get channelHealth(): ChannelHealthView {
+    return {
+      status: this.#status,
+      firstDialFailed: this.#firstDialFailed,
+      attempts: this.#attemptCount,
+      retrying: this.#status === "retrying",
+      lastError: this.#lastError,
+      nextRetryAt: this.#nextRetryAt,
+    };
+  }
+
   /** Fetch a ticket, connect, resolve on open. */
   start(): Promise<void> {
     this.#startPromise ??= this.#begin();
     return this.#startPromise;
   }
 
-  /** Send a report if connected; drop it if not (the next report supersedes it). */
+  /**
+   * Send a report if connected, stamped with current channel health. While
+   * disconnected the report is retained (only the latest — reports supersede
+   * each other) and delivered on the next (re)connect, never dropped.
+   */
   report(report: RunnerReport): void {
-    this.#send({ type: "report", report });
+    this.#latestReport = report;
+    this.#sendReport();
   }
 
   /** Close and never reconnect. */
   stop(): void {
     this.#stopped = true;
+    this.#status = "disconnected";
+    this.#nextRetryAt = null;
     if (this.#timer !== null) {
       clearTimeout(this.#timer);
       this.#timer = null;
@@ -132,9 +177,34 @@ export class SlotChannel {
     }
   }
 
+  /** One connection attempt begins: count it, and mark a retry as retrying. */
+  #beginAttempt(): void {
+    this.#attemptCount += 1;
+    if (this.#status !== "retrying") this.#status = "connecting";
+  }
+
+  /** A dial or ticket fetch failed. `start()` may settle, retrying never stops. */
+  #recordFailure(error: unknown): void {
+    this.#lastError = describe(error);
+    if (!this.#everOpened) this.#firstDialFailed = true;
+    this.#status = "retrying";
+  }
+
   async #begin(): Promise<void> {
     if (this.#stopped) throw new Error("SlotChannel: cannot start after stop()");
-    const ticket = await this.#fetchTicket();
+    this.#beginAttempt();
+    let ticket: string;
+    try {
+      ticket = await this.#fetchTicket();
+    } catch (error) {
+      // Same discipline as a failed dial: retry in the background while the
+      // caller awaiting start() learns the first attempt failed.
+      this.#log(`ticket fetch failed: ${describe(error)}`);
+      this.#recordFailure(error);
+      this.#scheduleReconnect();
+      throw error;
+    }
+    if (this.#stopped) throw new Error("SlotChannel: stopped before the first dial");
     await new Promise<void>((resolve, reject) => {
       this.#dial(ticket, (error) => {
         if (error === undefined) resolve();
@@ -160,8 +230,9 @@ export class SlotChannel {
       socket = this.#connect(this.#socketUrl(ticket));
     } catch (error) {
       this.#log(`connect failed: ${describe(error)}`);
-      if (onFirstSettle) settle(error);
-      else this.#scheduleReconnect();
+      this.#recordFailure(error);
+      this.#scheduleReconnect();
+      settle(error);
       return;
     }
 
@@ -173,9 +244,16 @@ export class SlotChannel {
       if (this.#socket !== socket) return;
       opened = true;
       this.#open = true;
-      this.#attempt = 0;
+      this.#backoffExponent = 0;
+      this.#everOpened = true;
+      this.#lastError = null;
+      this.#nextRetryAt = null;
+      this.#status = "connected";
       this.#log("socket open");
       this.#send({ type: "hello", role: "runner" });
+      // A report produced while disconnected arrives as soon as the channel
+      // is back, stamped with the health of this successful attempt.
+      this.#sendReport();
       settle();
     });
 
@@ -196,13 +274,21 @@ export class SlotChannel {
       } catch {
         // The socket already reported itself as gone.
       }
-      if (this.#stopped) return;
+      this.#recordFailure(error);
       if (!wasOpen) {
         this.#log(`socket failed before opening: ${describe(error)}`);
+        // A failed first dial retries with the same backoff as a post-open
+        // drop; settling only releases whoever awaited start(), it must not
+        // leave the channel permanently silent. Settling happens even when
+        // stopped, so an awaited start() never hangs on a stop().
         settle(error);
+        if (this.#stopped) return;
+        this.#scheduleReconnect();
         return;
       }
       this.#log(`socket closed: ${describe(error)}`);
+      settle();
+      if (this.#stopped) return;
       this.#scheduleReconnect();
     };
 
@@ -212,22 +298,27 @@ export class SlotChannel {
 
   #scheduleReconnect(): void {
     if (this.#stopped || this.#timer !== null) return;
-    const delay = Math.min(this.#maxMs, this.#minMs * 2 ** this.#attempt);
-    this.#attempt += 1;
+    const delay = Math.min(this.#maxMs, this.#minMs * 2 ** this.#backoffExponent);
+    this.#backoffExponent += 1;
+    this.#nextRetryAt = this.#now() + delay;
+    this.#status = "retrying";
     this.#log(`reconnecting in ${delay}ms`);
     this.#timer = setTimeout(() => {
       this.#timer = null;
+      this.#nextRetryAt = null;
       if (this.#stopped) return;
       void this.#reconnect();
     }, delay);
   }
 
   async #reconnect(): Promise<void> {
+    this.#beginAttempt();
     let ticket: string;
     try {
       ticket = await this.#fetchTicket();
     } catch (error) {
       this.#log(`ticket refetch failed: ${describe(error)}`);
+      this.#recordFailure(error);
       this.#scheduleReconnect();
       return;
     }
@@ -269,6 +360,15 @@ export class SlotChannel {
       default:
         return;
     }
+  }
+
+  /** Send the retained latest report, stamped with health now, if open. */
+  #sendReport(): void {
+    if (this.#latestReport === null) return;
+    this.#send({
+      type: "report",
+      report: { ...this.#latestReport, channel: this.channelHealth },
+    });
   }
 
   #send(message: ClientMessage): void {
