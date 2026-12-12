@@ -313,7 +313,10 @@ function SignedInCockpit({
           initialSlotFilter={exitFocus ?? undefined}
         />
       ) : view === "commands" ? (
-        <CommandsDestination snapshot={snapshot} />
+        <CommandsDestination
+          snapshot={snapshot}
+          onOpenSlots={() => goToView("slots")}
+        />
       ) : (
         <ConfigDestination snapshot={snapshot} />
       )}

@@ -1606,28 +1606,29 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     JSON.parse(
       await ab([
         "eval",
-        `JSON.stringify(Array.from(document.querySelectorAll('[data-testid="command-row"]'), row => row.textContent ?? ""))`,
+        `JSON.stringify(Array.from(document.querySelectorAll('[data-testid="command-row"]'), row => ({ text: row.textContent ?? "", datetime: row.querySelector("time")?.getAttribute("datetime") ?? null })))`,
       ]),
     ) as string,
-  ) as string[];
+  ) as { text: string; datetime: string | null }[];
 
   const timelineHas = (action: string, result: string): boolean =>
     commandRows.some(
       row =>
-        row.includes(SLOT) &&
-        row.includes(action) &&
-        row.includes(result) &&
-        row.includes("ui") &&
-        /\d{2}:\d{2}:\d{2}/.test(row),
+        row.datetime !== null &&
+        !Number.isNaN(Date.parse(row.datetime)) &&
+        row.text.includes(SLOT) &&
+        row.text.includes(action) &&
+        row.text.includes(result) &&
+        row.text.includes("ui"),
     );
 
   assert.ok(
     commandRows.some(
       row =>
-        row.includes(SLOT) &&
-        row.includes("stop") &&
-        row.includes("acked") &&
-        row.includes(ACK_RESULT),
+        row.text.includes(SLOT) &&
+        row.text.includes("stop") &&
+        row.text.includes("acked") &&
+        row.text.includes(ACK_RESULT),
     ),
     `the Commands timeline is missing the acked stop and its result: ${JSON.stringify(commandRows)}`,
   );
@@ -1638,9 +1639,9 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   assert.ok(
     commandRows.some(
       row =>
-        row.includes(SLOT) &&
-        row.includes("start") &&
-        row.includes("workflow dispatched"),
+        row.text.includes(SLOT) &&
+        row.text.includes("start") &&
+        row.text.includes("workflow dispatched"),
     ),
     `the Commands timeline is missing the dispatched start: ${JSON.stringify(commandRows)}`,
   );
@@ -1649,14 +1650,6 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     `the start row does not show time, action, slot, issuer, status and result: ${JSON.stringify(commandRows)}`,
   );
   stamp("commands timeline shows the stop and start", commandsStart);
-  const railCount = Number(
-    (await ab(["get", "count", '[data-testid="command-rail"]'])).trim(),
-  );
-  assert.equal(
-    railCount,
-    commandRows.length - 1,
-    `the Commands timeline should show one rail per gap between ${commandRows.length} rows, found ${railCount}`,
-  );
   await ab(["screenshot", COMMANDS_DESKTOP_SCREENSHOT]);
   assertScreenshotHasPixels(COMMANDS_DESKTOP_SCREENSHOT);
 
@@ -1864,7 +1857,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       );
     }
     if (entry.destination === "commands") {
-      // The anchored marker column must not push the timeline past the phone's
+      // The command rows must not push the timeline past the phone's
       // content width; the region and every ancestor up to the page must fit.
       await ab(["screenshot", COMMANDS_NARROW_SCREENSHOT]);
       assertScreenshotHasPixels(COMMANDS_NARROW_SCREENSHOT);

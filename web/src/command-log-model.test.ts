@@ -5,7 +5,6 @@ import type { CommandRecord, CommandStatus } from "@tuxpool/protocol";
 import {
   commandRowModel,
   commandRowModels,
-  formatCommandTime,
 } from "./command-log-model.ts";
 
 const AT = 1_700_000_000_000;
@@ -50,7 +49,7 @@ test("each status renders its exact word and a distinct tone", () => {
   );
   assert.deepEqual(
     rows.map(row => row.statusTone),
-    ["warning", "accent", "success", "error"],
+    ["warning", "neutral", "success", "error"],
   );
   assert.equal(new Set(rows.map(row => row.statusTone)).size, 4);
 });
@@ -81,8 +80,9 @@ test("action and issuer are the server's own words", () => {
   assert.equal(row.issuerLabel, "runner");
 });
 
-test("time is a fixed zero-padded 24-hour clock, not a locale guess", () => {
-  assert.equal(formatCommandTime(new Date(2026, 0, 2, 3, 4, 5).getTime()), "03:04:05");
-  assert.equal(formatCommandTime(new Date(2026, 0, 2, 23, 59, 9).getTime()), "23:59:09");
-  assert.equal(formatCommandTime(Number.NaN), "—");
+test("the issued instant is carried on the row, including a bad one", () => {
+  assert.equal(commandRowModel(command({ issuedAt: AT })).issuedAt, AT);
+  assert.ok(
+    Number.isNaN(commandRowModel(command({ issuedAt: Number.NaN })).issuedAt),
+  );
 });
