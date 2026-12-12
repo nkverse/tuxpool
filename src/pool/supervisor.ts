@@ -7,14 +7,41 @@
  * made. Everything here is pure: the Durable Object and the workflow script do
  * the HTTP and `gh` I/O.
  */
-import { validatePoolConfig, type PoolConfig } from "./config.ts";
+import {
+  DEFAULT_REFILL_BUDGET,
+  validatePoolConfig,
+  type PoolConfig,
+} from "./config.ts";
+import type { FreshYieldView } from "./protocol.ts";
+import {
+  decideSpawn,
+  effectiveRunnerMinutesReserve,
+  spawnPolicyConfig,
+} from "./spawn-policy.ts";
 
 type DesiredState = "running" | "stopped";
+
+/**
+ * The pool's current spawn-decision facts, lifted from a snapshot: how many
+ * runners are already concurrent, usable inventory against consumer demand,
+ * the recent fresh-yield signal, and the runner-minutes ledger view. The
+ * manual path gates on these; the alarm path re-decides inside the pool.
+ */
+export interface SupervisorSpawnState {
+  concurrentRunners: number;
+  inventory: number;
+  demand: number;
+  freshYield?: FreshYieldView;
+  consumedMinutes: number;
+  reservedMinutes: number;
+}
 
 /** The slice of a snapshot the supervisor relies on. */
 export interface SupervisorSnapshot {
   config: PoolConfig;
   slots: Array<{ slot: string; desired: DesiredState }>;
+  /** Present only when the snapshot carried the pool's spawn facts. */
+  spawn?: SupervisorSpawnState;
 }
 
 /** One `gh run list` row; only the title and status matter. */
@@ -33,12 +60,14 @@ export interface SupervisorDispatch {
   country: string;
   holdMinutes: number;
   maxCycles: number;
+  refillBudget: number;
   cycle: 1;
 }
 
 interface SupervisorSkip {
   slot: string;
-  reason: "stopped" | "alive";
+  /** `stopped`/`alive` from intent and liveness, else the spawn policy's named reason. */
+  reason: string;
 }
 
 export interface SupervisorPlan {
@@ -76,21 +105,125 @@ export function parseSupervisorSnapshot(value: unknown): SupervisorSnapshot {
   const slots = document.slots;
   if (!Array.isArray(slots)) throw new Error("snapshot.slots is not an array");
 
+  const entries = slots.map((slot) => {
+    if (slot === null || typeof slot !== "object" || Array.isArray(slot)) {
+      throw new Error("snapshot.slots entry is not an object");
+    }
+    const entry = slot as Record<string, unknown>;
+    if (typeof entry.slot !== "string") {
+      throw new Error("snapshot.slots entry has no slot name");
+    }
+    if (entry.desired !== "running" && entry.desired !== "stopped") {
+      throw new Error(`snapshot.slots entry "${entry.slot}" has an invalid desired state`);
+    }
+    return entry;
+  });
+  const spawn = readSpawnState(document, entries);
   return {
     config: config as PoolConfig,
-    slots: slots.map((slot) => {
-      if (slot === null || typeof slot !== "object" || Array.isArray(slot)) {
-        throw new Error("snapshot.slots entry is not an object");
+    slots: entries.map((entry) => ({
+      slot: entry.slot as string,
+      desired: entry.desired as DesiredState,
+    })),
+    ...(spawn === undefined ? {} : { spawn }),
+  };
+}
+
+/** A finite stored/report count, floored; null when not one. */
+function readSpawnCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.max(0, Math.floor(value))
+    : null;
+}
+
+/**
+ * The pool's spawn facts from a snapshot document, or undefined when the
+ * document does not carry them (an older pool). Concurrent runners are the
+ * connected slots plus any dispatch still inside its awaiting window;
+ * inventory is the snapshot's leasable count; minutes and the yield signal
+ * come from the first slot view that carries them, since the pool publishes
+ * one ledger view and one latest decision shape across slots.
+ */
+function readSpawnState(
+  document: Record<string, unknown>,
+  entries: Array<Record<string, unknown>>,
+): SupervisorSpawnState | undefined {
+  const counts = document.counts;
+  const inventory =
+    counts !== null && typeof counts === "object" && !Array.isArray(counts)
+      ? readSpawnCount((counts as Record<string, unknown>).leasable)
+      : null;
+  if (inventory === null) return undefined;
+  const now =
+    typeof document.now === "number" && Number.isFinite(document.now)
+      ? document.now
+      : Date.now();
+  let concurrentRunners = 0;
+  let consumedMinutes: number | null = null;
+  let reservedMinutes: number | null = null;
+  let demand: number | null = null;
+  let freshYield: FreshYieldView | undefined;
+  for (const entry of entries) {
+    const deadlineAt = entry.runtimeDeadlineAt;
+    if (
+      entry.connected === true ||
+      (entry.runtime === "awaiting-supervisor" &&
+        typeof deadlineAt === "number" &&
+        deadlineAt > now)
+    ) {
+      concurrentRunners += 1;
+    }
+    if (consumedMinutes === null) {
+      const minutes = entry.runnerMinutes;
+      if (minutes !== null && typeof minutes === "object" && !Array.isArray(minutes)) {
+        const view = minutes as Record<string, unknown>;
+        const consumed = readSpawnCount(view.consumedMinutes);
+        const reserved = readSpawnCount(view.reservedMinutes);
+        if (consumed !== null && reserved !== null) {
+          consumedMinutes = consumed;
+          reservedMinutes = reserved;
+        }
       }
-      const entry = slot as Record<string, unknown>;
-      if (typeof entry.slot !== "string") {
-        throw new Error("snapshot.slots entry has no slot name");
+    }
+    if (demand === null) {
+      const decision = entry.spawnDecision;
+      if (decision !== null && typeof decision === "object" && !Array.isArray(decision)) {
+        const view = decision as Record<string, unknown>;
+        const read = readSpawnCount(view.demand);
+        if (read !== null) {
+          demand = read;
+          freshYield = readFreshYieldView(view.freshYield);
+        }
       }
-      if (entry.desired !== "running" && entry.desired !== "stopped") {
-        throw new Error(`snapshot.slots entry "${entry.slot}" has an invalid desired state`);
-      }
-      return { slot: entry.slot, desired: entry.desired };
-    }),
+    }
+  }
+  if (consumedMinutes === null || reservedMinutes === null) return undefined;
+  return {
+    concurrentRunners,
+    inventory,
+    demand: demand ?? 0,
+    consumedMinutes,
+    reservedMinutes,
+    ...(freshYield === undefined ? {} : { freshYield }),
+  };
+}
+
+function readFreshYieldView(value: unknown): FreshYieldView | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const view = value as Record<string, unknown>;
+  const recentRoots = readSpawnCount(view.recentRoots);
+  const freshIps = readSpawnCount(view.freshIps);
+  const duplicateIps = readSpawnCount(view.duplicateIps);
+  if (recentRoots === null || freshIps === null || duplicateIps === null) return undefined;
+  return {
+    recentRoots,
+    freshIps,
+    duplicateIps,
+    healthy: view.healthy === true,
+    lastFreshAt:
+      typeof view.lastFreshAt === "number" && Number.isFinite(view.lastFreshAt)
+        ? view.lastFreshAt
+        : null,
   };
 }
 
@@ -148,9 +281,68 @@ export function planSupervisor(
       country: defaults.country,
       holdMinutes: defaults.holdMinutes,
       maxCycles: defaults.maxCycles,
+      refillBudget: defaults.refillBudget ?? DEFAULT_REFILL_BUDGET,
       cycle: 1,
     });
   }
 
+  return { dispatches, skipped };
+}
+
+/**
+ * The manual path's plan: the same intent and liveness planner, then every
+ * candidate through the pool's spawn policy against the snapshot's current
+ * spawn state. Approvals update the hypothetical concurrency and reserved
+ * minutes as they accumulate, so one manual run can never approve past the
+ * hard maximum, breach the ceiling on derived reserves, or spawn
+ * speculatively. A snapshot without spawn state fails closed: the manual
+ * path dispatches nothing rather than guessing. The pool re-decides
+ * authoritatively when it receives each start, so this gate is the manual
+ * path's refusal, never a second authority.
+ */
+export function planManualSupervisor(
+  snapshot: SupervisorSnapshot,
+  runs: readonly LiveRun[],
+): SupervisorPlan {
+  const base = planSupervisor(snapshot, runs);
+  const spawn = snapshot.spawn;
+  if (spawn === undefined) {
+    return {
+      dispatches: [],
+      skipped: [
+        ...base.skipped,
+        ...base.dispatches.map((job) => ({ slot: job.slot, reason: "spawn-state-unavailable" })),
+      ],
+    };
+  }
+  const config = spawnPolicyConfig(snapshot.config.defaults);
+  let concurrentRunners = spawn.concurrentRunners;
+  let reservedMinutes = spawn.reservedMinutes;
+  const dispatches: SupervisorDispatch[] = [];
+  const skipped: SupervisorSkip[] = [...base.skipped];
+  for (const job of base.dispatches) {
+    const reserveMinutes = effectiveRunnerMinutesReserve(
+      job.holdMinutes,
+      config.runnerMinutesReserveMinutes,
+    );
+    const decision = decideSpawn({
+      concurrentRunners,
+      inventory: spawn.inventory,
+      demand: spawn.demand,
+      freshYield: spawn.freshYield,
+      consumedMinutes: spawn.consumedMinutes,
+      reservedMinutes,
+      config,
+      holdMinutes: job.holdMinutes,
+      reserveMinutes,
+    });
+    if (decision.outcome !== "approved") {
+      skipped.push({ slot: job.slot, reason: decision.reason });
+      continue;
+    }
+    dispatches.push(job);
+    concurrentRunners += 1;
+    reservedMinutes += reserveMinutes;
+  }
   return { dispatches, skipped };
 }

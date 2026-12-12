@@ -17,12 +17,25 @@ export interface PendingCommand {
 
 export class CommandInbox {
   private readonly pending: PendingCommand[] = [];
+  private pushListener: (() => void) | null = null;
+
+  /**
+   * Called the moment a command lands, so a sleeping slot loop can wake and
+   * apply it instead of waiting out its tick. The slot loop registers itself;
+   * `null` unregisters. Parked commands are unaffected.
+   */
+  setPushListener(listener: (() => void) | null): void {
+    this.pushListener = listener;
+  }
 
   /** Pass straight to `SlotChannel.onCommand`. */
-  push = (command: CommandRecord): Promise<string> =>
-    new Promise((resolve) => {
+  push = (command: CommandRecord): Promise<string> => {
+    const ack = new Promise<string>((resolve) => {
       this.pending.push({ command, settle: (result) => resolve(result) });
     });
+    this.pushListener?.();
+    return ack;
+  };
 
   /** Everything received since the last call, in arrival order. */
   take(): PendingCommand[] {

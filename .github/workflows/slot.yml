@@ -8,8 +8,11 @@ name: tuxpool slot
 # run per OS.
 #
 # The runner does not resurrect itself. When it ends (hold complete, bucket spent,
-# or its egress IP was already used today) the final step re-dispatches the SAME
-# slot, so a new VM with a new address takes over. maxCycles stops a runaway loop.
+# or its egress IP was already used today) it simply exits; the pool sees the
+# socket close and its alarm — the sole dispatcher — starts the SAME slot again,
+# so a new VM with a new address takes over. The cycle inputs stay defined so
+# the pool's dispatch payload is unchanged, but no step chains a run into the
+# next: replacement is the pool's decision, taken on intent and live runs.
 
 on:
   workflow_dispatch:
@@ -44,6 +47,10 @@ on:
       maxCycles:
         required: true
         default: "500"
+      refillBudget:
+        description: Trees one refill pass may buy
+        required: true
+        default: "10"
 
 run-name: "tuxpool slot ${{ inputs.slot }} c${{ inputs.cycle }}"
 
@@ -52,10 +59,9 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  # `actions: write` lets the recycle step re-dispatch this slot. Shared state now
-  # lives in the Durable Object, so `contents` is read-only again.
+  # Read-only: this workflow dispatches nothing. The pool dispatches the next
+  # run with its own token, and shared state lives in the Durable Object.
   contents: read
-  actions: write
 
 jobs:
   slot:
@@ -108,6 +114,7 @@ jobs:
           # Probe held exits every 30 s (ADR-0001 §6); the code default stays 60 s
           # for library callers and the test suite.
           EXIT_PROBE_INTERVAL_MS: "30000"
+          TUXPOOL_REFILL_BUDGET: ${{ inputs.refillBudget }}
         run: |
           if [ -f "$RUNNER_TEMP/tuxpool_relay_key" ]; then
             export TUXPOOL_RELAY_KEY_PATH="$RUNNER_TEMP/tuxpool_relay_key"
@@ -117,19 +124,3 @@ jobs:
             --branch "${{ inputs.branch }}" \
             --country "${{ inputs.country }}" \
             --hold "${{ inputs.holdMinutes }}"
-
-      - name: Recycle this slot
-        if: always() && steps.run.outputs.recycle == 'yes' && inputs.cycle < inputs.maxCycles
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh workflow run slot.yml \
-            -f slot="${{ inputs.slot }}" \
-            -f os="${{ inputs.os }}" \
-            -f roots="${{ inputs.roots }}" \
-            -f branch="${{ inputs.branch }}" \
-            -f country="${{ inputs.country }}" \
-            -f holdMinutes="${{ inputs.holdMinutes }}" \
-            -f cycle="$(( ${{ inputs.cycle }} + 1 ))" \
-            -f maxCycles="${{ inputs.maxCycles }}"
-          echo "re-dispatched slot ${{ inputs.slot }} as cycle $(( ${{ inputs.cycle }} + 1 ))"

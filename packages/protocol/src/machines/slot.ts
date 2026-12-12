@@ -20,6 +20,7 @@ import { assign, createActor, setup, type AnyStateMachine } from "xstate";
 import {
   SLOT_DEADLINES,
   isRuntimeState,
+  normaliseAwaitingMs,
   normaliseDeadlineScale,
   runtimeDeadlineMs,
   type RuntimeState,
@@ -50,6 +51,7 @@ export type SlotEvent =
   | { type: "DRAIN_ACKED"; at: number }
   | { type: "STOP_ACKED"; at: number }
   | { type: "COMMAND_ACKED"; at: number }
+  | { type: "RUN_OBSERVED"; at: number }
   | { type: "DEADLINE_ELAPSED"; at: number }
   | { type: "CONFIG_ADDED"; at: number }
   | { type: "CONFIG_REMOVED"; at: number };
@@ -62,6 +64,16 @@ interface SlotContext extends SlotState {
   acceptedCount: number;
   /** Test-only window multiplier; not part of the published `SlotState`. */
   deadlineScale: number;
+  /** The awaiting window this actor was built with; not published. */
+  awaitingMs: number;
+}
+
+/** How a slot machine windows its deadlines. */
+export interface SlotMachineOptions {
+  /** Test-only window multiplier; production leaves it unset. */
+  deadlineScale?: number;
+  /** Pool-configured awaiting window; the deadline table value otherwise. */
+  awaitingMs?: number;
 }
 
 /** What the pool knows about a slot that is not part of its state. */
@@ -95,7 +107,7 @@ function nextRuntime(
   const runtimeSince = changed ? at : context.runtimeSince;
   let deadlineAt: number | null = null;
   if (deadline === "dispatch") {
-    deadlineAt = at + SLOT_DEADLINES.awaitingSupervisor * context.deadlineScale;
+    deadlineAt = at + context.awaitingMs * context.deadlineScale;
   } else if (deadline === "runtime") {
     const window = runtimeDeadlineMs(to);
     deadlineAt =
@@ -155,7 +167,7 @@ const slotSetup = setup({
  */
 export function createSlotMachine(
   input: SlotState,
-  options: { deadlineScale?: number } = {},
+  options: SlotMachineOptions = {},
 ): AnyStateMachine {
   return slotSetup.createMachine({
     id: "slot",
@@ -164,6 +176,7 @@ export function createSlotMachine(
       ...input,
       acceptedCount: 0,
       deadlineScale: normaliseDeadlineScale(options.deadlineScale),
+      awaitingMs: normaliseAwaitingMs(options.awaitingMs) ?? SLOT_DEADLINES.awaitingSupervisor,
     },
     states: {
       intent: {
@@ -215,6 +228,13 @@ export function createSlotMachine(
               },
               START_ACCEPTED: {
                 guard: "canStart",
+                target: "awaiting-supervisor",
+                actions: assign(runtimeAction("awaiting-supervisor", "dispatch")),
+              },
+              // Positive evidence the dispatched run is queued or starting
+              // rolls the dispatch window forward instead of losing the slot.
+              RUN_OBSERVED: {
+                guard: "running",
                 target: "awaiting-supervisor",
                 actions: assign(runtimeAction("awaiting-supervisor", "dispatch")),
               },
@@ -309,10 +329,12 @@ export function createSlotMachine(
           },
           draining: {
             on: {
+              // No dispatch window: the pool has not dispatched the
+              // replacement yet, so its next pass owes this slot a start.
               RUNNER_DISCONNECTED: {
                 guard: "running",
                 target: "awaiting-supervisor",
-                actions: assign(runtimeAction("awaiting-supervisor", "dispatch")),
+                actions: assign(runtimeAction("awaiting-supervisor", "none")),
               },
               DEADLINE_ELAPSED: {
                 guard: "deadlineReached",
@@ -484,10 +506,7 @@ export type SlotActor = MachineActor<InternalEvent>;
  * one per slot so every transition is sent to the same actor rather than
  * rebuilding a throwaway machine for each event.
  */
-export function createSlotActor(
-  state: SlotState,
-  options: { deadlineScale?: number } = {},
-): SlotActor {
+export function createSlotActor(state: SlotState, options: SlotMachineOptions = {}): SlotActor {
   return createActor(createSlotMachine(state, options)).start();
 }
 
@@ -499,7 +518,7 @@ export function applySlotEvent(
   state: SlotState,
   event: SlotEvent,
   now: number,
-  options: { deadlineScale?: number } = {},
+  options: SlotMachineOptions = {},
 ): SlotTransitionResult {
   return applyMachineEvent(
     () => createSlotMachine(state, options),

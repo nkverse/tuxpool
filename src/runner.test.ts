@@ -445,8 +445,9 @@ test("rotating a child replaces only that child, and the root registers its prob
 
 /**
  * A probe that is healthy during the build and fails the named exits once the
- * hold begins. `report` fires at the first publish, which is after the build, so
- * a failing probe can never poison the initial tree.
+ * hold begins. Tests flip `holding` only on a report whose phase is `holding`
+ * (building reports now publish during the build), so a failing probe can
+ * never poison the initial tree.
  */
 function holdingProbe(dead: ReadonlySet<string>, state: { holding: boolean }) {
   return async (input: { ip: string }): Promise<ProbeResult> => {
@@ -548,8 +549,8 @@ test("a retired child is replaced under its root without touching the home bucke
       registry,
       slot: "local",
       probe: holdingProbe(new Set(["198.51.100.11"]), state),
-      report: () => {
-        state.holding = true;
+      report: (report) => {
+        if (report.phase === "holding") state.holding = true;
       },
     });
 
@@ -584,8 +585,8 @@ test("a retired root is replaced by a whole new tree from the home bucket", asyn
       registry,
       slot: "local",
       probe: holdingProbe(new Set(["198.51.100.10"]), state),
-      report: () => {
-        state.holding = true;
+      report: (report) => {
+        if (report.phase === "holding") state.holding = true;
       },
     });
 
@@ -679,8 +680,8 @@ test("stop issued during a refill pass stops further root purchases", async () =
       slot: "local",
       inbox,
       probe: holdingProbe(new Set(["198.51.100.10", "198.51.100.13"]), state),
-      report: () => {
-        state.holding = true;
+      report: (report) => {
+        if (report.phase === "holding") state.holding = true;
       },
     });
     const [ack] = await Promise.all(acks);
@@ -734,8 +735,8 @@ test("drain issued during a refill pass prevents new root purchases but keeps ho
       slot: "local",
       inbox,
       probe: holdingProbe(new Set(["198.51.100.10", "198.51.100.13"]), state),
-      report: () => {
-        state.holding = true;
+      report: (report) => {
+        if (report.phase === "holding") state.holding = true;
       },
     });
     const [ack] = await Promise.all(acks);
@@ -770,8 +771,8 @@ test("a slot with no spendable home bucket holds its exits and buys nothing", as
       registry,
       slot: "local",
       probe: holdingProbe(new Set(["198.51.100.10"]), state),
-      report: () => {
-        state.holding = true;
+      report: (report) => {
+        if (report.phase === "holding") state.holding = true;
       },
     });
 
@@ -848,8 +849,8 @@ test("a shadowed refill purchase is dropped, never registered as a duplicate", a
       registry,
       slot: "local",
       probe: holdingProbe(new Set(["198.51.100.10"]), state),
-      report: () => {
-        state.holding = true;
+      report: (report) => {
+        if (report.phase === "holding") state.holding = true;
       },
     });
 
@@ -885,8 +886,8 @@ test("holdMinutes: 0 still buys once and stops", async () => {
       registry,
       slot: "local",
       probe: holdingProbe(new Set(["198.51.100.10"]), state),
-      report: () => {
-        state.holding = true;
+      report: (report) => {
+        if (report.phase === "holding") state.holding = true;
       },
     });
 
@@ -959,7 +960,7 @@ test("K shadowed purchases saturate home, the slot holds, and it resumes after t
       probe: holdingProbe(new Set(["198.51.100.10"]), state),
       report: (report) => {
         reports.push(report);
-        state.holding = true;
+        if (report.phase === "holding") state.holding = true;
       },
     });
 
@@ -984,6 +985,20 @@ test("K shadowed purchases saturate home, the slot holds, and it resumes after t
     const paused = reports.find((report) => report.emptyPurchases === 3);
     assert.ok(paused !== undefined, "the report carries the stopped home streak");
     assert.equal(paused.emptyChanges, 3, "three Changes spent on empty purchases");
+    assert.equal(
+      paused.supplyReason,
+      "cooling-down",
+      "home saturation is named as cooling down while its cooldown runs",
+    );
+    assert.equal(typeof paused.cooldownEndsAt, "number", "the cooldown end is reported");
+    assert.ok(
+      (paused.cooldownEndsAt ?? 0) > 0,
+      "the reported cooldown end is a future deadline, not a blank",
+    );
+    assert.ok(
+      (paused.cooldownsUsed ?? 0) >= 1,
+      "the cooldown count the home Bucket entered is reported",
+    );
     assert.equal(typeof paused.lastProductiveAt, "number", "the last productive buy is reported");
 
     // Nothing was bought for the cooldown, and the resume waited it out.
@@ -1119,6 +1134,11 @@ test("a Bucket whose ledger reaches zero reports exhausted, not filling", async 
     assert.equal(result.leasable, 2, "the Root and its Child were bought");
     assert.equal(result.reason, "hold-complete");
     assert.equal(reports.at(-1)?.supply, "exhausted", "spent is spent, not filling");
+    assert.equal(
+      reports.at(-1)?.supplyReason,
+      "exhausted",
+      "the named supply reason matches the exhausted supply state",
+    );
   } finally {
     await relay.close();
   }
@@ -1331,8 +1351,8 @@ test("a limit on every retry exhausts a Bucket with allowance, so a later replac
       registry,
       slot: "local",
       probe: holdingProbe(new Set(["198.51.100.11", "198.51.100.12"]), state),
-      report: () => {
-        state.holding = true;
+      report: (report) => {
+        if (report.phase === "holding") state.holding = true;
       },
     });
 
@@ -1378,8 +1398,8 @@ test("not-available with allowance marks the Bucket exhausted, so a later replac
       registry,
       slot: "local",
       probe: holdingProbe(new Set(["198.51.100.11", "198.51.100.12"]), state),
-      report: () => {
-        state.holding = true;
+      report: (report) => {
+        if (report.phase === "holding") state.holding = true;
       },
     });
 
@@ -1434,8 +1454,8 @@ test("a limit answered while allowance remains is retried as a throttle, not exh
       registry,
       slot: "local",
       probe: holdingProbe(new Set(["198.51.100.10"]), state),
-      report: () => {
-        state.holding = true;
+      report: (report) => {
+        if (report.phase === "holding") state.holding = true;
       },
     });
 
@@ -1518,8 +1538,8 @@ test("one saturated Root Bucket does not block another Root's child replacement"
       registry,
       slot: "local",
       probe: holdingProbe(new Set(["198.51.100.13"]), state),
-      report: () => {
-        state.holding = true;
+      report: (report) => {
+        if (report.phase === "holding") state.holding = true;
       },
     });
 
@@ -1571,6 +1591,9 @@ test("home saturation leaves a productive Root Bucket able to replace its dead C
         roots: 2,
         branch: 1,
         holdMinutes: 0.05,
+        // The choreography below is sized for a five-tree pass; pin it rather
+        // than depending on the raised default.
+        refillBudget: 5,
         saturationStrikes: 1,
         saturationCooldownMs: 400,
         // Four home Changes: two build Roots, the shadowed growth and the Root
@@ -1582,7 +1605,7 @@ test("home saturation leaves a productive Root Bucket able to replace its dead C
       probe: holdingProbe(new Set(["198.51.100.11", "198.51.100.12"]), state),
       report: (report) => {
         reports.push(report);
-        state.holding = true;
+        if (report.phase === "holding") state.holding = true;
       },
     });
 
@@ -1715,6 +1738,9 @@ test("root growth stops at the home bucket's Allowance", async () => {
         branch: 1,
         holdMinutes: 0.03,
         tickMs: 2,
+        // A one-tree pass budget: growth continues on later sweeps until the
+        // Allowance is spent, exactly as the raised default would end.
+        refillBudget: 1,
         bucketReader: async () => ({ ...idleBucket(), changesLimit: 4 }),
       }),
       registry,
@@ -1799,8 +1825,8 @@ test("a spent or exhausted home bucket buys no Root", async () => {
         registry,
         slot: "local",
         probe: holdingProbe(new Set(["198.51.100.10"]), state),
-        report: () => {
-          state.holding = true;
+        report: (report) => {
+          if (report.phase === "holding") state.holding = true;
         },
       });
 
@@ -1841,8 +1867,8 @@ test("a spent or exhausted home bucket buys no Root", async () => {
         registry,
         slot: "local",
         probe: holdingProbe(new Set(["198.51.100.10"]), state),
-        report: () => {
-          state.holding = true;
+        report: (report) => {
+          if (report.phase === "holding") state.holding = true;
         },
       });
 
@@ -1891,8 +1917,8 @@ test("stop and drain interrupt a Root-buying growth pass", async () => {
         registry,
         slot: "local",
         inbox,
-        report: () => {
-          state.holding = true;
+        report: (report) => {
+          if (report.phase === "holding") state.holding = true;
         },
       });
       const [ack] = await Promise.all(acks);
@@ -2255,8 +2281,8 @@ test("stop and drain interrupt a Child-buying growth pass", async () => {
         registry,
         slot: "local",
         inbox,
-        report: () => {
-          state.holding = true;
+        report: (report) => {
+          if (report.phase === "holding") state.holding = true;
         },
       });
       const [ack] = await Promise.all(acks);
@@ -2424,8 +2450,8 @@ test("a spent own Bucket with the pool at the threshold holds the full holdMinut
         if (state.holding) heldProbes += 1;
         return { kind: "ok", ip: input.ip, country: "US" };
       },
-      report: () => {
-        state.holding = true;
+      report: (report) => {
+        if (report.phase === "holding") state.holding = true;
       },
     });
 
@@ -2474,8 +2500,8 @@ test("every reachable Bucket spent with zero leasable exits ends the hold immedi
       }),
       slot: "local",
       probe: holdingProbe(new Set(["198.51.100.10"]), state),
-      report: () => {
-        state.holding = true;
+      report: (report) => {
+        if (report.phase === "holding") state.holding = true;
       },
     });
 
@@ -2664,8 +2690,8 @@ test("a relay reset announced before the hold ends reopens the Bucket instead of
       registry: undefined,
       slot: "local",
       probe: holdingProbe(new Set(), state),
-      report: () => {
-        state.holding = true;
+      report: (report) => {
+        if (report.phase === "holding") state.holding = true;
       },
     });
 
@@ -2863,8 +2889,8 @@ test("a first cooldown with a below-threshold pool holds and resumes buying", as
       registry,
       slot: "local",
       probe: holdingProbe(new Set(), state),
-      report: () => {
-        state.holding = true;
+      report: (report) => {
+        if (report.phase === "holding") state.holding = true;
       },
     });
 
@@ -2934,8 +2960,8 @@ test("a post-cooldown metered empty with a below-threshold pool recycles", async
       registry,
       slot: "local",
       probe: holdingProbe(new Set(), state),
-      report: () => {
-        state.holding = true;
+      report: (report) => {
+        if (report.phase === "holding") state.holding = true;
       },
     });
 
@@ -2998,8 +3024,8 @@ test("the same post-cooldown metered empty at the threshold keeps holding", asyn
       registry,
       slot: "local",
       probe: holdingProbe(new Set(), state),
-      report: () => {
-        state.holding = true;
+      report: (report) => {
+        if (report.phase === "holding") state.holding = true;
       },
     });
 
@@ -3063,8 +3089,8 @@ test("an expired cooldown alone rotates nothing", async () => {
       registry,
       slot: "local",
       probe: holdingProbe(new Set(), state),
-      report: () => {
-        state.holding = true;
+      report: (report) => {
+        if (report.phase === "holding") state.holding = true;
       },
     });
 
@@ -3132,6 +3158,63 @@ test("a first cooldown that outlasts the hold rotates immediately", async () => 
       ),
       `the rotation line names the exception; got ${JSON.stringify(lines)}`,
     );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("each root built during the build publishes a building report with its exits already registered", async () => {
+  const relay = await FakeRelay.start({
+    changes: distinctChanges(12),
+    changesUsed: 0,
+    changesLimit: 10,
+    tunnelHosts: TUNNELS,
+  });
+  const registry = new RecordingRegistry();
+  const reports: RunnerReport[] = [];
+  const registeredAtReport: number[] = [];
+  try {
+    const result = await runSlot({
+      ...slotOptions(relay, { roots: 3, branch: 1 }),
+      registry,
+      slot: "local",
+      report: (report) => {
+        reports.push(report);
+        registeredAtReport.push(
+          registry.registered.filter((record) => record.slot === "local").length,
+        );
+      },
+    });
+
+    const building = reports.filter((report) => report.phase === "building");
+    assert.deepEqual(
+      building.map((report) => report.leasable),
+      [2, 4, 6],
+      "one superseding building report per root, carrying the cumulative forest",
+    );
+    assert.deepEqual(
+      building.map((report) => report.uniqueIps),
+      [2, 4, 6],
+      "unique IPs grow with each root settled during the build",
+    );
+    assert.deepEqual(
+      building.map((report) => report.changesSpent),
+      [2, 4, 6],
+      "spend so far is visible after every root, not only at hold start",
+    );
+    const buildingIndexes = reports
+      .map((report, index) => (report.phase === "building" ? index : -1))
+      .filter((index) => index >= 0);
+    assert.deepEqual(
+      buildingIndexes.map((index) => registeredAtReport[index]),
+      [2, 4, 6],
+      "each root's exits are registered before its building report publishes",
+    );
+    assert.ok(
+      building.every((report) => report.supplyReason === "filling"),
+      "a filling supply names itself while the build is progressing",
+    );
+    assert.equal(result.leasable, 6);
   } finally {
     await relay.close();
   }

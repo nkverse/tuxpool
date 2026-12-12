@@ -9,7 +9,16 @@
  * that passes them is still validated again by `PUT /v1/config`.
  */
 
-import type { PoolConfig } from "@tuxpool/protocol";
+import {
+  DEFAULT_REFILL_BUDGET,
+  DEFAULT_RUNNER_MINUTES_CEILING,
+  DEFAULT_RUNNER_MINUTES_RESERVE,
+  HARD_MAX_CONCURRENT_RUNNERS,
+  REFILL_BUDGET_MAX,
+  RUNNER_MINUTES_CEILING_MAX,
+  RUNNER_MINUTES_RESERVE_MAX,
+  type PoolConfig,
+} from "@tuxpool/protocol";
 import { boundsError } from "./validation-bounds.ts";
 
 export const MAX_SLOTS = 50;
@@ -23,6 +32,65 @@ export interface DefaultsDraft {
   branch: number | null;
   holdMinutes: number | null;
   maxCycles: number | null;
+  maxConcurrentRunners: number | null;
+  runnerMinutesCeilingMinutes: number | null;
+  runnerMinutesReserveMinutes: number | null;
+  refillBudget: number | null;
+}
+
+/** The spawn-policy caps the editor owns beyond the start defaults. */
+export type SpawnCapField =
+  | "maxConcurrentRunners"
+  | "runnerMinutesCeilingMinutes"
+  | "runnerMinutesReserveMinutes"
+  | "refillBudget";
+
+const SPAWN_CAP_FIELDS: readonly SpawnCapField[] = [
+  "maxConcurrentRunners",
+  "runnerMinutesCeilingMinutes",
+  "runnerMinutesReserveMinutes",
+  "refillBudget",
+];
+
+const SPAWN_CAP_BOUNDS: Record<SpawnCapField, { min: number; max: number }> = {
+  maxConcurrentRunners: { min: 1, max: HARD_MAX_CONCURRENT_RUNNERS },
+  runnerMinutesCeilingMinutes: { min: 1, max: RUNNER_MINUTES_CEILING_MAX },
+  runnerMinutesReserveMinutes: { min: 1, max: RUNNER_MINUTES_RESERVE_MAX },
+  refillBudget: { min: 1, max: REFILL_BUDGET_MAX },
+};
+
+/** The operator-facing range for one spawn cap, for example `1–5`. */
+export function spawnCapBoundsText(field: SpawnCapField): string {
+  const { min, max } = SPAWN_CAP_BOUNDS[field];
+  return `${min}–${max}`;
+}
+
+/**
+ * One spawn cap's refusal in the server's own words, or `null` when storable.
+ * Above five concurrent runners is the hard ceiling, named as such.
+ */
+export function spawnCapFieldError(field: SpawnCapField, value: number | null): string | null {
+  if (
+    field === "maxConcurrentRunners" &&
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value > SPAWN_CAP_BOUNDS.maxConcurrentRunners.max
+  ) {
+    return `defaults.maxConcurrentRunners must be no more than the hard maximum of ${HARD_MAX_CONCURRENT_RUNNERS} concurrent runners`;
+  }
+  const { min, max } = SPAWN_CAP_BOUNDS[field];
+  return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max
+    ? null
+    : `defaults.${field} must be an integer between ${min} and ${max}`;
+}
+
+/** The first out-of-range spawn cap, in field order, or `null`. */
+function spawnCapsError(defaults: DefaultsDraft): string | null {
+  for (const field of SPAWN_CAP_FIELDS) {
+    const error = spawnCapFieldError(field, defaults[field]);
+    if (error !== null) return error;
+  }
+  return null;
 }
 
 /** The body of `PUT /v1/config`; the server owns `updatedAt`. */
@@ -48,6 +116,10 @@ export function configWrite(
       branch: defaults.branch,
       holdMinutes: defaults.holdMinutes,
       maxCycles: defaults.maxCycles,
+      maxConcurrentRunners: defaults.maxConcurrentRunners,
+      runnerMinutesCeilingMinutes: defaults.runnerMinutesCeilingMinutes,
+      runnerMinutesReserveMinutes: defaults.runnerMinutesReserveMinutes,
+      refillBudget: defaults.refillBudget,
     },
   };
 }
@@ -58,7 +130,7 @@ export function configWrite(
  * is answered immediately instead of on the round trip.
  */
 export function defaultsError(defaults: DefaultsDraft): string | null {
-  return boundsError("defaults", defaults);
+  return boundsError("defaults", defaults) ?? spawnCapsError(defaults);
 }
 
 /**
@@ -112,7 +184,7 @@ export function removeSlot(
   };
 }
 
-/** The defaults as an editable draft. */
+/** The defaults as an editable draft; spawn caps a legacy document never carried are filled. */
 export function defaultsDraft(config: PoolConfig): DefaultsDraft {
   return {
     country: config.defaults.country,
@@ -120,5 +192,12 @@ export function defaultsDraft(config: PoolConfig): DefaultsDraft {
     branch: config.defaults.branch,
     holdMinutes: config.defaults.holdMinutes,
     maxCycles: config.defaults.maxCycles,
+    maxConcurrentRunners:
+      config.defaults.maxConcurrentRunners ?? HARD_MAX_CONCURRENT_RUNNERS,
+    runnerMinutesCeilingMinutes:
+      config.defaults.runnerMinutesCeilingMinutes ?? DEFAULT_RUNNER_MINUTES_CEILING,
+    runnerMinutesReserveMinutes:
+      config.defaults.runnerMinutesReserveMinutes ?? DEFAULT_RUNNER_MINUTES_RESERVE,
+    refillBudget: config.defaults.refillBudget ?? DEFAULT_REFILL_BUDGET,
   };
 }
