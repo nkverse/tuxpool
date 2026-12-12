@@ -7,7 +7,11 @@
  * made. Everything here is pure: the Durable Object and the workflow script do
  * the HTTP and `gh` I/O.
  */
-import { validatePoolConfig, type PoolConfig } from "./config.ts";
+import {
+  DEFAULT_REFILL_BUDGET,
+  validatePoolConfig,
+  type PoolConfig,
+} from "./config.ts";
 
 type DesiredState = "running" | "stopped";
 
@@ -33,6 +37,7 @@ export interface SupervisorDispatch {
   country: string;
   holdMinutes: number;
   maxCycles: number;
+  refillBudget: number;
   cycle: 1;
 }
 
@@ -148,6 +153,7 @@ export function planSupervisor(
       country: defaults.country,
       holdMinutes: defaults.holdMinutes,
       maxCycles: defaults.maxCycles,
+      refillBudget: defaults.refillBudget ?? DEFAULT_REFILL_BUDGET,
       cycle: 1,
     });
   }

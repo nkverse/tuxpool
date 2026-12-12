@@ -1584,6 +1584,9 @@ test("home saturation leaves a productive Root Bucket able to replace its dead C
         roots: 2,
         branch: 1,
         holdMinutes: 0.05,
+        // The choreography below is sized for a five-tree pass; pin it rather
+        // than depending on the raised default.
+        refillBudget: 5,
         saturationStrikes: 1,
         saturationCooldownMs: 400,
         // Four home Changes: two build Roots, the shadowed growth and the Root
@@ -1728,6 +1731,9 @@ test("root growth stops at the home bucket's Allowance", async () => {
         branch: 1,
         holdMinutes: 0.03,
         tickMs: 2,
+        // A one-tree pass budget: growth continues on later sweeps until the
+        // Allowance is spent, exactly as the raised default would end.
+        refillBudget: 1,
         bucketReader: async () => ({ ...idleBucket(), changesLimit: 4 }),
       }),
       registry,

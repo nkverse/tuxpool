@@ -15,7 +15,16 @@ export type { PoolConfig, PoolDefaults };
 const SLOT_NAME_PATTERN = /^slot-[a-z0-9-]{1,24}$/;
 export const MAX_SLOTS = 50;
 
-const DEFAULT_SLOTS = 1;
+/** The baseline inventory: two concurrent runners need no yield confidence. */
+const DEFAULT_SLOTS = 2;
+/** The hard concurrent-runner maximum no configuration may exceed. */
+export const HARD_MAX_CONCURRENT_RUNNERS = 5;
+/** Provisional daily runner-minutes backstop ceiling. */
+export const DEFAULT_RUNNER_MINUTES_CEILING = 720;
+/** Provisional per-cycle runner-minutes reserve. */
+export const DEFAULT_RUNNER_MINUTES_RESERVE = 55;
+/** Raised refill pass budget: trees one refill pass may buy. */
+export const DEFAULT_REFILL_BUDGET = 10;
 
 /** The pool every fresh Durable Object reports until the operator writes a config. */
 export function defaultPoolConfig(updatedAt = 0): PoolConfig {
@@ -27,8 +36,25 @@ export function defaultPoolConfig(updatedAt = 0): PoolConfig {
       branch: 10,
       holdMinutes: 30,
       maxCycles: 500,
+      maxConcurrentRunners: HARD_MAX_CONCURRENT_RUNNERS,
+      runnerMinutesCeilingMinutes: DEFAULT_RUNNER_MINUTES_CEILING,
+      runnerMinutesReserveMinutes: DEFAULT_RUNNER_MINUTES_RESERVE,
+      refillBudget: DEFAULT_REFILL_BUDGET,
     },
     updatedAt,
+  };
+}
+
+/** Fill the spawn-cap fields a document written before them never carried. */
+export function withSpawnDefaults(defaults: PoolDefaults): PoolDefaults {
+  return {
+    ...defaults,
+    maxConcurrentRunners: defaults.maxConcurrentRunners ?? HARD_MAX_CONCURRENT_RUNNERS,
+    runnerMinutesCeilingMinutes:
+      defaults.runnerMinutesCeilingMinutes ?? DEFAULT_RUNNER_MINUTES_CEILING,
+    runnerMinutesReserveMinutes:
+      defaults.runnerMinutesReserveMinutes ?? DEFAULT_RUNNER_MINUTES_RESERVE,
+    refillBudget: defaults.refillBudget ?? DEFAULT_REFILL_BUDGET,
   };
 }
 
@@ -66,8 +92,36 @@ export function validatePoolConfig(value: unknown): string | null {
     rangeError("defaults.roots", fields.roots, 1, DAILY_ROOT_CHANGES) ??
     rangeError("defaults.branch", fields.branch, 1, MAX_BRANCH) ??
     rangeError("defaults.holdMinutes", fields.holdMinutes, 1, 180) ??
-    rangeError("defaults.maxCycles", fields.maxCycles, 1, 500)
+    rangeError("defaults.maxCycles", fields.maxCycles, 1, 500) ??
+    maxConcurrentError(fields.maxConcurrentRunners) ??
+    rangeError(
+      "defaults.runnerMinutesCeilingMinutes",
+      fields.runnerMinutesCeilingMinutes,
+      1,
+      10080,
+      true,
+    ) ??
+    rangeError(
+      "defaults.runnerMinutesReserveMinutes",
+      fields.runnerMinutesReserveMinutes,
+      1,
+      1440,
+      true,
+    ) ??
+    rangeError("defaults.refillBudget", fields.refillBudget, 1, 50, true)
   );
+}
+
+/**
+ * The hard-portion refusal for the concurrent-runner maximum: above five is
+ * not a range slip but the owner's hard ceiling, so it is named as such.
+ */
+function maxConcurrentError(value: unknown): string | null {
+  if (value === undefined) return null;
+  if (typeof value === "number" && Number.isInteger(value) && value > HARD_MAX_CONCURRENT_RUNNERS) {
+    return `defaults.maxConcurrentRunners must be no more than the hard maximum of ${HARD_MAX_CONCURRENT_RUNNERS} concurrent runners`;
+  }
+  return rangeError("defaults.maxConcurrentRunners", value, 1, HARD_MAX_CONCURRENT_RUNNERS, true);
 }
 
 /** One message for a country code, or `null` when it is `any`/a two-letter code. */
@@ -115,6 +169,7 @@ export function buildDispatchInputs(
     branch: String(params?.branch ?? defaults.branch),
     holdMinutes: String(params?.holdMinutes ?? defaults.holdMinutes),
     maxCycles: String(params?.maxCycles ?? defaults.maxCycles),
+    refillBudget: String(defaults.refillBudget ?? DEFAULT_REFILL_BUDGET),
   };
 }
 

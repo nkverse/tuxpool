@@ -53,6 +53,12 @@ export type SlotRowModel = {
   gatewayLabel: string;
   /** Channel health wording (status, first-dial failure, attempts), or `null`. */
   channelLabel: string | null;
+  /** The latest spawn decision: outcome, named reason, concurrency, inventory vs demand. */
+  spawnDecisionLabel: string | null;
+  /** The fresh-yield signal behind the decision, or `null` when none was carried. */
+  freshYieldLabel: string | null;
+  /** Runner-minutes backstop wording (consumed, reserved, ceiling, headroom). */
+  runnerMinutesLabel: string | null;
   /** How long the slot has been in this runtime state. */
   waitedLabel: string;
   /** Time remaining on the published runtime window, or `null` when it has none. */
@@ -114,6 +120,21 @@ export function slotRowModel(
           ...(channel.attempts > 0 ? [`attempt ${channel.attempts}`] : []),
           ...(channel.lastError === null ? [] : [channel.lastError]),
         ].join(" · ");
+  const spawnDecision = slot.spawnDecision ?? null;
+  const spawnDecisionLabel =
+    spawnDecision === null
+      ? null
+      : `${spawnDecision.outcome} · ${spawnDecision.reason} · ${spawnDecision.concurrentRunners} concurrent · inventory ${spawnDecision.inventory} vs demand ${spawnDecision.demand}`;
+  const freshYield = spawnDecision?.freshYield ?? null;
+  const freshYieldLabel =
+    freshYield === null
+      ? null
+      : `${freshYield.freshIps} fresh · ${freshYield.duplicateIps} duplicate · ${freshYield.recentRoots} recent roots · ${freshYield.healthy ? "healthy" : "not healthy"}`;
+  const runnerMinutes = slot.runnerMinutes ?? null;
+  const runnerMinutesLabel =
+    runnerMinutes === null
+      ? null
+      : `${runnerMinutes.consumedMinutes} consumed · ${runnerMinutes.reservedMinutes} reserved · ceiling ${runnerMinutes.ceilingMinutes} · headroom ${runnerMinutes.headroomMinutes} min`;
 
   return {
     slot: slot.slot,
@@ -144,6 +165,9 @@ export function slotRowModel(
     gatewayReasonLabel,
     gatewayLabel,
     channelLabel,
+    spawnDecisionLabel,
+    freshYieldLabel,
+    runnerMinutesLabel,
     waitedLabel: formatAge(now - slot.runtimeSince),
     deadlineLabel:
       slot.runtimeDeadlineAt === null

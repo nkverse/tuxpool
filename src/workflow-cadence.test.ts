@@ -82,6 +82,22 @@ test("the supervisor workflow carries no schedule", () => {
   assert.doesNotMatch(text, /cron:/, "no cron trigger may remain in the supervisor workflow");
 });
 
+test("the slot workflow passes the configured refill budget to the runner", () => {
+  const text = readFileSync(workflow, "utf8");
+  const env = runStep(text);
+
+  assert.match(
+    env,
+    /^\s*TUXPOOL_REFILL_BUDGET:\s*\$\{\{\s*inputs\.refillBudget\s*\}\}\s*$/m,
+    "the run step must hand inputs.refillBudget to the runner as TUXPOOL_REFILL_BUDGET",
+  );
+  const script = readFileSync(join(here, "..", "scripts", "runner.mts"), "utf8");
+  assert.ok(
+    script.includes("TUXPOOL_REFILL_BUDGET"),
+    "scripts/runner.mts must read the refill budget the workflow passes",
+  );
+});
+
 test("the slot workflow probes held exits every 30 seconds", () => {
   const text = readFileSync(workflow, "utf8");
   const env = runStep(text);

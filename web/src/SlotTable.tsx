@@ -243,6 +243,7 @@ export function SlotTable({
         row.bucketLabel.toLowerCase().includes(needle) ||
         row.countryLabel.toLowerCase().includes(needle) ||
         row.supplyReasonLabel.toLowerCase().includes(needle) ||
+        (row.spawnDecisionLabel ?? "").toLowerCase().includes(needle) ||
         row.gatewayLabel.toLowerCase().includes(needle)
       );
     });
@@ -621,6 +622,21 @@ export function SlotTable({
             <MetadataListItem label="Channel">
               <Text data-testid="slot-detail-channel">
                 {activeRow.channelLabel ?? "—"}
+              </Text>
+            </MetadataListItem>
+            <MetadataListItem label="Spawn decision">
+              <Text data-testid="slot-detail-spawn-decision">
+                {activeRow.spawnDecisionLabel ?? "—"}
+              </Text>
+            </MetadataListItem>
+            <MetadataListItem label="Fresh yield">
+              <Text data-testid="slot-detail-fresh-yield">
+                {activeRow.freshYieldLabel ?? "—"}
+              </Text>
+            </MetadataListItem>
+            <MetadataListItem label="Runner minutes">
+              <Text data-testid="slot-detail-runner-minutes">
+                {activeRow.runnerMinutesLabel ?? "—"}
               </Text>
             </MetadataListItem>
             <MetadataListItem label="Age">

@@ -214,6 +214,14 @@ interface PoolDefaults {
   branch: number;
   holdMinutes: number;
   maxCycles: number;
+  /** Hard concurrent-runner ceiling, at or below five; absent means five. */
+  maxConcurrentRunners?: number;
+  /** Daily runner-minutes backstop ceiling; absent means 720. */
+  runnerMinutesCeilingMinutes?: number;
+  /** Per-cycle runner-minutes reserve; absent means 55. */
+  runnerMinutesReserveMinutes?: number;
+  /** Trees one refill pass may buy; absent means ten. */
+  refillBudget?: number;
 }
 
 interface PoolConfig {

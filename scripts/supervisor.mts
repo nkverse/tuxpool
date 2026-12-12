@@ -123,6 +123,8 @@ function dispatch(repo: string, job: SupervisorDispatch): void {
       `cycle=${job.cycle}`,
       "-f",
       `maxCycles=${job.maxCycles}`,
+      "-f",
+      `refillBudget=${job.refillBudget}`,
     ],
     `dispatch ${job.slot} failed`,
   );

@@ -22,8 +22,24 @@ import {
   validateCountry,
   validatePoolConfig,
   validateStartParams,
+  withSpawnDefaults,
   type PoolConfig,
 } from "../pool/config.ts";
+import {
+  decideSpawn,
+  deriveFreshYield,
+  emptyRunnerMinutesLedger,
+  FRESH_YIELD_WINDOW_MS,
+  isSupplyHealthy,
+  reconcileRunnerMinutes,
+  releaseRunnerMinutes,
+  reserveRunnerMinutes,
+  rollRunnerMinutesLedger,
+  runnerMinutesView,
+  spawnPolicyConfig,
+  type RootYieldObservation,
+  type RunnerMinutesLedger,
+} from "../pool/spawn-policy.ts";
 import type { RelayHop } from "@tuxpool/protocol";
 import { reconcile, type ExitRecord, type RegisterResult } from "../pool/registry.ts";
 import {
@@ -154,6 +170,8 @@ interface RuntimeSlotView {
   spawnDecision: SpawnDecisionView | null;
   /** Runner-minutes quota state a runner reported; null when none was carried. */
   runnerMinutes: RunnerMinutesQuotaView | null;
+  /** The latest spawn decision the pool itself made for this slot; wins over a reported one. */
+  poolSpawnDecision: SpawnDecisionView | null;
   connectedAt: number | null;
   lastSeen: number;
   runtime: RuntimeState;
@@ -200,6 +218,10 @@ interface StoredState {
   /** Active Leases, with the signed token the consumer must present. */
   leases: StoredLease[];
   duplicatesRemoved: number;
+  /** Runner-minutes backstop ledger: consumed today plus live reservations. */
+  spawnLedger: RunnerMinutesLedger;
+  /** Recent root outcomes the pool observed, feeding the fresh-yield signal. */
+  rootYieldObservations: RootYieldObservation[];
 }
 
 interface SocketAttachment {
@@ -248,6 +270,8 @@ const emptyState = (): StoredState => ({
   commands: [],
   leases: [],
   duplicatesRemoved: 0,
+  spawnLedger: emptyRunnerMinutesLedger(Date.now()),
+  rootYieldObservations: [],
 });
 
 const recordKey = (record: Pick<ExitRecord, "ip" | "port">): string =>
@@ -345,6 +369,8 @@ export class PoolObject implements DurableObject {
       // A document written before Leases existed simply has none.
       leases: readStoredLeases(stored.leases),
       duplicatesRemoved: stored.duplicatesRemoved ?? 0,
+      spawnLedger: readSpawnLedger(stored.spawnLedger, now),
+      rootYieldObservations: readRootYieldObservations(stored.rootYieldObservations),
     };
   }
 
@@ -567,6 +593,18 @@ export class PoolObject implements DurableObject {
     const now = Date.now();
     const key = recordKey(record);
     const existing = this.state.exits[key];
+    // A brand-new root is one fresh-yield observation: fresh when no other
+    // held exit already carries its IP, duplicate when Tuxler handed this
+    // address to two runners. Refreshes of a held exit are not new roots.
+    const rootObservation =
+      existing === undefined && record.depth === 0
+        ? {
+            at: now,
+            outcome: Object.values(this.state.exits).some((other) => other.ip === record.ip)
+              ? ("duplicate" as const)
+              : ("fresh" as const),
+          }
+        : null;
     // A refresh must not make an old exit look new: `firstSeen` is what lets it
     // outrank a fresher copy of the same address.
     const stored: ExitRecord = applyLiveness(
@@ -591,6 +629,14 @@ export class PoolObject implements DurableObject {
     }
 
     const survived = keep.some((kept) => recordKey(kept) === key);
+    if (rootObservation !== null) {
+      this.state.rootYieldObservations = [
+        ...this.state.rootYieldObservations.filter(
+          (observation) => now - observation.at <= FRESH_YIELD_WINDOW_MS,
+        ),
+        rootObservation,
+      ].slice(-500);
+    }
     await this.fulfillDemands();
     await this.persist();
     this.broadcast();
@@ -655,6 +701,7 @@ export class PoolObject implements DurableObject {
       if (view.connected) continue;
       delete this.state.slots[slot];
       this.slotActors.delete(slot);
+      this.state.spawnLedger = reconcileRunnerMinutes(this.state.spawnLedger, slot, now).ledger;
       this.loseSlotLeases(slot, "slot-gone");
       if (orphanRunning) delete this.state.desired[slot];
       // A deleted slot view changes the snapshot even when no exit went with
@@ -718,13 +765,17 @@ export class PoolObject implements DurableObject {
     const current = this.config();
     const next: PoolConfig = {
       slots: [...input.slots],
-      defaults: {
+      defaults: withSpawnDefaults({
         country: input.defaults.country,
         roots: input.defaults.roots,
         branch: input.defaults.branch,
         holdMinutes: input.defaults.holdMinutes,
         maxCycles: input.defaults.maxCycles,
-      },
+        maxConcurrentRunners: input.defaults.maxConcurrentRunners,
+        runnerMinutesCeilingMinutes: input.defaults.runnerMinutesCeilingMinutes,
+        runnerMinutesReserveMinutes: input.defaults.runnerMinutesReserveMinutes,
+        refillBudget: input.defaults.refillBudget,
+      }),
       // The server owns the timestamp; a client cannot backdate a write.
       updatedAt: now,
     };
@@ -1030,6 +1081,7 @@ export class PoolObject implements DurableObject {
       cooldownsUsed: 0,
       spawnDecision: null,
       runnerMinutes: null,
+      poolSpawnDecision: null,
       connectedAt: null,
       lastSeen: now,
       runtime: intent === "stopped" ? "stopped" : "awaiting-supervisor",
@@ -1201,6 +1253,49 @@ export class PoolObject implements DurableObject {
       return;
     }
 
+    // The pool is the sole dispatcher, so every spawn — a manual start, an
+    // alarm replacement, a self-recycle — passes this one policy gate. The
+    // decision is stored on the slot for the cockpit; only an approval
+    // reserves runner-minutes and reaches GitHub.
+    const now = Date.now();
+    this.state.spawnLedger = rollRunnerMinutesLedger(this.state.spawnLedger, now);
+    const policy = spawnPolicyConfig(this.config().defaults);
+    const minutes = runnerMinutesView(
+      this.state.spawnLedger,
+      policy.runnerMinutesCeilingMinutes,
+      now,
+    );
+    const decision = decideSpawn({
+      concurrentRunners: this.concurrentRunnerCount(now, slot),
+      inventory: this.snapshot().counts.leasable,
+      demand: [...this.demands.values()].reduce((sum, entry) => sum + entry.parallel, 0),
+      freshYield: deriveFreshYield(
+        this.state.rootYieldObservations,
+        isSupplyHealthy(
+          Object.entries(this.state.slots).map(([name, view]) => ({
+            connected: this.runnerSockets(name).length > 0,
+            allowance: view.allowance,
+            supplyReason: view.supplyReason,
+          })),
+        ),
+        now,
+      ),
+      consumedMinutes: minutes.consumedMinutes,
+      reservedMinutes: minutes.reservedMinutes,
+      config: policy,
+    });
+    this.ensureView(slot, now).poolSpawnDecision = decision;
+    if (decision.outcome !== "approved") {
+      this.failCommand(command, decision.reason);
+      return;
+    }
+    this.state.spawnLedger = reserveRunnerMinutes(
+      this.state.spawnLedger,
+      slot,
+      policy.runnerMinutesReserveMinutes,
+      now,
+    );
+
     const workflow = this.env.SLOT_WORKFLOW ?? "slot.yml";
     // The cockpit's values win; anything it omitted comes from the pool config,
     // never from the workflow's own defaults, so an edited default is honoured.
@@ -1227,6 +1322,7 @@ export class PoolObject implements DurableObject {
         },
       );
       if (!response.ok) {
+        this.state.spawnLedger = releaseRunnerMinutes(this.state.spawnLedger, slot, Date.now());
         this.failCommand(
           command,
           describeDispatchFailure(response.status, await readDispatchDetail(response)),
@@ -1239,6 +1335,7 @@ export class PoolObject implements DurableObject {
       command.result = "workflow dispatched";
       command.ackDeadlineAt = null;
     } catch (error) {
+      this.state.spawnLedger = releaseRunnerMinutes(this.state.spawnLedger, slot, Date.now());
       this.failCommand(
         command,
         isAbortError(error)
@@ -1557,6 +1654,13 @@ export class PoolObject implements DurableObject {
           if ((this.state.desired[attachment.slot]?.state ?? "running") === "stopped") {
             this.settleStopped(attachment.slot, now);
           }
+          // The cycle finished with its socket: settle its reserve to the
+          // actual elapsed minutes, whatever its yield was.
+          this.state.spawnLedger = reconcileRunnerMinutes(
+            this.state.spawnLedger,
+            attachment.slot,
+            now,
+          ).ledger;
         }
         // The Leases went with the tree, whether or not a view survived.
         this.loseSlotLeases(attachment.slot, "slot-gone");
@@ -2021,6 +2125,21 @@ export class PoolObject implements DurableObject {
     return { ...this.snapshot(), exits: [], leases: [] };
   }
 
+  /**
+   * The pool-produced runner-minutes view, once the pool's own ledger has
+   * settled or reserved anything. Before that, a runner-reported view (the
+   * ticket 01 contract) is what the snapshot shows.
+   */
+  private poolRunnerMinutesView(now: number): RunnerMinutesQuotaView | null {
+    const ledger = rollRunnerMinutesLedger(this.state.spawnLedger, now);
+    if (ledger.consumedMinutes === 0 && ledger.reservations.length === 0) return null;
+    return runnerMinutesView(
+      ledger,
+      spawnPolicyConfig(this.config().defaults).runnerMinutesCeilingMinutes,
+      now,
+    );
+  }
+
   /** A runtime view, or an intent-only slot when no runner has reported yet. */
   private slotView(slot: string, now: number): SlotView {
     const intent = this.state.desired[slot];
@@ -2049,7 +2168,7 @@ export class PoolObject implements DurableObject {
         cooldownEndsAt: null,
         cooldownsUsed: 0,
         spawnDecision: null,
-        runnerMinutes: null,
+        runnerMinutes: this.poolRunnerMinutesView(now),
         connectedAt: null,
         lastSeen: intent?.updatedAt ?? now,
         runtime,
@@ -2100,8 +2219,8 @@ export class PoolObject implements DurableObject {
       supplyReason: view.supplyReason,
       cooldownEndsAt: view.cooldownEndsAt,
       cooldownsUsed: view.cooldownsUsed,
-      spawnDecision: view.spawnDecision,
-      runnerMinutes: view.runnerMinutes,
+      spawnDecision: view.poolSpawnDecision ?? view.spawnDecision,
+      runnerMinutes: this.poolRunnerMinutesView(now) ?? view.runnerMinutes,
       connectedAt: view.connectedAt,
       lastSeen: view.lastSeen,
       runtime: view.runtime,
@@ -2159,6 +2278,29 @@ export class PoolObject implements DurableObject {
     const token = this.env.GITHUB_DISPATCH_TOKEN;
     const repo = this.env.GITHUB_REPO;
     return token !== undefined && token !== "" && repo !== undefined && repo !== "";
+  }
+
+  /**
+   * Runners already concurrent, excluding the candidate slot itself: an
+   * attached runner counts, and so does a dispatch still inside its awaiting
+   * window (the loop that dispatches several slots counts each approval
+   * before deciding the next).
+   */
+  private concurrentRunnerCount(now: number, excludeSlot: string): number {
+    let count = 0;
+    for (const [slot, view] of Object.entries(this.state.slots)) {
+      if (slot === excludeSlot) continue;
+      if (this.runnerSockets(slot).length > 0) {
+        count += 1;
+      } else if (
+        view.runtime === "awaiting-supervisor" &&
+        view.deadlineAt !== null &&
+        view.deadlineAt > now
+      ) {
+        count += 1;
+      }
+    }
+    return count;
   }
 
   /**
@@ -2255,6 +2397,9 @@ export class PoolObject implements DurableObject {
       if (this.applySlotTransition(slot, { type: "DEADLINE_ELAPSED", at: now }, now)) {
         changed = true;
         justLost.add(slot);
+        // The dispatched run never arrived; its reserve settles to the
+        // elapsed window instead of holding headroom hostage.
+        this.state.spawnLedger = reconcileRunnerMinutes(this.state.spawnLedger, slot, now).ledger;
       }
     }
 
@@ -2477,6 +2622,7 @@ function migrateSlot(
         : 0,
     spawnDecision: readSpawnDecision(record.spawnDecision),
     runnerMinutes: readRunnerMinutes(record.runnerMinutes),
+    poolSpawnDecision: readSpawnDecision(record.poolSpawnDecision),
     connectedAt: typeof record.connectedAt === "number" ? record.connectedAt : null,
     lastSeen: typeof record.lastSeen === "number" ? record.lastSeen : now,
     runtime,
@@ -2573,7 +2719,8 @@ function readStoredConfig(value: unknown): PoolConfig | null {
   if (validatePoolConfig(value) !== null) return null;
   const config = value as PoolConfig;
   if (typeof config.updatedAt !== "number") return null;
-  return config;
+  // A document written before the spawn caps existed loads with them filled.
+  return { ...config, slots: [...config.slots], defaults: withSpawnDefaults(config.defaults) };
 }
 
 /** Validate a record at the boundary; storage must never hold a malformed exit. */
@@ -2770,6 +2917,48 @@ function readRunnerMinutes(value: unknown): RunnerMinutesQuotaView | null {
     ceilingMinutes: ceiling,
     headroomMinutes: headroom,
   };
+}
+
+/** A stored backstop ledger, or a fresh one when the document predates it. */
+function readSpawnLedger(value: unknown, now: number): RunnerMinutesLedger {
+  if (value === null || typeof value !== "object") return emptyRunnerMinutesLedger(now);
+  const ledger = value as Record<string, unknown>;
+  const reservations = Array.isArray(ledger.reservations)
+    ? ledger.reservations.flatMap((entry) => {
+        if (entry === null || typeof entry !== "object") return [];
+        const reservation = entry as Record<string, unknown>;
+        if (typeof reservation.slot !== "string" || reservation.slot === "") return [];
+        const reservedMinutes = readCount(reservation.reservedMinutes);
+        if (reservedMinutes === null) return [];
+        if (typeof reservation.dispatchedAt !== "number" || !Number.isFinite(reservation.dispatchedAt)) {
+          return [];
+        }
+        return [
+          {
+            slot: reservation.slot,
+            reservedMinutes,
+            dispatchedAt: reservation.dispatchedAt,
+          },
+        ];
+      })
+    : [];
+  return {
+    day: typeof ledger.day === "string" && ledger.day !== "" ? ledger.day : new Date(now).toISOString().slice(0, 10),
+    consumedMinutes: readCount(ledger.consumedMinutes) ?? 0,
+    reservations,
+  };
+}
+
+/** Stored root-yield observations, well-formed entries only, newest last. */
+function readRootYieldObservations(value: unknown): RootYieldObservation[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry) => {
+    if (entry === null || typeof entry !== "object") return [];
+    const observation = entry as Record<string, unknown>;
+    if (typeof observation.at !== "number" || !Number.isFinite(observation.at)) return [];
+    if (observation.outcome !== "fresh" && observation.outcome !== "duplicate") return [];
+    return [{ at: observation.at, outcome: observation.outcome }];
+  });
 }
 
 const CHANNEL_STATUSES = ["connected", "connecting", "retrying", "disconnected"] as const;

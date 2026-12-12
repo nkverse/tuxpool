@@ -139,6 +139,12 @@ export interface SlotOptions {
    * overrides it in the script. See `src/rotation.ts`.
    */
   rotateBelow?: number;
+  /**
+   * Trees one refill pass may buy before yielding to the next sweep.
+   * Defaults to the raised pass budget of ten; the pool config's
+   * `refillBudget` overrides it through `TUXPOOL_REFILL_BUDGET`.
+   */
+  refillBudget?: number;
   log?: (line: string) => void;
 }
 
@@ -160,8 +166,8 @@ const EXIT_PROBE_INTERVAL_MS = 60_000;
 /** Default hold-loop tick: command latency and the floor between probe sweeps. */
 const HOLD_TICK_MS = 5_000;
 
-/** A refill pass buys at most this many trees; growth continues on later sweeps. */
-const REFILL_PASS_BUDGET = 5;
+/** A refill pass buys at most this many trees by default; growth continues on later sweeps. */
+const REFILL_PASS_BUDGET = 10;
 
 /** The Root and Child caps live in `limits.ts`; re-exported here for `runner.ts` importers. */
 export { MAX_BRANCH, MAX_ROOTS };
@@ -178,6 +184,14 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   // Early rotation ends the Cycle when the runner's own Bucket can no longer buy
   // a Root and the pool is under the shape the operator asked for.
   const rotateBelow = rotateBelowFor(options.rotateBelow, roots);
+  const passBudget = Math.max(
+    1,
+    Math.floor(
+      options.refillBudget !== undefined && Number.isFinite(options.refillBudget)
+        ? options.refillBudget
+        : REFILL_PASS_BUDGET,
+    ),
+  );
 
   let bucket: BucketState;
   try {
@@ -856,7 +870,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     await applyCommands();
     const skip = new Set<TreeBuilder>();
     let purchases = 0;
-    while (purchases < REFILL_PASS_BUDGET && !stopRequested && !draining) {
+    while (purchases < passBudget && !stopRequested && !draining) {
       let bought = false;
       // A productive Root Bucket's Allowance is spent before home's, so a death is
       // restored even when home is saturated.
@@ -864,7 +878,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         purchases += 1;
         bought = true;
       }
-      if (stopRequested || draining || purchases >= REFILL_PASS_BUDGET) break;
+      if (stopRequested || draining || purchases >= passBudget) break;
 
       if (
         liveRootCount() < MAX_ROOTS &&

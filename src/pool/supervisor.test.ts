@@ -67,6 +67,7 @@ test("fills exactly the configured slots with the configured defaults", () => {
       country: "DE",
       holdMinutes: 30,
       maxCycles: 25,
+      refillBudget: 10,
       cycle: 1,
     },
     {
@@ -77,6 +78,7 @@ test("fills exactly the configured slots with the configured defaults", () => {
       country: "DE",
       holdMinutes: 30,
       maxCycles: 25,
+      refillBudget: 10,
       cycle: 1,
     },
   ]);
@@ -105,8 +107,11 @@ test("a slot whose desired state is stopped is skipped and never dispatched", ()
 test("a config slot with no runtime or intent view defaults to running", () => {
   const plan = planSupervisor(snapshot([]), noRuns);
 
-  assert.equal(plan.dispatches.length, 1);
-  assert.equal(plan.dispatches[0]?.slot, "slot-0");
+  assert.deepEqual(
+    plan.dispatches.map((dispatch) => dispatch.slot),
+    ["slot-0", "slot-1"],
+    "the default inventory is the two-slot baseline, both meant to be filled",
+  );
 });
 
 test("a slot absent from config is never dispatched, even when the snapshot has it", () => {

@@ -172,6 +172,8 @@ const saturationCooldownMs = envNumber("TUXPOOL_SATURATION_COOLDOWN_MS");
 // Early rotation: the leasable pool size below which a dry own Bucket ends the
 // Cycle.
 const rotateBelow = envNumber("TUXPOOL_ROTATE_BELOW");
+// Refill pass budget: trees one refill pass may buy, from the pool config.
+const refillBudget = envNumber("TUXPOOL_REFILL_BUDGET");
 
 const result = await runSlot({
   email,
@@ -189,6 +191,7 @@ const result = await runSlot({
     ? { saturationCooldownMs }
     : {}),
   ...(Number.isFinite(rotateBelow) ? { rotateBelow } : {}),
+  ...(Number.isFinite(refillBudget) && refillBudget > 0 ? { refillBudget } : {}),
   ...(registry === undefined ? {} : { registry }),
   ...(channel === undefined ? {} : { report: (report) => channel.report(report) }),
   ...(tunnel === undefined ? {} : { tunnel }),

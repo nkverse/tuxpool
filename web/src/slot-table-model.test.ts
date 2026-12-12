@@ -353,6 +353,91 @@ test("the row names channel health, including a retrying first dial", () => {
   assert.equal(slotRowModel(slot({ connected: true }), NOW).channelLabel, null);
 });
 
+test("the row names the latest spawn decision, its reason, and inventory versus demand", () => {
+  const row = slotRowModel(
+    slot({
+      spawnDecision: {
+        outcome: "refused",
+        reason: "speculative-spawn-refused",
+        concurrentRunners: 2,
+        baselineConcurrentRunners: 2,
+        maxConcurrentRunners: 5,
+        inventory: 4,
+        demand: 3,
+        freshYield: {
+          recentRoots: 10,
+          freshIps: 8,
+          duplicateIps: 2,
+          healthy: true,
+          lastFreshAt: NOW - 60_000,
+        },
+      },
+    }),
+    NOW,
+  );
+  assert.equal(
+    row.spawnDecisionLabel,
+    "refused · speculative-spawn-refused · 2 concurrent · inventory 4 vs demand 3",
+  );
+  assert.equal(row.freshYieldLabel, "8 fresh · 2 duplicate · 10 recent roots · healthy");
+  assert.equal(slotRowModel(slot({}), NOW).spawnDecisionLabel, null);
+  assert.equal(slotRowModel(slot({}), NOW).freshYieldLabel, null);
+});
+
+test("the row names paced decisions and unhealthy yield distinctly", () => {
+  const row = slotRowModel(
+    slot({
+      spawnDecision: {
+        outcome: "paced",
+        reason: "runner-minutes-backstop",
+        concurrentRunners: 1,
+        inventory: 0,
+        demand: 3,
+        freshYield: { recentRoots: 6, freshIps: 1, duplicateIps: 5, healthy: false, lastFreshAt: null },
+      },
+    }),
+    NOW,
+  );
+  assert.equal(
+    row.spawnDecisionLabel,
+    "paced · runner-minutes-backstop · 1 concurrent · inventory 0 vs demand 3",
+  );
+  assert.equal(row.freshYieldLabel, "1 fresh · 5 duplicate · 6 recent roots · not healthy");
+
+  const noYield = slotRowModel(
+    slot({
+      spawnDecision: {
+        outcome: "approved",
+        reason: "inventory-below-demand",
+        concurrentRunners: 0,
+        inventory: 0,
+        demand: 3,
+      },
+    }),
+    NOW,
+  );
+  assert.equal(noYield.freshYieldLabel, null, "a decision without a yield signal shows none");
+});
+
+test("the row names runner-minutes consumed, reserved, ceiling and headroom", () => {
+  const row = slotRowModel(
+    slot({
+      runnerMinutes: {
+        consumedMinutes: 120,
+        reservedMinutes: 110,
+        ceilingMinutes: 720,
+        headroomMinutes: 490,
+      },
+    }),
+    NOW,
+  );
+  assert.equal(
+    row.runnerMinutesLabel,
+    "120 consumed · 110 reserved · ceiling 720 · headroom 490 min",
+  );
+  assert.equal(slotRowModel(slot({}), NOW).runnerMinutesLabel, null);
+});
+
 test("formatAge is compact and never negative", () => {
   assert.equal(formatAge(0), "0s");
   assert.equal(formatAge(45_000), "45s");

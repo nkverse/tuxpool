@@ -47,6 +47,10 @@ on:
       maxCycles:
         required: true
         default: "500"
+      refillBudget:
+        description: Trees one refill pass may buy
+        required: true
+        default: "10"
 
 run-name: "tuxpool slot ${{ inputs.slot }} c${{ inputs.cycle }}"
 
@@ -110,6 +114,7 @@ jobs:
           # Probe held exits every 30 s (ADR-0001 §6); the code default stays 60 s
           # for library callers and the test suite.
           EXIT_PROBE_INTERVAL_MS: "30000"
+          TUXPOOL_REFILL_BUDGET: ${{ inputs.refillBudget }}
         run: |
           if [ -f "$RUNNER_TEMP/tuxpool_relay_key" ]; then
             export TUXPOOL_RELAY_KEY_PATH="$RUNNER_TEMP/tuxpool_relay_key"

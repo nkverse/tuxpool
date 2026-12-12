@@ -262,6 +262,18 @@ export interface PoolDefaults {
   branch: number;
   holdMinutes: number;
   maxCycles: number;
+  /**
+   * Hard concurrent-runner ceiling the spawn policy dispatches against,
+   * operator-configurable at or below five. Optional so a document written
+   * before the field existed still loads; absent means five.
+   */
+  maxConcurrentRunners?: number;
+  /** Daily runner-minutes backstop ceiling; absent means the provisional 720. */
+  runnerMinutesCeilingMinutes?: number;
+  /** Per-cycle runner-minutes reserve taken before dispatch; absent means 55. */
+  runnerMinutesReserveMinutes?: number;
+  /** Trees one refill pass may buy; absent means the raised default of ten. */
+  refillBudget?: number;
 }
 
 export interface PoolConfig {
