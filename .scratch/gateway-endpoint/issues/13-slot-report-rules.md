@@ -34,3 +34,25 @@ Spec: D8, user stories 41 to 43, 49, 60. "Moved" means the reported endpoint cha
 - `npm run verify:worker`: pass, 98 checks, including the five report-rule checks.
 - `npm run check:issues`: pass (`gateway-endpoint: 17 tickets`, `slot-gateway: 8 tickets`).
 - No deviation: the secret layout (14) and the cockpit (15) are untouched.
+
+## Provenance note
+
+The `hold/03-cycle-deadline` branch prototyped the same idea earlier as
+`cycleEndsAt` (commits `a51c3bfc` and `5e43ebe8`, snapshot schema 5). That
+branch was not merged. On this tree the concept is already carried by the
+runner-reported `holdUntil` at `SNAPSHOT_SCHEMA` 6 in the protocol, pool,
+runner and web table model, and `cycleEndsAt` appears nowhere outside this
+note. The living records are
+`.scratch/slot-gateway/issues/04-lease-loss-and-expiry.md` and the Hold
+deadline row in `docs/state-map.md`, both of which name `holdUntil`; this
+ticket likewise records hold shrink against it.
+
+Verified on this tree and not carried over, as follow-up hardening
+candidates only (not implemented here):
+
+- Snapshot publish restricted to holding slots with a future deadline:
+  absent; the slot view publishes the stored `holdUntil` unconditionally.
+- A finite-value check on the reported deadline: absent; ingest accepts
+  any number and coerces only non-numbers to null.
+- Refusal of the whole report when the deadline field is malformed:
+  absent; `isReport` does not check `holdUntil` at all.
