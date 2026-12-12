@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from "react";
-import type { HTMLAttributes, ReactNode } from "react";
+import type { HTMLAttributes } from "react";
 
 import { BottomSheet } from "@astryxdesign/core/BottomSheet";
 import { Button } from "@astryxdesign/core/Button";
@@ -62,7 +62,7 @@ import type { SlotRowModel } from "./slot-table-model.ts";
 import { COMPACT_SURFACE_QUERY, DENSITY_OPTIONS, densityFrom } from "./table-view.ts";
 import type { Density } from "./table-view.ts";
 import { rowTestIdPlugin } from "./table-plugins.ts";
-import type { PoolTotals } from "./totals";
+import type { PoolTotals } from "./totals.ts";
 
 interface SlotTableProps {
   /** Runtime slots from the snapshot; config-only slots are added below. */
@@ -79,8 +79,6 @@ interface SlotTableProps {
   commands: CommandRecord[];
   /** The seven pool-wide metrics summarised in the page header. */
   totals: PoolTotals;
-  /** The shell's stale-feed banner, placed inside the page header. */
-  staleBanner?: ReactNode;
   onOpenConfig: () => void;
   /** Rotate is exit-scoped, so this hands a slot focus to Exits. */
   onOpenExits: (slot: string) => void;
@@ -197,7 +195,6 @@ export function SlotTable({
   defaults,
   commands,
   totals,
-  staleBanner,
   onOpenConfig,
   onOpenExits,
 }: SlotTableProps) {
@@ -688,8 +685,6 @@ export function SlotTable({
                     <Heading level={1}>Slots</Heading>
                   </StackItem>
                 </HStack>
-
-                {staleBanner}
 
                 <PoolSummary totals={totals} />
 

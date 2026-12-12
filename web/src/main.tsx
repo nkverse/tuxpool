@@ -1,18 +1,18 @@
-import "./dev-stylex";
+import "./dev-stylex.ts";
 import "./globals.css";
 
 import { Theme } from "@astryxdesign/core/theme";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
-import App from "./App";
-import { defaultThemeSlug, themes } from "./astryx-themes";
+import App from "./App.tsx";
+import { defaultThemeSlug, themes } from "./astryx-themes.ts";
 import { setRequestInspector } from "./request-inspector.ts";
 
 const root = document.getElementById("root");
 if (root === null) throw new Error("missing #root element");
 
-async function start(): Promise<void> {
+async function start(container: HTMLElement): Promise<void> {
   // The v5 inspector is a development toy. It is imported dynamically and only
   // under DEV, so a production build has no path to it.
   if (import.meta.env.DEV) {
@@ -26,7 +26,7 @@ async function start(): Promise<void> {
     }
   }
 
-  createRoot(root as HTMLElement).render(
+  createRoot(container).render(
     <StrictMode>
       {/* The cockpit is dark by contract; `data-theme` on <html> keeps the first
           paint dark before React runs. */}
@@ -37,4 +37,4 @@ async function start(): Promise<void> {
   );
 }
 
-void start();
+void start(root);

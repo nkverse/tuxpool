@@ -1,6 +1,6 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-import { ConfigEditor } from "./ConfigEditor";
+import { ConfigEditor } from "./ConfigEditor.tsx";
 import type { PoolSnapshot } from "@tuxpool/protocol";
 
 export function ConfigDestination({ snapshot }: { snapshot: PoolSnapshot }) {
