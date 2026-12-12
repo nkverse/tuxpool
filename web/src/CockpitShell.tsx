@@ -207,6 +207,7 @@ function SignedInCockpit({
           <StaleFeedBanner status={status} lastSnapshotAt={lastSnapshotAt} />
         ) : undefined
       }
+      mobileNav={{ breakpoint: "md" }}
       sideNav={
         <SideNav
           aria-label="Cockpit navigation"

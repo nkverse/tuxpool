@@ -1936,6 +1936,11 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       "Configuration saved",
       "the config save toast did not say Configuration saved",
     );
+    await browserWaitFn(
+      `document.querySelector('button[aria-label="Dismiss notification"]') !== null`,
+      10_000,
+      "the config save toast has no dismiss control",
+    );
     await ab(["screenshot", ACCEPTANCE_DESKTOP_SCREENSHOT]);
     assertScreenshotHasPixels(ACCEPTANCE_DESKTOP_SCREENSHOT);
     // The save closes the row; reopen it so the desktop capture shows the
@@ -1949,6 +1954,193 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     await ab(["screenshot", CONFIG_DESKTOP_SCREENSHOT]);
     assertScreenshotHasPixels(CONFIG_DESKTOP_SCREENSHOT);
     stamp("config row save acknowledged", configStart);
+
+    // Config audit checks: the nav panel sizes to its content as a named
+    // navigation landmark with the heading inset, a refused slot name marks
+    // its field without leaking a banner into Defaults, bounds clamp at the
+    // field, and unsaved typing survives an add and another row's save.
+    await ab(["find", "testid", "config-default-hold-minutes-cancel", "click"]);
+    await browserWait(
+      '[data-testid="config-default-hold-minutes-edit"]',
+      "the Hold minutes row did not collapse on Cancel",
+      10_000,
+    );
+    const navPanel = JSON.parse(
+      JSON.parse(
+        await ab([
+          "eval",
+          `JSON.stringify((() => {
+            const panel = document.querySelector('[role="navigation"][aria-label="Configuration sections"]');
+            if (!panel) return {ok: false};
+            const heading = [...panel.querySelectorAll("h1, h2, h3")].find(element => element.textContent?.trim() === "Configuration");
+            const pill = [...panel.querySelectorAll("li")].find(item => item.querySelector('[aria-current="page"]') !== null || item.getAttribute("aria-current") === "page");
+            return {
+              ok: true,
+              width: panel.getBoundingClientRect().width,
+              headingOffset: heading && pill ? heading.getBoundingClientRect().left - pill.getBoundingClientRect().left : null,
+              labelFits: panel.scrollWidth <= panel.clientWidth + 1,
+            };
+          })())`,
+        ]),
+      ) as string,
+    ) as { ok: boolean; width?: number; headingOffset?: number | null; labelFits?: boolean };
+    assert.ok(
+      navPanel.ok &&
+        (navPanel.width ?? 0) > 100 &&
+        (navPanel.width ?? 999) < 220 &&
+        navPanel.labelFits === true,
+      `the Config nav panel did not size to its content: ${JSON.stringify(navPanel)}`,
+    );
+    assert.ok(
+      (navPanel.headingOffset ?? -1) >= 12 && (navPanel.headingOffset ?? 999) <= 28,
+      `the Config nav heading inset left the list icons: ${JSON.stringify(navPanel)}`,
+    );
+
+    await ab(["find", "role", "button", "click", "--name", "Inventory"]);
+    await browserWait(
+      '[data-testid="config-slot-input"]',
+      "the Inventory panel did not render for the slot-name check",
+      20_000,
+    );
+    const slotInput = JSON.parse(
+      JSON.parse(
+        await ab([
+          "eval",
+          `JSON.stringify((() => {
+            const input = document.querySelector('[data-testid="config-slot-input"]');
+            if (!input) return {ok: false, width: 0};
+            return {ok: true, width: input.getBoundingClientRect().width};
+          })())`,
+        ]),
+      ) as string,
+    ) as { ok: boolean; width: number };
+    assert.ok(
+      slotInput.ok && slotInput.width > 350,
+      `the add-slot field did not span the content column: ${JSON.stringify(slotInput)}`,
+    );
+    await fillInput('[data-testid="config-slot-input"]', "Slot-10");
+    await ab(["find", "testid", "config-add-slot", "click"]);
+    await browserWaitFn(
+      `document.querySelector('[data-testid="config-slot-input"]')?.getAttribute("aria-invalid") === "true"`,
+      10_000,
+      "the refused slot name did not mark the add field",
+    );
+    assert.equal(
+      (await ab(["get", "count", '[data-testid="config-error"]'])).trim(),
+      "0",
+      "a client slot-name refusal showed the panel banner",
+    );
+    await ab(["find", "role", "button", "click", "--name", "Defaults"]);
+    await browserWait(
+      '[data-testid="config-default-hold-minutes-edit"]',
+      "the Defaults panel did not render after the slot-name refusal",
+      20_000,
+    );
+    assert.equal(
+      (await ab(["get", "count", '[data-testid="config-error"]'])).trim(),
+      "0",
+      "the Inventory slot-name refusal leaked into the Defaults banner",
+    );
+
+    await ab(["find", "testid", "config-default-country-edit", "click"]);
+    await browserWait(
+      '[data-testid="config-default-country"]',
+      "the Country row did not open for editing",
+      10_000,
+    );
+    await fillInput('[data-testid="config-default-country"]', "D");
+    await browserWaitFn(
+      `document.querySelector('[data-testid="config-default-country"]')?.value === "D"`,
+      10_000,
+      "the typed Country value did not commit to the draft",
+    );
+    await ab(["find", "testid", "config-default-roots-edit", "click"]);
+    await browserWait(
+      '[data-testid="config-default-roots"]',
+      "the Roots row did not open for editing",
+      10_000,
+    );
+    await fillInput('[data-testid="config-default-roots"]', "99");
+    await ab(["focus", '[data-testid="config-default-roots"]']);
+    await ab(["press", "Enter"]);
+    await browserWaitFn(
+      `document.querySelector('[data-testid="config-default-roots"]')?.value === "10"`,
+      10_000,
+      "Roots 99 did not clamp to the field maximum",
+    );
+    await fillInput('[data-testid="config-default-roots"]', "5");
+    await ab(["focus", '[data-testid="config-default-roots"]']);
+    await ab(["press", "Enter"]);
+    await browserWaitFn(
+      `document.querySelector('[data-testid="config-default-roots"]')?.value === "5"`,
+      10_000,
+      "the typed Roots value did not commit to the draft",
+    );
+    await ab(["find", "role", "button", "click", "--name", "Inventory"]);
+    await browserWait(
+      '[data-testid="config-slot-input"]',
+      "the Inventory panel did not render for the add check",
+      20_000,
+    );
+    await fillInput('[data-testid="config-slot-input"]', "slot-9");
+    await ab(["find", "testid", "config-add-slot", "click"]);
+    await browserWait(
+      '[data-testid="config-remove-slot-9"]',
+      "adding a slot with unsaved defaults typing did not reach the next snapshot",
+      20_000,
+    );
+    await ab(["find", "role", "button", "click", "--name", "Defaults"]);
+    await browserWait(
+      '[data-testid="config-default-roots"]',
+      "the Roots row did not stay open after the add snapshot",
+      20_000,
+    );
+    assert.equal(
+      (await ab(["get", "value", '[data-testid="config-default-roots"]'])).trim(),
+      "5",
+      "unsaved Roots typing did not survive the add snapshot",
+    );
+    await ab(["find", "testid", "config-default-country-edit", "click"]);
+    await browserWait(
+      '[data-testid="config-default-country"]',
+      "the Country row did not reopen after the add snapshot",
+      10_000,
+    );
+    assert.equal(
+      (await ab(["get", "value", '[data-testid="config-default-country"]'])).trim(),
+      "D",
+      "typed Country did not survive the add snapshot",
+    );
+    await ab(["find", "testid", "config-default-roots-edit", "click"]);
+    await browserWait(
+      '[data-testid="config-default-roots"]',
+      "the Roots row did not reopen for its save",
+      10_000,
+    );
+    await ab(["find", "testid", "config-default-roots-save", "click"]);
+    await browserWait(
+      '[data-testid="config-default-roots-edit"]',
+      "saving Roots was refused by the unsaved Country value or did not close its row",
+      20_000,
+    );
+    await ab(["find", "testid", "config-default-country-edit", "click"]);
+    await browserWait(
+      '[data-testid="config-default-country"]',
+      "the Country row did not reopen after the Roots save",
+      10_000,
+    );
+    assert.equal(
+      (await ab(["get", "value", '[data-testid="config-default-country"]'])).trim(),
+      "D",
+      "unsaved Country typing did not survive the Roots save snapshot",
+    );
+    await ab(["find", "testid", "config-default-country-cancel", "click"]);
+    await browserWait(
+      '[data-testid="config-default-country-edit"]',
+      "the Country row did not collapse on Cancel",
+      10_000,
+    );
+    stamp("config typing survives inventory changes and row-scoped saves", configStart);
   }
 
   // Narrow width: every destination is reachable from the drawer, which has to
