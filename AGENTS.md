@@ -1,6 +1,6 @@
 ## Agent skills
 
-Issue tracker, triage labels and domain docs: see the global AGENTS.md Agent skills section (docs/agents/issue-tracker.md, triage-labels.md, domain.md in this repo).
+Issue tracker, triage labels and domain docs: see the Agent skills section in the global `~/AGENTS.md` (docs/agents/issue-tracker.md, triage-labels.md, domain.md in this repo).
 
 ### Environment
 
