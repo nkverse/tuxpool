@@ -951,34 +951,17 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     );
     for (const expected of [
       `${EXIT.ip}:${EXIT.port}`,
-      EXIT.city,
       EXIT.country,
       "leasable",
-      "Verified",
     ]) {
       assert.ok(
         exitRow.includes(expected),
         `exit row does not show live data ${JSON.stringify(expected)}: ${exitRow.replace(/\s+/g, " ")}`,
       );
     }
-    // Country is the relay claim; Probe is the probe evidence. Read each cell so
-    // the run proves both columns, not just that "US" appears somewhere.
-    const probeCell = (
-      await browserText(`[data-testid="exit-probe-${EXIT.ip}:${EXIT.port}"]`)
-    ).trim();
-    assert.equal(
-      probeCell,
-      EXIT.probedCountry,
-      `the exit row's Probe cell is ${JSON.stringify(probeCell)}, not the probed country`,
-    );
-    const verifiedCell = (
-      await browserText(`[data-testid="exit-verified-${EXIT.ip}:${EXIT.port}"]`)
-    ).trim();
-    assert.equal(
-      verifiedCell,
-      "Verified",
-      `the exit row's verification state is ${JSON.stringify(verifiedCell)}, not Verified`,
-    );
+    // Country is the relay claim. Probe and Verified are not default columns
+    // (the five defaults fit beside the Inspector); the Lease block below
+    // switches them on in the picker and reads those cells there.
     // The lease type is readable without the IP: a root lease reads Root and a
     // child reads Child, so the operator never has to know the address order.
     const roleCell = (
@@ -1082,16 +1065,16 @@ async function driveBrowser(): Promise<BrowserOutcome> {
           ]),
         ) as string,
       ) as string[];
-    const clickExitHeader = async (): Promise<void> => {
+    const clickExitHeader = async (prefix = "Exit"): Promise<void> => {
       await ab([
         "eval",
         `(() => {
           const table = document.querySelector('table[aria-label="Exits"]');
           if (table === null) throw new Error("Exits table missing");
           const header = Array.from(table.querySelectorAll("button")).find(
-            button => (button.textContent ?? "").trim().startsWith("Exit"),
+            button => (button.textContent ?? "").trim().startsWith(${JSON.stringify(prefix)}),
           );
-          if (header === undefined) throw new Error("Exit sort control missing");
+          if (header === undefined) throw new Error(${JSON.stringify(prefix)} + " sort control missing");
           header.click();
           return true;
         })()`,
@@ -1115,6 +1098,126 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       assert.deepEqual(await rowOrder(), expected, label);
     };
 
+    // The column picker cannot empty the table: Exit is always visible, its
+    // checkbox is disabled, and Reset to default restores the five defaults.
+    const columnCheckboxState = async (
+      label: string,
+    ): Promise<{ found: boolean; checked: boolean; disabled: boolean }> =>
+      JSON.parse(
+        JSON.parse(
+          await ab([
+            "eval",
+            `JSON.stringify((() => {
+              const inputs = Array.from(document.querySelectorAll('input[type="checkbox"]'));
+              const input = inputs.find(candidate => {
+                if (candidate.getAttribute("aria-label") === ${JSON.stringify(label)}) return true;
+                const labelledBy = candidate.getAttribute("aria-labelledby");
+                if (labelledBy === null) return false;
+                return labelledBy.split(/\\s+/).some(id => document.getElementById(id)?.textContent?.trim() === ${JSON.stringify(label)});
+              });
+              if (input === undefined) return {found: false, checked: false, disabled: false};
+              return {found: true, checked: input.checked, disabled: input.disabled};
+            })())`,
+          ]),
+        ) as string,
+      ) as { found: boolean; checked: boolean; disabled: boolean };
+    const setColumnChecked = async (
+      label: string,
+      checked: boolean,
+    ): Promise<void> => {
+      await ab([
+        "eval",
+        `(() => {
+          const inputs = Array.from(document.querySelectorAll('input[type="checkbox"]'));
+          const input = inputs.find(candidate => {
+            if (candidate.getAttribute("aria-label") === ${JSON.stringify(label)}) return true;
+            const labelledBy = candidate.getAttribute("aria-labelledby");
+            if (labelledBy === null) return false;
+            return labelledBy.split(/\\s+/).some(id => document.getElementById(id)?.textContent?.trim() === ${JSON.stringify(label)});
+          });
+          if (input === undefined) throw new Error("column picker checkbox missing: " + ${JSON.stringify(label)});
+          if (input.checked !== ${JSON.stringify(checked)}) input.click();
+          return input.checked;
+        })()`,
+      ]);
+    };
+    const openColumnPicker = async (): Promise<void> => {
+      await ab(["find", "testid", "exit-view-options", "click"]);
+      await browserWaitFn(
+        `document.querySelectorAll('input[type="checkbox"]').length === 10`,
+        10_000,
+        "the column picker did not open",
+      );
+    };
+    const closeColumnPicker = async (): Promise<void> => {
+      await ab(["press", "Escape"]);
+      await browserWaitFn(
+        `document.querySelectorAll('input[type="checkbox"]').length === 0`,
+        10_000,
+        "the column picker did not close",
+      );
+    };
+
+    await openColumnPicker();
+    const exitCheckbox = await columnCheckboxState("Exit");
+    assert.equal(
+      exitCheckbox.disabled,
+      true,
+      "the Exit column checkbox is not disabled in the picker",
+    );
+    for (const label of ["Status", "Lease", "Country", "Role"]) {
+      await setColumnChecked(label, false);
+    }
+    await closeColumnPicker();
+    assert.equal(
+      (await ab(["get", "count", '[data-testid^="exit-row-"]'])).trim(),
+      "2",
+      "hiding every toggleable column emptied the exits table",
+    );
+    assert.equal(
+      (await ab(["get", "count", rootLeaseCell])).trim(),
+      "0",
+      "the Lease column stayed visible after hiding it in the picker",
+    );
+    await openColumnPicker();
+    await ab(["find", "testid", "exit-columns-reset", "click"]);
+    await closeColumnPicker();
+    await browserWait(
+      rootLeaseCell,
+      "Reset to default did not restore the default Lease column",
+      10_000,
+    );
+
+    // Switch City, Probe and Verified back on to read the cells the defaults
+    // no longer show; Probe is the probe evidence, Verified its verdict.
+    await openColumnPicker();
+    await setColumnChecked("City", true);
+    await setColumnChecked("Probe", true);
+    await setColumnChecked("Verified", true);
+    await closeColumnPicker();
+    assert.ok(
+      (await browserText(`[data-testid="exit-row-${rootAddress}"]`)).includes(
+        EXIT.city,
+      ),
+      "the exit row does not show its City once the column is switched on",
+    );
+    const probeCell = (
+      await browserText(`[data-testid="exit-probe-${rootAddress}"]`)
+    ).trim();
+    assert.equal(
+      probeCell,
+      EXIT.probedCountry,
+      `the exit row's Probe cell is ${JSON.stringify(probeCell)}, not the probed country`,
+    );
+    const verifiedCell = (
+      await browserText(`[data-testid="exit-verified-${rootAddress}"]`)
+    ).trim();
+    assert.equal(
+      verifiedCell,
+      "Verified",
+      `the exit row's verification state is ${JSON.stringify(verifiedCell)}, not Verified`,
+    );
+
     // Sorting by Exit still reorders the rows, and the holder travels with its
     // row rather than staying at a fixed position. The default sort already
     // names the address, so the first press reverses it and the second clears
@@ -1133,6 +1236,26 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       [rootRowId, childRowId],
       "clearing the Exit sort did not restore the default order",
     );
+
+    // Sorting by Probe orders by the probed country: the seeded root probed
+    // US and the child has no probe, so in one direction the unprobed child
+    // lands first. Press until that order is seen, whichever way the cycle
+    // starts, then restore the five default columns for the fit checks.
+    let probeReversed = false;
+    for (let attempt = 0; attempt < 3 && !probeReversed; attempt += 1) {
+      await clickExitHeader("Probe");
+      await delay(300);
+      probeReversed =
+        JSON.stringify(await rowOrder()) ===
+        JSON.stringify([childRowId, rootRowId]);
+    }
+    assert.ok(
+      probeReversed,
+      "sorting by Probe did not move the unprobed row from its default place",
+    );
+    await openColumnPicker();
+    await ab(["find", "testid", "exit-columns-reset", "click"]);
+    await closeColumnPicker();
 
     const held = consumerLease;
     assert.ok(held !== null, "the scenario did not record the Lease to release");
@@ -1171,10 +1294,86 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       "1",
       "the release reloaded the page instead of following the next snapshot",
     );
+
+    // Free-text search narrows by address, and a query with no matches still
+    // offers the way out through Clear filters.
+    const searchSelector =
+      '[data-testid="exit-search"] input, input[data-testid="exit-search"]';
+    await fillInput(searchSelector, childAddress);
+    await browserWaitFn(
+      `document.querySelector('[data-testid="exit-count"]')?.textContent?.includes('1 of 2') === true`,
+      10_000,
+      "the exit search did not narrow the count to the matching exit",
+    );
+    assert.equal(
+      (await ab(["get", "count", `[data-testid="${childRowId}"]`])).trim(),
+      "1",
+      "the exit search hid the matching row",
+    );
+    assert.equal(
+      (await ab(["get", "count", `[data-testid="${rootRowId}"]`])).trim(),
+      "0",
+      "the exit search kept the non-matching row",
+    );
+    await fillInput(searchSelector, "zzz-no-such-exit");
+    await browserWait(
+      '[data-testid="exits-empty"]',
+      "the no-match state did not render for a search with no matches",
+      10_000,
+    );
+    await ab(["find", "testid", "clear-exit-filters", "click"]);
+    await browserWaitFn(
+      `document.querySelector('[data-testid="exit-count"]')?.textContent?.trim() === '2 exits'`,
+      10_000,
+      "Clear filters did not reset the exit search",
+    );
     stamp("leased Exit names its consumer and returns to offered", leaseStart);
   }
   await ab(["screenshot", EXITS_DESKTOP_SCREENSHOT]);
   assertScreenshotHasPixels(EXITS_DESKTOP_SCREENSHOT);
+
+  // The five default columns fit beside the open Inspector at 1280 and 1440
+  // with Status reachable: the table must end at the panel and not scroll.
+  if (!production) {
+    const exitsFitStart = Date.now();
+    const assertExitsFit = async (width: string): Promise<void> => {
+      const fit = JSON.parse(
+        JSON.parse(
+          await ab([
+            "eval",
+            `JSON.stringify((() => {
+              const table = document.querySelector('table[aria-label="Exits"]');
+              const panel = document.querySelector('[data-testid="exit-inspector"]');
+              if (!table || !panel) return {ok: false, why: 'table or inspector missing'};
+              const t = table.getBoundingClientRect();
+              const p = panel.getBoundingClientRect();
+              const statusHeader = Array.from(table.querySelectorAll('th')).find(cell => (cell.textContent ?? '').trim().startsWith('Status'));
+              const s = statusHeader?.getBoundingClientRect();
+              const statusVisible = s !== undefined && s.left >= t.left - 1 && s.right <= p.left + 1;
+              return {ok: t.right <= p.left + 1 && table.scrollWidth <= table.clientWidth + 1 && statusVisible, tableRight: t.right, panelLeft: p.left, scrollWidth: table.scrollWidth, clientWidth: table.clientWidth, statusVisible};
+            })())`,
+          ]),
+        ) as string,
+      ) as { ok: boolean; why?: string };
+      assert.ok(
+        fit.ok,
+        `the exits table does not fit beside the inspector at ${width}: ${JSON.stringify(fit)}`,
+      );
+    };
+    await ab(["find", "testid", `exit-row-${EXIT.ip}:${EXIT.port}`, "click"]);
+    await browserWait(
+      '[data-testid="exit-inspector"]',
+      "the exit inspector did not open for the fit check",
+      10_000,
+    );
+    await assertExitsFit("1280");
+    await ab(["set", "viewport", "1440", "900"]);
+    await delay(300);
+    await assertExitsFit("1440");
+    await ab(["find", "testid", "inspector-close", "click"]);
+    await ab(["set", "viewport", "1280", "900"]);
+    stamp("exits fit beside the inspector at 1280 and 1440", exitsFitStart);
+  }
   // Every destination is one click from the rail.
   await ab(["find", "testid", "destination-commands", "click"]);
   await browserWait(
@@ -1514,6 +1713,25 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     focusedFilter.includes(SLOT),
     `the exit slot filter was not preset to ${SLOT}: ${focusedFilter}`,
   );
+  // A set filter can be cleared from its own trigger.
+  const clearLabel = await ab([
+    "eval",
+    `(() => {
+      const button = document.querySelector('button[aria-label^="Clear"]');
+      if (button === null) throw new Error("the set Slot filter shows no clear control");
+      button.click();
+      return button.getAttribute("aria-label") ?? "";
+    })()`,
+  ]);
+  assert.ok(
+    clearLabel.includes("Clear"),
+    `the set Slot filter's clear control was not clicked: ${clearLabel}`,
+  );
+  await browserWaitFn(
+    `document.querySelector('[data-testid="exit-slot-filter"]')?.textContent?.includes('All slots') === true`,
+    10_000,
+    "clearing the Slot filter from its trigger did not reset it",
+  );
   await ab(["find", "testid", "destination-slots", "click"]);
   await ab(["find", "testid", "destination-exits", "click"]);
   await browserWait(
@@ -1804,8 +2022,8 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       20_000,
     );
     if (entry.destination === "exits") {
-      // The compact table keeps Exit, Status and Slot; it must not fall back to
-      // a sideways-scrolling row on a phone.
+      // The compact table keeps Exit and Status from the defaults; it must
+      // not fall back to a sideways-scrolling row on a phone.
       await ab(["screenshot", EXITS_NARROW_SCREENSHOT]);
       assertScreenshotHasPixels(EXITS_NARROW_SCREENSHOT);
       const exitFit = JSON.parse(

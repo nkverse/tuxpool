@@ -3,11 +3,11 @@ import type { ReactNode } from "react";
 
 import * as stylex from "@stylexjs/stylex";
 
-import { Banner } from "@astryxdesign/core/Banner";
+import { AlertDialog } from "@astryxdesign/core/AlertDialog";
+import { Badge } from "@astryxdesign/core/Badge";
 import { BottomSheet } from "@astryxdesign/core/BottomSheet";
 import { Button } from "@astryxdesign/core/Button";
 import { CheckboxList, CheckboxListItem } from "@astryxdesign/core/CheckboxList";
-import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { Divider } from "@astryxdesign/core/Divider";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { Icon } from "@astryxdesign/core/Icon";
@@ -15,11 +15,11 @@ import { IconButton } from "@astryxdesign/core/IconButton";
 import {
   Layout,
   LayoutContent,
-  LayoutFooter,
   LayoutHeader,
   LayoutPanel,
   StackItem,
 } from "@astryxdesign/core/Layout";
+import { TextInput } from "@astryxdesign/core/TextInput";
 import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
 import { Popover } from "@astryxdesign/core/Popover";
 import { RadioList, RadioListItem } from "@astryxdesign/core/RadioList";
@@ -33,16 +33,23 @@ import {
   Table,
   pixel,
   proportional,
+  useTableColumnSettings,
+  useTableColumnSettingsState,
   useTableSortable,
   useTableSortableState,
 } from "@astryxdesign/core/Table";
-import type { TableColumn, TablePlugin } from "@astryxdesign/core/Table";
+import type {
+  ColumnSettingsOption,
+  TableColumn,
+  TablePlugin,
+} from "@astryxdesign/core/Table";
 import { Heading, Text } from "@astryxdesign/core/Text";
 import { useAnnounce, useMediaQuery } from "@astryxdesign/core/hooks";
 import { colorVars } from "@astryxdesign/core/theme/tokens.stylex";
 import {
   ChevronDownIcon,
-  ViewColumnsIcon,
+  MagnifyingGlassIcon,
+  ServerStackIcon,
   XMarkIcon,
 } from "@heroicons/react/24/outline";
 
@@ -126,35 +133,18 @@ type ExitColumnKey =
   | "age"
   | "live";
 
-const EXIT_COLUMNS: ReadonlyArray<{
-  key: ExitColumnKey;
-  label: string;
-}> = [
-  { key: "address", label: "Exit" },
-  { key: "role", label: "Role" },
-  { key: "city", label: "City" },
-  { key: "country", label: "Country" },
-  { key: "lease", label: "Lease" },
-  { key: "probe", label: "Probe" },
-  { key: "verified", label: "Verified" },
-  { key: "slot", label: "Slot" },
-  { key: "age", label: "First seen" },
-  { key: "live", label: "Status" },
-];
-
-// The required live-data columns come first, so the status word stays visible
-// beside the table even while the inspector is open. First seen is inspector
-// evidence only: the default row must keep fitting beside the open panel.
+// The default columns fit beside the open Inspector at 1280 and 1440: their
+// floors are Exit 120 + Role 80 + Country 96 + Lease 120 + Status 104 = 520px,
+// against a 600px table region at 1280 (300px rail, 380px panel) and 760px at
+// 1440, so Status stays reachable without horizontal scrolling. City, Probe,
+// Verified and Slot stay toggleable, First seen stays opt-in, and the Inspector
+// already carries all of them.
 const DEFAULT_COLUMNS: ExitColumnKey[] = [
   "address",
   "role",
-  "city",
   "country",
   "lease",
-  "probe",
-  "verified",
   "live",
-  "slot",
 ];
 
 /**
@@ -179,7 +169,6 @@ const styles = stylex.create({
   pageShell: {
     height: "100%",
     minHeight: 0,
-    backgroundColor: colorVars["--color-background-surface"],
   },
   clickableRow: {
     cursor: "pointer",
@@ -188,7 +177,9 @@ const styles = stylex.create({
   // when the table is scrolled under the pointer.
   activeRow: {
     backgroundColor: colorVars["--color-overlay-pressed"],
-    "--table-row-overlay": colorVars["--color-overlay-pressed"],
+  },
+  filterFill: {
+    backgroundColor: colorVars["--color-overlay-pressed"],
   },
   detailPanel: {
     minWidth: 0,
@@ -263,7 +254,11 @@ function columnsFor(): Record<ExitColumnKey, TableColumn<ExitRow>> {
       header: "Exit",
       width: proportional(2, { minWidth: 120 }),
       sortable: true,
-      renderCell: row => <Text hasTabularNumbers>{row.address}</Text>,
+      renderCell: row => (
+        <Text hasTabularNumbers display="block">
+          {row.address}
+        </Text>
+      ),
     },
     role: {
       key: "role",
@@ -316,7 +311,7 @@ function columnsFor(): Record<ExitColumnKey, TableColumn<ExitRow>> {
       key: "probe",
       header: "Probe",
       width: pixel(88),
-      sortable: true,
+      sortable: { sortKey: "rawProbedCountry" },
       renderCell: row => (
         <Text
           color={row.rawProbedCountry === null ? "secondary" : undefined}
@@ -382,6 +377,30 @@ function columnsFor(): Record<ExitColumnKey, TableColumn<ExitRow>> {
 
 const rowTestId = rowTestIdPlugin<ExitRow>(row => `exit-row-${row.address}`);
 
+/** The slot/country selectors plus the free-text query, as one predicate. */
+function rowMatchesFilters(
+  row: ExitRow,
+  slotFilter: string,
+  countryFilter: string,
+  needle: string,
+): boolean {
+  if (slotFilter !== ALL && row.slot !== slotFilter) return false;
+  if (countryFilter === UNKNOWN_COUNTRY) {
+    if (row.rawCountry !== null) return false;
+  } else if (countryFilter !== ALL && row.rawCountry !== countryFilter) {
+    return false;
+  }
+  if (needle === "") return true;
+  return [
+    row.address,
+    row.slot,
+    row.city,
+    row.country,
+    row.probedCountry,
+    row.leaseLabel ?? "Unleased",
+  ].some(field => field.toLowerCase().includes(needle));
+}
+
 export interface ExitTableProps {
   /** The current live snapshot; every socket message replaces it. */
   snapshot: PoolSnapshot;
@@ -405,6 +424,7 @@ export function ExitTable({
     initialSlotFilter ?? ALL,
   );
   const [countryFilter, setCountryFilter] = useState<string>(ALL);
+  const [query, setQuery] = useState("");
   const [activeColumns, setActiveColumns] =
     useState<ExitColumnKey[]>(DEFAULT_COLUMNS);
   const [density, setDensity] = useState<Density>("balanced");
@@ -413,6 +433,7 @@ export function ExitTable({
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const rotateRequest = useRequest(snapshot.commands);
   const announce = useAnnounce();
+  const announceCount = useAnnounce({ hasReplace: true });
   const announced = useRef(new Map<string, string>());
   const detailWidth = useResizable({
     defaultSize: 380,
@@ -527,7 +548,7 @@ export function ExitTable({
   async function confirmRotate() {
     if (confirmExit === undefined || rotateRequest.isPending) return;
     const exit = confirmExit;
-    const outcome = await rotateRequest.submit({
+    await rotateRequest.submit({
       awaitsSnapshot: true,
       run: () =>
         submitCommandRequest(
@@ -535,20 +556,55 @@ export function ExitTable({
           sendCommand,
         ),
     });
-    // A refusal is the operator's answer, not something to hide behind a closed
-    // dialog. Only acceptance dismisses it.
-    if (outcome.status === "accepted") setConfirmId(null);
+    // Close on refusal as well as acceptance: a recordless refusal stays
+    // visible in the header rotate-status line instead of behind the dialog.
+    setConfirmId(null);
   }
 
   const filtered = useMemo(
     () =>
-      rows.filter(row => {
-        if (slotFilter !== ALL && row.slot !== slotFilter) return false;
-        if (countryFilter === ALL) return true;
-        if (countryFilter === UNKNOWN_COUNTRY) return row.rawCountry === null;
-        return row.rawCountry === countryFilter;
-      }),
-    [rows, slotFilter, countryFilter],
+      rows.filter(row =>
+        rowMatchesFilters(
+          row,
+          slotFilter,
+          countryFilter,
+          query.trim().toLowerCase(),
+        ),
+      ),
+    [rows, slotFilter, countryFilter, query],
+  );
+
+  const handleSearchChange = (value: string) => {
+    setQuery(value);
+    const count = rows.filter(row =>
+      rowMatchesFilters(
+        row,
+        slotFilter,
+        countryFilter,
+        value.trim().toLowerCase(),
+      ),
+    ).length;
+    announceCount(`${count} ${count === 1 ? "exit" : "exits"}`);
+  };
+
+  const allColumns = useMemo(() => columnsFor(), []);
+  const columnOptions = useMemo<ColumnSettingsOption<ExitColumnKey>[]>(
+    () =>
+      (Object.keys(allColumns) as ExitColumnKey[]).map(key => ({
+        key,
+        label: String(allColumns[key].header),
+        ...(key === "address" ? { isAlwaysVisible: true } : {}),
+      })),
+    [allColumns],
+  );
+  const columnState = useTableColumnSettingsState<ExitColumnKey>({
+    columns: columnOptions,
+    activeColumnKeys: activeColumns,
+    onChangeActiveColumnKeys: keys => setActiveColumns([...keys]),
+    defaultColumnKeys: DEFAULT_COLUMNS,
+  });
+  const columnPlugin = useTableColumnSettings<ExitRow, ExitColumnKey>(
+    columnState.columnSettingsConfig,
   );
 
   const { sortedData, sortConfig } = useTableSortableState<ExitRow>({
@@ -604,21 +660,23 @@ export function ExitTable({
   const plugins = useMemo<Record<string, TablePlugin<ExitRow>>>(
     () => ({
       sort: sortPlugin,
+      columnSettings: columnPlugin,
       rowTestId,
       rowActivation: rowActivationPlugin,
     }),
-    [sortPlugin, rowActivationPlugin],
+    [sortPlugin, columnPlugin, rowActivationPlugin],
   );
 
-  const allColumns = useMemo(() => columnsFor(), []);
   const columns = useMemo(() => {
     const keys = isCompactSurface
-      ? activeColumns.filter(key => COMPACT_COLUMNS.has(key))
-      : activeColumns;
+      ? columnState.activeColumnKeys.filter(key =>
+          COMPACT_COLUMNS.has(key),
+        )
+      : columnState.activeColumnKeys;
     return keys
       .map(key => allColumns[key])
       .filter((column): column is TableColumn<ExitRow> => column != null);
-  }, [allColumns, activeColumns, isCompactSurface]);
+  }, [allColumns, columnState.activeColumnKeys, isCompactSurface]);
 
   const active = rows.find(row => row.id === activeId) ?? null;
   const activeSlot = active == null ? undefined : slotByName.get(active.slot);
@@ -637,11 +695,17 @@ export function ExitTable({
   const rotatingThisExit =
     rotateRequest.isPending && active !== null && confirmId === active.id;
 
-  const hasFilters = slotFilter !== ALL || countryFilter !== ALL;
+  const hasFilters =
+    slotFilter !== ALL || countryFilter !== ALL || query.trim() !== "";
   const leaseErrors = leaseErrorCount(snapshot.counts.leaseErrors);
+  const rotateError =
+    rotateRequest.serverId === null
+      ? requestErrorText(rotateRequest.state)
+      : null;
   const clearFilters = () => {
     setSlotFilter(ALL);
     setCountryFilter(ALL);
+    setQuery("");
   };
 
   const slotChoices = [
@@ -661,13 +725,29 @@ export function ExitTable({
 
   const filterBar = (
     <HStack gap={3} vAlign="center" wrap="wrap">
+      <TextInput
+        label="Search exits"
+        isLabelHidden
+        placeholder="Address, slot or city"
+        size="sm"
+        width={260}
+        hasClear
+        startIcon={MagnifyingGlassIcon}
+        value={query}
+        onChange={handleSearchChange}
+        data-testid="exit-search"
+      />
       <Selector
         label="Slot filter"
         isLabelHidden
         placeholder="All slots"
         size="sm"
+        hasClear
+        controlXstyle={
+          slotFilter !== ALL ? styles.filterFill : undefined
+        }
         options={slotChoices}
-        value={slotFilter}
+        value={slotFilter === ALL ? null : slotFilter}
         renderValue={option =>
           option.value === ALL
             ? "All slots"
@@ -681,8 +761,12 @@ export function ExitTable({
         isLabelHidden
         placeholder="All countries"
         size="sm"
+        hasClear
+        controlXstyle={
+          countryFilter !== ALL ? styles.filterFill : undefined
+        }
         options={countryChoices}
-        value={countryFilter}
+        value={countryFilter === ALL ? null : countryFilter}
         renderValue={option =>
           option.value === ALL
             ? "All countries"
@@ -727,30 +811,6 @@ export function ExitTable({
 
   const viewOptions = (
     <VStack gap={4}>
-      <CheckboxList
-        label="Columns"
-        value={[...activeColumns]}
-        onChange={values =>
-          setActiveColumns(current => {
-            // Keep the visible order the reader already has and append columns
-            // they switch back on, rather than resetting to picker order.
-            const kept = current.filter(key => values.includes(key));
-            const added = EXIT_COLUMNS.map(option => option.key).filter(
-              key => values.includes(key) && !kept.includes(key),
-            );
-            return [...kept, ...added];
-          })
-        }
-        density="compact">
-        {EXIT_COLUMNS.map(option => (
-          <CheckboxListItem
-            key={option.key}
-            value={option.key}
-            label={option.label}
-          />
-        ))}
-      </CheckboxList>
-      <Divider />
       <RadioList
         label="Density"
         value={density}
@@ -763,6 +823,27 @@ export function ExitTable({
           />
         ))}
       </RadioList>
+      <Divider />
+      <CheckboxList
+        label="Columns"
+        value={[...columnState.activeColumnKeys]}
+        onChange={values => columnState.setActiveColumnKeys(values)}>
+        {columnOptions.map(option => (
+          <CheckboxListItem
+            key={option.key}
+            value={option.key}
+            label={option.label}
+            isDisabled={option.isAlwaysVisible === true}
+          />
+        ))}
+      </CheckboxList>
+      <Button
+        label="Reset to default"
+        variant="secondary"
+        size="sm"
+        onClick={() => columnState.resetToDefault()}
+        data-testid="exit-columns-reset"
+      />
     </VStack>
   );
 
@@ -777,6 +858,10 @@ export function ExitTable({
             <StackItem size="fill">
               <VStack gap={2}>
                 <HStack gap={2} vAlign="center">
+                  <Badge
+                    variant={active.verified ? "green" : "red"}
+                    label={active.verified ? "Verified" : "Unverified"}
+                  />
                   <StatusDot
                     variant={active.live ? "success" : "neutral"}
                     label={active.live ? "leasable" : "held"}
@@ -807,7 +892,7 @@ export function ExitTable({
                     : activeAction.label
                 }
                 size="sm"
-                variant="secondary"
+                variant="primary"
                 width="100%"
                 isLoading={rotatingThisExit}
                 isDisabled={!activeAction.enabled}
@@ -969,6 +1054,7 @@ export function ExitTable({
           resizable={detailWidth.props}
           hasDivider
           padding={0}
+          role="complementary"
           label="Exit details"
           data-testid="exit-inspector">
           {detailBody}
@@ -1020,20 +1106,25 @@ export function ExitTable({
                         label="View options"
                         variant="ghost"
                         size="sm"
-                        endContent={<Icon icon={ViewColumnsIcon} size="sm" />}
+                        endContent={<Icon icon={ChevronDownIcon} size="sm" />}
+                        data-testid="exit-view-options"
                       />
                     </Popover>
                   </HStack>
                 </HStack>
 
-                {latestRotate !== null || rotateRequest.isPending ? (
+                {latestRotate !== null ||
+                rotateRequest.isPending ||
+                rotateError !== null ? (
                   <Text
                     type="supporting"
                     color="secondary"
                     data-testid="rotate-status">
-                    {latestRotate === null
-                      ? requestProgressText("rotate")
-                      : `Rotate ${latestRotate.arg ?? "exit"}: ${commandStatusText(latestRotate)}`}
+                    {rotateError !== null
+                      ? rotateError
+                      : latestRotate === null
+                        ? requestProgressText("rotate")
+                        : `Rotate ${latestRotate.arg ?? "exit"}: ${commandStatusText(latestRotate)}`}
                   </Text>
                 ) : null}
               </VStack>
@@ -1046,18 +1137,20 @@ export function ExitTable({
           <LayoutContent padding={4} label="Exits">
             {rows.length === 0 ? (
               <EmptyState
+                icon={<Icon icon={ServerStackIcon} size="lg" />}
                 title="No exits yet"
                 description="Start a slot so it registers an exit here."
                 data-testid="exits-empty"
               />
             ) : filtered.length === 0 ? (
               <EmptyState
+                icon={<Icon icon={MagnifyingGlassIcon} size="lg" />}
                 title="No exits match these filters"
                 description="Clear a filter to see the rest of the inventory."
                 actions={
                   <Button
                     label="Clear filters"
-                    variant="secondary"
+                    variant="primary"
                     onClick={clearFilters}
                     data-testid="clear-exit-filters"
                   />
@@ -1073,7 +1166,7 @@ export function ExitTable({
                 density={density}
                 dividers="rows"
                 hasHover
-                textOverflow="truncate"
+                textOverflow="wrap"
                 plugins={plugins}
                 rowCount={sortedData.length}
               />
@@ -1085,7 +1178,7 @@ export function ExitTable({
       {detailSheet}
 
       {confirmExit !== undefined ? (
-        <Dialog
+        <AlertDialog
           isOpen
           onOpenChange={isOpen => {
             if (!isOpen) {
@@ -1094,66 +1187,14 @@ export function ExitTable({
               rotateRequest.reset();
             }
           }}
-          width={440}
-          purpose="form"
-          padding={0}>
-          <Layout
-            header={
-              <DialogHeader
-                title={`Rotate ${confirmExit.ip}:${confirmExit.port}?`}
-                subtitle={`This spends one change from ${confirmExit.slot}'s bucket.`}
-                onOpenChange={isOpen => {
-                  if (!isOpen) {
-                    if (rotateRequest.isPending) return;
-                    setConfirmId(null);
-                    rotateRequest.reset();
-                  }
-                }}
-              />
-            }
-            content={
-              <LayoutContent>
-                <VStack gap={2}>
-                  <Text>
-                    The old exit is released and a fresh address is leased. The
-                    replacement appears as soon as the runner confirms.
-                  </Text>
-                  {requestErrorText(rotateRequest.state) !== null ? (
-                    <Banner
-                      status="error"
-                      title={requestErrorText(rotateRequest.state) ?? ""}
-                      container="card"
-                      data-testid="rotate-error"
-                    />
-                  ) : null}
-                </VStack>
-              </LayoutContent>
-            }
-            footer={
-              <LayoutFooter>
-                <HStack gap={2} hAlign="end">
-                  <Button
-                    label="Cancel"
-                    variant="secondary"
-                    isDisabled={rotateRequest.isPending}
-                    onClick={() => {
-                      setConfirmId(null);
-                      rotateRequest.reset();
-                    }}
-                  />
-                  <Button
-                    label="Rotate exit"
-                    variant="primary"
-                    isLoading={rotateRequest.isPending}
-                    isDisabled={rotateRequest.isPending}
-                    onClick={() => void confirmRotate()}
-                    data-testid="confirm-rotate"
-                  />
-                </HStack>
-              </LayoutFooter>
-            }
-          />
-        </Dialog>
+          title={`Rotate ${confirmExit.ip}:${confirmExit.port}?`}
+          description={`The old exit is released and a fresh address is leased. This spends one change from ${confirmExit.slot}'s bucket.`}
+          actionLabel="Rotate exit"
+          actionVariant="destructive"
+          isActionLoading={rotateRequest.isPending}
+          onAction={() => void confirmRotate()}
+          data-testid="confirm-rotate"
+        />
       ) : null}
     </>
   );
