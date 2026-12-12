@@ -909,7 +909,45 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   );
 
   const loginStart = Date.now();
+  // Empty submit: the message attaches to the token field (ticket 17), with
+  // no card banner, and typing clears it immediately.
+  await ab(["find", "testid", "login-submit", "click"]);
+  await browserWaitFn(
+    `document.querySelector('[data-testid="login-token"]')?.getAttribute('aria-invalid') === 'true'`,
+    15_000,
+    "the empty-token submit did not mark the token field invalid",
+  );
+  assert.equal(
+    (await ab(["get", "count", '[data-testid="login-error"]'])).trim(),
+    "0",
+    "the empty-token submit showed a card banner instead of the field error",
+  );
+  await typeToken("x");
+  await browserWaitFn(
+    `document.querySelector('[data-testid="login-token"]')?.getAttribute('aria-invalid') !== 'true'`,
+    15_000,
+    "typing did not clear the token field error",
+  );
+  // Wrong token: the request outcome stays in the card banner, cleared on type.
+  await typeToken("incorrect-pool-token");
+  await ab(["find", "testid", "login-submit", "click"]);
+  await browserWait(
+    '[data-testid="login-error"]',
+    "the wrong-token submit did not show the login banner",
+    15_000,
+  );
+  assert.ok(
+    (await browserText('[data-testid="login-error"]')).includes(
+      "Incorrect pool token.",
+    ),
+    "the login banner did not show the server 401 words",
+  );
   await typeToken(token);
+  await browserWaitFn(
+    `document.querySelector('[data-testid="login-error"]') === null`,
+    15_000,
+    "typing did not clear the login error banner",
+  );
   await ab(["find", "testid", "login-submit", "click"]);
   await browserWait(
     `[data-testid="slot-row-${SLOT}"]`,

@@ -15,7 +15,6 @@ import {
   SideNavSection,
 } from "@astryxdesign/core/SideNav";
 import { Spinner } from "@astryxdesign/core/Spinner";
-import { VStack } from "@astryxdesign/core/Stack";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Text } from "@astryxdesign/core/Text";
 import { useAnnounce } from "@astryxdesign/core/hooks";
@@ -85,6 +84,7 @@ interface CockpitShellProps {
   isLoggingOut: boolean;
   onLogout: () => void;
   onSignedIn: () => void;
+  onDismissNotice: () => void;
 }
 
 /** The shell for the session screens that have no navigation rail. */
@@ -94,6 +94,7 @@ export function CockpitShell({
   isLoggingOut,
   onLogout,
   onSignedIn,
+  onDismissNotice,
 }: CockpitShellProps) {
   // 0.7.17 useAnnounce instances share one pair of live regions, so this
   // announcer joins App's instead of duplicating it. The Spinners below carry
@@ -114,15 +115,17 @@ export function CockpitShell({
 
   return (
     <AppShell variant="wash" contentPadding={6}>
-      <VStack width="100%" height="100%" hAlign="center">
-        {phase === "checking" ? (
-          <Center width="100%" height="100%">
-            <Spinner label="Checking session…" aria-hidden={true} />
-          </Center>
-        ) : (
-          <LoginScreen notice={notice} onSignedIn={onSignedIn} />
-        )}
-      </VStack>
+      {phase === "checking" ? (
+        <Center width="100%" height="100%">
+          <Spinner label="Checking session…" aria-hidden={true} />
+        </Center>
+      ) : (
+        <LoginScreen
+          notice={notice}
+          onSignedIn={onSignedIn}
+          onDismissNotice={onDismissNotice}
+        />
+      )}
     </AppShell>
   );
 }
