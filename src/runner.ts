@@ -20,7 +20,7 @@ import {
 import { TuxlerSessionError } from "./tuxler/control.ts";
 import { IpLedger } from "./ip-ledger.ts";
 import type { CommandInbox } from "./pool/command-inbox.ts";
-import type { RunnerReport } from "./pool/protocol.ts";
+import type { GatewayNullReason, RunnerReport } from "./pool/protocol.ts";
 import { startPublisher, type Publisher, type RelayPublishOptions } from "./tunnel-publish.ts";
 import type { TunnelConfig } from "./tunnel.ts";
 import type { PoolRegistry } from "./pool/registry.ts";
@@ -283,6 +283,11 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   let holdUntil: number | null = null;
   let gateway: SocksServer | null = null;
   let publisher: Publisher | null = null;
+  // Why no Gateway address is published, for the reports that carry none. A
+  // blank lease secret outranks it in `publish`; a tunnel that never opened is
+  // not yet published, one that opened and died (or could not start) failed.
+  let gatewayNullReason: GatewayNullReason = "tunnel-not-published";
+  let tunnelPublished = false;
 
   const totals = () => {
     const snapshots = builders.map((builder) => builder.snapshot());
@@ -315,7 +320,24 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
 
   const publish = (): void => {
     if (options.report === undefined) return;
-    const health = supply.summary(Date.now(), reachableSupplyKeys());
+    const now = Date.now();
+    const health = supply.summary(now, reachableSupplyKeys());
+    // The named reason follows the home Bucket, which pays for every new Root:
+    // a saturated home Bucket is cooling down even while a live Root Bucket can
+    // still buy Children, so the aggregated `supply` alone would hide why no
+    // new Root is spawning.
+    const homeState = supply.state(HOME_SUPPLY_KEY, now);
+    const supplyReason =
+      homeState === "exhausted" || health.state === "exhausted"
+        ? "exhausted"
+        : homeState === "saturated"
+          ? "cooling-down"
+          : health.state === "saturated"
+            ? "saturated"
+            : "filling";
+    const homeCooldownEnd = supply.cooldownEnd(HOME_SUPPLY_KEY, now);
+    const publishedGateway = publisher?.gateway() ?? null;
+    const leaseSecretBlank = (options.leaseSecret ?? "").trim() === "";
     try {
       options.report({
         slot: slotName,
@@ -330,13 +352,22 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         // Whether supply is still filling, stopped by the measured empty streak,
         // or refused by the relay, plus the cost of the empty purchases.
         supply: health.state,
+        supplyReason,
+        cooldownEndsAt: homeCooldownEnd > 0 ? homeCooldownEnd : null,
+        cooldownsUsed: supply.cooldownsUsed(HOME_SUPPLY_KEY),
         emptyPurchases: health.meteredEmpty,
         emptyChanges: health.emptyChanges,
         lastProductiveAt: health.lastProductiveAt,
         runId: options.runId ?? null,
         // The endpoint the Slot's publisher reports; null until the tunnel is
         // open and, in Gateway relay mode, its route is registered.
-        gateway: publisher?.gateway() ?? null,
+        gateway: publishedGateway,
+        gatewayReason:
+          publishedGateway !== null
+            ? null
+            : leaseSecretBlank
+              ? "lease-credential-missing"
+              : gatewayNullReason,
         // The same deadline the hold loop uses; a Lease must not outlive it.
         holdUntil,
       });
@@ -422,13 +453,23 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
               ? "tunnel: publishing no gateway"
               : `tunnel: published ${address.host}:${address.port}`,
           );
+          if (address !== null) {
+            tunnelPublished = true;
+            gatewayNullReason = "tunnel-not-published";
+          } else {
+            gatewayNullReason = tunnelPublished ? "tunnel-failed" : "tunnel-not-published";
+          }
           publish();
         },
         log,
       });
       const address = publisher.gateway();
-      if (address !== null) log(`tunnel: published ${address.host}:${address.port}`);
+      if (address !== null) {
+        tunnelPublished = true;
+        log(`tunnel: published ${address.host}:${address.port}`);
+      }
     } catch (error) {
+      gatewayNullReason = "tunnel-failed";
       log(`tunnel: unavailable (${(error as Error).message})`);
     }
   };
@@ -552,39 +593,6 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       },
     });
 
-  for (let root = 0; root < roots; root += 1) {
-    await applyCommands();
-    if (stopRequested || draining) break;
-
-    const builder = createBuilder();
-    builders.push(builder);
-
-    let report: TreeReport;
-    try {
-      report = await builder.build();
-    } catch (error) {
-      log(`root ${root + 1}/${roots} failed: ${(error as Error).message}`);
-      builder.stop();
-      break;
-    }
-    reports.push(report);
-
-    log(
-      `root ${root + 1}/${roots}: ${report.ready} ready, ${report.leasable} leasable, ` +
-        `${report.changesSpent} changes`,
-    );
-
-    if (report.ready === 0) {
-      builder.stop();
-      budgetHit = true;
-      break;
-    }
-  }
-
-  // Refill restores up to this floor. A build that came up short is still the
-  // budget-exhausted outcome, not a hold.
-  const builtRoots = reports.length;
-
   /**
    * Settle one exit against the shared registry. A duplicate this runner loses is
    * dropped here, not merely hidden, and a re-settle each heartbeat evicts a
@@ -697,6 +705,49 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     for (const builder of builders) dropped += await settleBuilder(builder);
     return dropped;
   };
+
+  // The sequential build settles and publishes after every Root, so exits are
+  // visible as they register instead of only once the whole forest is built.
+  // Builders settled here are not settled again by the post-build pass below;
+  // the heartbeat re-settle still runs in hold, as before.
+  const settledInBuild = new Set<TreeBuilder>();
+  let droppedInBuild = 0;
+  for (let root = 0; root < roots; root += 1) {
+    await applyCommands();
+    if (stopRequested || draining) break;
+
+    const builder = createBuilder();
+    builders.push(builder);
+
+    let report: TreeReport;
+    try {
+      report = await builder.build();
+    } catch (error) {
+      log(`root ${root + 1}/${roots} failed: ${(error as Error).message}`);
+      builder.stop();
+      break;
+    }
+    reports.push(report);
+
+    log(
+      `root ${root + 1}/${roots}: ${report.ready} ready, ${report.leasable} leasable, ` +
+        `${report.changesSpent} changes`,
+    );
+
+    droppedInBuild += await settleBuilder(builder);
+    settledInBuild.add(builder);
+    publish();
+
+    if (report.ready === 0) {
+      builder.stop();
+      budgetHit = true;
+      break;
+    }
+  }
+
+  // Refill restores up to this floor. A build that came up short is still the
+  // budget-exhausted outcome, not a hold.
+  const builtRoots = reports.length;
 
   /** Trees with a live depth-0 exit: the productive shape a refill pass restores. */
   const liveRootCount = (): number =>
@@ -899,8 +950,14 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
 
   // A settle that drops an Exit as shadowed leaves the Slot short: refill at once,
   // so a build whose only Root the registry shadowed is replaced here instead of
-  // ending build-failed.
-  if ((await settle()) > 0) await refill();
+  // ending build-failed. Roots settled during the build already counted their
+  // drops; only a builder the build loop never settled (a failed Root) is new here.
+  let droppedBeforeHold = droppedInBuild;
+  for (const builder of builders) {
+    if (settledInBuild.has(builder)) continue;
+    droppedBeforeHold += await settleBuilder(builder);
+  }
+  if (droppedBeforeHold > 0) await refill();
 
   const snapshots = builders.map((builder) => builder.snapshot());
   const uniqueIps = new Set(snapshots.flatMap((snap) => snap.exits.map((exit) => exit.ip))).size;

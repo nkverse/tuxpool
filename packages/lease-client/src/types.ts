@@ -150,6 +150,20 @@ interface SlotView {
   gateway: GatewayAddress | null;
   /** Epoch ms when the runner's hold ends; a Lease never outlives it. */
   holdUntil: number | null;
+  /** Named supply reason from the latest runner report, or `null` (ticket 02, additive). */
+  supplyReason?: SupplyReason | null;
+  /** Epoch ms the current saturation cooldown ends, or `null` when none runs. */
+  cooldownEndsAt?: number | null;
+  /** Saturation cooldowns the home Bucket has entered in this episode. */
+  cooldownsUsed?: number;
+  /** The runner's channel health from its latest report, or `null`. */
+  channel?: ChannelHealthView | null;
+  /** Why `gateway` is null, named distinctly; `null` when one is published. */
+  gatewayReason?: GatewayNullReason | null;
+  /** The latest spawn decision a runner reported, or `null`. */
+  spawnDecision?: SpawnDecisionView | null;
+  /** Runner-minutes quota state a runner reported, or `null`. */
+  runnerMinutes?: RunnerMinutesQuotaView | null;
   connectedAt: number | null;
   lastSeen: number;
   /** What the slot is actually doing now; independent of `desired`. */
