@@ -533,6 +533,76 @@ test("the admin listener is loopback only and reports routes and counters", asyn
   }
 });
 
+test("refusals are counted per stage and reason beside the unlabeled total", async () => {
+  const gateway = await FakeGateway.start("reject");
+  const router = await startRouter(testConfig());
+  try {
+    // greeting/version: a SOCKS4 greeting.
+    assert.deepEqual([...(await rawGreeting(router.socksPort, Buffer.from([0x04, 0x01, 0x02])))], [0x05, 0xff]);
+    // auth/token: a password that is not a readable lease token.
+    assert.deepEqual([...(await refuseAuth(router.socksPort, "lease-1", "not-a-token"))], [0x01, 0x01]);
+    // auth/route: a readable token naming a Slot with no live route.
+    const unknown = await tokenFor("slot-unknown", "lease-1");
+    assert.deepEqual([...await refuseAuth(router.socksPort, "lease-1", unknown)], [0x01, 0x01]);
+    // auth/dial: a registered route whose port refuses the dial (and is evicted).
+    const refusedPort = await closedPort(39000, 39999);
+    assert.equal((await register(router.adminPort, { slot: "slot-dead", port: refusedPort })).status, 200);
+    const deadToken = await tokenFor("slot-dead", "lease-1");
+    assert.deepEqual([...await refuseAuth(router.socksPort, "lease-1", deadToken)], [0x01, 0x01]);
+    // auth/gateway-verdict: the Gateway behind the route rejects the token.
+    assert.equal((await register(router.adminPort, { slot: "slot-reject", port: gateway.port })).status, 200);
+    const rejectToken = await tokenFor("slot-reject", "lease-1");
+    assert.deepEqual([...await refuseAuth(router.socksPort, "lease-1", rejectToken)], [0x01, 0x01]);
+
+    const metrics = await (await fetch(`http://127.0.0.1:${router.adminPort}/metrics`)).text();
+    assert.match(metrics, /tuxpool_relay_refusals_total 5\n/, "the unlabeled total is unchanged");
+    for (const [stage, reason] of [
+      ["greeting", "version"],
+      ["auth", "token"],
+      ["auth", "route"],
+      ["auth", "dial"],
+      ["auth", "gateway-verdict"],
+    ] as const) {
+      assert.match(
+        metrics,
+        new RegExp(`tuxpool_relay_refusals_total\\{reason="${reason}",stage="${stage}"\\} 1`),
+        `${stage}/${reason} is counted once`,
+      );
+    }
+    assert.deepEqual(router.metrics().refusalsByReason, {
+      "greeting:version": 1,
+      "auth:token": 1,
+      "auth:route": 1,
+      "auth:dial": 1,
+      "auth:gateway-verdict": 1,
+    });
+    assert.equal(router.metrics().refusals, 5, "the programmatic total agrees with the labeled series");
+  } finally {
+    await router.close();
+    await gateway.close();
+  }
+
+  const capped = await startRouter(testConfig({ maxConnections: 1, maxConnectionsPerSource: 10 }));
+  try {
+    const first = await connectTo(capped.socksPort);
+    const over = await connectTo(capped.socksPort);
+    assert.deepEqual([...(await readExactly(over, 2))], [0x05, 0xff]);
+    await whenClosed(over);
+    first.destroy();
+
+    const metrics = await (await fetch(`http://127.0.0.1:${capped.adminPort}/metrics`)).text();
+    assert.match(metrics, /tuxpool_relay_refusals_total 1\n/);
+    assert.match(
+      metrics,
+      /tuxpool_relay_refusals_total\{reason="caps",stage="connect"\} 1/,
+      "a connection-cap refusal is counted as connect/caps",
+    );
+    assert.deepEqual(capped.metrics().refusalsByReason, { "connect:caps": 1 });
+  } finally {
+    await capped.close();
+  }
+});
+
 test("the version report names the product, the package version, the commit and the start", async () => {
   const router = await startRouter(testConfig());
   try {

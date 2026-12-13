@@ -315,6 +315,48 @@ test("the parallel ceiling is read from the environment, defaulting to 64 and cl
   assert.equal(readMaxConsumerParallel("41.9"), 41);
 });
 
+test("a suppressed Exit is skipped for that consumer but still offered to another", () => {
+  const exits = [
+    exit({ ip: "198.51.100.1", port: 30_001, slot: "slot-a", firstSeen: 1 }),
+    exit({ ip: "198.51.100.2", port: 30_002, slot: "slot-a", firstSeen: 2 }),
+  ];
+
+  const assignments = allocateLeases({
+    leases: [],
+    exits,
+    slots: [slot({ slot: "slot-a" })],
+    demands: [demand("consumer-1", 1), demand("consumer-2", 1)],
+    reserved: [],
+    suppressedExits: new Map([["consumer-1", new Set(["198.51.100.1:30001"])]]),
+    now: NOW,
+  });
+
+  assert.deepEqual(
+    keys(assignments.filter((entry) => entry.consumer === "consumer-1")),
+    ["198.51.100.2:30002"],
+    "the suppressed Exit is skipped for the consumer it is suppressed for",
+  );
+  assert.deepEqual(
+    keys(assignments.filter((entry) => entry.consumer === "consumer-2")),
+    ["198.51.100.1:30001"],
+    "another consumer is unaffected by the first consumer's suppression",
+  );
+});
+
+test("a consumer whose only Exit is suppressed receives nothing", () => {
+  const assignments = allocateLeases({
+    leases: [],
+    exits: [exit({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" })],
+    slots: [slot({ slot: "slot-a" })],
+    demands: [demand("consumer-1", 1)],
+    reserved: [],
+    suppressedExits: new Map([["consumer-1", new Set(["198.51.100.1:30001"])]]),
+    now: NOW,
+  });
+
+  assert.deepEqual(assignments, []);
+});
+
 test("a reserved Exit is not offered while its Lease is still being signed", () => {
   const exits = [
     exit({ ip: "198.51.100.1", port: 30_001, slot: "slot-a", firstSeen: 1 }),

@@ -15,7 +15,8 @@
  *
  * The admin listener is loopback only: `POST /v1/route` registers, `/v1/routes`
  * lists live routes, `/v1/version` reports the code the process runs and
- * `/metrics` exposes bytes, connections, refusals and live routes. The SOCKS bind
+ * `/metrics` exposes bytes, connections, refusals (in total and by stage/reason)
+ * and live routes. The SOCKS bind
  * is private by default; a public bind is an explicit opt-in because the bearer
  * token would cross the internet in plaintext.
  */
@@ -137,6 +138,8 @@ export interface RouterMetrics {
   slotBytes: Record<string, SlotByteCount>;
   connections: number;
   refusals: number;
+  /** Refusals by `stage:reason` (e.g. `auth:route`); sums to `refusals`. */
+  refusalsByReason: Record<string, number>;
   active: number;
   liveRoutes: number;
 }
@@ -303,6 +306,15 @@ export async function startRouter(
     ...(options.now === undefined ? {} : { now: options.now }),
   });
   const stats = { bytesIn: 0, bytesOut: 0, connections: 0, refusals: 0, active: 0 };
+  /** Per-(stage, reason) refusal counts, alongside the unlabeled total. */
+  const refusalCounts = new Map<string, { stage: string; reason: string; count: number }>();
+  const countRefusal = (stage: string, reason: string): void => {
+    stats.refusals += 1;
+    const key = `${stage}\u0000${reason}`;
+    const entry = refusalCounts.get(key) ?? { stage, reason, count: 0 };
+    entry.count += 1;
+    refusalCounts.set(key, entry);
+  };
   const slotBytes = new Map<string, SlotByteCount>();
   const perSource = new Map<string, number>();
   const socksSockets = new Set<net.Socket>();
@@ -313,7 +325,7 @@ export async function startRouter(
     const source = client.remoteAddress ?? "unknown";
     const sourceCount = perSource.get(source) ?? 0;
     if (stats.active >= config.maxConnections || sourceCount >= config.maxConnectionsPerSource) {
-      stats.refusals += 1;
+      countRefusal("connect", "caps");
       note(`refused caps source=${source} active=${stats.active} source-count=${sourceCount}`);
       client.end(Buffer.from(GREETING_FAILURE));
       return;
@@ -366,6 +378,12 @@ export async function startRouter(
     routes: () => routes.list(),
     metrics: () => ({
       ...stats,
+      refusalsByReason: Object.fromEntries(
+        [...refusalCounts.values()].map((entry) => [
+          `${entry.stage}:${entry.reason}`,
+          entry.count,
+        ]),
+      ),
       slotBytes: Object.fromEntries(
         [...slotBytes].map(([slot, entry]) => [slot, { ...entry }]),
       ),
@@ -442,7 +460,7 @@ export async function startRouter(
     const refuse = (stage: "greeting" | "auth", reason: string): void => {
       if (failed) return;
       failed = true;
-      stats.refusals += 1;
+      countRefusal(stage, reason);
       note(
         `refused stage=${stage}${claims === null ? "" : ` slot=${claims.slot} lease=${claims.lease}`}` +
           ` reason=${reason}`,
@@ -517,7 +535,7 @@ export async function startRouter(
         if (verdict[1] !== 0x00) {
           if (failed) return;
           failed = true;
-          stats.refusals += 1;
+          countRefusal("auth", "gateway-verdict");
           note(
             `refused stage=auth${claims === null ? "" : ` slot=${claims.slot} lease=${claims.lease}`}` +
               " reason=gateway-verdict",
@@ -712,6 +730,16 @@ export async function startRouter(
         `tuxpool_relay_connections_active ${stats.active}`,
         "# TYPE tuxpool_relay_refusals_total counter",
         `tuxpool_relay_refusals_total ${stats.refusals}`,
+        ...[...refusalCounts.values()]
+          .sort(
+            (left, right) =>
+              left.stage.localeCompare(right.stage) || left.reason.localeCompare(right.reason),
+          )
+          .map((entry) => {
+            const stage = entry.stage.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+            const reason = entry.reason.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+            return `tuxpool_relay_refusals_total{reason="${reason}",stage="${stage}"} ${entry.count}`;
+          }),
         "# TYPE tuxpool_relay_routes_live gauge",
         `tuxpool_relay_routes_live ${live}`,
         "",

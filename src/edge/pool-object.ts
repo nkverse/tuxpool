@@ -265,6 +265,17 @@ export const DISPATCH_TIMEOUT_MS = 15_000;
 /** Bounds for the operator-configured awaiting window. */
 const MIN_AWAITING_MS = 60_000;
 const MAX_AWAITING_MS = 1_800_000;
+/**
+ * Rapid-release backoff: a Lease released by its consumer within this window
+ * of being issued counts toward suppressing that Exit for that consumer.
+ */
+const RAPID_RELEASE_WINDOW_MS = 120_000;
+/** How long a suppressed Exit stays suppressed for its consumer. */
+const RAPID_RELEASE_SUPPRESSION_MS = 120_000;
+/** Rapid releases inside the window that trigger a suppression. */
+const RAPID_RELEASE_THRESHOLD = 3;
+/** Hard bound on tracked (consumer, Exit) pairs; the oldest are forgotten. */
+const MAX_RAPID_RELEASE_TRACKED = 1_024;
 /** A slot that has not reported for this long is forgotten, not just hidden. */
 const SLOT_TTL_MS = 30 * 60_000;
 const DEFAULT_EXIT_TTL_MS = 180_000;
@@ -323,6 +334,15 @@ export class PoolObject implements DurableObject {
    * synchronous, the sign is not, so a second allocator pass must see this set.
    */
   private readonly reservedExits = new Set<string>();
+  /**
+   * Recent rapid-release timestamps per (consumer, Exit), and the suppression
+   * deadline a triggered pair carries. In-memory only, like `reservedExits`:
+   * a hibernated/evicted object forgets both, which is safe because the worst
+   * case is re-offering a bad Exit until three fresh rapid releases re-learn
+   * the suppression — self-healing, never a stuck pool.
+   */
+  private readonly rapidReleases = new Map<string, number[]>();
+  private readonly suppressedExits = new Map<string, number>();
   /**
    * Lease tokens refused for exceeding the SOCKS5 password field. A diagnostic
    * for this object's life, deliberately not part of the stored document.
@@ -1582,6 +1602,9 @@ export class PoolObject implements DurableObject {
           this.send(ws, { type: "error", message: "release does not belong to this socket" });
           return;
         }
+        // Only this consumer-initiated path counts toward the rapid-release
+        // backoff; demand-reduced/slot-gone/expiry losses travel `loseLease`.
+        this.noteRapidRelease(lease, Date.now());
         this.state.leases = this.state.leases.filter((entry) => entry.id !== lease.id);
         await this.fulfillDemands();
         await this.persist();
@@ -1837,6 +1860,69 @@ export class PoolObject implements DurableObject {
     return expired.length > 0;
   }
 
+  /** The (consumer, Exit) tracking key; JSON so neither half can forge the other. */
+  private rapidReleaseKey(consumer: string, exit: string): string {
+    return JSON.stringify([consumer, exit]);
+  }
+
+  /**
+   * Count one consumer release against the rapid-release backoff. A Lease
+   * held at least the window never counts; three rapid releases inside the
+   * rolling window suppress the Exit for that consumer only. Keying by
+   * (consumer, Exit) means one broken pump cannot starve every other
+   * consumer of the Exit — and the single-consumer pool still gets the full
+   * benefit. Entries older than the window are pruned on access and the maps
+   * are capped, so tracking cannot grow without bound.
+   */
+  private noteRapidRelease(lease: StoredLease, now: number): void {
+    const age = now - lease.issuedAt;
+    if (age < 0 || age >= RAPID_RELEASE_WINDOW_MS) return;
+    const key = this.rapidReleaseKey(lease.consumer, lease.exit);
+    const stamps = (this.rapidReleases.get(key) ?? []).filter(
+      (at) => now - at < RAPID_RELEASE_WINDOW_MS,
+    );
+    stamps.push(now);
+    if (stamps.length >= RAPID_RELEASE_THRESHOLD) {
+      this.rapidReleases.delete(key);
+      if (!this.suppressedExits.has(key) && this.suppressedExits.size >= MAX_RAPID_RELEASE_TRACKED) {
+        const oldest = this.suppressedExits.keys().next().value;
+        if (oldest !== undefined) this.suppressedExits.delete(oldest);
+      }
+      this.suppressedExits.set(key, now + RAPID_RELEASE_SUPPRESSION_MS);
+      return;
+    }
+    if (!this.rapidReleases.has(key) && this.rapidReleases.size >= MAX_RAPID_RELEASE_TRACKED) {
+      const oldest = this.rapidReleases.keys().next().value;
+      if (oldest !== undefined) this.rapidReleases.delete(oldest);
+    }
+    this.rapidReleases.set(key, stamps);
+  }
+
+  /**
+   * The suppressions in force at `now`, grouped by consumer for the
+   * allocator. Expired suppressions and aged release stamps are pruned here,
+   * on access, which is the same moment `fulfillDemands` reads them.
+   */
+  private activeSuppressedExits(now: number): ReadonlyMap<string, ReadonlySet<string>> {
+    for (const [key, stamps] of this.rapidReleases) {
+      const fresh = stamps.filter((at) => now - at < RAPID_RELEASE_WINDOW_MS);
+      if (fresh.length === 0) this.rapidReleases.delete(key);
+      else if (fresh.length !== stamps.length) this.rapidReleases.set(key, fresh);
+    }
+    const grouped = new Map<string, Set<string>>();
+    for (const [key, until] of this.suppressedExits) {
+      if (until <= now) {
+        this.suppressedExits.delete(key);
+        continue;
+      }
+      const [consumer, exit] = JSON.parse(key) as [string, string];
+      const exits = grouped.get(consumer) ?? new Set<string>();
+      exits.add(exit);
+      grouped.set(consumer, exits);
+    }
+    return grouped;
+  }
+
   /**
    * Turn the allocator's decision into signed Leases and push them. The
    * allocator never sees a token; this is the only place one is minted. A blank
@@ -1869,6 +1955,7 @@ export class PoolObject implements DurableObject {
       slots: Object.values(this.state.slots).map((view) => this.slotView(view.slot, now)),
       demands,
       reserved: [...this.reservedExits],
+      suppressedExits: this.activeSuppressedExits(now),
       leaseMaxMs: this.leaseMaxMs,
       maxParallel: this.maxConsumerParallel,
       now,

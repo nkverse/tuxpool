@@ -3586,6 +3586,172 @@ test("a release with no live Exit sends nothing", async () => {
   assert.equal(pool.snapshot().counts.leased, 0);
 });
 
+test("three rapid releases of one Exit suppress it for that consumer, so the next Lease is another Exit", async () => {
+  const consumer = consumerSocket("consumer-1");
+  const runner = runnerSocket("slot-a");
+  const farProbe = { probeExpiresAt: Date.now() + 60 * MINUTE };
+  const fake = leaseFixture(consumer, runner, {
+    "198.51.100.1:30001": liveRecord({
+      ip: "198.51.100.1",
+      port: 30_001,
+      slot: "slot-a",
+      firstSeen: 1,
+      ...farProbe,
+    }),
+    "198.51.100.2:30002": liveRecord({
+      ip: "198.51.100.2",
+      port: 30_002,
+      slot: "slot-a",
+      firstSeen: 2,
+      ...farProbe,
+    }),
+  });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+
+  for (let release = 0; release < 3; release += 1) {
+    const [current] = sentLeases(consumer).slice(-1);
+    assert.ok(current !== undefined);
+    assert.equal(
+      current.exitIp,
+      "198.51.100.1",
+      `Lease ${release + 1} is the first Exit until the third rapid release`,
+    );
+    await pool.webSocketMessage(
+      consumer as unknown as WebSocket,
+      JSON.stringify({ type: "release", id: current.id }),
+    );
+  }
+
+  const [replacement] = sentLeases(consumer).slice(-1);
+  assert.equal(
+    replacement?.exitIp,
+    "198.51.100.2",
+    "after three rapid releases the allocator skips the suppressed Exit",
+  );
+  assert.equal(sentLeases(consumer).length, 4);
+});
+
+test("slow releases do not count toward rapid-release suppression", async () => {
+  const consumer = consumerSocket("consumer-1");
+  const runner = runnerSocket("slot-a");
+  const farProbe = { probeExpiresAt: Date.now() + 60 * MINUTE };
+  const fake = leaseFixture(consumer, runner, {
+    "198.51.100.1:30001": liveRecord({
+      ip: "198.51.100.1",
+      port: 30_001,
+      slot: "slot-a",
+      firstSeen: 1,
+      ...farProbe,
+    }),
+    "198.51.100.2:30002": liveRecord({
+      ip: "198.51.100.2",
+      port: 30_002,
+      slot: "slot-a",
+      firstSeen: 2,
+      ...farProbe,
+    }),
+  });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+
+  for (let release = 0; release < 3; release += 1) {
+    const [current] = sentLeases(consumer).slice(-1);
+    assert.ok(current !== undefined);
+    assert.equal(current.exitIp, "198.51.100.1");
+    // Age the stored Lease past the rapid window before releasing it, the
+    // way a Lease held for two minutes looks to the release handler.
+    const stored = fake.state().leases as Array<Record<string, unknown>>;
+    const entry = stored.find((lease) => lease.id === current.id);
+    assert.ok(entry !== undefined);
+    entry.issuedAt = Date.now() - 121_000;
+    await pool.webSocketMessage(
+      consumer as unknown as WebSocket,
+      JSON.stringify({ type: "release", id: current.id }),
+    );
+  }
+
+  const [replacement] = sentLeases(consumer).slice(-1);
+  assert.equal(
+    replacement?.exitIp,
+    "198.51.100.1",
+    "three slow releases never suppress the Exit",
+  );
+});
+
+test("a rapid-release suppression expires after its window and the Exit is offered again", async (t) => {
+  const consumer = consumerSocket("consumer-1");
+  const runner = runnerSocket("slot-a");
+  // The mocked Date starts at the epoch; align it to the wall clock first,
+  // then the fixtures (probe windows measured from the real clock) stay live.
+  const wallNow = Date.now();
+  t.mock.timers.enable({ apis: ["Date"] });
+  t.mock.timers.tick(wallNow);
+  try {
+    const farProbe = { probeExpiresAt: Date.now() + 60 * MINUTE };
+    const fake = leaseFixture(consumer, runner, {
+      "198.51.100.1:30001": liveRecord({
+        ip: "198.51.100.1",
+        port: 30_001,
+        slot: "slot-a",
+        firstSeen: 1,
+        ...farProbe,
+      }),
+      "198.51.100.2:30002": liveRecord({
+        ip: "198.51.100.2",
+        port: 30_002,
+        slot: "slot-a",
+        firstSeen: 2,
+        ...farProbe,
+      }),
+    });
+    const pool = new PoolObject(fake.ctx, env as never);
+    await settle();
+
+    await pool.webSocketMessage(
+      consumer as unknown as WebSocket,
+      JSON.stringify({ type: "demand", parallel: 1 }),
+    );
+    for (let release = 0; release < 3; release += 1) {
+      const [current] = sentLeases(consumer).slice(-1);
+      assert.ok(current !== undefined);
+      await pool.webSocketMessage(
+        consumer as unknown as WebSocket,
+        JSON.stringify({ type: "release", id: current.id }),
+      );
+    }
+    const [suppressed] = sentLeases(consumer).slice(-1);
+    assert.equal(suppressed?.exitIp, "198.51.100.2", "the third rapid release suppresses the first Exit");
+
+    // Move past the 120s suppression. The replacement Lease is now 121s old,
+    // so releasing it is a slow release and cannot re-suppress anything.
+    t.mock.timers.tick(121_000);
+    await pool.webSocketMessage(
+      consumer as unknown as WebSocket,
+      JSON.stringify({ type: "release", id: suppressed!.id }),
+    );
+
+    const [afterExpiry] = sentLeases(consumer).slice(-1);
+    assert.equal(
+      afterExpiry?.exitIp,
+      "198.51.100.1",
+      "once the suppression window passes, the first Exit is offered again",
+    );
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
 test("a consumer socket close releases every Lease it held", async () => {
   const consumer = consumerSocket("consumer-1");
   const runner = runnerSocket("slot-a");

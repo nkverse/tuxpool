@@ -42,6 +42,13 @@ export interface LeaseAllocationInput {
   demands: readonly LeaseDemand[];
   /** Exit keys already promised to an in-flight Lease; never offered twice. */
   reserved: readonly string[];
+  /**
+   * Exit keys suppressed for one consumer, by consumer name (the rapid-release
+   * backoff in the Durable Object). Suppression is per consumer: another
+   * consumer may still be offered the same Exit, and the global leasable
+   * count (`countLeasable`) is unaffected.
+   */
+  suppressedExits?: ReadonlyMap<string, ReadonlySet<string>>;
   /** The Lease ceiling; the Slot's hold deadline may end a Lease sooner. */
   leaseMaxMs?: number;
   /** The consumer parallel ceiling; defaults to `MAX_CONSUMER_PARALLEL`. */
@@ -168,7 +175,9 @@ export function allocateLeases(input: LeaseAllocationInput): LeaseAssignment[] {
       if (entry.remaining <= 0) continue;
       const record = exits.find(
         (candidate) =>
-          !used.has(exitKey(candidate)) && countryMatches(candidate, entry.country),
+          !used.has(exitKey(candidate)) &&
+          countryMatches(candidate, entry.country) &&
+          !(input.suppressedExits?.get(entry.consumer)?.has(exitKey(candidate)) ?? false),
       );
       if (record === undefined) continue;
       const slot = slots.get(record.slot);

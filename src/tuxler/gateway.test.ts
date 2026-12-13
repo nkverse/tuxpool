@@ -335,13 +335,16 @@ test("a socket is closed within one sweep when its exit leaves the held set", as
   }
 });
 
-test("the 129th concurrent socket for one lease is refused and the first 128 keep working", async () => {
+test("the 5th concurrent socket for one lease is refused at an explicit cap of 4 and the first 4 keep working", async () => {
   const exit = "198.51.100.12:40003";
   const log: string[] = [];
   const server = await startGateway({
     secret: SECRET,
     slot: SLOT,
     dials: new Map([[exit, recordingDialer([])]]),
+    // Explicit, so this test pins the cap mechanism and never the default
+    // (512): opening the default number of sockets would prove nothing extra.
+    maxSocketsPerLease: 4,
     refusalWindowMs: 1,
     sweepIntervalMs: 60_000,
     log: (line) => log.push(line),
@@ -350,30 +353,36 @@ test("the 129th concurrent socket for one lease is refused and the first 128 kee
 
   try {
     const token = await signLeaseToken(SECRET, leaseClaims(exit));
-    for (let index = 0; index < 128; index += 1) {
+    for (let index = 0; index < 4; index += 1) {
       peers.push(await openLeased(server.port, token, { host: "many.example.test", port: 80 }));
     }
     for (const peer of peers) {
-      assert.equal(peer.isClosed, false, "each of the first 128 sockets keeps working");
+      assert.equal(peer.isClosed, false, "each of the first 4 sockets keeps working");
     }
 
-    const over = await LeasePeer.open(server.port);
-    try {
-      assert.equal(await over.greet([0x02]), 0x02);
-      assert.deepEqual(
-        [...(await over.authenticate("lease-0001", token))],
-        [0x01, 0x01],
-        "the 129th socket is refused with a readable SOCKS failure",
-      );
-      await over.waitForClose();
-    } finally {
-      over.close();
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const over = await LeasePeer.open(server.port);
+      try {
+        assert.equal(await over.greet([0x02]), 0x02);
+        assert.deepEqual(
+          [...(await over.authenticate("lease-0001", token))],
+          [0x01, 0x01],
+          "a socket over the cap is refused with a readable SOCKS failure",
+        );
+        await over.waitForClose();
+      } finally {
+        over.close();
+      }
     }
 
     const refusals = log.filter(
       (line) => line.includes("lease=lease-0001") && line.includes("cap"),
     );
-    assert.equal(refusals.length, 1, "one log line names the lease that hit the cap");
+    assert.equal(
+      refusals.length,
+      1,
+      "one log line names the lease that hit the cap; a repeat inside the window is not re-logged",
+    );
   } finally {
     for (const peer of peers) peer.close();
     await server.close();
@@ -456,7 +465,93 @@ test("a bad signature is logged once per lease id and never logs the secret", as
     assert.equal(lines.length, 1, "three attempts produce one line, not three");
     assert.equal(lines[0]!.includes(SECRET), false, "the secret is never logged");
     assert.equal(lines[0]!.includes(forged), false, "the token is never logged");
+    assert.ok(lines[0]!.includes("reason=signature"), "the line keeps the reason=signature class");
   } finally {
     await server.close();
   }
 });
+
+/**
+ * Every non-signature refusal class is logged once per Lease id, in the same
+ * `refused lease=<id> reason=<class>` shape, and never with token material.
+ * Each case signs correctly (except where noted) so the class under test is
+ * the only thing wrong with the token.
+ */
+const refusalCases: Array<{
+  name: string;
+  reason: string;
+  token: (exit: string) => Promise<string>;
+  username?: string;
+}> = [
+  {
+    name: "a token of the wrong version",
+    reason: "version",
+    token: (exit) =>
+      signLeaseToken(SECRET, leaseClaims(exit, { version: LEASE_TOKEN_VERSION + 1 })),
+  },
+  {
+    name: "an expired token",
+    reason: "expired",
+    token: (exit) => signLeaseToken(SECRET, leaseClaims(exit, { expiresAt: Date.now() - 1_000 })),
+  },
+  {
+    name: "a token for another slot",
+    reason: "slot",
+    token: (exit) => signLeaseToken(SECRET, leaseClaims(exit, { slot: "slot-other" })),
+  },
+  {
+    name: "a token presented under another username",
+    reason: "username",
+    token: (exit) => signLeaseToken(SECRET, leaseClaims(exit)),
+    username: "another-lease",
+  },
+  {
+    name: "a token whose exit the slot no longer holds",
+    reason: "exit-not-held",
+    token: () => signLeaseToken(SECRET, leaseClaims("198.51.100.99:40099")),
+  },
+];
+
+for (const refusal of refusalCases) {
+  test(`a refusal for ${refusal.name} is logged once as reason=${refusal.reason}`, async () => {
+    const exit = "198.51.100.15:40006";
+    const log: string[] = [];
+    const server = await startGateway({
+      secret: SECRET,
+      slot: SLOT,
+      dials: new Map([[exit, recordingDialer([])]]),
+      refusalWindowMs: 1,
+      sweepIntervalMs: 60_000,
+      log: (line) => log.push(line),
+    });
+
+    try {
+      const token = await refusal.token(exit);
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const peer = await LeasePeer.open(server.port);
+        try {
+          assert.equal(await peer.greet([0x02]), 0x02);
+          assert.deepEqual(
+            [...(await peer.authenticate(refusal.username ?? "lease-0001", token))],
+            [0x01, 0x01],
+            "the token is refused on the wire",
+          );
+          await peer.waitForClose();
+        } finally {
+          peer.close();
+        }
+      }
+
+      const lines = log.filter((line) => line.includes("lease=lease-0001"));
+      assert.equal(lines.length, 1, "two attempts produce one line, not two");
+      assert.ok(
+        lines[0]!.includes(`reason=${refusal.reason}`),
+        `the line names reason=${refusal.reason}, got: ${lines[0] ?? ""}`,
+      );
+      assert.equal(lines[0]!.includes(SECRET), false, "the secret is never logged");
+      assert.equal(lines[0]!.includes(token), false, "the token is never logged");
+    } finally {
+      await server.close();
+    }
+  });
+}

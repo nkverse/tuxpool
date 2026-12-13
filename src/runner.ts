@@ -93,7 +93,7 @@ export interface SlotOptions {
    */
   gatewaySweepMs?: number;
   /**
-   * Concurrent sockets the Gateway serves for one Lease id; defaults to 128 and
+   * Concurrent sockets the Gateway serves for one Lease id; defaults to 512 and
    * must be from 1 to 1024. `TUXPOOL_GATEWAY_LEASE_SOCKET_CAP` overrides it.
    */
   gatewayLeaseSocketCap?: number;

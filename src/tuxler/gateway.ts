@@ -12,9 +12,14 @@
  * verified claims for each one and sweeps every few seconds. A Lease that expires
  * or an Exit the Slot no longer holds closes its socket, so revoking a Lease or
  * retiring an Exit stops an already-open connection promptly. The same sweep caps
- * concurrent sockets per Lease, and the cap also refuses new ones. A failed token
- * signature is logged once per Lease id, never once per attempt and never with the
- * token, so a misconfigured Slot is visible without flooding the run log.
+ * concurrent sockets per Lease, and the cap also refuses new ones. Every refusal
+ * class (version, expired, slot, username, exit-not-held, signature) is logged
+ * once per Lease id, never once per attempt and never with the token, so a
+ * misconfigured Slot is visible without flooding the run log. Cap refusals are
+ * the exception: they repeat at most once per Lease per minute, because a
+ * browser fan-out over the cap would otherwise flood the log. A malformed token
+ * with no readable Lease id is not logged at all: there is no Lease to name, and
+ * logging the raw bytes would risk leaking token material.
  */
 import type net from "node:net";
 
@@ -37,11 +42,13 @@ export const GATEWAY_SWEEP_MS_ENV = "TUXPOOL_GATEWAY_SWEEP_MS";
 export const GATEWAY_LEASE_SOCKET_CAP_ENV = "TUXPOOL_GATEWAY_LEASE_SOCKET_CAP";
 
 const DEFAULT_SWEEP_INTERVAL_MS = 3_000;
-const DEFAULT_LEASE_SOCKET_CAP = 128;
+const DEFAULT_LEASE_SOCKET_CAP = 512;
 const MIN_LEASE_SOCKET_CAP = 1;
 const MAX_LEASE_SOCKET_CAP = 1_024;
 /** The refusals remembered for the log; a flood of made-up Lease ids cannot grow it. */
-const MAX_SIGNATURE_REFUSALS_LOGGED = 1_024;
+const MAX_REFUSALS_LOGGED = 1_024;
+/** A cap refusal repeats at most this often per Lease; see the header note. */
+const CAP_REFUSAL_LOG_WINDOW_MS = 60_000;
 
 export interface GatewayOptions {
   secret: string;
@@ -58,7 +65,7 @@ export interface GatewayOptions {
   /**
    * Concurrent sockets allowed for one Lease id. A number is fixed for the life
    * of the listener; a function is read on every authentication and sweep, so a
-   * lowered cap closes the excess on the next sweep. Defaults to 128.
+   * lowered cap closes the excess on the next sweep. Defaults to 512.
    */
   maxSocketsPerLease?: number | (() => number);
   /** How often open sockets are re-checked. Defaults to 3 seconds. */
@@ -109,7 +116,10 @@ export async function startGateway(options: GatewayOptions): Promise<SocksServer
 
   /** One set per Lease id, in authentication order; the sweep keeps the oldest. */
   const sessions = new Map<string, Set<LeaseSession>>();
-  const signatureRefused = new Set<string>();
+  /** (`lease`, reason) pairs already logged; bounded, evicting the oldest. */
+  const refusalLogged = new Set<string>();
+  /** Lease id to when its cap refusal was last logged; bounded like the above. */
+  const capRefusalLoggedAt = new Map<string, number>();
 
   const sessionsFor = (lease: string): Set<LeaseSession> => {
     const existing = sessions.get(lease);
@@ -127,23 +137,35 @@ export async function startGateway(options: GatewayOptions): Promise<SocksServer
   };
 
   /**
-   * A null verification has several causes. Re-running it with the payload's own
-   * claims isolates the HMAC: if that passes, the refusal was Slot, Exit, username
-   * or expiry, not a bad signature. Only a genuine signature failure is logged,
-   * once per Lease id, and never with the token.
+   * Why a token was refused, stepwise in the verifier's own order after the
+   * shape check `readLeaseTokenClaims` already applied: version, then expiry,
+   * then — only once the HMAC is known good — slot, username and held exit.
+   * Re-running the verifier with the payload's own claims isolates the HMAC:
+   * if that relaxed pass fails, the signature itself is wrong, and no other
+   * field of an unverified payload may be trusted enough to log. If it passes,
+   * the first field that disagrees with this Gateway's expectations is the
+   * class. A malformed token never reaches here (no readable Lease id), and
+   * `null` means every expectation now holds, e.g. the held set moved between
+   * the failed verification and this classification.
    */
-  const isSignatureFailure = async (
+  const classifyRefusal = async (
     token: string,
+    username: string,
     unverified: LeaseClaims,
-  ): Promise<boolean> => {
-    if (unverified.version !== LEASE_TOKEN_VERSION) return false;
-    if (unverified.expiresAt <= Date.now()) return false;
+    heldExits: ReadonlySet<string>,
+  ): Promise<string | null> => {
+    if (unverified.version !== LEASE_TOKEN_VERSION) return "version";
+    if (unverified.expiresAt <= Date.now()) return "expired";
     const verified = await verifyLeaseToken(options.secret, token, {
       slot: unverified.slot,
       exits: new Set([unverified.exit]),
       username: unverified.lease,
     });
-    return verified === null;
+    if (verified === null) return "signature";
+    if (unverified.slot !== options.slot) return "slot";
+    if (unverified.lease !== username) return "username";
+    if (!heldExits.has(unverified.exit)) return "exit-not-held";
+    return null;
   };
 
   const auth: SocksAuthenticator = async (username, password, { socket }) => {
@@ -154,18 +176,27 @@ export async function startGateway(options: GatewayOptions): Promise<SocksServer
       username,
     });
     if (claims === null) {
+      // A malformed token has no readable Lease id and is deliberately not
+      // logged: naming it would mean logging raw token bytes.
       const unverified = readLeaseTokenClaims(password);
-      if (
-        unverified !== null &&
-        !signatureRefused.has(unverified.lease) &&
-        (await isSignatureFailure(password, unverified))
-      ) {
-        if (signatureRefused.size >= MAX_SIGNATURE_REFUSALS_LOGGED) {
-          const oldest = signatureRefused.values().next().value;
-          if (oldest !== undefined) signatureRefused.delete(oldest);
+      if (unverified !== null) {
+        const reason = await classifyRefusal(
+          password,
+          username,
+          unverified,
+          new Set(dials.keys()),
+        );
+        if (reason !== null) {
+          const key = `${unverified.lease}\u0000${reason}`;
+          if (!refusalLogged.has(key)) {
+            if (refusalLogged.size >= MAX_REFUSALS_LOGGED) {
+              const oldest = refusalLogged.values().next().value;
+              if (oldest !== undefined) refusalLogged.delete(oldest);
+            }
+            refusalLogged.add(key);
+            note(`refused lease=${unverified.lease} reason=${reason}`);
+          }
         }
-        signatureRefused.add(unverified.lease);
-        note(`refused lease=${unverified.lease} reason=signature`);
       }
       return null;
     }
@@ -174,7 +205,18 @@ export async function startGateway(options: GatewayOptions): Promise<SocksServer
     const limit = cap();
     const active = sessions.get(claims.lease)?.size ?? 0;
     if (active >= limit) {
-      note(`refused lease=${claims.lease} reason=cap active=${active} cap=${limit}`);
+      const now = Date.now();
+      const lastLogged = capRefusalLoggedAt.get(claims.lease);
+      if (lastLogged === undefined || now - lastLogged >= CAP_REFUSAL_LOG_WINDOW_MS) {
+        if (lastLogged === undefined && capRefusalLoggedAt.size >= MAX_REFUSALS_LOGGED) {
+          const oldest = capRefusalLoggedAt.keys().next().value;
+          if (oldest !== undefined) capRefusalLoggedAt.delete(oldest);
+        }
+        // Delete first so a refreshed entry counts as newest for eviction.
+        capRefusalLoggedAt.delete(claims.lease);
+        capRefusalLoggedAt.set(claims.lease, now);
+        note(`refused lease=${claims.lease} reason=cap active=${active} cap=${limit}`);
+      }
       return null;
     }
 
