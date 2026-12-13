@@ -120,6 +120,41 @@ test("the slot workflow passes a branch-2 rotate-below floor of 2 to the runner"
   );
 });
 
+test("the runner echoes its resolved config once at startup", () => {
+  const script = readFileSync(join(here, "..", "scripts", "runner.mts"), "utf8");
+
+  assert.ok(
+    script.includes(
+      "runner config: branch=${branch} roots=${roots} holdMinutes=${holdMinutes}",
+    ),
+    "scripts/runner.mts must echo the resolved branch/roots/holdMinutes so a " +
+      "live run's shape is a log grep, not a workflow-inputs guess",
+  );
+  assert.ok(
+    script.includes(
+      `rotateBelow=\${Number.isFinite(rotateBelow) ? rotateBelow : "unset"}`,
+    ),
+    "scripts/runner.mts must echo rotateBelow as `unset` when TUXPOOL_ROTATE_BELOW " +
+      "is absent, never as the library default from src/rotation.ts",
+  );
+  assert.ok(
+    script.includes(
+      `refillBudget=\${Number.isFinite(refillBudget) && refillBudget > 0 ? refillBudget : "unset"}`,
+    ),
+    "scripts/runner.mts must echo the refill budget it passes, or `unset`",
+  );
+  assert.ok(
+    script.includes(
+      `probeIntervalMs=\${Number.isFinite(probeIntervalMs) && probeIntervalMs > 0 ? probeIntervalMs : "unset"}`,
+    ),
+    "scripts/runner.mts must echo EXIT_PROBE_INTERVAL_MS as probeIntervalMs, or `unset`",
+  );
+  assert.ok(
+    script.indexOf("runner config:") < script.indexOf("await runSlot("),
+    "the config echo must be emitted before the slot starts",
+  );
+});
+
 test("the slot workflow probes held exits every 30 seconds", () => {
   const text = readFileSync(workflow, "utf8");
   const env = runStep(text);

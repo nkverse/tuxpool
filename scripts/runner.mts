@@ -175,13 +175,29 @@ const rotateBelow = envNumber("TUXPOOL_ROTATE_BELOW");
 // Refill pass budget: trees one refill pass may buy, from the pool config.
 const refillBudget = envNumber("TUXPOOL_REFILL_BUDGET");
 
+const roots = Number(arg("--roots", "10"));
+const branch = Number(arg("--branch", "10"));
+const holdMinutes = Number(arg("--hold", "30"));
+
+// Echo the resolved startup config once, so verifying a live run is a log
+// grep. `unset` means the env override was absent or malformed and the
+// library default applies downstream (rotateBelow's seven lives in
+// `src/rotation.ts`); branch/roots/holdMinutes carry this script's arg
+// defaults above. No credentials, URLs or host addresses are echoed.
+log(
+  `runner config: branch=${branch} roots=${roots} holdMinutes=${holdMinutes} ` +
+    `refillBudget=${Number.isFinite(refillBudget) && refillBudget > 0 ? refillBudget : "unset"} ` +
+    `rotateBelow=${Number.isFinite(rotateBelow) ? rotateBelow : "unset"} ` +
+    `probeIntervalMs=${Number.isFinite(probeIntervalMs) && probeIntervalMs > 0 ? probeIntervalMs : "unset"}`,
+);
+
 const result = await runSlot({
   email,
   password,
-  roots: Number(arg("--roots", "10")),
-  branch: Number(arg("--branch", "10")),
+  roots,
+  branch,
   country,
-  holdMinutes: Number(arg("--hold", "30")),
+  holdMinutes,
   pacingMs: Number(arg("--pacing", "5000")),
   ...(Number.isFinite(probeIntervalMs) && probeIntervalMs > 0 ? { probeIntervalMs } : {}),
   ...(Number.isFinite(gatewaySweepMs) && gatewaySweepMs > 0 ? { gatewaySweepMs } : {}),
