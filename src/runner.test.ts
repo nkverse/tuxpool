@@ -1104,6 +1104,42 @@ test("a silent attempt is charged as a Change and never counted as a strike", as
   }
 });
 
+test("a second silent attempt ends the acquisition instead of burning a third Change", async () => {
+  const relay = await FakeRelay.start({
+    // Two silences, then a buyable exit: the acquisition must stop after the
+    // second silence (one retry), leaving the Change and the exit unspent.
+    changes: [{ kind: "silent" }, { kind: "silent" }, { kind: "changed", ip: "198.51.100.10" }],
+    changesUsed: 0,
+    changesLimit: 10,
+    tunnelHosts: TUNNELS,
+  });
+  const changes = new ChangeLedger(10);
+  const builder = new TreeBuilder({
+    email: EMAIL,
+    password: PASSWORD,
+    relayHost: "server1.ipsharkk.com",
+    depth: 1,
+    branch: 0,
+    country: "any",
+    pacingMs: 0,
+    changeTimeoutMs: 300,
+    ledger: new IpLedger(),
+    changes,
+    probe: probeOk,
+    resolveEndpoint: relay.resolve,
+  });
+  try {
+    const report = await builder.build();
+
+    assert.equal(report.ready, 0, "two silences in one acquisition buy nothing");
+    assert.equal(report.changesSpent, 2, "exactly the silent attempt and its one retry were charged");
+    assert.equal(changes.homeRemaining, 8, "the third Change stays in the home Bucket for a later pass");
+  } finally {
+    builder.stop();
+    await relay.close();
+  }
+});
+
 test("a Bucket whose ledger reaches zero reports exhausted, not filling", async () => {
   const relay = await FakeRelay.start({
     changes: distinctChanges(4),
@@ -1498,6 +1534,77 @@ test("a duplicate that replaces a dead holder is accepted and is not an empty pu
     assert.equal(summary.state, "filling");
     assert.equal(summary.meteredEmpty, 0, "a takeover is not an empty purchase");
     assert.equal(ledger.report().takeovers, 1);
+  } finally {
+    builder.stop();
+    await relay.close();
+  }
+});
+
+test("a second duplicate verdict ends the acquisition instead of burning a third Change", async () => {
+  const relay = await FakeRelay.start({
+    // Two addresses a live owner already holds, then a distinct one: the
+    // acquisition must stop after the second duplicate (one retry).
+    changes: [
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.11" },
+      { kind: "changed", ip: "198.51.100.12" },
+    ],
+    changesUsed: 0,
+    changesLimit: 10,
+    tunnelHosts: TUNNELS,
+  });
+  const ledger = new IpLedger();
+  for (const ip of ["198.51.100.10", "198.51.100.11"]) {
+    ledger.claim(ip, { id: `other:${ip}`, isLive: () => true });
+  }
+  const supply = new SupplyTracker();
+  const changes = new ChangeLedger(10);
+  const builder = makeBuilder(relay, changes, ledger, 0, supply);
+  try {
+    const report = await builder.build();
+
+    assert.equal(report.ready, 0, "two duplicates in one acquisition buy nothing");
+    assert.equal(
+      report.changesSpent,
+      2,
+      "the distinct third buy is never spent inside this acquisition",
+    );
+    assert.equal(changes.homeRemaining, 8, "the saved Change stays for a later pass");
+    const summary = supply.summary(Date.now(), ["home"]);
+    assert.equal(summary.emptyChanges, 2, "each duplicate still strikes the Bucket once");
+    assert.equal(
+      summary.state,
+      "filling",
+      "two strikes do not saturate home (K = 3), so a later pass can still buy",
+    );
+  } finally {
+    builder.stop();
+    await relay.close();
+  }
+});
+
+test("one duplicate retry can still buy a distinct exit", async () => {
+  const relay = await FakeRelay.start({
+    // The first Change returns an address a live owner holds; the retry
+    // returns a distinct one and must be accepted.
+    changes: [
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.12" },
+    ],
+    changesUsed: 0,
+    changesLimit: 10,
+    tunnelHosts: TUNNELS,
+  });
+  const ledger = new IpLedger();
+  ledger.claim("198.51.100.10", { id: "other:root", isLive: () => true });
+  const changes = new ChangeLedger(10);
+  const builder = makeBuilder(relay, changes, ledger, 0);
+  try {
+    const report = await builder.build();
+
+    assert.equal(report.ready, 1, "the retried buy acquired the distinct exit");
+    assert.equal(report.exits[0]?.ip, "198.51.100.12");
+    assert.equal(report.changesSpent, 2, "the duplicate and its retry were both charged");
   } finally {
     builder.stop();
     await relay.close();

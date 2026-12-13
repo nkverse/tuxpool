@@ -98,6 +98,28 @@ test("the slot workflow passes the configured refill budget to the runner", () =
   );
 });
 
+test("the slot workflow passes a branch-2 rotate-below floor of 2 to the runner", () => {
+  const text = readFileSync(workflow, "utf8");
+  const env = runStep(text);
+
+  assert.match(
+    text,
+    /rotateBelow:[\s\S]*?default:\s*"2"/,
+    "the rotateBelow input must default to 2: a branch-2 forest holds ~6-15 " +
+      "leasable exits, so the library floor of 7 would rotate on the first death wave",
+  );
+  assert.match(
+    env,
+    /^\s*TUXPOOL_ROTATE_BELOW:\s*\$\{\{\s*inputs\.rotateBelow\s*\}\}\s*$/m,
+    "the run step must hand inputs.rotateBelow to the runner as TUXPOOL_ROTATE_BELOW",
+  );
+  const script = readFileSync(join(here, "..", "scripts", "runner.mts"), "utf8");
+  assert.ok(
+    script.includes("TUXPOOL_ROTATE_BELOW"),
+    "scripts/runner.mts must read the rotate-below floor the workflow passes",
+  );
+});
+
 test("the slot workflow probes held exits every 30 seconds", () => {
   const text = readFileSync(workflow, "utf8");
   const env = runStep(text);

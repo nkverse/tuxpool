@@ -130,7 +130,11 @@ export interface TreeOptions {
    * killed before the relay speaks.
    */
   silenceMs?: number;
-  /** Retries for a duplicate, a rejected country, or a silent change. */
+  /**
+   * Retries for a rejected country, a dead-on-probe exit, or an incomplete
+   * reply. Duplicates and silences get one retry of their own, whatever this
+   * says (see `DUPLICATE_RETRIES` and `SILENT_RETRIES` below).
+   */
   retries?: number;
   /** How many node builds run at once. */
   concurrency?: number;
@@ -384,6 +388,22 @@ const noop = () => {};
  * but it must still be finite or a relay stuck on one answer would loop forever.
  */
 const UNMETERED_RETRIES = 5;
+
+/**
+ * Retries one acquisition may spend on a duplicate verdict — a metered Change
+ * that returned an address a live owner already holds — or on silence, a
+ * Change charged on assumption whose reply was never seen. One retry, not the
+ * generic `retries` budget: a second consecutive duplicate or silent, on a
+ * fresh draw or a reopened session, names a contended Bucket or a dead relay
+ * window rather than this node's bad luck. It also stacks strikes toward
+ * saturation (duplicates) and burns scarce home Changes (both) inside a
+ * single acquisition. The caller re-attempts with a fresh node on its next
+ * pass, so the saved Change still buys a draw; it is not spent in-acquisition.
+ */
+const DUPLICATE_RETRIES = 1;
+
+/** Silence gets the same one-retry cap as a duplicate verdict, for the same reason. */
+const SILENT_RETRIES = 1;
 
 const DEFAULT_EXIT_PROBE_URL = "http://ipwho.is/";
 const PROBE_TIMEOUT_MS = 5_000;
@@ -916,6 +936,11 @@ export class TreeBuilder {
     // Unmoved requests are bounded separately: they spend no Change, so they must
     // not eat the budget meant for metered failures, but they must still be finite.
     let unmoved = 0;
+    // Duplicate and silent verdicts are capped tighter than `retries` (see
+    // DUPLICATE_RETRIES / SILENT_RETRIES): each keeps its own count so one
+    // kind cannot borrow the other's retry.
+    let duplicates = 0;
+    let silents = 0;
 
     for (;;) {
       const now = Date.now();
@@ -979,11 +1004,12 @@ export class TreeBuilder {
         this.charge(node, key, paying, null);
         this.fail("silent");
         this.emit(node.id, "dead", `silent: ${(error as Error).message}`);
-        if (rounds >= retries) {
+        if (silents >= SILENT_RETRIES || rounds >= retries) {
           node.status = "dead";
           node.lastError = "silent";
           return false;
         }
+        silents += 1;
         rounds += 1;
         if ((await this.reopen(node)) === null) {
           node.status = "dead";
@@ -1048,11 +1074,12 @@ export class TreeBuilder {
           this.fail("duplicate");
           this.emit(node.id, "duplicate", `${outcome.ip} held by ${claim.heldBy}`);
           this.supply.noteMeteredEmpty(key, Date.now());
-          if (rounds >= retries) {
+          if (duplicates >= DUPLICATE_RETRIES || rounds >= retries) {
             node.status = "dead";
             node.lastError = "duplicate";
             return false;
           }
+          duplicates += 1;
           rounds += 1;
           continue;
         }

@@ -51,6 +51,10 @@ on:
         description: Trees one refill pass may buy
         required: true
         default: "10"
+      rotateBelow:
+        description: Leasable exits below which a dry home bucket ends the Cycle
+        required: true
+        default: "2"
 
 run-name: "tuxpool slot ${{ inputs.slot }} c${{ inputs.cycle }}"
 
@@ -115,6 +119,9 @@ jobs:
           # for library callers and the test suite.
           EXIT_PROBE_INTERVAL_MS: "30000"
           TUXPOOL_REFILL_BUDGET: ${{ inputs.refillBudget }}
+          # Branch-2 forests hold ~6-15 leasable exits, so the library floor of 7
+          # would rotate on the first death wave; 2 ends a Cycle only near-empty.
+          TUXPOOL_ROTATE_BELOW: ${{ inputs.rotateBelow }}
         run: |
           if [ -f "$RUNNER_TEMP/tuxpool_relay_key" ]; then
             export TUXPOOL_RELAY_KEY_PATH="$RUNNER_TEMP/tuxpool_relay_key"

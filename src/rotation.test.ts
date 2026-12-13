@@ -259,6 +259,23 @@ test("a slot with the default shape rotates when six exits are leasable and hold
   assert.equal(seven.rotate, false, "seven leasable is still the shape the pool asked for");
 });
 
+test("a floor of 2 holds a branch-2 forest and rotates only near-empty", () => {
+  // The slot workflow's default for branch-2 forests: 3-5 built roots give a
+  // steady ~6-15 leasable exits, so a dry Bucket at that size must hold; only
+  // 0-1 leasable is worth a fresh egress.
+  const rotateBelow = rotateBelowFor(2, 10);
+  assert.equal(rotateBelow, 2, "an explicit 2 is preserved, not raised to the default 7");
+
+  for (const leasable of [2, 6, 15]) {
+    const decision = decide({ supply: "exhausted", leasable, rotateBelow });
+    assert.equal(decision.rotate, false, `${leasable} leasable at or above 2 holds`);
+  }
+  for (const leasable of [0, 1]) {
+    const decision = decide({ supply: "exhausted", leasable, rotateBelow });
+    assert.equal(decision.rotate, true, `${leasable} leasable under 2 rotates`);
+  }
+});
+
 test("an explicit threshold is clamped to 0..MAX_ROTATE_BELOW", () => {
   assert.equal(rotateBelowFor(0, 10), 0, "zero is meaningful: rotation disabled");
   assert.equal(rotateBelowFor(1, 10), 1);
