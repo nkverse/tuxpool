@@ -1148,46 +1148,66 @@ async function main(): Promise<void> {
     const afterDispatch = await api<PoolSnapshot>("/v1/snapshot");
     const dispatchedView = afterDispatch.slots.find((slot) => slot.slot === lostSlot);
     assert.equal(dispatchedView?.desired, "running");
-    assert.equal(dispatchedView?.runtime, "awaiting-supervisor");
-    assert.equal(dispatchedView?.runtimeLabel, "waiting for supervisor");
-    assert.equal(dispatchedView?.runtimeTone, "warning");
-    assert.equal(typeof dispatchedView?.runtimeDeadlineAt, "number");
-    assert.equal(
-      dispatchedView?.runtimeDeadlineMs,
-      (dispatchedView?.runtimeDeadlineAt ?? 0) - (dispatchedView?.runtimeSince ?? 0),
-      "the published window matches the applied deadline",
-    );
-    const windowMs = (dispatchedView?.runtimeDeadlineAt ?? 0) - afterDispatch.now;
-    if (windowMs > 30_000) {
-      console.log("  --  lost deadline check skipped: POOL_DEADLINE_SCALE is not set");
-    } else {
-      // 600_000 * 0.02: the worker runs with POOL_DEADLINE_SCALE:0.02.
-      assert.equal(dispatchedView?.runtimeDeadlineMs, 12_000);
-      const lost = (await waitFor(
-        intentUi.state,
-        (m) =>
-          m.type === "snapshot" &&
-          m.snapshot.slots.some(
-            (slot) => slot.slot === lostSlot && slot.runtime === "lost",
-          ),
-        "slot lost",
-        Math.max(15_000, windowMs + 8_000),
-      )) as Extract<ServerMessage, { type: "snapshot" }>;
-      const lostView = lost.snapshot.slots.find((slot) => slot.slot === lostSlot);
-      assert.equal(lostView?.desired, "running");
-      assert.equal(lostView?.runtime, "lost");
-      assert.equal(lostView?.runtimeLabel, "lost");
-      assert.equal(lostView?.runtimeTone, "error");
-      assert.equal(lostView?.runtimeDeadlineAt, null);
-      assert.equal(lostView?.runtimeDeadlineMs, null);
+    if (dispatched.result === "workflow dispatch is not configured") {
+      // The dispatch never reached GitHub, so no run is coming: DISPATCH_FAILED
+      // drops the slot to lost with no deadline right away, and the next
+      // reconcile retries it instead of holding awaiting-supervisor for the
+      // full dispatch window.
+      assert.equal(dispatchedView?.runtime, "lost");
+      assert.equal(dispatchedView?.runtimeLabel, "lost");
+      assert.equal(dispatchedView?.runtimeTone, "error");
+      assert.equal(dispatchedView?.runtimeDeadlineAt, null);
+      assert.equal(dispatchedView?.runtimeDeadlineMs, null);
       // Intent is still running, so the retry keeps the "Start now" wording.
-      assert.deepEqual(decision(lostView, "start"), {
+      assert.deepEqual(decision(dispatchedView, "start"), {
         action: "start",
         enabled: true,
         label: "Start now",
         reason: null,
       });
-      ok("a dispatched slot with no runner reaches lost when its deadline elapses");
+      ok("a start whose dispatch fails is lost immediately with intent running, ready to retry");
+    } else {
+      assert.equal(dispatchedView?.runtime, "awaiting-supervisor");
+      assert.equal(dispatchedView?.runtimeLabel, "waiting for supervisor");
+      assert.equal(dispatchedView?.runtimeTone, "warning");
+      assert.equal(typeof dispatchedView?.runtimeDeadlineAt, "number");
+      assert.equal(
+        dispatchedView?.runtimeDeadlineMs,
+        (dispatchedView?.runtimeDeadlineAt ?? 0) - (dispatchedView?.runtimeSince ?? 0),
+        "the published window matches the applied deadline",
+      );
+      const windowMs = (dispatchedView?.runtimeDeadlineAt ?? 0) - afterDispatch.now;
+      if (windowMs > 30_000) {
+        console.log("  --  lost deadline check skipped: POOL_DEADLINE_SCALE is not set");
+      } else {
+        // 600_000 * 0.02: the worker runs with POOL_DEADLINE_SCALE:0.02.
+        assert.equal(dispatchedView?.runtimeDeadlineMs, 12_000);
+        const lost = (await waitFor(
+          intentUi.state,
+          (m) =>
+            m.type === "snapshot" &&
+            m.snapshot.slots.some(
+              (slot) => slot.slot === lostSlot && slot.runtime === "lost",
+            ),
+          "slot lost",
+          Math.max(15_000, windowMs + 8_000),
+        )) as Extract<ServerMessage, { type: "snapshot" }>;
+        const lostView = lost.snapshot.slots.find((slot) => slot.slot === lostSlot);
+        assert.equal(lostView?.desired, "running");
+        assert.equal(lostView?.runtime, "lost");
+        assert.equal(lostView?.runtimeLabel, "lost");
+        assert.equal(lostView?.runtimeTone, "error");
+        assert.equal(lostView?.runtimeDeadlineAt, null);
+        assert.equal(lostView?.runtimeDeadlineMs, null);
+        // Intent is still running, so the retry keeps the "Start now" wording.
+        assert.deepEqual(decision(lostView, "start"), {
+          action: "start",
+          enabled: true,
+          label: "Start now",
+          reason: null,
+        });
+        ok("a dispatched slot with no runner reaches lost when its deadline elapses");
+      }
     }
 
     // A second drain is refused by the same table the cockpit will render.
