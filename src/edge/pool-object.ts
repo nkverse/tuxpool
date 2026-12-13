@@ -1506,6 +1506,15 @@ export class PoolObject implements DurableObject {
       view.runId = runId ?? view.runId ?? null;
       view.connectedAt = now;
       view.lastSeen = now;
+      // A new incarnation owns the slot now (a second live runner is refused
+      // above, so an accepted runner is never the predecessor): the stored
+      // gateway and hold are the predecessor's facts and must not be issued
+      // against until this incarnation's first report replaces both — every
+      // runner publish carries both, so that report restores them together.
+      // Clearing the view only stops new issuance; Leases already issued keep
+      // their tokens.
+      view.gateway = null;
+      view.holdUntil = null;
       const intent = this.state.desired[slot]?.state ?? "running";
       if (intent === "running" && canAcceptRunnerConnection(view.runtime)) {
         this.applySlotTransition(slot, { type: "RUNNER_CONNECTED", at: now }, now);
@@ -1712,7 +1721,9 @@ export class PoolObject implements DurableObject {
           view.connected = false;
           view.ownerSocketId = null;
           // The tree is gone with the socket, so a stale report must not keep
-          // advertising exits the pool no longer has.
+          // advertising exits the pool no longer has. The gateway goes with
+          // it: a gone slot advertises no endpoint for a successor to inherit.
+          view.gateway = null;
           view.leasable = 0;
           view.uniqueIps = 0;
           view.lastSeen = now;

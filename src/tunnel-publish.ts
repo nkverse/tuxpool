@@ -13,7 +13,11 @@
  * report made after long runner work (a refill buys trees back-to-back) first
  * refreshes a stale route via `refreshIfStale`, so that work cannot starve the
  * heartbeat refresh and turn a still-refreshable route into a false
- * no-endpoint report. A tunnel that exits is an event: the endpoint clears,
+ * no-endpoint report. The publisher also refreshes on its own timer while the
+ * tunnel is up, independent of runner-loop calls: a build that blocks that
+ * loop for minutes must not let a still-open tunnel's route expire at the
+ * Gateway relay while the Pool still believes the slot is routable. A tunnel
+ * that exits is an event: the endpoint clears,
  * the child is replaced with capped jittered backoff, and each new open
  * registers again. A failed first registration is retried in place with
  * bounded backoff while the child is alive,
@@ -56,6 +60,7 @@ const DEFAULT_BACKOFF_BASE_MS = 1_000;
 const DEFAULT_BACKOFF_MAX_MS = 30_000;
 const DEFAULT_STABLE_PERIOD_MS = 60_000;
 const DEFAULT_REFRESH_RETRY_MS = 5_000;
+const DEFAULT_REFRESH_INTERVAL_MS = 10_000;
 const DEFAULT_REGISTER_RETRY_BASE_MS = 250;
 const DEFAULT_REGISTER_RETRY_MAX_MS = 2_000;
 /** The Gateway relay listens for the reverse forward on loopback in every mode. */
@@ -86,6 +91,12 @@ export interface PublishOptions {
   stablePeriodMs?: number;
   /** The wait before a failed refresh is retried; defaults to 5 s. */
   refreshRetryMs?: number;
+  /**
+   * How often the publisher refreshes its own route while the tunnel is up,
+   * via `refreshIfStale`; defaults to a third of the stale threshold, capped
+   * at 10 s. A value ≤ 0 disables the self-refresh timer.
+   */
+  refreshIntervalMs?: number;
   /** The first wait before a failed initial registration; defaults to 250 ms. */
   registerRetryBaseMs?: number;
   /** The cap on that wait; defaults to 2 s. */
@@ -243,6 +254,16 @@ export async function startPublisher(options: PublishOptions): Promise<Publisher
   // the deadline, capped at the 30 s heartbeat cadence, so the refresh lands
   // well before the deadline even when runner work starved the heartbeat.
   const refreshStaleMs = Math.min(30_000, deadlineMs / 3);
+  // The self-refresh tick: a third of the stale threshold, capped at 10 s, so
+  // for the default 90 s deadline it lands every 10 s against a 30 s stale
+  // threshold and a 90 s expiry — the tick fires between awaits during a long
+  // runner build, and a registration is due at the first tick past 30 s, well
+  // before expiry, with room for the refresh retry and further ticks if that
+  // pass fails. Ticks call `refreshIfStale`, so a tick only registers once the
+  // route is actually stale and coalesces with heartbeat/publish refreshes.
+  const refreshIntervalMs =
+    options.refreshIntervalMs ??
+    Math.min(DEFAULT_REFRESH_INTERVAL_MS, Math.max(1, Math.floor(refreshStaleMs / 3)));
   const backoffBase = options.backoffBaseMs ?? DEFAULT_BACKOFF_BASE_MS;
   const backoffMax = Math.max(backoffBase, options.backoffMaxMs ?? DEFAULT_BACKOFF_MAX_MS);
   const stablePeriodMs = options.stablePeriodMs ?? DEFAULT_STABLE_PERIOD_MS;
@@ -412,6 +433,26 @@ export async function startPublisher(options: PublishOptions): Promise<Publisher
     await refresh();
   };
 
+  // The publisher's own refresh timer, independent of the runner loop: it
+  // fires between awaits while a build blocks that loop, which consumer calls
+  // cannot. It is a background interval (nobody awaits it), so it is unref'd
+  // like the tunnel timers and never keeps the process alive on its own; the
+  // injected `sleep` seam is deliberately not used here, as tests inject an
+  // immediate sleep for backoff waits, which would spin this tick. While the
+  // tunnel is down `refreshIfStale` no-ops, so ticks cannot resurrect a route;
+  // a completed tick refresh notifies via the existing path and the runner's
+  // publish joins/no-ops against that same in-flight pass, so no publish loop
+  // or duplicate registration follows.
+  const refreshTimer =
+    refreshIntervalMs > 0
+      ? setInterval(() => {
+          void refreshIfStale().catch((error: unknown) => {
+            if (!stopped) log(`tunnel: self-refresh failed (${(error as Error).message})`);
+          });
+        }, refreshIntervalMs)
+      : null;
+  refreshTimer?.unref?.();
+
   const nextDelay = (): number => {
     const nominal = Math.min(backoffMax, backoffBase * 2 ** attempt);
     attempt += 1;
@@ -496,6 +537,7 @@ export async function startPublisher(options: PublishOptions): Promise<Publisher
     stop: async () => {
       if (stopped) return;
       stopped = true;
+      if (refreshTimer !== null) clearInterval(refreshTimer);
       for (const done of [...waiting]) done();
       waiting.clear();
       const opened = child;

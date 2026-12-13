@@ -411,6 +411,48 @@ test("refreshIfStale restores a route starved past the deadline by a long refill
   }
 });
 
+test("the publisher refreshes its own route while the consumer makes no calls", async () => {
+  // Regression for the route-starvation bursts: the runner's hold loop is
+  // blocked inside a refill build for minutes, so no publish/heartbeat code
+  // runs at all. The publisher's own timer must keep re-registering the route
+  // past the deadline in that gap, or the Router expiry kills every Lease
+  // while the Pool still believes the slot is routable.
+  const ssh = fakeSsh(() => ({ FAKE_SSH_EXIT_AFTER_MS: "5000" }));
+  const net = fakeNet(() => "ok");
+  const publisher = await startPublisher({
+    ...base,
+    ...quiet({ routeDeadlineMs: 300, refreshIntervalMs: 10 }),
+    tunnel: { ...base.tunnel, requestedPort: 39100, spawn: ssh.spawn },
+    fetch: net.fetch,
+  });
+  try {
+    await until(() => publisher.gateway() !== null, "the first route");
+    const baseline = net.calls.length;
+    assert.ok(baseline >= 1, "the first route was registered");
+
+    // Deliberately no refresh()/refreshIfStale() calls from here on: this is
+    // the blocked consumer. At the 300 ms deadline the registration would be
+    // long expired had the publisher waited for a caller.
+    await until(
+      () => net.calls.length >= baseline + 3,
+      "self-refresh registrations with no consumer calls",
+      2_000,
+    );
+    assert.deepEqual(
+      publisher.gateway(),
+      STABLE,
+      "the route stayed registered past a deadline with no consumer calls",
+    );
+
+    await publisher.stop();
+    const afterStop = net.calls.length;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(net.calls.length, afterStop, "stop clears the self-refresh timer");
+  } finally {
+    await publisher.stop();
+  }
+});
+
 test("refreshIfStale leaves a fresh route alone", async () => {
   let clock = 1_000;
   const ssh = fakeSsh(() => ({ FAKE_SSH_EXIT_AFTER_MS: "5000" }));

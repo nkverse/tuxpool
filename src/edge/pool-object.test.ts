@@ -4463,6 +4463,114 @@ test("a null gateway ends its Leases as slot-gone and issues none until the tunn
   assert.deepEqual(replacement.gateway, back);
 });
 
+/** Open a runner socket through the real upgrade path, as `openConsumerHello` does for consumers. */
+async function openRunnerHello(pool: PoolObject, slot: string): Promise<FakeSocket> {
+  const server = fakeSocket(null);
+  const globals = globalThis as { WebSocketPair?: unknown };
+  const previous = globals.WebSocketPair;
+  globals.WebSocketPair = function WebSocketPair() {
+    return { 0: fakeSocket(null), 1: server };
+  };
+  try {
+    await pool
+      .fetch(
+        new Request("https://pool/socket", {
+          headers: { upgrade: "websocket", "x-pool-role": "runner", "x-pool-slot": slot },
+        }),
+      )
+      .catch(() => undefined);
+  } finally {
+    globals.WebSocketPair = previous;
+  }
+  return server;
+}
+
+test("a reconnecting runner incarnation clears the predecessor gateway until it reports", async () => {
+  const consumer = consumerSocket("consumer-1");
+  const predecessor = runnerSocket("slot-a");
+  const predecessorHoldUntil = Date.now() + 5 * MINUTE;
+  const fake = leaseFixture(
+    consumer,
+    predecessor,
+    {
+      "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
+    },
+    { holdUntil: predecessorHoldUntil },
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const before = pool.snapshot().slots.find((slot) => slot.slot === "slot-a");
+  assert.deepEqual(before?.gateway, { host: "127.0.0.1", port: 41_000 });
+  assert.equal(before?.holdUntil, predecessorHoldUntil);
+
+  // The predecessor socket is gone from the live set (its close may never
+  // reach this object), and a new incarnation connects. Its gateway and hold
+  // are the predecessor's facts, not this runner's, so neither may be issued
+  // against until this incarnation's first report replaces them.
+  predecessor.closed = true;
+  const incarnation = await openRunnerHello(pool, "slot-a");
+  fake.sockets.push(incarnation);
+  await settle();
+
+  const cleared = pool.snapshot().slots.find((slot) => slot.slot === "slot-a");
+  assert.equal(cleared?.connected, true, "the new incarnation is the connected runner");
+  assert.equal(cleared?.gateway, null, "the predecessor gateway is cleared on reconnect");
+  assert.equal(cleared?.holdUntil, null, "the predecessor hold is cleared on reconnect");
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  assert.deepEqual(sentLeases(consumer), [], "nothing is issued against the cleared gateway");
+  assert.deepEqual(pool.snapshot().leases, []);
+
+  const gateway = { host: "127.0.0.1", port: 41_000 };
+  const nextHoldUntil = Date.now() + 5 * MINUTE;
+  await pool.webSocketMessage(
+    incarnation as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", { gateway, holdUntil: nextHoldUntil }),
+    }),
+  );
+
+  const restored = pool.snapshot().slots.find((slot) => slot.slot === "slot-a");
+  assert.deepEqual(restored?.gateway, gateway, "the first report restores the gateway");
+  assert.equal(restored?.holdUntil, nextHoldUntil, "the first report restores the hold");
+  const [lease] = sentLeases(consumer);
+  assert.ok(lease !== undefined, "the restored gateway issues again");
+  assert.deepEqual(lease.gateway, gateway);
+});
+
+test("a runner close clears the stored gateway", async () => {
+  const consumer = consumerSocket("consumer-1");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {
+    "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
+  });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  assert.equal(sentLeases(consumer).length, 1, "the gateway was live before the close");
+
+  // The platform stops listing the socket as soon as its close begins.
+  runner.closed = true;
+  await pool.webSocketClose(runner as unknown as WebSocket);
+
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
+  assert.equal(slot?.connected, false);
+  assert.equal(slot?.gateway, null, "a closed runner leaves no gateway to issue against");
+  assert.equal(slot?.leasable, 0);
+  const stored = (fake.state().slots as Record<string, Record<string, unknown>>)["slot-a"];
+  assert.equal(stored?.gateway, null, "the cleared gateway is persisted, not just presented");
+  assert.deepEqual(pool.snapshot().leases, [], "the close still ends the slot's Leases");
+});
+
 test("a lower demand ends the newest surplus as demand-reduced and leaves the oldest", async () => {
   const consumer = consumerSocket("consumer-1");
   const runner = runnerSocket("slot-a");
