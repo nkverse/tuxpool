@@ -41,7 +41,7 @@ test("the default pool is the two-slot baseline with the documented start defaul
   assert.deepEqual(defaults.defaults, {
     country: "US",
     roots: 10,
-    branch: 10,
+    branch: 2,
     holdMinutes: 30,
     maxCycles: 500,
     maxConcurrentRunners: 5,
@@ -387,7 +387,7 @@ test("dispatch inputs prefer command values over the config defaults", () => {
       slot: "4",
       country: "US",
       roots: "10",
-      branch: "10",
+      branch: "2",
       holdMinutes: "30",
       maxCycles: "500",
       refillBudget: "10",

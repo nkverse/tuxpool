@@ -22,6 +22,18 @@
  * stops that branch; nothing is retried. Exit 0 means the measurement ran — a
  * negative verdict is still a result. Exit 2 means it could not start (credentials,
  * probe endpoint, or no root bought).
+ *
+ * Opt-in falsifier (`--hold`, or `MODE=hold`): buy one root and one child, then
+ * hold both sessions for 12 minutes. Every 10 s it probes the child through its
+ * parent chain (`root -> child`) and logs both sessions' `snapshot()` (state,
+ * silentForMs, frames). The default arm sends no extra beats beyond each
+ * session's own heartbeat; the second arm (`ARM=beat`, or `--arm=beat`) also
+ * calls the child's `beat()` every 20 s, so an idle-session death can be told
+ * from a session that was kept alive on purpose. The default mode above is
+ * unchanged when neither flag nor `MODE=hold` is given.
+ *
+ *   npm run probe:lifetime -- --hold              # idle arm
+ *   npm run probe:lifetime -- --hold --arm=beat   # beat arm (or ARM=beat)
  */
 import type { Duplex } from "node:stream";
 
@@ -36,6 +48,28 @@ import {
   summariseConcurrent,
   type LifetimeVerdict,
 } from "../src/lifetime.ts";
+
+const USAGE =
+  "usage: npm run probe:lifetime [-- --hold [--arm=beat]]  " +
+  "(default mode unchanged; MODE=hold ARM=beat also selects the hold falsifier)";
+
+const argv = process.argv.slice(2);
+if (argv.includes("--help") || argv.includes("-h")) {
+  console.log(USAGE);
+  process.exit(0);
+}
+
+/** Opt-in only: the 12-minute hold falsifier, never the default measurement. */
+const HOLD_MODE =
+  argv.includes("--hold") || argv.includes("hold") || process.env.MODE === "hold";
+const armArg = argv.find((arg) => arg.startsWith("--arm="))?.slice("--arm=".length);
+const ARM = armArg ?? process.env.ARM ?? "";
+if (ARM !== "" && ARM !== "idle" && ARM !== "beat") {
+  console.error(`unknown ARM "${ARM}" (expected idle or beat)`);
+  console.error(USAGE);
+  process.exit(2);
+}
+const beatArm = ARM === "beat";
 
 const email = process.env.TUXLER_USERNAME ?? process.env.TUXLER_EMAIL ?? "";
 const password = process.env.TUXLER_PASSWD ?? process.env.TUXLER_PASSWORD ?? "";
@@ -56,6 +90,24 @@ const endpoint = parsedEndpoint;
 const PROBE_TIMEOUT_MS = 10_000;
 /** How long to wait for a logged-in session to report its account frames. */
 const ACCOUNT_WAIT_MS = 5_000;
+/** Hold-falsifier cadences: probe and snapshot every 10 s, manual beat every 20 s. */
+const HOLD_MS = 12 * 60_000;
+const HOLD_TICK_MS = 10_000;
+const HOLD_BEAT_MS = 20_000;
+
+/** One `hold-snapshot` line: a session's state, silence, and frames seen so far. */
+function snapshotLine(label: string, session: TuxlerSession | null, elapsedSec: number): string {
+  if (session === null) {
+    return `hold-snapshot ${label} t=${elapsedSec}s state=(none) silentForMs=(none) frames=(none)`;
+  }
+  const snapshot = session.snapshot();
+  const frames = snapshot.frames.length === 0 ? "(none)" : snapshot.frames.join(",");
+  return (
+    `hold-snapshot ${label} t=${elapsedSec}s state=${snapshot.state} ` +
+    `silentForMs=${snapshot.silentForMs ?? "(none)"} frames=${oneLine(frames)}`
+  );
+}
+
 /** Poll the old root port until the relay closes it, then record the last answer. */
 const CLOSE_POLL_MS = 500;
 const CLOSE_DEADLINE_MS = 10_000;
@@ -387,6 +439,84 @@ async function measure(run: Run): Promise<number> {
   return 0;
 }
 
+/**
+ * The opt-in falsifier: hold one root and one child for 12 minutes, probing the
+ * child through its parent chain and logging both sessions' snapshots every
+ * 10 s. In the `beat` arm the child's `beat()` is also called every 20 s; in
+ * the default (idle) arm nothing beyond each session's own heartbeat is sent,
+ * so the two arms differ only in deliberate child beats. A session dying is
+ * evidence, not a stop condition: the loop runs to the deadline either way.
+ * Root acquisition mirrors `measure()`; the child comes from `buyChild()`.
+ */
+async function holdMeasure(run: Run): Promise<number> {
+  const arm = beatArm ? "beat" : "idle";
+  const root = await startSession({
+    host: entryHost,
+    port: 29_990,
+    email,
+    password,
+  });
+  run.root = root;
+
+  run.attempted += 1;
+  const rootOutcome = await root.requestChange({ country: "any", city: "any", nearby: false });
+  if (rootOutcome.kind !== "changed") {
+    console.log(`root: refused ${rootOutcome.kind}:${rootOutcome.tag} — no root bought`);
+    return 2;
+  }
+  run.spent += 1;
+
+  const rootExit: Exit = { host: root.snapshot().host, port: rootOutcome.port, ip: rootOutcome.ip };
+  console.log(`root: ${rootExit.ip} -> ${rootExit.host}:${rootExit.port}`);
+  console.log(spendLine(run));
+
+  const childExit = await buyChild(run, rootExit);
+  if (childExit === null) {
+    console.log("hold: not-measured ip=(none) detail=no child exit was bought");
+    return 2;
+  }
+  const chain = [rootExit, childExit];
+
+  console.log(
+    `hold: arm=${arm} duration=${HOLD_MS / 1000}s probeEvery=${HOLD_TICK_MS / 1000}s ` +
+      `snapshotEvery=${HOLD_TICK_MS / 1000}s beatEvery=${beatArm ? HOLD_BEAT_MS / 1000 : 0}s`,
+  );
+
+  const holdStart = Date.now();
+  const deadline = holdStart + HOLD_MS;
+  let probes = 0;
+  let works = 0;
+  let nextProbeAt = holdStart;
+  let nextBeatAt = holdStart + HOLD_BEAT_MS;
+
+  while (Date.now() < deadline) {
+    const now = Date.now();
+    if (beatArm && now >= nextBeatAt && run.child !== null) {
+      run.child.beat();
+      console.log(`hold-beat child t=${Math.round((now - holdStart) / 1000)}s arm=${arm}`);
+      nextBeatAt = now + HOLD_BEAT_MS;
+    }
+    if (now >= nextProbeAt) {
+      const elapsedSec = Math.round((now - holdStart) / 1000);
+      console.log(snapshotLine("root", run.root, elapsedSec));
+      console.log(snapshotLine("child", run.child, elapsedSec));
+      const observation = await runProbe("child", chainDial(chain), childExit.ip);
+      probes += 1;
+      if (observation.verdict === "works") works += 1;
+      console.log(`hold-probe t=${elapsedSec}s ${scenario("child-hold", observation)}`);
+      nextProbeAt = Date.now() + HOLD_TICK_MS;
+      continue;
+    }
+    await sleep(Math.min(1_000, Math.max(1, deadline - now)));
+  }
+
+  const elapsedSec = Math.round((Date.now() - holdStart) / 1000);
+  console.log(snapshotLine("root", run.root, elapsedSec));
+  console.log(snapshotLine("child", run.child, elapsedSec));
+  console.log(`hold-complete: arm=${arm} probes=${probes} works=${works} elapsed=${elapsedSec}s`);
+  return 0;
+}
+
 async function main(): Promise<number> {
   const run: Run = { spent: 0, attempted: 0, root: null, child: null };
   console.log(`entry: ${entryHost}`);
@@ -395,7 +525,7 @@ async function main(): Promise<number> {
 
   let code = 0;
   try {
-    code = await measure(run);
+    code = HOLD_MODE ? await holdMeasure(run) : await measure(run);
   } catch (error) {
     // A thrown error is a failed run, never reported as a pass.
     console.error(`measurement failed: ${describe(error)}`);

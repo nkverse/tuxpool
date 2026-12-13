@@ -41,7 +41,7 @@ export function defaultPoolConfig(updatedAt = 0): PoolConfig {
     defaults: {
       country: "US",
       roots: 10,
-      branch: 10,
+      branch: 2,
       holdMinutes: 30,
       maxCycles: 500,
       maxConcurrentRunners: HARD_MAX_CONCURRENT_RUNNERS,
