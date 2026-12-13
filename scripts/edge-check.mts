@@ -1436,7 +1436,7 @@ async function main(): Promise<void> {
       defaults: {
         country: "US",
         roots: 10,
-        branch: 10,
+        branch: 2,
         holdMinutes: 30,
         maxCycles: 500,
         maxConcurrentRunners: 5,
