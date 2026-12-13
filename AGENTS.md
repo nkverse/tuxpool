@@ -17,3 +17,12 @@ Issue tracker, triage labels and domain docs: see the Agent skills section in th
 - GitHub identity: `nkverse`. Commits use that author, and the repo-local
   `core.sshCommand` selects `~/.ssh/nkverse`; the GitHub MCP and `GITHUB_PAT_TOKEN` need an
   account that can see this repository.
+
+### Ops checks & invariants
+
+- Before claiming pool state, run a live check: `node --import tsx scripts/snapshot-summary.mts`
+  (consumer feed, read-only); `npm run relay:status` for relay hosts; `gh run view <id>`
+  for CI conclusions. The owner-HTTP `scripts/snapshot.mts` may 403 with the local token.
+- Counting a Root's children: count live depth-1 exits from the snapshot, never
+  `root.children` — `dropNode` (`src/tree.ts`) retains shadow-dropped leaves; see the
+  `growOneChild` comment in `src/runner.ts`.
