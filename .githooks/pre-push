@@ -14,6 +14,14 @@ fi
 
 npm run lint
 
+# Worker verification against a local workerd/miniflare (edge-check et al.).
+# Set SKIP_VERIFY_WORKER=1 to skip it where no local worker can run.
+if [ "${SKIP_VERIFY_WORKER:-}" = "1" ]; then
+  echo "pre-push: SKIP_VERIFY_WORKER=1 — skipping npm run verify:worker"
+else
+  npm run verify:worker
+fi
+
 # Smoke subset of the cockpit browser scenario (login form + exits column
 # picker popover form). Set SKIP_E2E_SMOKE=1
 # to skip it where no browser is available.

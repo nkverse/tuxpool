@@ -16,6 +16,8 @@ import assert from "node:assert/strict";
 import { connectLeaseClient } from "@tuxpool/lease-client";
 
 import { issueTicket } from "../src/edge/auth.ts";
+import { DAILY_ROOT_CHANGES } from "../src/limits.ts";
+import { defaultPoolConfig, withSpawnDefaults } from "../src/pool/config.ts";
 import type {
   CommandRecord,
   Lease,
@@ -1448,24 +1450,10 @@ async function main(): Promise<void> {
         body: JSON.stringify(body),
       });
 
-    // The fresh-pool document is the raised two-slot baseline with the spawn
-    // caps filled; keep the checks on that document.
+    // The fresh-pool document is whatever the pool config module defines as
+    // its default; derive it so a changed default cannot drift from a copy.
     const baseSlots = ["slot-0"];
-    const defaultDoc: PoolConfig = {
-      slots: ["slot-0", "slot-1"],
-      defaults: {
-        country: "US",
-        roots: 10,
-        branch: 2,
-        holdMinutes: 30,
-        maxCycles: 500,
-        maxConcurrentRunners: 5,
-        runnerMinutesCeilingMinutes: 720,
-        runnerMinutesReserveMinutes: 55,
-        refillBudget: 10,
-      },
-      updatedAt: 0,
-    };
+    const defaultDoc: PoolConfig = defaultPoolConfig(0);
 
     const initial = await readConfig();
     if (initial.updatedAt === 0) {
@@ -1489,13 +1477,7 @@ async function main(): Promise<void> {
     assert.equal(written.status, 200, `PUT /v1/config failed: ${writtenText.slice(0, 200)}`);
     const stored = JSON.parse(writtenText) as PoolConfig;
     assert.deepEqual(stored.slots, custom.slots);
-    assert.deepEqual(stored.defaults, {
-      ...custom.defaults,
-      maxConcurrentRunners: 5,
-      runnerMinutesCeilingMinutes: 720,
-      runnerMinutesReserveMinutes: 55,
-      refillBudget: 10,
-    });
+    assert.deepEqual(stored.defaults, withSpawnDefaults(custom.defaults));
     assert.ok(typeof stored.updatedAt === "number" && stored.updatedAt > 0);
     assert.deepEqual(await readConfig(), stored);
     ok("PUT stores the complete document and GET reads it back");
@@ -1515,7 +1497,7 @@ async function main(): Promise<void> {
     });
     assert.equal(badRoots.status, 400);
     assert.deepEqual(await badRoots.json(), {
-      error: "defaults.roots must not exceed the 10 changes a bucket has per day",
+      error: `defaults.roots must not exceed the ${DAILY_ROOT_CHANGES} changes a bucket has per day`,
     });
     assert.deepEqual(await readConfig(), stored);
     ok("eleven roots is refused by name and the config changes nothing");
@@ -2646,7 +2628,10 @@ async function main(): Promise<void> {
       params: { roots: 0 },
     });
     assert.equal(badRoots.status, "failed");
-    assert.equal(badRoots.result, "params.roots must be an integer between 1 and 10");
+    assert.equal(
+      badRoots.result,
+      `params.roots must be an integer between 1 and ${DAILY_ROOT_CHANGES}`,
+    );
     ok("invalid start params fail with the validator message");
 
     const overAllowance = await control({
@@ -2658,7 +2643,7 @@ async function main(): Promise<void> {
     assert.equal(overAllowance.status, "failed");
     assert.equal(
       overAllowance.result,
-      "params.roots must not exceed the 10 changes a bucket has per day",
+      `params.roots must not exceed the ${DAILY_ROOT_CHANGES} changes a bucket has per day`,
       "a start above the allowance names the allowance instead of failing later",
     );
     ok("a start above the daily change allowance is refused by name");
