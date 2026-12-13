@@ -971,7 +971,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
 
   /**
    * Buy one more Child under the first live Root whose Bucket can pay, toward
-   * `MAX_BRANCH`. Returns true when a Child was bought.
+   * `branch`. Returns true when a Child was bought.
    *
    * A Child is metered on its Root's own Bucket, so this never spends home. A Root
    * whose Bucket is saturated, exhausted or spent is skipped and the next Root is
@@ -984,8 +984,13 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       if (skip.has(builder)) continue;
       if (stopRequested || draining) return false;
       // A builder holds one depth-0 tree; a dead Root has no subtree to grow.
-      const root = builder.snapshot().exits.find((exit) => exit.depth === 0);
-      if (root === undefined || root.children >= MAX_BRANCH) {
+      const snapshot = builder.snapshot();
+      const root = snapshot.exits.find((exit) => exit.depth === 0);
+      // branch is the steady-state target; child TTL ~2min makes growth burn per-root buckets.
+      // Live depth-1 exits are counted, not root.children: dropNode leaves a
+      // shadowed Child in that list, which would block its own replacement.
+      const liveChildren = snapshot.exits.filter((exit) => exit.depth === 1).length;
+      if (root === undefined || liveChildren >= branch) {
         skip.add(builder);
         continue;
       }
@@ -1021,9 +1026,12 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   /**
    * Build the configured shape, then keep buying while Allowance and supply last.
    *
-   * `roots` and `branch` are floors, not ceilings: with Allowance and supply left, a
-   * pass grows the forest past them until `MAX_ROOTS`/`MAX_BRANCH` or the paying
-   * Bucket's Allowance runs out. A dead Root cannot be revived (every Child was
+   * `roots` is a floor, not a ceiling: with Allowance and supply left, a pass
+   * grows the forest past it until `MAX_ROOTS` or the paying Bucket's Allowance
+   * runs out. `branch` is the Child refill target, not a floor: a pass grows a
+   * Root only up to `branch` — replacements after a Child retires included, since
+   * the count then sits below it — never past it toward `MAX_BRANCH`, which stays
+   * the tree builder's hard backstop. A dead Root cannot be revived (every Child was
    * dialled through its tunnel), so either way the purchase is a new depth-1 tree
    * from the home Bucket.
    *

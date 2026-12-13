@@ -689,22 +689,22 @@ test("stop issued during a refill pass stops further root purchases", async () =
     assert.equal(ack, "stopped");
     assert.equal(
       relay.stats().changeRequests,
-      13,
-      "one grown Child and one refill tree, then the command stops the second purchase",
+      12,
+      "one refill tree, then the command stops the second purchase",
     );
     assert.equal(result.reason, "stop-requested");
     assert.equal(result.recycle, false);
     assert.equal(
       result.leasable,
-      13,
-      "the three build trees, the grown Child and the refill tree are held",
+      12,
+      "the three build trees and the refill tree are held",
     );
     const localRoots = registry.registered
       .filter((record) => record.slot === "local" && record.depth === 0)
       .map((record) => record.ip);
     assert.deepEqual(
       [...new Set(localRoots)],
-      ["198.51.100.10", "198.51.100.13", "198.51.100.16", "198.51.100.20"],
+      ["198.51.100.10", "198.51.100.13", "198.51.100.16", "198.51.100.19"],
       "the pass stopped before buying a second refill Root",
     );
   } finally {
@@ -744,8 +744,8 @@ test("drain issued during a refill pass prevents new root purchases but keeps ho
     assert.equal(ack, "draining");
     assert.equal(
       relay.stats().changeRequests,
-      13,
-      "one grown Child and one refill tree, then drain stops the second purchase",
+      12,
+      "one refill tree, then drain stops the second purchase",
     );
     assert.equal(result.reason, "drained");
     assert.equal(result.recycle, true);
@@ -1557,21 +1557,14 @@ test("one saturated Root Bucket does not block another Root's child replacement"
 });
 
 test("home saturation leaves a productive Root Bucket able to replace its dead Child", async () => {
-  // Two Changes per Root Bucket. Root 1 spends the build Child, the grown Children
-  // and then the replacement. The pass budget is why growth is spent before the
-  // retirement is confirmed, which is the order the refill pass defines.
+  // Once holding, Root 1's Child and Root 2 die. The first refill pass runs
+  // before those retirements are confirmed: at branch: 1 it buys no Child, so
+  // it goes straight to a home Root tree. That Root is the address another
+  // live Slot already holds, so the strike lands on home. Root 1's Child
+  // retirement then leaves it below branch, and its replacement is bought
+  // from Root 1's own Bucket while home is saturated.
   const relay = await FakeRelay.start({
-    changes: [
-      { kind: "changed", ip: "198.51.100.10" },
-      { kind: "changed", ip: "198.51.100.11" },
-      { kind: "changed", ip: "198.51.100.12" },
-      { kind: "changed", ip: "198.51.100.13" },
-      // The pass buys a Child first, then a whole Root tree from home. That Root is
-      // the address another live Slot already holds, so the strike lands on home.
-      { kind: "changed", ip: "198.51.100.15" },
-      { kind: "changed", ip: "198.51.100.14" },
-      ...distinctChanges(40).slice(7),
-    ],
+    changes: distinctChanges(40),
     changesUsed: 0,
     changesLimit: 10,
     viaExitChangesUsed: 4,
@@ -1591,8 +1584,7 @@ test("home saturation leaves a productive Root Bucket able to replace its dead C
         roots: 2,
         branch: 1,
         holdMinutes: 0.05,
-        // The choreography below is sized for a five-tree pass; pin it rather
-        // than depending on the raised default.
+        // Pin the pass budget rather than depending on the raised default.
         refillBudget: 5,
         saturationStrikes: 1,
         saturationCooldownMs: 400,
@@ -1609,17 +1601,16 @@ test("home saturation leaves a productive Root Bucket able to replace its dead C
       },
     });
 
-    // Build .10/.11 and .12/.13, a grown Child .15, the shadowed home Root .14 and
-    // its Child .17, then Root 1's replacement Child .21; after the cooldown home
-    // buys .22 and its Child .23. Growth and restoration both spend Root Buckets,
-    // never home after the shadowed purchase.
+    // Build .10/.11 and .12/.13, the shadowed home Root .14 and its Child .15,
+    // then Root 1's replacement Child .16; after the cooldown home buys .17
+    // and its Child .18. Restoration spends the Root Bucket, never home.
     assert.ok(
       registry.unregistered.some((entry) => entry.ip === "198.51.100.11"),
       "Root 1's dead Child left the pool",
     );
     const local = registry.registered.filter((record) => record.slot === "local");
     assert.ok(
-      local.some((record) => record.ip === "198.51.100.21" && record.depth === 1),
+      local.some((record) => record.ip === "198.51.100.16" && record.depth === 1),
       "Root 1's replacement Child was bought from its own Bucket",
     );
     assert.ok(
@@ -1627,14 +1618,14 @@ test("home saturation leaves a productive Root Bucket able to replace its dead C
       "one home Change was spent on the shadowed growth Root",
     );
     assert.ok(
-      local.some((record) => record.ip === "198.51.100.22" && record.depth === 0),
+      local.some((record) => record.ip === "198.51.100.17" && record.depth === 0),
       "after the cooldown a Root is bought again",
     );
     const replacementAt = registry.calls.findIndex(
-      (call) => call.kind === "register" && call.ip === "198.51.100.21",
+      (call) => call.kind === "register" && call.ip === "198.51.100.16",
     );
     const resumedAt = registry.calls.findIndex(
-      (call) => call.kind === "register" && call.ip === "198.51.100.22",
+      (call) => call.kind === "register" && call.ip === "198.51.100.17",
     );
     assert.ok(
       replacementAt !== -1 && replacementAt < resumedAt,
@@ -1642,7 +1633,7 @@ test("home saturation leaves a productive Root Bucket able to replace its dead C
     );
     const times = relay.stats().changeRequestTimes;
     assert.ok(
-      (times[11] ?? 0) - (times[4] ?? 0) >= 300,
+      (times[7] ?? 0) - (times[4] ?? 0) >= 300,
       "the resumed Root came after the cooldown, not during it",
     );
     assert.equal(result.reason, "hold-complete");
@@ -1926,15 +1917,15 @@ test("stop and drain interrupt a Root-buying growth pass", async () => {
       assert.equal(ack, action === "stop" ? "stopped" : "draining");
       assert.equal(
         relay.stats().changeRequests,
-        7,
-        `${action}: one grown Child, one grown Root tree, then no second purchase`,
+        6,
+        `${action}: one grown Root tree, then no second purchase`,
       );
       assert.equal(result.reason, action === "stop" ? "stop-requested" : "drained");
       assert.equal(result.recycle, action === "drain");
       assert.equal(
         result.leasable,
-        7,
-        `${action}: the build, the grown Child and the grown tree are held`,
+        6,
+        `${action}: the build and the grown tree are held`,
       );
     } finally {
       await relay.close();
@@ -1943,11 +1934,14 @@ test("stop and drain interrupt a Root-buying growth pass", async () => {
 });
 
 // ---------------------------------------------------------------------------
-// Child growth toward the branch maximum (ticket 05).
+// Child refill up to `branch` (ticket 05, as capped).
 //
-// `branch` is the starting shape. While a live Root's own Bucket is `filling`
-// and has Allowance, each refill pass buys one more Child under it, up to
-// `MAX_BRANCH` (the config maximum). The pass budget is shared with Root
+// `branch` is both the starting shape and the refill target. While a live
+// Root's own Bucket is `filling` and has Allowance, each refill pass buys one
+// more Child under it only while the Root holds fewer than `branch` Children
+// (a replacement after a retirement, since the count then sits below it);
+// it never grows a Root past `branch` toward `MAX_BRANCH`, which remains the
+// tree builder's hard backstop. The pass budget is shared with Root
 // purchases, a saturated or spent Root Bucket only stops its own growth, and a
 // Child is always metered on its Root's Bucket, never on home.
 // ---------------------------------------------------------------------------
@@ -2007,13 +2001,13 @@ test("addChild buys on the Root Bucket and never touches home allowance", async 
   }
 });
 
-test("a productive Root Bucket buys Children beyond branch: 1 without spending home", async () => {
+test("refill does not grow a Root beyond branch: 1 even when its Bucket can pay", async () => {
   const relay = await refillRelay();
   const registry = new RefillRegistry();
   try {
     const result = await runSlot({
-      // One home Change: only the build's Root. Root growth is blocked, so every
-      // further purchase must be a Child on the Root's own Bucket.
+      // One home Change: only the build's Root. The Root Bucket has Changes to
+      // spare, but refill must not spend them growing past branch.
       ...refillOptions(relay, {
         roots: 1,
         branch: 1,
@@ -2032,8 +2026,13 @@ test("a productive Root Bucket buys Children beyond branch: 1 without spending h
       "home bought only the build's Root",
     );
     const children = addressed(local.filter((record) => record.depth === 1));
-    assert.ok(children.length > 1, "the Root Bucket bought Children beyond branch: 1");
-    assert.ok(result.leasable > 2, "the grown Children are leasable");
+    assert.equal(children.length, 1, "Children are pinned at branch: refill bought none beyond it");
+    assert.equal(
+      relay.stats().changeRequests,
+      2,
+      "only the build's Root and its one Child were ever bought",
+    );
+    assert.equal(result.leasable, 2, "the Root and its branch Child are held");
     assert.equal(result.reason, "hold-complete");
   } finally {
     await relay.close();
@@ -2042,31 +2041,35 @@ test("a productive Root Bucket buys Children beyond branch: 1 without spending h
 
 test("Child growth stops after K metered-empty purchases and resumes after the cooldown", async () => {
   const relay = await FakeRelay.start({
-    // Build .10/.11. The Root Bucket's next two metered buys repeat a live held IP
-    // (Root 1's own address, then its Child's), so each is an empty purchase and a
-    // strike. After the cooldown the next metered buy is a productive Child.
+    // Build .10/.11/.12. Once holding, the second build Child (.12) dies, so
+    // the Root sits below branch: 2 and refill may buy again. Its next two
+    // metered buys repeat live held IPs (the surviving Child .11, then the
+    // Root .10), so each is an empty purchase and a strike. After the
+    // cooldown the next metered buy is the productive replacement Child.
     changes: [
       { kind: "changed", ip: "198.51.100.10" },
       { kind: "changed", ip: "198.51.100.11" },
-      { kind: "changed", ip: "198.51.100.10" },
-      { kind: "changed", ip: "198.51.100.11" },
       { kind: "changed", ip: "198.51.100.12" },
+      { kind: "changed", ip: "198.51.100.11" },
+      { kind: "changed", ip: "198.51.100.10" },
+      { kind: "changed", ip: "198.51.100.13" },
     ],
     changesUsed: 0,
     changesLimit: 10,
-    // Four Changes on the Root Bucket: the build's Child, the two empty purchases
-    // and the resumed Child. The resumed purchase spends the last Change, so no
-    // further growth buy can follow it.
-    viaExitChangesUsed: 6,
+    // Five Changes on the Root Bucket: the two build Children, the two empty
+    // purchases and the resumed Child. The resumed purchase spends the last
+    // Change, so no further growth buy can follow it.
+    viaExitChangesUsed: 5,
     tunnelHosts: TUNNELS,
   });
   const registry = new RefillRegistry();
   const reports: RunnerReport[] = [];
+  const state = { holding: false };
   try {
     const result = await runSlot({
       ...refillOptions(relay, {
         roots: 1,
-        branch: 1,
+        branch: 2,
         holdMinutes: 0.06,
         tickMs: 3,
         saturationStrikes: 2,
@@ -2075,34 +2078,43 @@ test("Child growth stops after K metered-empty purchases and resumes after the c
       }),
       registry,
       slot: "local",
-      report: (report) => reports.push(report),
+      probe: holdingProbe(new Set(["198.51.100.12"]), state),
+      report: (report) => {
+        reports.push(report);
+        if (report.phase === "holding") state.holding = true;
+      },
     });
 
-    assert.equal(relay.stats().changeRequests, 5, "growth paused for the cooldown, then resumed");
+    assert.equal(relay.stats().changeRequests, 6, "growth paused for the cooldown, then resumed");
     const children = addressed(
       registry.registered.filter((record) => record.slot === "local" && record.depth === 1),
     );
     assert.deepEqual(
       children,
-      ["198.51.100.11", "198.51.100.12"],
-      "only the build Child and the resumed Child were bought",
+      ["198.51.100.11", "198.51.100.12", "198.51.100.13"],
+      "only the build Children and the replacement were bought",
     );
     const times = relay.stats().changeRequestTimes;
-    assert.ok(times.length === 5);
+    assert.ok(times.length === 6);
     assert.ok(
-      (times[4] ?? 0) - (times[3] ?? 0) >= 150,
+      (times[5] ?? 0) - (times[4] ?? 0) >= 150,
       "the resumed Child came after the cooldown, not during it",
     );
-    assert.equal(result.leasable, 3);
+    assert.equal(
+      result.leasable,
+      3,
+      "the Root, the surviving build Child and the replacement are held",
+    );
     assert.equal(result.reason, "hold-complete", "a saturated Root Bucket keeps holding");
   } finally {
     await relay.close();
   }
 });
 
-test("Child growth stops at the Root Bucket's Allowance and at MAX_BRANCH", async () => {
-  // Allowance: two Changes on the Root Bucket. The build's Child spends one and
-  // growth buys exactly one more, well below the cap.
+test("Child growth stops at branch, whatever the Root Bucket's Allowance", async () => {
+  // Allowance to spare: the Root Bucket has two Changes left after the
+  // build's Child spends one, but branch: 1 is already reached, so refill
+  // buys nothing more.
   {
     const relay = await FakeRelay.start({
       changes: distinctChanges(10),
@@ -2129,22 +2141,22 @@ test("Child growth stops at the Root Bucket's Allowance and at MAX_BRANCH", asyn
         addressed(
           registry.registered.filter((record) => record.slot === "local" && record.depth === 1),
         ).length,
-        2,
-        "the build Child plus one grown Child",
+        1,
+        "only the build Child: branch stopped growth with Allowance to spare",
       );
       assert.equal(
         relay.stats().changeRequests,
-        3,
-        "the Root Bucket's Allowance stopped the third Child",
+        2,
+        "the Root and the build Child only; the spare Allowance was never spent",
       );
-      assert.equal(result.leasable, 3);
+      assert.equal(result.leasable, 2);
     } finally {
       await relay.close();
     }
   }
 
   // Cap: the Root Bucket has far more Changes than Children allowed, so only
-  // `MAX_BRANCH` can stop growth.
+  // the branch target can stop refill growth.
   {
     const relay = await FakeRelay.start({
       changes: distinctChanges(40),
@@ -2167,20 +2179,20 @@ test("Child growth stops at the Root Bucket's Allowance and at MAX_BRANCH", asyn
         slot: "local",
       });
 
-      assert.equal(MAX_BRANCH, 10, "the Child maximum is the configured 10");
+      assert.equal(MAX_BRANCH, 10, "the Child hard backstop is the configured 10");
       assert.equal(
         relay.stats().changeRequests,
-        1 + MAX_BRANCH,
-        "one Root and exactly MAX_BRANCH Children; a further Child was never bought",
+        2,
+        "one Root and its branch: 1 Child; refill never bought toward MAX_BRANCH",
       );
       assert.equal(
         addressed(
           registry.registered.filter((record) => record.slot === "local" && record.depth === 1),
         ).length,
-        MAX_BRANCH,
-        "the Root stopped at the Child maximum",
+        1,
+        "the Root stopped at branch, far below the Child maximum",
       );
-      assert.equal(result.leasable, 1 + MAX_BRANCH);
+      assert.equal(result.leasable, 2);
     } finally {
       await relay.close();
     }
@@ -2189,9 +2201,10 @@ test("Child growth stops at the Root Bucket's Allowance and at MAX_BRANCH", asyn
 
 test("one saturated Root Bucket does not block a productive sibling Root Bucket", async () => {
   const relay = await FakeRelay.start({
-    // Root 1's first growth buy repeats Root 1's own live IP: a metered empty
-    // purchase, which saturates its Bucket with K = 1. Root 2's growth then buys a
-    // Child on its own Bucket.
+    // Once holding, each Root's build Child dies, leaving both Roots below
+    // branch: 1. Root 1's first refill buy repeats Root 1's own live IP: a
+    // metered empty purchase, which saturates its Bucket with K = 1. Root 2's
+    // refill then buys its replacement Child on its own Bucket.
     changes: [
       { kind: "changed", ip: "198.51.100.10" },
       { kind: "changed", ip: "198.51.100.11" },
@@ -2202,17 +2215,19 @@ test("one saturated Root Bucket does not block a productive sibling Root Bucket"
     ],
     changesUsed: 0,
     changesLimit: 10,
-    // Two Changes per Root Bucket: Root 1 spends one on the strike, Root 2 spends
-    // one on the build Child and one on the grown Child.
+    // Two Changes per Root Bucket: Root 1 spends one on its build Child and one
+    // on the strike; Root 2 spends one on its build Child and one on the
+    // replacement Child.
     viaExitChangesUsed: 8,
     tunnelHosts: TUNNELS,
   });
   const registry = new RefillRegistry();
   const reports: RunnerReport[] = [];
+  const state = { holding: false };
   try {
     const result = await runSlot({
-      // Both initial Roots spend the home Allowance, so growth past the floor
-      // cannot compete with the Child growth this test measures.
+      // Both initial Roots spend the home Allowance, so Root growth cannot
+      // compete with the Child refill this test measures.
       ...refillOptions(relay, {
         roots: 2,
         branch: 1,
@@ -2223,7 +2238,11 @@ test("one saturated Root Bucket does not block a productive sibling Root Bucket"
       }),
       registry,
       slot: "local",
-      report: (report) => reports.push(report),
+      probe: holdingProbe(new Set(["198.51.100.11", "198.51.100.13"]), state),
+      report: (report) => {
+        reports.push(report);
+        if (report.phase === "holding") state.holding = true;
+      },
     });
 
     assert.equal(
@@ -2240,9 +2259,9 @@ test("one saturated Root Bucket does not block a productive sibling Root Bucket"
     assert.deepEqual(
       addressed(local.filter((record) => record.depth === 1)),
       ["198.51.100.11", "198.51.100.13", "198.51.100.14"],
-      "Root 2 grew a Child while Root 1's Bucket was saturated",
+      "Root 2 replaced its Child while Root 1's Bucket was saturated",
     );
-    assert.equal(result.leasable, 5, "both Roots and the three Children are held");
+    assert.equal(result.leasable, 3, "both Roots and the replacement Child are held");
     assert.equal(result.reason, "hold-complete");
   } finally {
     await relay.close();
@@ -2263,8 +2282,9 @@ test("stop and drain interrupt a Child-buying growth pass", async () => {
     const acks: Array<Promise<string>> = [];
     let queued = false;
     registry.onRegister = (record) => {
-      // The first Child registered after the build is a growth purchase. Queue the
-      // command there: the pass must apply it before buying another Child.
+      // The first Child registered after the build is the replacement bought
+      // once the build Child retires below branch. Queue the command there:
+      // the pass must apply it before buying another Child.
       if (record.depth !== 1 || !state.holding || queued) return;
       queued = true;
       acks.push(inbox.push(controlCommand(action)));
@@ -2281,6 +2301,7 @@ test("stop and drain interrupt a Child-buying growth pass", async () => {
         registry,
         slot: "local",
         inbox,
+        probe: holdingProbe(new Set(["198.51.100.11"]), state),
         report: (report) => {
           if (report.phase === "holding") state.holding = true;
         },
@@ -2288,10 +2309,18 @@ test("stop and drain interrupt a Child-buying growth pass", async () => {
       const [ack] = await Promise.all(acks);
 
       assert.equal(ack, action === "stop" ? "stopped" : "draining");
-      assert.equal(relay.stats().changeRequests, 3, `${action}: one grown Child, then no second buy`);
+      assert.equal(
+        relay.stats().changeRequests,
+        3,
+        `${action}: one replacement Child, then no second buy`,
+      );
       assert.equal(result.reason, action === "stop" ? "stop-requested" : "drained");
       assert.equal(result.recycle, action === "drain");
-      assert.equal(result.leasable, 3, `${action}: the build and the one grown Child are held`);
+      assert.equal(
+        result.leasable,
+        2,
+        `${action}: the Root and the replacement Child are held`,
+      );
     } finally {
       await relay.close();
     }
@@ -2320,10 +2349,10 @@ function heldFor(started: number, reports: TreeReport[]): number {
 }
 
 test("a spent own Bucket below the shape rotates within a tick and stops the Child spend", async () => {
-  // One home Change buys the build's Root; its Child is metered on the Root Bucket,
-  // which then still has nine Changes, so a Slot that did not rotate would keep
-  // buying Children every tick. The threshold is above the largest forest one Root
-  // can reach, so the pool stays below shape while those purchases run.
+  // One home Change buys the build's Root and its branch: 1 Child, metered on
+  // the Root Bucket, which then still has nine Changes. The threshold is above
+  // the largest forest one Root can reach, so the pool stays below shape and
+  // the spent own Bucket rotates instead of holding.
   const relay = await refillRelay(0);
   const lines: string[] = [];
   let changesAtRotation = -1;
@@ -2349,7 +2378,11 @@ test("a spent own Bucket below the shape rotates within a tick and stops the Chi
     assert.equal(result.reason, "budget-exhausted");
     assert.equal(result.recycle, true, "the workflow sends a fresh runner");
     assert.equal(result.reports[0]?.leasable, 2, "the build held its Root and Child");
-    assert.ok(result.leasable > 2, "hold ticks really spent: a Root Bucket bought Children");
+    assert.equal(
+      result.leasable,
+      2,
+      "at branch, hold ticks bought no Children before rotating",
+    );
     assert.ok(changesAtRotation > 1, "the rotation tick's Change count was captured");
     assert.equal(
       relay.stats().changeRequests,
@@ -2373,16 +2406,16 @@ test("a spent own Bucket below the shape rotates within a tick and stops the Chi
 });
 
 test("rotation publishes the forest the Slot actually held", async () => {
-  // One Root Bucket Change buys one Child during the hold, then the spent own
-  // Bucket rotates. The cockpit's last report must be that forest, published after
-  // the rotation, not the hold's opening publish.
+  // The Root Bucket's two Changes are spent on the build's branch: 2 Children,
+  // then the spent own Bucket rotates. The cockpit's last report must be that
+  // forest, published after the rotation, not the hold's opening publish.
   const relay = await refillRelay(8);
   const events: string[] = [];
   try {
     const result = await runSlot({
       ...refillOptions(relay, {
         roots: 4,
-        branch: 1,
+        branch: 2,
         holdMinutes: 0.005,
         tickMs: 10,
         probeIntervalMs: 0,
@@ -2396,7 +2429,7 @@ test("rotation publishes the forest the Slot actually held", async () => {
     });
 
     assert.equal(result.reason, "budget-exhausted");
-    assert.equal(result.leasable, 3, "the Root, its build Child and the hold's Child");
+    assert.equal(result.leasable, 3, "the Root and its two build Children");
     const rotateAt = events.indexOf("rotate");
     assert.ok(rotateAt >= 0, `the Slot rotated; got ${JSON.stringify(events)}`);
     assert.ok(
