@@ -95,6 +95,7 @@ function fakeContext(initial: unknown, sockets: FakeSocket[] = []) {
   let puts = 0;
   let failNextPut = false;
   let onPut: ((value: unknown, count: number) => void) | null = null;
+  let alarm: number | null = null;
   const alarms: number[] = [];
   const ctx = {
     storage: {
@@ -110,8 +111,9 @@ function fakeContext(initial: unknown, sockets: FakeSocket[] = []) {
           onPut?.(value, puts);
         }
       },
-      getAlarm: async () => null,
+      getAlarm: async () => alarm,
       setAlarm: async (at: number) => {
+        alarm = at;
         alarms.push(at);
       },
     },
@@ -2069,6 +2071,22 @@ test("the pool arms its replacement check within a named interval shorter than t
   assert.ok(RECONCILE_MS < 10 * MINUTE, "the interval is shorter than the old ten-minute cron");
 });
 
+test("a later alarm arming never defers an already-armed earlier alarm", async () => {
+  const fake = fakeContext(storedState());
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const armed = fake.alarms().at(-1) ?? 0;
+  assert.ok(armed > Date.now(), "the pool armed a wake-up");
+
+  // A heartbeat-style persist at a later wall-clock time recomputes its
+  // target from `now`; the earlier armed wake-up must survive it instead
+  // of being pushed a full interval forward on every persist.
+  await pause(20);
+  await pool.alarm();
+  assert.equal(fake.alarms().at(-1), armed);
+});
+
 test("a refused start leaves desired and runtime untouched", async () => {
   const runner = fakeSocket({ role: "runner", slot: "slot-a", runId: "run-1" });
   const fake = fakeContext(
@@ -2140,11 +2158,50 @@ test("a refused dispatch names the status, the likely cause and GitHub's reason"
     assert.match(refused.result ?? "", /suspended or the token lacks repository access/);
     assert.match(refused.result ?? "", /Repository access blocked/);
 
+    // The refusal clears the awaiting window immediately: intent stays
+    // running, but no 600s deadline holds the slot, so the next alarm
+    // retries the dispatch instead of waiting the window out.
+    const refusedSlot = pool.snapshot().slots.find((slot) => slot.slot === "slot-dispatch");
+    assert.equal(refusedSlot?.runtime, "lost");
+    assert.equal(refusedSlot?.runtimeDeadlineAt, null);
+    assert.equal(refusedSlot?.desired, "running");
+
+    let dispatchPosts = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/dispatches")) {
+        dispatchPosts += 1;
+        return new Response(JSON.stringify({ message: "Repository access blocked" }), {
+          status: 403,
+        });
+      }
+      return new Response(JSON.stringify({ workflow_runs: [] }), { status: 200 });
+    }) as typeof fetch;
+    await pool.alarm();
+    assert.equal(dispatchPosts, 1, "the next alarm re-posts the dispatch");
+    const retriedSlot = pool.snapshot().slots.find((slot) => slot.slot === "slot-dispatch");
+    assert.equal(retriedSlot?.runtime, "lost");
+    assert.equal(retriedSlot?.runtimeDeadlineAt, null);
+
     respond(404, "");
     const missing = await pool.command({ action: "start", slot: "slot-dispatch" }, "ui");
     assert.equal(missing.status, "failed");
     assert.match(missing.result ?? "", /dispatch failed \(404\)/);
     assert.match(missing.result ?? "", /repository or workflow not found/);
+    assert.equal(
+      pool.snapshot().slots.find((slot) => slot.slot === "slot-dispatch")?.runtime,
+      "lost",
+    );
+
+    globalThis.fetch = (async () => {
+      throw new Error("network down");
+    }) as typeof fetch;
+    const thrown = await pool.command({ action: "start", slot: "slot-dispatch" }, "ui");
+    assert.equal(thrown.status, "failed");
+    assert.match(thrown.result ?? "", /dispatch failed \(network down\)/);
+    const thrownSlot = pool.snapshot().slots.find((slot) => slot.slot === "slot-dispatch");
+    assert.equal(thrownSlot?.runtime, "lost");
+    assert.equal(thrownSlot?.runtimeDeadlineAt, null);
   } finally {
     globalThis.fetch = originalFetch;
   }

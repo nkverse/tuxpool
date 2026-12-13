@@ -562,6 +562,11 @@ export class PoolObject implements DurableObject {
     for (const lease of this.state.leases) {
       target = Math.min(target, lease.expiresAt);
     }
+    // Never defer an alarm that is already armed sooner: a heartbeat-driven
+    // persist recomputes `now + RECONCILE_MS` each time and would otherwise
+    // push the reconcile wake-up forward forever.
+    const existing = await this.ctx.storage.getAlarm();
+    if (existing !== null && existing > now) target = Math.min(target, existing);
     await this.ctx.storage.setAlarm(Math.max(target, now + 1));
   }
 
@@ -1293,12 +1298,16 @@ export class PoolObject implements DurableObject {
     }
     // Refuse before touching the network: a second run would race the first.
     if (this.runnerSockets(slot).length > 0) {
+      const failedAt = Date.now();
+      this.applySlotTransition(slot, { type: "DISPATCH_FAILED", at: failedAt }, failedAt);
       this.failCommand(command, "slot is already connected");
       return;
     }
     const token = this.env.GITHUB_DISPATCH_TOKEN;
     const repo = this.env.GITHUB_REPO;
     if (token === undefined || token === "" || repo === undefined || repo === "") {
+      const failedAt = Date.now();
+      this.applySlotTransition(slot, { type: "DISPATCH_FAILED", at: failedAt }, failedAt);
       this.failCommand(command, "workflow dispatch is not configured");
       return;
     }
@@ -1358,6 +1367,7 @@ export class PoolObject implements DurableObject {
     });
     this.ensureView(slot, now).poolSpawnDecision = decision;
     if (decision.outcome !== "approved") {
+      this.applySlotTransition(slot, { type: "DISPATCH_FAILED", at: now }, now);
       this.failCommand(command, decision.reason);
       return;
     }
@@ -1390,6 +1400,8 @@ export class PoolObject implements DurableObject {
       );
       if (!response.ok) {
         this.state.spawnLedger = releaseRunnerMinutes(this.state.spawnLedger, slot, Date.now());
+        const failedAt = Date.now();
+        this.applySlotTransition(slot, { type: "DISPATCH_FAILED", at: failedAt }, failedAt);
         this.failCommand(
           command,
           describeDispatchFailure(response.status, await readDispatchDetail(response)),
@@ -1403,6 +1415,8 @@ export class PoolObject implements DurableObject {
       command.ackDeadlineAt = null;
     } catch (error) {
       this.state.spawnLedger = releaseRunnerMinutes(this.state.spawnLedger, slot, Date.now());
+      const failedAt = Date.now();
+      this.applySlotTransition(slot, { type: "DISPATCH_FAILED", at: failedAt }, failedAt);
       this.failCommand(
         command,
         isAbortError(error)

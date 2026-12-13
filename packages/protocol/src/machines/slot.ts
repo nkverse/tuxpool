@@ -52,6 +52,7 @@ export type SlotEvent =
   | { type: "STOP_ACKED"; at: number }
   | { type: "COMMAND_ACKED"; at: number }
   | { type: "RUN_OBSERVED"; at: number }
+  | { type: "DISPATCH_FAILED"; at: number }
   | { type: "DEADLINE_ELAPSED"; at: number }
   | { type: "CONFIG_ADDED"; at: number }
   | { type: "CONFIG_REMOVED"; at: number };
@@ -237,6 +238,15 @@ export function createSlotMachine(
                 guard: "running",
                 target: "awaiting-supervisor",
                 actions: assign(runtimeAction("awaiting-supervisor", "dispatch")),
+              },
+              // The dispatch never reached GitHub, so no run is coming: drop
+              // the window now instead of holding it until the deadline. Only
+              // defined here, so a runner that connected in the meantime (the
+              // runtime has moved on to building) leaves this a no-op.
+              DISPATCH_FAILED: {
+                guard: "running",
+                target: "lost",
+                actions: assign(runtimeAction("lost", "none")),
               },
               STOP_ACCEPTED: {
                 guard: "canAcceptStop",

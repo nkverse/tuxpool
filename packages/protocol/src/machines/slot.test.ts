@@ -263,6 +263,17 @@ const legalEdges: EdgeCase[] = [
     deadlineAt: AT + SLOT_DEADLINES.awaitingSupervisor,
   },
   {
+    // No run is coming, so the window closes now: intent stays running and
+    // the slot is dispatchable again on the next reconcile instead of
+    // waiting out a dispatch window that never began.
+    name: "awaiting-supervisor (dispatched) + dispatch failed → lost without a deadline",
+    from: dispatched(),
+    event: { type: "DISPATCH_FAILED", at: AT },
+    to: "lost",
+    intent: "running",
+    deadlineAt: null,
+  },
+  {
     name: "draining + deadline → lost",
     from: draining(),
     event: { type: "DEADLINE_ELAPSED", at: draining().deadlineAt! },
@@ -382,6 +393,28 @@ test("a runner may connect to a lost slot, but not a stopped one", () => {
   const refused = apply(stoppedIntent, { type: "RUNNER_CONNECTED", at: AT });
   assert.equal(refused.accepted, false);
   assert.deepEqual(refused.state, stoppedIntent);
+});
+
+test("dispatch failed is a no-op once the slot is no longer awaiting", () => {
+  // A runner that connected while the dispatch was in flight has already
+  // moved the runtime on: the failure must not pull it back to lost.
+  for (const from of [building(), holding(), draining(), lost(), stopped()]) {
+    const result = apply(from, { type: "DISPATCH_FAILED", at: AT });
+    assert.equal(result.accepted, false, `${from.runtime} accepted DISPATCH_FAILED`);
+    assert.deepEqual(result.state, from);
+  }
+
+  // Nor may it rewrite a stopped intent that is somehow still awaiting.
+  const stoppedWhileAwaiting = slot({ intent: "stopped" });
+  const refused = apply(stoppedWhileAwaiting, { type: "DISPATCH_FAILED", at: AT });
+  assert.equal(refused.accepted, false);
+  assert.deepEqual(refused.state, stoppedWhileAwaiting);
+
+  // And a failed dispatch leaves the slot startable again.
+  const failed = apply(dispatched(), { type: "DISPATCH_FAILED", at: AT });
+  assert.equal(failed.accepted, true);
+  assert.equal(failed.state.intent, "running");
+  assert.equal(apply(failed.state, { type: "START_ACCEPTED" }).accepted, true);
 });
 
 interface IllegalCase {
