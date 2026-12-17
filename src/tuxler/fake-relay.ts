@@ -78,6 +78,8 @@ export interface FakeRelayOptions {
   changeDelayMs?: number;
   /** The exit address the default change reply names. */
   changeIp?: string;
+  /** Answer login with `BANNED_IP_HOSTING`, before the account's `YOUR_IP`. */
+  hostingBan?: boolean;
   /** What the exit tunnels can reach. Anything else is refused, as the relay would. */
   tunnelHosts?: Record<string, "address-echo" | "echo" | "forward">;
 }
@@ -142,6 +144,7 @@ const DEFAULTS: Normalized = {
   changes: [],
   changeDelayMs: 0,
   changeIp: "198.51.100.7",
+  hostingBan: false,
   tunnelHosts: { "echo.example.test": "address-echo", "chatty.example.test": "echo" },
 };
 
@@ -630,6 +633,9 @@ export class FakeRelay {
       ),
     );
     socket.write(encodeServerFrame("RESET_INFO", this.options.resetAt));
+    if (this.options.hostingBan) {
+      socket.write(encodeServerFrame("BANNED_IP_HOSTING", ""));
+    }
     socket.write(
       encodeServerFrame(
         "YOUR_IP",

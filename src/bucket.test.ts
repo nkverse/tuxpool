@@ -16,7 +16,7 @@ import {
   readBucketFromSession,
   type BucketSnapshotSource,
 } from "./bucket.ts";
-import type { SessionSnapshot } from "./tuxler/control.ts";
+import { TuxlerSessionError, type SessionSnapshot } from "./tuxler/control.ts";
 
 /** A reported, connected snapshot; override the field under test. */
 function snapshot(
@@ -90,6 +90,27 @@ test("fails closed when the session dies before reporting", async () => {
     assert.ok(error instanceof BucketUnreadableError);
     assert.match(error.message, /ended \(failed\)/);
     assert.match(error.message, /the relay closed the control socket/);
+    return true;
+  });
+});
+
+test("a hosting ban is a named refusal, not an unreadable bucket", async () => {
+  const session = source(() =>
+    snapshot(
+      {
+        state: "failed",
+        failure: {
+          reason: "hosting-banned",
+          message: "the relay marked this egress IP as hosting (BANNED_IP_HOSTING); exit traffic is blocked",
+        },
+      },
+    ),
+  );
+
+  await assert.rejects(readBucketFromSession(session, 1_000), (error: unknown) => {
+    assert.ok(error instanceof TuxlerSessionError);
+    assert.equal(error.reason, "hosting-banned");
+    assert.match(error.message, /BANNED_IP_HOSTING/);
     return true;
   });
 });
