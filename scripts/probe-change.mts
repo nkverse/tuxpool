@@ -27,6 +27,7 @@
  */
 import http from "node:http";
 import https from "node:https";
+import net from "node:net";
 import { readBucket, BucketUnreadableError } from "../src/bucket.ts";
 import {
   encodeChangeRequest,
@@ -162,7 +163,7 @@ async function openSession(
       port: relayPort,
       ...credentials,
       onFrame: (received) => {
-        if (/BANNED|HOSTING|SHOW_MESSAGE|YOUR_IP|IP_SHARING|USER_AGENT|MAC_VERSION|TIMEVAL|IP_CHANGED|IP_NOT_CHANGED|IP_BECAME/.test(received.tag)) {
+        if (/BANNED|HOSTING|SHOW_MESSAGE|YOUR_IP|IP_SHARING|USER_AGENT|MAC_VERSION|TIMEVAL|IP_CHANGED|IP_NOT_CHANGED|IP_BECAME|MAKE_SECOND_CONNECTION/.test(received.tag)) {
           frames.push({ tag: received.tag, details: received.details.slice(0, 200) });
         }
       },
@@ -359,6 +360,36 @@ async function runAttempt(attemptNumber: number): Promise<void> {
       // before closing? The parsed probe only reports "closed"; the first
       // bytes (or their absence) separate a refused destination from a
       // dead data plane.
+      const rawTcpNoSend = async (via: string): Promise<void> => {
+        const started = Date.now();
+        await new Promise<void>((resolve) => {
+          const socket = net.connect({ host, port });
+          let connectedAt: number | null = null;
+          const finish = (event: string, bytes: number): void => {
+            console.log(JSON.stringify({
+              attempt: attemptNumber,
+              exitProbe: via,
+              host,
+              port,
+              event,
+              connectMs: connectedAt === null ? null : connectedAt - started,
+              totalMs: Date.now() - started,
+              bytes,
+            }));
+            socket.destroy();
+            resolve();
+          };
+          socket.once("connect", () => {
+            connectedAt = Date.now();
+          });
+          socket.once("data", () => finish("connected+data", 0));
+          socket.once("close", () => finish("closed", 0));
+          socket.once("error", (error: Error) => finish(`error:${error.message}`, 0));
+          setTimeout(() => finish("still-open-after-2000ms", 0), 2_000);
+        });
+      };
+      await rawTcpNoSend("raw-no-send");
+
       const rawProbe = async (via: string, targetHost: string): Promise<void> => {
         try {
           const stream = await dialThrough([{ host, port }], { host: targetHost, port: 80 });
@@ -406,6 +437,12 @@ async function runAttempt(attemptNumber: number): Promise<void> {
         await rawProbe(`raw-ipwho-after-${delayMs}ms`, "ipwho.is");
       }
       await logEgress(attemptNumber, "after-exit-probes");
+      console.log(JSON.stringify({
+        attempt: attemptNumber,
+        phase: "frames-final",
+        sessionClientIp: session.snapshot().clientIp,
+        frames,
+      }));
     }
   } finally {
     session.stop();

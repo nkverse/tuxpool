@@ -234,6 +234,7 @@ export async function startSession(options: SessionOptions): Promise<TuxlerSessi
     }
     const targets = parseProbeTargets(challenge.details);
     if (targets.length === 0) throw new Error("the conformance frame carried no targets");
+    options.onFrame?.(challenge);
     const verdicts = await Promise.all(targets.map((target) => runProbe(target, 8_000)));
     let testEnd = "<message>TEST_END<details>";
     for (const [index, target] of targets.entries()) {
@@ -253,6 +254,7 @@ export async function startSession(options: SessionOptions): Promise<TuxlerSessi
 
     stage = "second-connection-failed";
     const assignment = await reader.nextFrame(stageTimeoutMs);
+    options.onFrame?.(assignment);
     handshakeTags.push(assignment.tag);
     if (!assignment.tag.includes("MAKE_SECOND_CONNECTION")) {
       throw new Error(`expected MAKE_SECOND_CONNECTION, got ${assignment.tag}`);
@@ -271,6 +273,7 @@ export async function startSession(options: SessionOptions): Promise<TuxlerSessi
       ),
     );
     const finished = await reader.nextFrame(stageTimeoutMs);
+    options.onFrame?.(finished);
     handshakeTags.push(finished.tag);
     if (!finished.tag.includes("LOGIN_FINISHED")) {
       throw new TuxlerSessionError(
