@@ -33,6 +33,8 @@ import {
 } from "../src/tuxler/change.ts";
 import { startSession, type TuxlerSession } from "../src/tuxler/control.ts";
 import { encodeClientFrame } from "../src/tuxler/frames.ts";
+import { exitTunnelDialer } from "../src/tuxler/transport.ts";
+import { defaultProbe, dialThrough, parseProbeEndpoint } from "../src/tree.ts";
 
 function arg(name: string, fallback: string): string {
   const index = process.argv.indexOf(name);
@@ -164,6 +166,7 @@ async function runAttempt(attemptNumber: number): Promise<void> {
 
     const sentAt = Date.now();
     let outcome: Record<string, unknown>;
+    let changedExit: { host: string; port: number; ip: string } | null = null;
     try {
       const pending = session.requestChange(request, changeTimeoutMs);
       if (channel !== null) {
@@ -173,7 +176,11 @@ async function runAttempt(attemptNumber: number): Promise<void> {
           // The second socket is throwaway evidence; the control reply still counts.
         }
       }
-      outcome = describeOutcome(await pending);
+      const raw = await pending;
+      outcome = describeOutcome(raw);
+      if (raw.kind === "changed" && raw.port > 0) {
+        changedExit = { host: session.snapshot().host, port: raw.port, ip: raw.ip };
+      }
     } catch (error) {
       const snapshot = session.snapshot();
       outcome = {
@@ -187,6 +194,54 @@ async function runAttempt(attemptNumber: number): Promise<void> {
     }
 
     console.log(JSON.stringify({ attempt: attemptNumber, transport, country, waitMs, beats, outcome }));
+
+    // A changed reply only proves the control channel. The tree then probes
+    // the exit itself, dialling its port on the redirected host alone — so
+    // probe the bought exit three ways while this session still owns it:
+    // redirected host only, fallback dialer, entry host only.
+    if (changedExit !== null) {
+      const endpoint = parseProbeEndpoint("http://ipwho.is/");
+      const host = changedExit.host;
+      const { port, ip } = changedExit;
+      const probes: Array<{
+        via: string;
+        dial: (target: { host: string; port: number }) => Promise<import("node:stream").Duplex>;
+      }> = [
+        { via: "redirected-only", dial: (target) => dialThrough([{ host, port }], target) },
+        {
+          via: "fallback",
+          dial: exitTunnelDialer({ relayHosts: [host, relayHost], exitPort: port }),
+        },
+        {
+          via: "entry-only",
+          dial: exitTunnelDialer({ relayHosts: [relayHost], exitPort: port }),
+        },
+      ];
+      for (const { via, dial } of probes) {
+        const result =
+          endpoint === null
+            ? { kind: "endpoint" as const, detail: "bad probe endpoint" }
+            : await defaultProbe({
+                node: ip,
+                ip,
+                country: "any",
+                endpoint,
+                timeoutMs: 10_000,
+                dial,
+              });
+        console.log(
+          JSON.stringify({
+            attempt: attemptNumber,
+            exitProbe: via,
+            host,
+            port,
+            kind: result.kind,
+            detail: result.detail ?? null,
+            echoedIp: result.ip ?? null,
+          }),
+        );
+      }
+    }
   } finally {
     session.stop();
   }
