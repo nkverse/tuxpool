@@ -241,6 +241,49 @@ async function runAttempt(attemptNumber: number): Promise<void> {
           }),
         );
       }
+
+      // Raw capture: what does the relay actually say on the exit tunnel
+      // before closing? The parsed probe only reports "closed"; the first
+      // bytes (or their absence) separate a refused destination from a
+      // dead data plane.
+      const rawProbe = async (via: string, targetHost: string): Promise<void> => {
+        try {
+          const stream = await dialThrough([{ host, port }], { host: targetHost, port: 80 });
+          const chunks: Buffer[] = [];
+          const done = new Promise<void>((resolve) => {
+            let settled = false;
+            const finish = (): void => {
+              if (settled) return;
+              settled = true;
+              resolve();
+            };
+            stream.on("data", (chunk: Buffer) => chunks.push(chunk));
+            stream.on("close", finish);
+            stream.on("end", finish);
+            stream.on("error", finish);
+            setTimeout(finish, 8_000);
+          });
+          stream.write(
+            `GET / HTTP/1.1\r\nHost: ${targetHost}\r\nConnection: close\r\n\r\n`,
+          );
+          await done;
+          stream.destroy();
+          const all = Buffer.concat(chunks);
+          const head = all
+            .subarray(0, 240)
+            .toString("latin1")
+            .replace(/[^\x09\x20-\x7e\r\n]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
+          console.log(
+            JSON.stringify({ attempt: attemptNumber, exitProbe: via, target: `${targetHost}:80`, bytes: all.length, head }),
+          );
+        } catch (error) {
+          console.log(
+            JSON.stringify({ attempt: attemptNumber, exitProbe: via, target: `${targetHost}:80`, error: describeError(error) }),
+          );
+        }
+      };
+      await rawProbe("raw-ipwho", "ipwho.is");
+      await rawProbe("raw-example", "example.com");
     }
   } finally {
     session.stop();
