@@ -680,7 +680,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         : { resolveEndpoint: options.resolveEndpoint }),
       ...(options.probe === undefined ? {} : { probe: options.probe }),
       onEvent: (event) => {
-        if (event.kind === "ready" || event.kind === "dead") {
+        if (event.kind === "ready" || event.kind === "dead" || event.kind === "refused") {
           log(`${event.kind} [${event.node}] ${event.detail}`);
         }
         treeEventReactor?.(builderRef, event);
@@ -1118,7 +1118,10 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     if (report.ready === 0) {
       builder.stop();
       budgetHit = true;
-      break;
+      // One empty root must not end the slot: the next root dials a fresh
+      // session (a new relay assignment, a new exit draw), and the shared
+      // change ledger stops the loop for free once the bucket is spent.
+      continue;
     }
 
     // Reactions from events during this build (a ready exit dropped as
