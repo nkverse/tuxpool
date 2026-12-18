@@ -25,6 +25,9 @@
  * costs one real change on this runner's egress bucket. `--second 1` may cost
  * more, because the relay receives the frame on two sockets.
  */
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
 import { readBucket, BucketUnreadableError } from "../src/bucket.ts";
 import {
   encodeChangeRequest,
@@ -93,6 +96,7 @@ function describeOutcome(outcome: ChangeOutcome): Record<string, unknown> {
         port: outcome.port,
         lastOfBucket: outcome.lastOfBucket,
         location: outcome.location,
+        elements: outcome.elements,
       };
     case "no-change":
       return { kind: outcome.kind, tag: outcome.tag, ip: outcome.ip, port: outcome.port };
@@ -108,9 +112,62 @@ function describeOutcome(outcome: ChangeOutcome): Record<string, unknown> {
 const request: ChangeRequest = { country, city: "any", nearby: false };
 const frame = encodeClientFrame("CHANGE_IP_COUNTRY_CITY", encodeChangeRequest(request));
 
-async function openSession(attemptNumber: number): Promise<TuxlerSession | null> {
+/** Fetch a tiny plain-text/JSON URL and return its trimmed body, or an error. */
+function fetchEgress(url: string, timeoutMs = 6_000): Promise<{ url: string; ip?: string; error?: string; ms: number }> {
+  const started = Date.now();
+  return new Promise((resolve) => {
+    const client = url.startsWith("https:") ? https : http;
+    let settled = false;
+    const finish = (result: { ip?: string; error?: string }): void => {
+      if (settled) return;
+      settled = true;
+      resolve({ url, ...result, ms: Date.now() - started });
+    };
+    const req = client.get(url, { headers: { Connection: "close", "User-Agent": "tuxpool-diag" } }, (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk: string) => {
+        if (body.length < 4_000) body += chunk;
+      });
+      res.on("end", () => {
+        const trimmed = body.trim();
+        const jsonIp = /"ip"\s*:\s*"([^"]+)"/.exec(trimmed)?.[1];
+        finish({ ip: jsonIp ?? trimmed.slice(0, 80) });
+      });
+    });
+    req.setTimeout(timeoutMs, () => {
+      req.destroy();
+      finish({ error: "timeout" });
+    });
+    req.on("error", (error) => finish({ error: error.message }));
+  });
+}
+
+async function logEgress(attemptNumber: number, phase: string): Promise<void> {
+  const urls = [
+    "http://ipwho.is/",
+    "https://api.ipify.org?format=json",
+    "https://ifconfig.me/ip",
+  ];
+  const results = await Promise.all(urls.map((url) => fetchEgress(url)));
+  console.log(JSON.stringify({ attempt: attemptNumber, egress: phase, results }));
+}
+
+async function openSession(
+  attemptNumber: number,
+  frames: Array<{ tag: string; details: string }>,
+): Promise<TuxlerSession | null> {
   try {
-    return await startSession({ host: relayHost, port: relayPort, ...credentials });
+    return await startSession({
+      host: relayHost,
+      port: relayPort,
+      ...credentials,
+      onFrame: (received) => {
+        if (/BANNED|HOSTING|SHOW_MESSAGE|YOUR_IP|IP_SHARING|USER_AGENT|MAC_VERSION|TIMEVAL|IP_CHANGED|IP_NOT_CHANGED|IP_BECAME|MAKE_SECOND_CONNECTION/.test(received.tag)) {
+          frames.push({ tag: received.tag, details: received.details.slice(0, 200) });
+        }
+      },
+    });
   } catch (error) {
     console.log(
       JSON.stringify({ attempt: attemptNumber, session: "failed", error: describeError(error) }),
@@ -120,7 +177,9 @@ async function openSession(attemptNumber: number): Promise<TuxlerSession | null>
 }
 
 async function runAttempt(attemptNumber: number): Promise<void> {
-  const session = await openSession(attemptNumber);
+  await logEgress(attemptNumber, "before-session");
+  const frames: Array<{ tag: string; details: string }> = [];
+  const session = await openSession(attemptNumber, frames);
   if (session === null) return;
 
   try {
@@ -134,6 +193,52 @@ async function runAttempt(attemptNumber: number): Promise<void> {
         egressIp: opened.clientIp,
       }),
     );
+    console.log(JSON.stringify({ attempt: attemptNumber, phase: "frames-open", frames }));
+    await logEgress(attemptNumber, "with-session");
+
+    // Baseline: the initial tunnel port (second port + 1) routes the client's
+    // own address and needs no changed exit. If this answers, framing and source
+    // reachability are healthy and only the changed exit port fails.
+    const secondPort = frames.find((frame) => frame.tag.includes("MAKE_SECOND_CONNECTION"))?.details.trim();
+    if (secondPort !== undefined && /^\d+$/.test(secondPort)) {
+      const initialPort = Number(secondPort) + 1;
+      const started = Date.now();
+      try {
+        const stream = await dialThrough([{ host: opened.host, port: initialPort }], { host: "ipwho.is", port: 80 });
+        const chunks: Buffer[] = [];
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = (): void => {
+            if (settled) return;
+            settled = true;
+            resolve();
+          };
+          stream.on("data", (chunk: Buffer) => chunks.push(chunk));
+          stream.on("end", finish);
+          stream.on("close", finish);
+          stream.on("error", finish);
+          setTimeout(finish, 6_000);
+        });
+        stream.destroy();
+        const all = Buffer.concat(chunks);
+        console.log(JSON.stringify({
+          attempt: attemptNumber,
+          phase: "initial-tunnel",
+          port: initialPort,
+          ms: Date.now() - started,
+          bytes: all.length,
+          head: all.subarray(0, 120).toString("latin1").replace(/[^\x09\x20-\x7e]/g, "."),
+        }));
+      } catch (error) {
+        console.log(JSON.stringify({
+          attempt: attemptNumber,
+          phase: "initial-tunnel",
+          port: initialPort,
+          ms: Date.now() - started,
+          error: describeError(error),
+        }));
+      }
+    }
 
     const loggedInAt = Date.now();
     let beats = 0;
@@ -193,7 +298,16 @@ async function runAttempt(attemptNumber: number): Promise<void> {
       };
     }
 
-    console.log(JSON.stringify({ attempt: attemptNumber, transport, country, waitMs, beats, outcome }));
+    console.log(JSON.stringify({
+      attempt: attemptNumber,
+      transport,
+      country,
+      waitMs,
+      beats,
+      outcome,
+    }));
+    console.log(JSON.stringify({ attempt: attemptNumber, phase: "frames-after-change", frames }));
+    await logEgress(attemptNumber, "after-change");
 
     // A changed reply only proves the control channel. The tree then probes
     // the exit itself, dialling its port on the redirected host alone — so
@@ -246,6 +360,36 @@ async function runAttempt(attemptNumber: number): Promise<void> {
       // before closing? The parsed probe only reports "closed"; the first
       // bytes (or their absence) separate a refused destination from a
       // dead data plane.
+      const rawTcpNoSend = async (via: string): Promise<void> => {
+        const started = Date.now();
+        await new Promise<void>((resolve) => {
+          const socket = net.connect({ host, port });
+          let connectedAt: number | null = null;
+          const finish = (event: string, bytes: number): void => {
+            console.log(JSON.stringify({
+              attempt: attemptNumber,
+              exitProbe: via,
+              host,
+              port,
+              event,
+              connectMs: connectedAt === null ? null : connectedAt - started,
+              totalMs: Date.now() - started,
+              bytes,
+            }));
+            socket.destroy();
+            resolve();
+          };
+          socket.once("connect", () => {
+            connectedAt = Date.now();
+          });
+          socket.once("data", () => finish("connected+data", 0));
+          socket.once("close", () => finish("closed", 0));
+          socket.once("error", (error: Error) => finish(`error:${error.message}`, 0));
+          setTimeout(() => finish("still-open-after-2000ms", 0), 2_000);
+        });
+      };
+      await rawTcpNoSend("raw-no-send");
+
       const rawProbe = async (via: string, targetHost: string): Promise<void> => {
         try {
           const stream = await dialThrough([{ host, port }], { host: targetHost, port: 80 });
@@ -284,6 +428,21 @@ async function runAttempt(attemptNumber: number): Promise<void> {
       };
       await rawProbe("raw-ipwho", "ipwho.is");
       await rawProbe("raw-example", "example.com");
+
+      // Retry the changed port after delays: a per-connection source address
+      // from a NAT pool would sometimes land on the owning address, while a
+      // banned/refused egress would fail every attempt.
+      for (const delayMs of [500, 1500]) {
+        await sleep(delayMs);
+        await rawProbe(`raw-ipwho-after-${delayMs}ms`, "ipwho.is");
+      }
+      await logEgress(attemptNumber, "after-exit-probes");
+      console.log(JSON.stringify({
+        attempt: attemptNumber,
+        phase: "frames-final",
+        sessionClientIp: session.snapshot().clientIp,
+        frames,
+      }));
     }
   } finally {
     session.stop();
