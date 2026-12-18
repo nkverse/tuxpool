@@ -87,7 +87,7 @@ PHASE 2 (child bucket, 5s gaps)
 - Real branch factor: how many child sessions one exit carries in practice.
 - Whether ~156 concurrent sessions trip `IP_NOT_CHANGED_MULTI_LOGIN`.
 - Depth-3 end-to-end latency.
-- `BANNED_IP_HOSTING` from a GitHub runner (datacenter): 0 changes, still outstanding.
+- `BANNED_IP_HOSTING` from a GitHub runner (datacenter): answered in §17 (2026-12-17).
 
 ## 5. Depth-1 tree after the fixes (`probe:depth --depth 3 --branch 2`)
 
@@ -703,3 +703,29 @@ session, or where a runner sells the exit from inside its own session.
 **Cost:** at most 2 home Changes: the control exit spent one, and the second login
 of the same bucket returned the same address `154.162.58.217`, which the relay does
 not meter as a new Change. The probe itself spends none.
+
+## 17. Hosting ban on GitHub-hosted runner egress (2026-12-17)
+
+GitHub-hosted slots started failing mid-session while the control channel stayed
+healthy. Diagnostic run [50156990867](https://github.com/nkverse/tuxpool/actions/runs/50156990867)
+on `ticket/diag-runner-exit` captured the cause:
+
+```
+egress before/with-session/after-change: 172.210.61.211 (ipwho.is, api.ipify.org, ifconfig.me)
+session: server58.ipsharkk.com · outcome IP_CHANGED_SUCCESSFULLY 172.59.219.104:32148
+frames: ... USER_AGENT, BANNED_IP_HOSTING, YOUR_IP(172.210.61.211)
+initial tunnel 32752: closed in 24 ms
+raw no-send on exit port: still open after 2000 ms
+changed exit: ipwho.is:80 and example.com:80 closed with 0 bytes, including delayed retries
+```
+
+The same checked-out code from this laptop on residential egress answered HTTP 200
+through its exit and echoed the exit IP, with `UNBANNED_IP_HOSTING` instead.
+
+**Verdict:** Tuxler classifies GitHub-hosted runner egress as hosting. The control
+channel and IP changes still work, but exit traffic is blocked once bytes are sent.
+Residential or self-hosted egress is required for working exits.
+
+**Consequence:** the session fails with `hosting-banned` on `BANNED_IP_HOSTING`;
+bucket reading, the tree and the runner surface that named refusal, stop the slot
+without recycling, and spend no change on the banned egress.

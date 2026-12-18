@@ -35,7 +35,7 @@ rotate on demand, as many distinct residential IPs as Tuxler will provide.
 | Change budget | **10/day per bucket** | `LIMITS_INFO.ipLocationChangesLimit` |
 | Location cap | **50**, and it does **not** multiply with depth | `LIMITS_INFO.ipLocationPoolLimit` in root *and* child |
 | Bandwidth | unmetered (`-1`) | `LIMITS_INFO.bandwidthLimit` |
-| Hosting ban | this client is `UNBANNED_IP_HOSTING` from a residential IP | `--ban-check` |
+| Hosting ban | residential egress is `UNBANNED_IP_HOSTING`; GitHub-hosted runner egress is `BANNED_IP_HOSTING` and exit traffic is blocked | `--ban-check`, runner diagnostics 2026-12-17 |
 | Handshake | 1.7–2.4 s | `--ban-check` |
 | Change latency (success) | **202 ms – 1.3 s** | calibration runs |
 | Change reliability | **one change, then the relay ignored the next** at 3 s spacing; answered both at 5 s spacing | `--quota-depth`, calibration |
@@ -145,7 +145,10 @@ inbound Tuxler peer traffic, reselling.
   next tree run must be sequential and then ramp concurrency to find where it breaks.
 - Does premium renewal unlock `ext_api`? It answers `PREMIUM_EXPIRED` today.
 - Is the real branch factor 5? Untested; depth 2 has not held a node yet end-to-end.
-- `BANNED_IP_HOSTING` from a GitHub runner (datacenter): 0 changes, still outstanding.
+- `BANNED_IP_HOSTING` from a GitHub runner (datacenter): confirmed 2026-12-17
+  (docs/measurements.md §17); the runner now stops with `hosting-banned` and spends
+  no change. GitHub-hosted egress cannot serve exits; use residential or self-hosted
+  egress.
 - `currentIPLocationPool` reported **148** against `ipLocationPoolLimit: 50`, so that
   field is not a held-exit cap. What it does cap is unknown.
 

@@ -75,6 +75,38 @@ async function withTree(
   }
 }
 
+test("a BANNED_IP_HOSTING session fails the tree by name without spending a change", async () => {
+  const relay = await FakeRelay.start({
+    hostingBan: true,
+    changes: [{ kind: "silent" }],
+    tunnelHosts: TUNNELS,
+  });
+  const builder = new TreeBuilder({
+    email: EMAIL,
+    password: PASSWORD,
+    relayHost: "server1.ipsharkk.com",
+    depth: 1,
+    branch: 2,
+    country: "any",
+    pacingMs: 0,
+    changeTimeoutMs: 2_000,
+    probe: probeOk,
+    resolveEndpoint: relay.resolve,
+  });
+  try {
+    const report = await builder.build();
+    assert.equal(report.hostingBanned, true);
+    assert.equal(report.ready, 0);
+    assert.equal(report.changesSpent, 0, "a banned egress spends no metered change");
+    assert.equal(report.failures["hosting-banned"], 1);
+    assert.equal(builder.tree.find((node) => node.id === "root")?.lastError, "hosting-banned");
+    assert.equal(relay.stats().loginAttempts, 1, "the banned root is not retried");
+  } finally {
+    builder.stop();
+    await relay.close();
+  }
+});
+
 test("replacing a ready leaf buys a fresh child under the same parent", async () => {
   await withTree({ depth: 1, branch: 1 }, async (builder, report) => {
     const leaf = report.exits.find((exit) => exit.depth === 1)!;

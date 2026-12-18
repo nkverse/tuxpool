@@ -45,6 +45,8 @@ type RecycleReason =
   | "budget-exhausted"
   | "bucket-unreadable"
   | "login-rejected"
+  /** The relay blocks exit traffic from this hosting/datacenter egress. */
+  | "hosting-banned"
   /** The cockpit stopped this slot; the workflow must not re-dispatch it. */
   | "stop-requested"
   /** The cockpit drained it: stop buying, finish the hold, then recycle. */
@@ -263,13 +265,20 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     // terminal — a new runner would be refused the same way — so it must not
     // recycle; anything else may be this address or this path, so try a new VM.
     const message = error instanceof Error ? error.message : String(error);
+    const hostingBanned =
+      error instanceof TuxlerSessionError && error.reason === "hosting-banned";
     const terminal =
-      error instanceof TuxlerSessionError &&
-      (error.reason === "credential-missing" || error.reason === "login-rejected");
+      hostingBanned ||
+      (error instanceof TuxlerSessionError &&
+        (error.reason === "credential-missing" || error.reason === "login-rejected"));
     log(`bucket read failed: ${message}`);
     return {
       recycle: !terminal,
-      reason: terminal ? "login-rejected" : "bucket-unreadable",
+      reason: hostingBanned
+        ? "hosting-banned"
+        : terminal
+          ? "login-rejected"
+          : "bucket-unreadable",
       bucket: emptyBucketState(),
       reports: [],
       uniqueIps: 0,
@@ -311,6 +320,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   const builders: TreeBuilder[] = [];
   const reports: TreeReport[] = [];
   let budgetHit = false;
+  let hostingBanned = false;
   /**
    * Exits the registry has already kept. A heartbeat re-settles every held exit,
    * and only the first keep may reset the Bucket's empty streak — otherwise the
@@ -959,6 +969,10 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         `refill: new root tree ${report.ready} ready, ${report.leasable} leasable, ` +
           `${report.changesSpent} changes`,
       );
+      if (report.hostingBanned) {
+        hostingBanned = true;
+        return null;
+      }
       return report.ready === 0 ? null : builder;
     } catch (error) {
       buildingBuilders.delete(builder);
@@ -1011,6 +1025,10 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       }
 
       const child = await builder.addChild(root.id);
+      if (builder.snapshot().hostingBanned) {
+        hostingBanned = true;
+        return false;
+      }
       if (child === null) {
         skip.add(builder);
         continue;
@@ -1050,7 +1068,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     await applyCommands();
     const skip = new Set<TreeBuilder>();
     let purchases = 0;
-    while (purchases < passBudget && !stopRequested && !draining) {
+    while (purchases < passBudget && !stopRequested && !draining && !hostingBanned) {
       let bought = false;
       // A productive Root Bucket's Allowance is spent before home's, so a death is
       // restored even when home is saturated.
@@ -1088,7 +1106,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   let flushedDroppedInBuild = 0;
   for (let root = 0; root < roots; root += 1) {
     await applyCommands();
-    if (stopRequested || draining) break;
+    if (stopRequested || draining || hostingBanned) break;
 
     const builder = createBuilder();
     builders.push(builder);
@@ -1110,6 +1128,12 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       `root ${root + 1}/${roots}: ${report.ready} ready, ${report.leasable} leasable, ` +
         `${report.changesSpent} changes`,
     );
+
+    if (report.hostingBanned) {
+      hostingBanned = true;
+      builder.stop();
+      break;
+    }
 
     droppedInBuild += await settleBuilder(builder);
     settledInBuild.add(builder);
@@ -1140,6 +1164,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       flushedDroppedInBuild = droppedInBuild;
       await refill();
       await flushReactions();
+      if (hostingBanned) break;
     }
   }
 
@@ -1164,6 +1189,33 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       }
     }
   };
+
+  /**
+   * A hosting ban is terminal for this egress: the relay allows the control
+   * channel but blocks exit traffic, so every retry, new root or new VM on the
+   * same hosting range fails the same way. Stop without recycling and name it.
+   */
+  const endHostingBanned = async (): Promise<SlotResult> => {
+    await flushReactions();
+    options.inbox?.failAll("slot ended before the command was applied");
+    for (const builder of builders) builder.stop();
+    await releaseRegistry();
+    const summary = totals();
+    log(
+      "hosting-banned: the relay blocks exit traffic from this egress IP — stopping without recycling",
+    );
+    return {
+      recycle: false,
+      reason: "hosting-banned",
+      bucket,
+      reports,
+      uniqueIps: summary.uniqueIps,
+      leasable: summary.leasable,
+      changesSpent: summary.changesSpent,
+    };
+  };
+
+  if (hostingBanned) return endHostingBanned();
 
   /**
    * Probe every held exit and settle the result. A retired exit must leave the
@@ -1227,6 +1279,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   // Drops the between-Roots pass already flushed do not buy a second time.
   await flushReactions();
   if (droppedBeforeHold > flushedDroppedInBuild || pendingRefill) await refill();
+  if (hostingBanned) return endHostingBanned();
 
   const snapshots = builders.map((builder) => builder.snapshot());
   const uniqueIps = new Set(snapshots.flatMap((snap) => snap.exits.map((exit) => exit.ip))).size;
@@ -1272,7 +1325,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   // or a command landing in the inbox), whichever comes first: events are the
   // normal path, the tick only a backstop. Commands are still applied at the
   // top of every turn, so stop feels immediate rather than waiting 30 s.
-  while (Date.now() < until && !stopRequested) {
+  while (Date.now() < until && !stopRequested && !hostingBanned) {
     if (wakeGeneration === wakeGenerationAtWait) {
       await waitForWakeOrTick(tickMs);
     }
@@ -1288,6 +1341,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       await refill();
       await publish();
       await flushReactions();
+      if (hostingBanned) break;
     }
 
     if (Date.now() - lastProbe >= probeInterval) {
@@ -1303,6 +1357,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       // turn the death was found, not at the next heartbeat.
       if (retired > 0) await publish();
       lastProbe = Date.now();
+      if (hostingBanned) break;
     }
 
     if (Date.now() - lastBeat >= heartbeatMs) {
@@ -1323,6 +1378,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       if (dropped > 0) await refill();
       await publish();
       lastBeat = Date.now();
+      if (hostingBanned) break;
     }
 
     if (Date.now() - lastLog >= 120_000) {
@@ -1384,14 +1440,16 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
   // and rotation reuses the existing `budget-exhausted` reason so the workflow,
   // the Supervisor and the protocol need no change.
   return {
-    recycle: !stopRequested,
+    recycle: !stopRequested && !hostingBanned,
     reason: stopRequested
       ? "stop-requested"
-      : draining
-        ? "drained"
-        : rotated || budgetHit || builtRoots < roots
-          ? "budget-exhausted"
-          : "hold-complete",
+      : hostingBanned
+        ? "hosting-banned"
+        : draining
+          ? "drained"
+          : rotated || budgetHit || builtRoots < roots
+            ? "budget-exhausted"
+            : "hold-complete",
     bucket,
     reports,
     uniqueIps: finalUniqueIps,

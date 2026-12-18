@@ -187,6 +187,28 @@ test("beat sends one heartbeat on demand", async () => {
   });
 });
 
+test("a hosting ban fails the session by name, records the frame and sends no change", async () => {
+  await withRelay({ hostingBan: true }, async (relay) => {
+    const session = await connect(relay);
+    try {
+      const failed = await waitForState(session, (state) => state.state === "failed");
+      assert.equal(failed.failure?.reason, "hosting-banned");
+      assert.ok(
+        failed.frames.includes("BANNED_IP_HOSTING"),
+        "the relay's hosting-ban frame is recorded for the operator",
+      );
+      await assert.rejects(session.requestChange(), (error: unknown) => {
+        assert.ok(error instanceof TuxlerSessionError);
+        assert.equal(error.reason, "hosting-banned");
+        return true;
+      });
+      assert.equal(relay.stats().changeRequests, 0, "no change is sent on a banned session");
+    } finally {
+      session.stop();
+    }
+  });
+});
+
 test("a relay that goes silent becomes a session failure, not a stall", async () => {
   await withRelay({ silentAfterLogin: true }, async (relay) => {
     const session = await connect(relay, { silenceMs: 200 });

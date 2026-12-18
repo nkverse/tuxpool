@@ -35,6 +35,7 @@ import {
 import { IpLedger } from "./ip-ledger.ts";
 import { SupplyTracker } from "./supply.ts";
 import { FakeRelay, type FakeChange } from "./tuxler/fake-relay.ts";
+import { TuxlerSessionError } from "./tuxler/control.ts";
 
 const EMAIL = "operator@example.test";
 const PASSWORD = "correct-horse-battery";
@@ -270,6 +271,49 @@ function rotateCommand(arg: string): CommandRecord {
     result: null,
   };
 }
+
+test("a hosting-banned bucket stops the slot without recycling or spending a change", async () => {
+  const relay = await FakeRelay.start({ changes: distinctChanges(3), tunnelHosts: TUNNELS });
+  try {
+    const result = await runSlot({
+      ...slotOptions(relay, {
+        bucketReader: async () => {
+          throw new TuxlerSessionError(
+            "hosting-banned",
+            "the relay marked this egress IP as hosting (BANNED_IP_HOSTING); exit traffic is blocked",
+          );
+        },
+      }),
+    });
+    assert.equal(result.recycle, false);
+    assert.equal(result.reason, "hosting-banned");
+    assert.equal(result.changesSpent, 0);
+    assert.equal(result.leasable, 0);
+    assert.equal(relay.stats().changeRequests, 0, "no relay session or change is started");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a hosting ban during the build stops the slot after one root", async () => {
+  const relay = await FakeRelay.start({
+    hostingBan: true,
+    changes: [{ kind: "silent" }],
+    changesUsed: 0,
+    changesLimit: 10,
+    tunnelHosts: TUNNELS,
+  });
+  try {
+    const result = await runSlot(slotOptions(relay, { roots: 3, branch: 2 }));
+    assert.equal(result.recycle, false);
+    assert.equal(result.reason, "hosting-banned");
+    assert.equal(result.changesSpent, 0);
+    assert.equal(result.leasable, 0);
+    assert.equal(relay.stats().loginAttempts, 1, "a banned root does not start another root");
+  } finally {
+    await relay.close();
+  }
+});
 
 test("a shadowed build root is replaced by a fresh Root tree instead of ending build-failed", async () => {
   const relay = await FakeRelay.start({

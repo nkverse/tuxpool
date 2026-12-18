@@ -17,7 +17,7 @@
  * `BucketUnreadableError` instead of handing back an all-null bucket that a caller
  * would mistake for a fresh one.
  */
-import { startSession, type SessionSnapshot } from "./tuxler/control.ts";
+import { TuxlerSessionError, startSession, type SessionSnapshot } from "./tuxler/control.ts";
 
 export interface BucketState {
   /** The address the relay sees this client from — not the machine's LAN IP. */
@@ -93,6 +93,11 @@ export async function readBucketFromSession(
   const deadline = Date.now() + Math.max(0, waitMs);
   for (;;) {
     const snapshot = session.snapshot();
+    // A hosting ban is a named refusal, not an unreadable bucket: the runner
+    // must stop without spending a change, not recycle onto another banned VM.
+    if (snapshot.failure?.reason === "hosting-banned") {
+      throw new TuxlerSessionError("hosting-banned", snapshot.failure.message);
+    }
     if (
       snapshot.clientIp !== null &&
       snapshot.account.changesUsed !== null &&

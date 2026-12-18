@@ -35,6 +35,7 @@ export type SessionFailureReason =
   | "echo-failed"
   | "second-connection-failed"
   | "login-rejected"
+  | "hosting-banned"
   | "relay-silent"
   | "socket-closed";
 
@@ -415,6 +416,12 @@ export async function startSession(options: SessionOptions): Promise<TuxlerSessi
       if (waiter.predicate(frame)) waiter.settle(frame);
     }
     options.onFrame?.(frame);
+    if (frame.tag === "BANNED_IP_HOSTING") {
+      fail(
+        "hosting-banned",
+        "the relay marked this egress IP as hosting (BANNED_IP_HOSTING); exit traffic is blocked",
+      );
+    }
   };
 
   const silenceMs = options.silenceMs ?? state.timevalSeconds * 1_000;
@@ -474,8 +481,8 @@ export async function startSession(options: SessionOptions): Promise<TuxlerSessi
   ): Promise<ChangeOutcome> => {
     if (state.phase !== "connected") {
       throw new TuxlerSessionError(
-        "socket-closed",
-        "the relay session is not connected; no change was sent",
+        state.failure?.reason ?? "socket-closed",
+        state.failure?.message ?? "the relay session is not connected; no change was sent",
       );
     }
     const pending = waitForFrame((frame) => isChangeReplyTag(frame.tag), timeoutMs);

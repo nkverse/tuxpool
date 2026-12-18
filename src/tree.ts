@@ -18,7 +18,7 @@ import net from "node:net";
 import { once } from "node:events";
 import type { Duplex } from "node:stream";
 
-import { startSession, type TuxlerSession } from "./tuxler/control.ts";
+import { TuxlerSessionError, startSession, type TuxlerSession } from "./tuxler/control.ts";
 import {
   XorSocket,
   exitTunnelDialer,
@@ -310,6 +310,8 @@ export interface TreeReport {
   uniqueIps: number;
   changesSpent: number;
   failures: Record<string, number>;
+  /** True when the relay answered this egress with `BANNED_IP_HOSTING`. */
+  hostingBanned: boolean;
   byDepth: Array<{ depth: number; nodes: number; ready: number }>;
   exits: Array<{
     id: string;
@@ -672,6 +674,7 @@ export class TreeBuilder {
   private readonly startedAt = Date.now();
   private readonly probeEndpoint: ProbeEndpoint | null;
   private sequence = 0;
+  private hostingBanned = false;
 
   constructor(options: TreeOptions) {
     this.options = {
@@ -997,6 +1000,22 @@ export class TreeBuilder {
       try {
         outcome = await session.requestChange(request, this.options.changeTimeoutMs);
       } catch (error) {
+        if (error instanceof TuxlerSessionError && error.reason === "hosting-banned") {
+          // The relay refuses exit traffic from a hosting/datacenter egress.
+          // No retry or reopen changes that, and no metered change was accepted,
+          // so give the reservation back and surface the named refusal.
+          changes?.release(paying);
+          this.hostingBanned = true;
+          this.fail("hosting-banned");
+          this.emit(
+            node.id,
+            "refused",
+            "hosting-banned: the relay blocks exit traffic from this egress IP",
+          );
+          node.status = "dead";
+          node.lastError = "hosting-banned";
+          return false;
+        }
         // Silence is not a refusal, and cannot be proved unmetered, so the probe
         // family's own measurement applies: each attempt costs one Change. Charge
         // it here — never silently — but record no strike: silence says nothing
@@ -1287,6 +1306,18 @@ export class TreeBuilder {
       // is the first honest reading of the bucket its siblings and children spend.
       if (parent !== null) await this.seedBucket(parent, session);
     } catch (error) {
+      if (error instanceof TuxlerSessionError && error.reason === "hosting-banned") {
+        this.hostingBanned = true;
+        this.fail("hosting-banned");
+        node.status = "dead";
+        node.lastError = "hosting-banned";
+        this.emit(
+          id,
+          "refused",
+          "hosting-banned: the relay blocks exit traffic from this egress IP",
+        );
+        return null;
+      }
       node.status = "dead";
       node.lastError = `login:${(error as Error).message}`;
       this.fail("login");
@@ -1393,6 +1424,7 @@ export class TreeBuilder {
       ).size,
       changesSpent: nodes.reduce((total, node) => total + node.changesSpent, 0),
       failures: { ...this.failures },
+      hostingBanned: this.hostingBanned,
       byDepth,
       exits: readyExits.map((node) => ({
         id: node.id,
