@@ -79,6 +79,12 @@ jobs:
           cache: npm
       - run: npm ci
 
+      - name: Select egress proxy
+        env:
+          TUXLER_USERNAME: ${{ secrets.TUXLER_USERNAME }}
+          TUXLER_PASSWD: ${{ secrets.TUXLER_PASSWD }}
+        run: npm run probe:sweep -- --write-env
+
       - name: Write relay SSH key
         env:
           TUXPOOL_RELAY_SSH_KEY: ${{ secrets.TUXPOOL_RELAY_SSH_KEY }}
@@ -95,8 +101,8 @@ jobs:
         env:
           TUXLER_USERNAME: ${{ secrets.TUXLER_USERNAME }}
           TUXLER_PASSWD: ${{ secrets.TUXLER_PASSWD }}
-          # Optional egress proxy for direct Tuxler sockets; blank dials directly.
-          TUXLER_PROXY: ${{ secrets.TUXLER_PROXY }}
+          # TUXLER_PROXY comes from the Select egress proxy step's $GITHUB_ENV
+          # export; defining it here would override that export.
           # The pool Durable Object: shared dedupe and the cockpit command channel.
           TUXPOOL_POOL_URL: ${{ vars.TUXPOOL_POOL_URL }}
           TUXPOOL_POOL_TOKEN: ${{ secrets.TUXPOOL_POOL_TOKEN }}

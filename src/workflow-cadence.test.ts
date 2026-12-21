@@ -49,6 +49,28 @@ test("the runner's recycle output matches the live-evidence workflow's guard", (
   );
 });
 
+test("both slot workflows sweep an egress proxy before the runner and do not shadow it", () => {
+  for (const name of ["slot.yml", "live-slot.yml"]) {
+    const text = readFileSync(join(here, "..", ".github", "workflows", name), "utf8");
+    const sweep = text.indexOf("- name: Select egress proxy");
+    const runner = text.indexOf("- id: run");
+    assert.ok(sweep !== -1, `${name} must have a Select egress proxy step`);
+    assert.ok(runner !== -1, `${name} must have a runner step`);
+    assert.ok(sweep < runner, `${name} must sweep the egress proxy before the runner`);
+    const step = text.slice(sweep, runner);
+    assert.match(step, /TUXLER_USERNAME:\s*\$\{\{\s*secrets\.TUXLER_USERNAME\s*\}\}/);
+    assert.match(step, /TUXLER_PASSWD:\s*\$\{\{\s*secrets\.TUXLER_PASSWD\s*\}\}/);
+    assert.match(step, /npm run probe:sweep -- --write-env/);
+  }
+  const slotRunStep = runStep(readFileSync(workflow, "utf8"));
+  assert.doesNotMatch(
+    slotRunStep,
+    /^\s*TUXLER_PROXY:/m,
+    "slot.yml's runner env must not define TUXLER_PROXY: it would override the " +
+      "proxy exported to GITHUB_ENV by the sweep step",
+  );
+});
+
 test("the slot workflow never re-dispatches itself", () => {
   const text = readFileSync(workflow, "utf8");
 

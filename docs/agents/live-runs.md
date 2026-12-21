@@ -159,9 +159,11 @@ The api log is `/home/cipherlogs/Repos/AI/cpaa/logs/api.log`.
   currently sends no positive `UNBANNED_IP_HOSTING` frame even on residential egress;
   absence of `BANNED_IP_HOSTING` through a short settle window is the login-only pass
   signal, and the slot's own exit probe proves real exit traffic.
-- Production `slot.yml` accepts an optional `TUXLER_PROXY` repository secret as a
-  direct override for the runner's direct Tuxler sockets; blank keeps direct egress.
-  It does not run the sweep.
+- Production `slot.yml` runs the same `Select egress proxy` sweep before the
+  runner on every dispatch, so each production slot cycle dials Tuxler through a
+  fresh unbanned proxy exported as `TUXLER_PROXY` in `$GITHUB_ENV`; the runner step
+  must not redefine `TUXLER_PROXY` (a step-level env value would override the
+  exported proxy). No manual `TUXLER_PROXY` secret is required.
 - One Slot on `ubuntu-latest`, one real egress Bucket, **no pool connection**: it sets no
   `TUXPOOL_POOL_URL` / `TUXPOOL_POOL_TOKEN`, so there is no shared dedupe, no cockpit channel
   and no production state touched. It also sets none of the Gateway relay settings and no
