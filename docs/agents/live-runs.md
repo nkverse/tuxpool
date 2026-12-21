@@ -143,16 +143,19 @@ The api log is `/home/cipherlogs/Repos/AI/cpaa/logs/api.log`.
 - Before the runner step, every cycle runs `Select egress proxy`: `npm run
   probe:sweep -- --write-env` reads this runner's direct egress IP (ipify/ipwho, no
   Tuxler credentials), fetches stormsia's free proxy list, tests up to 60 candidates
-  (four at a time in concurrent batches, three relay-host attempts per candidate)
-  with login-only Tuxler sessions (zero Changes), and exports the first proxy whose
-  session returns login/account frames + `YOUR_IP` with no `BANNED_IP_HOSTING`
-  through the settle window, `YOUR_IP` different from the runner's direct egress
-  IP, and a fresh bucket on that egress IP (`changesUsed === 0`; the runner refuses
-  any bucket with changes already spent, so a proxy that already spent its bucket
-  is skipped instead of recycling forever) as `TUXLER_PROXY` in `$GITHUB_ENV`. A
-  passing login slower than 30 s is
-  rejected, and the proxy must also carry one fresh second connection to Tuxler's
-  entry host before it is accepted; otherwise the sweep moves to the next candidate.
+  (six at a time through a concurrent worker pool, three relay-host attempts per
+  candidate) with login-only Tuxler sessions (zero Changes), and exports the first
+  proxy whose session returns login/account frames + `YOUR_IP` with no
+  `BANNED_IP_HOSTING` through the settle window, `YOUR_IP` different from the
+  runner's direct egress IP, and a fresh bucket on that egress IP
+  (`changesUsed === 0`; the runner refuses any bucket with changes already spent,
+  so a proxy that already spent its bucket is skipped instead of recycling
+  forever) as `TUXLER_PROXY` in `$GITHUB_ENV`. In production the step also reads
+  the pool snapshot and excludes a running slot's previous bucket egress IP, so a
+  flaky proxy that failed without spending a change is not picked again on the
+  next dispatch. A passing login slower than 30 s is rejected, and the proxy must
+  carry three consecutive fresh connections to Tuxler's entry host before it is
+  accepted; otherwise the sweep moves to the next candidate.
   Feed `out_ip` is logged for visibility but
   is not trusted (multi-exit proxies advertise stale values). Rows with a non-empty
   `auth_pass` use the feed's real proxy credentials, and the full credential URL is
