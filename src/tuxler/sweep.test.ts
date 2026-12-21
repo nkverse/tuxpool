@@ -230,6 +230,8 @@ test("login/account/YOUR_IP with no BANNED and a non-direct IP passes and stops 
   assert.equal(stops.count, 1);
   assert.equal(confirmCalls, 1);
   assert.deepEqual(starts[0]?.proxy, { protocol: "socks5", host: "192.0.2.1", port: 1080 });
+  assert.equal(starts[0]?.maxConnectAttempts, 3);
+  assert.equal(starts[0]?.connectTimeoutMs, 10_000);
 });
 
 test("a bucket that already spent changes is rejected as spent, not accepted", async () => {
@@ -377,6 +379,32 @@ test("sweepCandidates skips a candidate whose fresh connection check fails", asy
   assert.equal(outcome.results.length, 2);
   assert.match(lines[0]!, /verdict=error .* detail="fresh connection check failed/);
   assert.match(lines[1]!, /verdict=unbanned .* ok=yes/);
+});
+
+test("sweepCandidates probes concurrent batches and stops after the first passing batch", async () => {
+  const candidates = [1, 2, 3, 4].map((n) =>
+    candidate({ proxy: { protocol: "socks5", host: `192.0.2.${n}`, port: 1080 } }),
+  );
+  const started: string[] = [];
+  const outcome = await sweepCandidates(candidates, {
+    concurrency: 2,
+    probe: async (current) => {
+      started.push(current.url);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const ok = current.url.includes("192.0.2.2:");
+      return {
+        candidate: current,
+        verdict: ok ? "unbanned" : "banned",
+        observedIp: current.proxy.host,
+        ok,
+        detail: null,
+        ms: 5,
+      };
+    },
+  });
+  assert.deepEqual(started, [candidates[0]!.url, candidates[1]!.url]);
+  assert.equal(outcome.winner, candidates[1]);
+  assert.equal(outcome.results.length, 2);
 });
 
 test("a stale feed out_ip is accepted when YOUR_IP differs from the direct egress IP", async () => {

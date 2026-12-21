@@ -5,9 +5,12 @@
  *
  *   npm run probe:sweep
  *   npm run probe:sweep -- --limit 20
+ *   npm run probe:sweep -- --concurrency 4
  *   npm run probe:sweep -- --write-env   # export TUXLER_PROXY to $GITHUB_ENV
  *
- * Pass condition: login and account frames arrived, no BANNED_IP_HOSTING arrived
+ * Candidates are probed in small concurrent batches so a 60-candidate sweep does
+ * not spend ten minutes waiting on dead proxies one at a time. Pass condition:
+ * login and account frames arrived, no BANNED_IP_HOSTING arrived
  * through the settle window, YOUR_IP is not this runner's own direct egress IP
  * (the proxy actually carried the session), and the bucket on that egress IP is
  * fresh (`changesUsed === 0`, matching the runner's spent-bucket check). The
@@ -19,8 +22,11 @@
 import { appendFileSync } from "node:fs";
 import {
   STORMSIA_FEED_URL,
+  SWEEP_DEFAULT_CONCURRENCY,
   SWEEP_DEFAULT_CONFIRM_TIMEOUT_MS,
+  SWEEP_DEFAULT_CONNECT_TIMEOUT_MS,
   SWEEP_DEFAULT_LIMIT,
+  SWEEP_DEFAULT_MAX_CONNECT_ATTEMPTS,
   SWEEP_DEFAULT_MAX_PROBE_MS,
   SWEEP_DEFAULT_STAGE_TIMEOUT_MS,
   SWEEP_DEFAULT_VERDICT_TIMEOUT_MS,
@@ -53,12 +59,21 @@ if (!email || !password) {
 }
 
 const limit = positiveInt("--limit", SWEEP_DEFAULT_LIMIT);
+const concurrency = positiveInt("--concurrency", SWEEP_DEFAULT_CONCURRENCY);
 const verdictTimeoutMs = positiveInt("--verdict-timeout-ms", SWEEP_DEFAULT_VERDICT_TIMEOUT_MS);
 const stageTimeoutMs = positiveInt("--stage-timeout-ms", SWEEP_DEFAULT_STAGE_TIMEOUT_MS);
 const maxProbeMs = positiveInt("--max-probe-ms", SWEEP_DEFAULT_MAX_PROBE_MS);
 const confirmTimeoutMs = positiveInt(
   "--confirm-timeout-ms",
   SWEEP_DEFAULT_CONFIRM_TIMEOUT_MS,
+);
+const maxConnectAttempts = positiveInt(
+  "--max-connect-attempts",
+  SWEEP_DEFAULT_MAX_CONNECT_ATTEMPTS,
+);
+const connectTimeoutMs = positiveInt(
+  "--connect-timeout-ms",
+  SWEEP_DEFAULT_CONNECT_TIMEOUT_MS,
 );
 const feedUrl = arg("--feed", process.env.TUXLER_SWEEP_FEED ?? STORMSIA_FEED_URL);
 const writeEnv = process.argv.includes("--write-env");
@@ -102,7 +117,7 @@ try {
 const candidates = selectSweepCandidates(feed, limit);
 console.log(
   `sweep: feed=${feedUrl} rows=${Array.isArray(feed) ? feed.length : "?"} ` +
-    `selected=${candidates.length} limit=${limit}`,
+    `selected=${candidates.length} limit=${limit} concurrency=${concurrency}`,
 );
 if (candidates.length === 0) {
   console.error("sweep: no usable SOCKS5/HTTP proxy candidate in the feed");
@@ -119,8 +134,11 @@ const { winner, results } = await sweepCandidates(candidates, {
       stageTimeoutMs,
       maxProbeMs,
       confirmTimeoutMs,
+      maxConnectAttempts,
+      connectTimeoutMs,
     }),
   log: (line) => console.log(line),
+  concurrency,
 });
 
 if (winner === null) {

@@ -142,7 +142,8 @@ The api log is `/home/cipherlogs/Repos/AI/cpaa/logs/api.log`.
 
 - Before the runner step, every cycle runs `Select egress proxy`: `npm run
   probe:sweep -- --write-env` reads this runner's direct egress IP (ipify/ipwho, no
-  Tuxler credentials), fetches stormsia's free proxy list, tests up to 30 candidates
+  Tuxler credentials), fetches stormsia's free proxy list, tests up to 60 candidates
+  (four at a time in concurrent batches, three relay-host attempts per candidate)
   with login-only Tuxler sessions (zero Changes), and exports the first proxy whose
   session returns login/account frames + `YOUR_IP` with no `BANNED_IP_HOSTING`
   through the settle window, `YOUR_IP` different from the runner's direct egress
