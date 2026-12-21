@@ -729,3 +729,60 @@ Residential or self-hosted egress is required for working exits.
 **Consequence:** the session fails with `hosting-banned` on `BANNED_IP_HOSTING`;
 bucket reading, the tree and the runner surface that named refusal, stop the slot
 without recycling, and spend no change on the banned egress.
+
+## 18. Stage 1 proxy sweep: free-list egress through Tuxler (2026-12-21)
+
+Login-only sweep through stormsia's free proxy list, run locally with
+`node --env-file-if-exists=../../.env --import tsx scripts/probe-sweep.mts --limit 30`
+from worktree `ticket/egress-proxy`. Each candidate is one Tuxler login with the
+session dialing Tuxler directly through the candidate proxy (`TUXLER_PROXY`
+transport); **0 Tuxler changes** are spent.
+
+Direct residential `probe:ban` on the same day showed Tuxler currently sends no
+positive hosting frame at all:
+
+```
+state=connected handshake=1686 ms clientIp=41.142.173.169
+frames: ACCOUNT_INFO CONNECT_LIST IPLIST IP_SHARING_STATE I_AM_ALIVE LIMITS_INFO
+        LOGIN_FINISHED MAC_VERSION_PORT_BLOCK MAKE_SECOND_CONNECTION
+        MAKE_TEST_ME_MAGIC PREMIUM_INFO REPORT_POLICY RESET_INFO TIMEVAL
+        USER_AGENT YOUR_IP
+```
+
+There is no `UNBANNED_IP_HOSTING` in a residential login; only a hosting egress gets
+a verdict (`BANNED_IP_HOSTING`, §17). Therefore Stage 1 passes a candidate when
+login and account frames arrive, no `BANNED_IP_HOSTING` arrives through a 250 ms
+settle window after `YOUR_IP`, and `YOUR_IP` equals the feed's advertised `out_ip`.
+
+An earlier 30-candidate sweep under the original strict `UNBANNED_IP_HOSTING`
+rule recorded 6 full logins with matching `YOUR_IP` and no ban (e.g. Korea Telecom
+`socks5://183.106.215.208:1080` → `59.24.42.101`), 1 `BANNED_IP_HOSTING` (Datacamp
+`socks5://65.21.252.66:10805`), 23 proxy CONNECT/timeout errors and 0
+`UNBANNED_IP_HOSTING` frames. Re-run with the settled pass rule:
+
+```
+sweep: feed=https://raw.githubusercontent.com/stormsia/proxy-list/main/data/proxies.json rows=714 selected=30 limit=30
+sweep 1/30 socks5://5.255.109.35:1080 country=NL asn="The Infrastructure Group B.V." class=consumer uptime=77.0 rtt=13187ms verdict=error observed=? expected=5.255.109.35 ok=no ms=3997 detail="proxy socks5://5.255.109.35:1080 CONNECT server1.ipsharkk.com:29990 failed: SOCKS5 CONNECT refused: TTL expired"
+sweep 2/30 socks5://171.253.93.203:1080 country=VN asn="Viettel Group" class=consumer uptime=75.8 rtt=8669ms verdict=error observed=? expected=116.96.43.233 ok=no ms=15000 detail="connect to 171.253.93.203:1080 timed out"
+sweep 3/30 http://72.56.73.23:80 country=NL asn="SPRINTLINK" class=consumer uptime=97.1 rtt=634ms verdict=error observed=? expected=72.56.73.23 ok=no ms=3457 detail="proxy http://72.56.73.23:80 CONNECT server1.ipsharkk.com:29990 failed: HTTP proxy CONNECT refused with status 503"
+sweep 4/30 socks5://171.253.88.221:1088 country=VN asn="FPT Telecom Company" class=consumer uptime=63.8 rtt=15552ms verdict=mismatch observed=116.96.43.233 expected=58.186.113.25 ok=no ms=27464 detail="YOUR_IP 116.96.43.233 does not equal advertised out_ip 58.186.113.25"
+sweep 5/30 socks5://65.21.252.66:10805 country=US asn="Datacamp Limited" class=consumer uptime=62.5 rtt=2727ms verdict=no-verdict observed=? expected=149.40.50.106 ok=no ms=49418 detail="no login/account/YOUR_IP without BANNED_IP_HOSTING within 12000 ms (frames: CONNECT_LIST,MAKE_TEST_ME_MAGIC,MAKE_SECOND_CONNECTION,LOGIN_FINISHED,ACCOUNT_INFO,LIMITS_INFO,PREMIUM_INFO,RESET_INFO)"
+sweep 6/30 http://64.188.29.191:8080 country=US asn="MADGEN-01" class=consumer uptime=94.8 rtt=973ms verdict=error observed=? expected=64.188.29.191 ok=no ms=350 detail="proxy http://64.188.29.191:8080 CONNECT server1.ipsharkk.com:29990 failed: HTTP proxy CONNECT refused with status 400"
+sweep 7/30 socks5://121.169.46.116:1090 country=KR asn="Korea Telecom" class=consumer uptime=61.7 rtt=2461ms verdict=unbanned observed=121.169.46.116 expected=121.169.46.116 ok=yes ms=12254
+winner: socks5://121.169.46.116:1090
+```
+
+**What it shows:**
+
+- Free residential-looking proxies can complete a full Tuxler login as the runner's
+  egress: candidate 7 logged in through `socks5://121.169.46.116:1090`, and Tuxler's
+  `YOUR_IP` was the proxy's advertised `121.169.46.116`.
+- The login-only pass gate catches leaks and bans: candidate 4 was rejected because
+  `YOUR_IP` (`116.96.43.233`) did not match the feed's advertised `out_ip`
+  (`58.186.113.25`); candidate 5 (Datacamp) was a hosting/cloud ASN and did not
+  yield a clean login; candidate 3 (`http://72.56.73.23:80`) refused `CONNECT` to
+  Tuxler port 29990 with HTTP 503.
+- The sorted candidate list ranked consumer-looking ASNs first, sampled SOCKS5 and
+  HTTP CONNECT (2:1), and stopped at the first pass after 7 of 30 candidates.
+- Cost: **0 Tuxler changes**. Stage 2 (`live-slot.yml` production-shaped run) is
+  pending the branch push/dispatch review gate.

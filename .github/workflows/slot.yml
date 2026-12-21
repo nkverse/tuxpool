@@ -95,6 +95,8 @@ jobs:
         env:
           TUXLER_USERNAME: ${{ secrets.TUXLER_USERNAME }}
           TUXLER_PASSWD: ${{ secrets.TUXLER_PASSWD }}
+          # Optional egress proxy for direct Tuxler sockets; blank dials directly.
+          TUXLER_PROXY: ${{ secrets.TUXLER_PROXY }}
           # The pool Durable Object: shared dedupe and the cockpit command channel.
           TUXPOOL_POOL_URL: ${{ vars.TUXPOOL_POOL_URL }}
           TUXPOOL_POOL_TOKEN: ${{ secrets.TUXPOOL_POOL_TOKEN }}

@@ -10,6 +10,7 @@
     "probe:depth": "node --env-file-if-exists=.env.local --import tsx scripts/probe-depth.mts",
     "probe:us": "node --env-file-if-exists=.env.local --import tsx scripts/probe-us.mts",
     "probe:ban": "node --env-file-if-exists=.env.local --import tsx scripts/probe-ban.mts",
+    "probe:sweep": "node --env-file-if-exists=.env --env-file-if-exists=.env.local --import tsx scripts/probe-sweep.mts",
     "probe:logins": "node --env-file-if-exists=.env.local --import tsx scripts/probe-logins.mts",
     "probe:nesting": "node --env-file-if-exists=.env.local --import tsx scripts/probe-nesting.mts",
     "probe:lifetime": "node --env-file-if-exists=.env.local --import tsx scripts/probe-lifetime.mts",

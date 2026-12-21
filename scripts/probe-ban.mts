@@ -3,6 +3,7 @@
  * Costs zero changes.
  */
 import { startSession } from "../src/tuxler/control.ts";
+import { formatProxyLabel, readProxyEnv, type ProxyConfig } from "../src/tuxler/proxy.ts";
 
 const email = process.env.TUXLER_USERNAME ?? process.env.TUXLER_EMAIL;
 const password = process.env.TUXLER_PASSWD ?? process.env.TUXLER_PASSWORD;
@@ -10,6 +11,22 @@ if (!email || !password) {
   console.error("missing TUXLER_USERNAME / TUXLER_PASSWD");
   process.exit(1);
 }
+
+function arg(name: string, fallback: string): string {
+  const index = process.argv.indexOf(name);
+  return index === -1 ? fallback : (process.argv[index + 1] ?? fallback);
+}
+
+let proxy: ProxyConfig | undefined;
+try {
+  proxy = readProxyEnv(arg("--proxy", process.env.TUXLER_PROXY ?? ""));
+} catch (error) {
+  console.error(
+    `invalid --proxy / TUXLER_PROXY: ${error instanceof Error ? error.message : String(error)}`,
+  );
+  process.exit(1);
+}
+if (proxy !== undefined) console.log(`proxy: ${formatProxyLabel(proxy)}`);
 
 const interesting = new Set([
   "LIMITS_INFO",
@@ -26,6 +43,7 @@ const session = await startSession({
   port: 29_990,
   email,
   password,
+  ...(proxy === undefined ? {} : { proxy }),
   onFrame: (frame) => {
     if (interesting.has(frame.tag)) console.log(`<= ${frame.tag} ${frame.details.slice(0, 200)}`);
   },

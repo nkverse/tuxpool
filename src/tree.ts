@@ -14,13 +14,13 @@
  *   - a change that gets no reply is silence, not refusal -> reconnect and retry
  *   - a parent that cannot carry a tunnel wastes every child login -> gate it
  */
-import net from "node:net";
-import { once } from "node:events";
 import type { Duplex } from "node:stream";
 
 import { TuxlerSessionError, startSession, type TuxlerSession } from "./tuxler/control.ts";
+import type { ProxyConfig } from "./tuxler/proxy.ts";
 import {
   XorSocket,
+  dialEndpoint,
   exitTunnelDialer,
   tunneledTransport,
   type EndpointResolver,
@@ -115,6 +115,8 @@ export interface TreeOptions {
   relayHost?: string;
   /** Where `serverN.ipsharkk.com` resolves. Identity in production; loopback in tests. */
   resolveEndpoint?: EndpointResolver;
+  /** Dial every direct Tuxler socket through this proxy; parent-exit hops stay tunneled. */
+  proxy?: ProxyConfig;
   /** 0..3. 0 is a single root exit. */
   depth?: number;
   /** Child sessions per node. The relay was measured at >=5 concurrent tunnels per exit. */
@@ -601,23 +603,16 @@ const SEED_BUCKET_WAIT_MS = 2_000;
 export async function dialThrough(
   exits: ExitRef[],
   target: ExitRef,
-  connectTimeoutMs = 9_000,
+  connectTimeoutMs?: number,
+  proxy?: ProxyConfig,
 ): Promise<Duplex> {
   const first = exits[0] ?? target;
-  const raw = net.connect({ host: first.host, port: first.port });
-  raw.setNoDelay(true);
-  raw.setKeepAlive(true, 15_000);
-  await Promise.race([
-    once(raw, "connect"),
-    new Promise<never>((_resolve, reject) => {
-      const timer = setTimeout(() => {
-        raw.destroy();
-        reject(new Error(`connect to ${first.host}:${first.port} timed out`));
-      }, connectTimeoutMs);
-      raw.once("connect", () => clearTimeout(timer));
-      raw.once("error", () => clearTimeout(timer));
-    }),
-  ]);
+  const timeoutMs = connectTimeoutMs ?? (proxy === undefined ? 9_000 : 15_000);
+  const raw = await dialEndpoint(
+    { host: first.host, port: first.port },
+    timeoutMs,
+    proxy,
+  );
 
   let stream: Duplex = new XorSocket(raw);
   const hops = [...exits.slice(1), target];
@@ -651,13 +646,14 @@ export class TreeBuilder {
   private readonly options: Required<
     Omit<
       TreeOptions,
-      "onEvent" | "ledger" | "silenceMs" | "changes" | "resolveEndpoint" | "probe" | "supply" | "supplyConfirmedBySettlement"
+      "onEvent" | "ledger" | "silenceMs" | "changes" | "resolveEndpoint" | "proxy" | "probe" | "supply" | "supplyConfirmedBySettlement"
     >
   > & {
     onEvent: (e: TreeEvent) => void;
     silenceMs?: number;
     changes?: ChangeLedger;
     resolveEndpoint?: EndpointResolver;
+    proxy?: ProxyConfig;
     probe?: ProbeFn;
     supply?: SupplyTracker;
     supplyConfirmedBySettlement?: boolean;
@@ -780,7 +776,10 @@ export class TreeBuilder {
           relayHosts: [exit.host],
           exitPort: exit.port,
           ...(resolve === undefined ? {} : { resolve }),
-          ...(node.parent === null ? {} : { dial: (target) => dialThrough(path, target) }),
+          ...(this.options.proxy === undefined ? {} : { proxy: this.options.proxy }),
+          ...(node.parent === null
+            ? {}
+            : { dial: (target) => dialThrough(path, target, undefined, this.options.proxy) }),
         }),
       );
     }
@@ -842,7 +841,8 @@ export class TreeBuilder {
       country: this.options.country,
       endpoint: this.probeEndpoint,
       timeoutMs: PROBE_TIMEOUT_MS,
-      dial: (target) => dialThrough(this.lineage(node.id), target),
+      dial: (target) =>
+        dialThrough(this.lineage(node.id), target, undefined, this.options.proxy),
     };
     try {
       return await probe(input);
@@ -908,9 +908,14 @@ export class TreeBuilder {
       silenceMs: this.options.silenceMs,
       changeTimeoutMs: this.options.changeTimeoutMs,
       resolveEndpoint: this.options.resolveEndpoint,
+      ...(this.options.proxy === undefined ? {} : { proxy: this.options.proxy }),
       ...(node.parent === null
         ? {}
-        : { transport: tunneledTransport((target) => dialThrough(path, target)) }),
+        : {
+            transport: tunneledTransport((target) =>
+              dialThrough(path, target, undefined, this.options.proxy),
+            ),
+          }),
     });
   }
 

@@ -10,7 +10,6 @@
  * because the protocol demands it, then read and thrown away: peer traffic is not
  * served.
  */
-import net from "node:net";
 import type { Duplex } from "node:stream";
 import { ControlReader, encodeClientFrame, type Frame } from "./frames";
 import {
@@ -25,7 +24,8 @@ import {
   emptyAccountState,
   type TuxlerAccountState,
 } from "./account";
-import { directTransport, type EndpointResolver, type Transport } from "./transport";
+import { dialEndpoint, directTransport, type EndpointResolver, type Transport } from "./transport";
+import type { ProxyConfig } from "./proxy";
 
 export type SessionFailureReason =
   | "credential-missing"
@@ -114,6 +114,8 @@ export interface SessionOptions {
    * bucket passes a factory that tunnels through its parent exit.
    */
   transport?: (host: string) => Transport;
+  /** Dial direct sockets (control, second socket, conformance probes) via this proxy. */
+  proxy?: ProxyConfig;
   onFrame?: (frame: Frame) => void;
 }
 
@@ -151,26 +153,42 @@ function parseProbeTargets(details: string): ProbeTarget[] {
  * failure here is a `BADEXT`, not a crash: the probes only prove the client can
  * reach the internet.
  */
-function runProbe(target: ProbeTarget, timeoutMs: number): Promise<boolean> {
+function runProbe(target: ProbeTarget, timeoutMs: number, proxy?: ProxyConfig): Promise<boolean> {
   return new Promise((resolve) => {
     let response = "";
     let settled = false;
-    const socket = net.connect({ host: target.host, port: target.port });
+    let socket: Awaited<ReturnType<typeof dialEndpoint>> | null = null;
     const finish = (ok: boolean) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      socket.destroy();
+      socket?.destroy();
       resolve(ok);
     };
     const timer = setTimeout(() => finish(false), timeoutMs);
-    socket.on("connect", () => socket.write(Buffer.from(target.request, "latin1")));
-    socket.on("data", (chunk: Buffer) => {
-      response += chunk.toString("latin1");
-    });
-    socket.on("end", () => finish(response.includes(target.match)));
-    socket.on("close", () => finish(response.includes(target.match)));
-    socket.on("error", () => finish(false));
+    void (async () => {
+      try {
+        const opened = await dialEndpoint(
+          { host: target.host, port: target.port },
+          timeoutMs,
+          proxy,
+        );
+        if (settled) {
+          opened.destroy();
+          return;
+        }
+        socket = opened;
+        opened.on("data", (chunk: Buffer) => {
+          response += chunk.toString("latin1");
+        });
+        opened.on("end", () => finish(response.includes(target.match)));
+        opened.on("close", () => finish(response.includes(target.match)));
+        opened.on("error", () => finish(false));
+        opened.write(Buffer.from(target.request, "latin1"));
+      } catch {
+        finish(false);
+      }
+    })();
   });
 }
 
@@ -236,7 +254,10 @@ export async function startSession(options: SessionOptions): Promise<TuxlerSessi
     const targets = parseProbeTargets(challenge.details);
     if (targets.length === 0) throw new Error("the conformance frame carried no targets");
     options.onFrame?.(challenge);
-    const verdicts = await Promise.all(targets.map((target) => runProbe(target, 8_000)));
+    const probeTimeoutMs = options.proxy === undefined ? 8_000 : 12_000;
+    const verdicts = await Promise.all(
+      targets.map((target) => runProbe(target, probeTimeoutMs, options.proxy)),
+    );
     let testEnd = "<message>TEST_END<details>";
     for (const [index, target] of targets.entries()) {
       testEnd +=
@@ -580,6 +601,7 @@ async function dialSecond(
     host,
     port: options.port,
     resolve: options.resolveEndpoint,
+    ...(options.proxy === undefined ? {} : { proxy: options.proxy }),
   });
   return transport.openSecond(port);
 }
@@ -611,6 +633,7 @@ async function openControl(
         host: target,
         port: options.port,
         resolve: options.resolveEndpoint,
+        ...(options.proxy === undefined ? {} : { proxy: options.proxy }),
       });
     let socket: Duplex;
     try {

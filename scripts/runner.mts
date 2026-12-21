@@ -19,6 +19,7 @@ import { RemoteRegistry } from "../src/pool/remote-registry.ts";
 import { SlotChannel } from "../src/pool/slot-channel.ts";
 import { runSlot } from "../src/runner.ts";
 import { readRunnerSecrets } from "../src/runner-secrets.ts";
+import { formatProxyLabel, readProxyEnv, type ProxyConfig } from "../src/tuxler/proxy.ts";
 import {
   GATEWAY_LEASE_SOCKET_CAP_ENV,
   GATEWAY_SWEEP_MS_ENV,
@@ -54,6 +55,16 @@ function output(key: string, value: string) {
 }
 
 const log = (line: string) => console.log(line);
+
+let proxy: ProxyConfig | undefined;
+try {
+  proxy = readProxyEnv(process.env.TUXLER_PROXY);
+} catch (error) {
+  console.error(
+    `invalid TUXLER_PROXY: ${error instanceof Error ? error.message : String(error)}`,
+  );
+  process.exit(1);
+}
 
 const poolUrl = process.env.TUXPOOL_POOL_URL ?? "";
 const { poolToken, leaseSecret } = readRunnerSecrets();
@@ -183,12 +194,14 @@ const holdMinutes = Number(arg("--hold", "30"));
 // grep. `unset` means the env override was absent or malformed and the
 // library default applies downstream (rotateBelow's seven lives in
 // `src/rotation.ts`); branch/roots/holdMinutes carry this script's arg
-// defaults above. No credentials, URLs or host addresses are echoed.
+// defaults above. No credentials are echoed: the proxy is shown only as a
+// credential-free protocol/host/port label.
 log(
   `runner config: branch=${branch} roots=${roots} holdMinutes=${holdMinutes} ` +
     `refillBudget=${Number.isFinite(refillBudget) && refillBudget > 0 ? refillBudget : "unset"} ` +
     `rotateBelow=${Number.isFinite(rotateBelow) ? rotateBelow : "unset"} ` +
-    `probeIntervalMs=${Number.isFinite(probeIntervalMs) && probeIntervalMs > 0 ? probeIntervalMs : "unset"}`,
+    `probeIntervalMs=${Number.isFinite(probeIntervalMs) && probeIntervalMs > 0 ? probeIntervalMs : "unset"} ` +
+    `proxy=${proxy === undefined ? "direct" : formatProxyLabel(proxy)}`,
 );
 
 const result = await runSlot({
@@ -209,6 +222,7 @@ const result = await runSlot({
   ...(Number.isFinite(rotateBelow) ? { rotateBelow } : {}),
   ...(Number.isFinite(refillBudget) && refillBudget > 0 ? { refillBudget } : {}),
   ...(registry === undefined ? {} : { registry }),
+  ...(proxy === undefined ? {} : { proxy }),
   ...(channel === undefined ? {} : { report: (report) => channel.report(report) }),
   ...(tunnel === undefined ? {} : { tunnel }),
   ...(relayOptions === undefined ? {} : { relay: relayOptions }),

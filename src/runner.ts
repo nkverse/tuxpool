@@ -25,6 +25,7 @@ import { startPublisher, type Publisher, type RelayPublishOptions } from "./tunn
 import type { TunnelConfig } from "./tunnel.ts";
 import type { PoolRegistry } from "./pool/registry.ts";
 import type { EndpointResolver } from "./tuxler/transport.ts";
+import type { ProxyConfig } from "./tuxler/proxy.ts";
 import { startGateway } from "./tuxler/gateway.ts";
 import type { SocksServer, TunnelDialer } from "./tuxler/socks.ts";
 import {
@@ -121,6 +122,8 @@ export interface SlotOptions {
   runId?: string | null;
   /** Where `serverN.ipsharkk.com` resolves; identity in production, loopback in tests. */
   resolveEndpoint?: EndpointResolver;
+  /** Dial every direct Tuxler socket through this proxy. */
+  proxy?: ProxyConfig;
   /** The live exit probe, injected so tests never touch the network. */
   probe?: ProbeFn;
   /**
@@ -259,6 +262,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       email: options.email,
       password: options.password,
       ...(options.relayHost === undefined ? {} : { relayHost: options.relayHost }),
+      ...(options.proxy === undefined ? {} : { proxy: options.proxy }),
     });
   } catch (error) {
     // Never spend against a bucket we could not read. A bad credential is
@@ -688,6 +692,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       ...(options.resolveEndpoint === undefined
         ? {}
         : { resolveEndpoint: options.resolveEndpoint }),
+      ...(options.proxy === undefined ? {} : { proxy: options.proxy }),
       ...(options.probe === undefined ? {} : { probe: options.probe }),
       onEvent: (event) => {
         if (event.kind === "ready" || event.kind === "dead" || event.kind === "refused") {

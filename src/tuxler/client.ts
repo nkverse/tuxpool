@@ -8,6 +8,7 @@
  */
 import { startSession, TuxlerSessionError, type SessionSnapshot, type TuxlerSession } from "./control";
 import { tunneledTransport, type EndpointResolver } from "./transport";
+import type { ProxyConfig } from "./proxy";
 import type { AsnLookup } from "./validate";
 import type { TunnelDialer } from "./socks";
 import {
@@ -59,6 +60,8 @@ export interface TuxlerClientOptions {
   controlPort?: number;
   /** Where host names resolve. Identity in production; loopback in tests. */
   resolveEndpoint?: EndpointResolver;
+  /** Dial direct Tuxler sockets through this proxy. */
+  proxy?: ProxyConfig;
   /** Loopback bind for the control API. Any other host is refused. */
   health?: { host?: string; port?: number };
   /** The pool fills itself as soon as the session is connected. `false` runs the
@@ -199,6 +202,7 @@ export async function startTuxlerClient(options: TuxlerClientOptions = {}): Prom
       silenceMs: options.silenceMs,
       heartbeatSeconds: options.heartbeatSeconds,
       stageTimeoutMs: options.stageTimeoutMs,
+      ...(options.proxy === undefined ? {} : { proxy: options.proxy }),
       transport: link === null ? undefined : tunneledTransport(link.dial),
     });
 
@@ -237,6 +241,7 @@ export async function startTuxlerClient(options: TuxlerClientOptions = {}): Prom
           silenceMs: options.pool?.silenceMs,
           lookup: options.pool?.lookup,
           dial: options.pool?.dial,
+          ...(options.proxy === undefined ? {} : { proxy: options.proxy }),
           log: note,
           // A child is dialled through the exit it is opened over; a silent root is
           // replaced here, so the pool's replacement is the client's session too.
