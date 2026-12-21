@@ -888,4 +888,90 @@ winner: socks5://171.253.93.203:1080
 The login passed within the 30 s gate and the fresh second connection succeeded;
 the `ms` shown is total probe time including that confirmation.
 
-**Stage 2 re-run evidence:** pending re-dispatch after the reliability-gate commit.
+The next dispatch, [50869642753](https://github.com/nkverse/tuxpool/actions/runs/50869642753),
+found no passing proxy in 30 candidates (`slow=4 error=24 no-verdict=2`, **0 changes
+spent**); candidate 16 (`socks5://118.68.3.58:1080`) passed login but was rejected
+by the fresh connection check (`connect to 118.68.3.58:1080 timed out`). The
+stormsia feed refreshed shortly afterward (now 1094→1430 rows, with authenticated
+GTT rows near the top), so Stage 2 was re-dispatched.
+
+Cycle 1 of the successful chain, [50872624760](https://github.com/nkverse/tuxpool/actions/runs/50872624760)
+(commit `1c2a6623`), swept and ran a full slot on proxy egress `103.14.164.30`:
+
+```
+sweep: direct egress ip=172.210.6.70
+sweep: feed=https://raw.githubusercontent.com/stormsia/proxy-list/main/data/proxies.json rows=1430 selected=30 limit=30
+sweep 1/30 socks5://216.132.114.27:62000 country=US asn="GTT Communications Inc." class=consumer uptime=97.2 rtt=1691ms verdict=banned observed=? expected=216.132.114.27 ok=no ms=3430 detail="the relay marked this egress IP as hosting (BANNED_IP_HOSTING); exit traffic is blocked"
+sweep 2/30 socks5://103.14.164.30:42000 country=TH asn="AboveNet Communications Taiwan" class=consumer uptime=96.4 rtt=2960ms verdict=unbanned observed=103.14.164.30 expected=103.14.164.30 ok=yes ms=15439
+selected proxy=socks5://103.14.164.30:42000 (exported TUXLER_PROXY)
+runner config: branch=2 roots=3 holdMinutes=10 refillBudget=unset rotateBelow=250 probeIntervalMs=30000 proxy=socks5://103.14.164.30:42000
+egress ip 103.14.164.30 · tier unknown · used 0/10
+bucket allowance: 10 change(s)
+root 1/3: 3 ready, 3 leasable, 4 changes
+root 2/3: 3 ready, 3 leasable, 4 changes
+root 3/3: 3 ready, 3 leasable, 4 changes
+forest: 9 leasable, 9 unique IPs, 12 changes
+hold: 9 ready
+probe: 9 probed, 5 ok, 4 definitive, 0 timeout, 0 endpoint
+...
+hold: 18 ready
+rotate: own Bucket exhausted, 18 leasable under 250, recycling for a fresh egress IP
+recycle=yes
+reason=budget-exhausted
+egress_ip=103.14.164.30
+unique_ips=18
+leasable=18
+changes_spent=28
+```
+
+The Recycle step re-dispatched Cycle 2, [50874088203](https://github.com/nkverse/tuxpool/actions/runs/50874088203),
+which re-swept a different proxy and again reached a positive leasable count:
+
+```
+sweep: direct egress ip=20.80.93.209
+sweep: feed=https://raw.githubusercontent.com/stormsia/proxy-list/main/data/proxies.json rows=1452 selected=30 limit=30
+sweep 1/30 socks5://172.245.21.34:36253 country=US asn="Sky UK Limited" class=consumer uptime=100.0 rtt=1779ms verdict=unbanned observed=94.192.8.121 expected=94.192.8.121 ok=yes ms=6561
+selected proxy=socks5://172.245.21.34:36253 (exported TUXLER_PROXY)
+runner config: branch=2 roots=3 holdMinutes=10 refillBudget=unset rotateBelow=250 probeIntervalMs=30000 proxy=socks5://172.245.21.34:36253
+egress ip 94.192.8.121 · tier unknown · used 0/10
+bucket allowance: 10 change(s)
+forest: 8 leasable, 8 unique IPs, 13 changes
+hold: 8 ready
+probe: 8 probed, 7 ok, 1 definitive, 1 timeout, 0 endpoint
+...
+probe: 6 probed, 6 ok, 0 definitive, 0 timeout, 0 endpoint
+...
+hold: 9 ready
+rotate: own Bucket exhausted, 9 leasable under 250, recycling for a fresh egress IP
+recycle=yes
+reason=budget-exhausted
+egress_ip=94.192.8.121
+unique_ips=9
+leasable=9
+changes_spent=32
+```
+
+**What the Stage 2 chain shows:**
+
+- **A GitHub-hosted runner got an unbanned bucket through a free proxy.**
+  Cycle 1 selected `socks5://103.14.164.30:42000` at candidate 2/30 (candidate 1,
+  GTT, returned `BANNED_IP_HOSTING`), then the scheduler opened the session with
+  `egress ip 103.14.164.30`, `bucket allowance: 10 change(s)`, and spent it normally.
+- **Real exit traffic worked end-to-end.** Cycle 1 built `9 leasable, 9 unique IPs`
+  and its live probe reported `probe: 9 probed, 5 ok, 4 definitive, 0 timeout,
+  0 endpoint`; the runs ended with `leasable=18` (Cycle 1) and `leasable=9`
+  (Cycle 2). Cycle 2 briefly retired exits in two failed probe rounds, then
+  refilled and recovered to `probe: 6 probed, 6 ok` and `leasable=9`, which is
+  expected free-proxy/exit volatility rather than a hosting ban.
+- **Both cycles re-swept and picked fresh proxies.** Cycle 1 used direct egress
+  `172.210.6.70` and proxy egress `103.14.164.30`; Cycle 2 used direct egress
+  `20.80.93.209` and proxy egress `94.192.8.121`. Every cycle's sweep
+  logged the direct-egress comparison, never logged credentials, and exported
+  `TUXLER_PROXY` into `$GITHUB_ENV`.
+- **The reliability gate works.** The prior run rejected slow logins (`slow=4`)
+  and a proxy that failed a fresh second connection (`candidate 16`), and the
+  first failed cycle run in §19 (`50863869366`) showed the gate's motivating
+  failure: a proxy that passed one slow login but could not carry the runner's
+  bucket read.
+- **Next gate (deferred):** durable rotation, paid/VPN egress, and the GCP
+  login-only probe. Stage 1 and Stage 2 proof are complete on free proxies.
