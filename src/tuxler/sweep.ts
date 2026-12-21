@@ -17,11 +17,16 @@
  * arrived through a short settle window after `YOUR_IP`, and `YOUR_IP` is NOT the
  * runner's own direct egress IP (the proxy actually carried the session; stormsia's
  * advertised `out_ip` is stale for multi-exit proxies and stays informational).
- * Stage 2 proves real exit traffic.
+ * A slow login is rejected, and after the login passes the proxy must carry one
+ * fresh second connection to Tuxler's entry host (the runner immediately needs
+ * further connections; a free proxy that works once can stall the slot's bucket
+ * read). Stage 2 proves real exit traffic.
  */
 import net from "node:net";
-import { TuxlerSessionError, startSession } from "./control";
+import { TuxlerSessionError, startSession, type TuxlerSession } from "./control";
+import { ControlReader } from "./frames";
 import {
+  connectViaProxy,
   formatProxyLabel,
   formatProxyUrl,
   type ProxyConfig,
@@ -34,6 +39,8 @@ export const STORMSIA_FEED_URL =
 export const SWEEP_DEFAULT_LIMIT = 30;
 export const SWEEP_DEFAULT_VERDICT_TIMEOUT_MS = 12_000;
 export const SWEEP_DEFAULT_STAGE_TIMEOUT_MS = 25_000;
+export const SWEEP_DEFAULT_MAX_PROBE_MS = 30_000;
+export const SWEEP_DEFAULT_CONFIRM_TIMEOUT_MS = 12_000;
 const SWEEP_DEFAULT_SETTLE_MS = 250;
 
 export interface SweepCandidate {
@@ -154,7 +161,7 @@ export function selectSweepCandidates(
   return selected;
 }
 
-type SweepVerdict = "unbanned" | "banned" | "mismatch" | "no-verdict" | "error";
+type SweepVerdict = "unbanned" | "banned" | "mismatch" | "slow" | "no-verdict" | "error";
 
 export interface CandidateResult {
   candidate: SweepCandidate;
@@ -176,8 +183,14 @@ export interface ProbeCandidateOptions {
   stageTimeoutMs?: number;
   /** How long to keep watching for a late BANNED_IP_HOSTING after YOUR_IP. */
   settleMs?: number;
+  /** Reject a passing login slower than this; 0 disables the speed gate. */
+  maxProbeMs?: number;
+  /** Deadline for the post-login fresh connection check. */
+  confirmTimeoutMs?: number;
   /** Test seam: defaults to the real Tuxler session starter. */
   start?: typeof startSession;
+  /** Test seam: defaults to a real fresh proxied Tuxler control connection. */
+  confirmConnection?: (candidate: SweepCandidate, timeoutMs: number) => Promise<void>;
 }
 
 function judgeUnbanned(
@@ -210,6 +223,94 @@ function judgeUnbanned(
   };
 }
 
+async function waitForLoginVerdict(
+  session: TuxlerSession,
+  candidate: SweepCandidate,
+  ownIp: string,
+  started: number,
+  verdictTimeoutMs: number,
+  settleMs: number,
+): Promise<CandidateResult> {
+  const deadline = Date.now() + verdictTimeoutMs;
+  let clearSince: number | null = null;
+  let lastFrames: string[] = [];
+  for (;;) {
+    const snapshot = session.snapshot();
+    lastFrames = snapshot.frames;
+    if (
+      snapshot.frames.includes("BANNED_IP_HOSTING") ||
+      snapshot.failure?.reason === "hosting-banned"
+    ) {
+      return {
+        candidate,
+        verdict: "banned",
+        observedIp: snapshot.clientIp,
+        ok: false,
+        detail: snapshot.failure?.message ?? "BANNED_IP_HOSTING",
+        ms: Date.now() - started,
+      };
+    }
+    if (snapshot.state !== "connected") {
+      return {
+        candidate,
+        verdict: "error",
+        observedIp: snapshot.clientIp,
+        ok: false,
+        detail: snapshot.failure?.message ?? `session ended (${snapshot.state}) before a verdict`,
+        ms: Date.now() - started,
+      };
+    }
+    const ready =
+      snapshot.frames.includes("LOGIN_FINISHED") &&
+      snapshot.frames.includes("YOUR_IP") &&
+      snapshot.clientIp !== null &&
+      (snapshot.account.changesLimit !== null || snapshot.frames.includes("LIMITS_INFO"));
+    if (ready) {
+      clearSince ??= Date.now();
+      if (Date.now() - clearSince >= settleMs) {
+        return judgeUnbanned(candidate, snapshot.clientIp!, started, ownIp);
+      }
+    } else {
+      clearSince = null;
+    }
+    if (Date.now() >= deadline) {
+      const frames = lastFrames.join(",");
+      return {
+        candidate,
+        verdict: "no-verdict",
+        observedIp: snapshot.clientIp,
+        ok: false,
+        detail: `no login/account/YOUR_IP without BANNED_IP_HOSTING within ${verdictTimeoutMs} ms (frames: ${frames || "none"})`,
+        ms: Date.now() - started,
+      };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+async function checkFreshProxyConnection(
+  candidate: SweepCandidate,
+  host: string,
+  port: number,
+  timeoutMs: number,
+): Promise<void> {
+  const deadline = Date.now() + Math.max(1, timeoutMs);
+  const socket = await connectViaProxy(
+    candidate.proxy,
+    { host, port },
+    Math.max(1, deadline - Date.now()),
+  );
+  const reader = new ControlReader(socket, {
+    frameTimeoutMs: Math.max(1, deadline - Date.now()),
+  });
+  try {
+    await reader.nextFrame(Math.max(1, deadline - Date.now()));
+  } finally {
+    reader.destroy();
+    socket.destroy();
+  }
+}
+
 /** Log in through one proxy and wait for Tuxler's hosting verdict. Zero changes. */
 export async function probeCandidateViaTuxler(
   candidate: SweepCandidate,
@@ -219,73 +320,31 @@ export async function probeCandidateViaTuxler(
   const verdictTimeoutMs = options.verdictTimeoutMs ?? SWEEP_DEFAULT_VERDICT_TIMEOUT_MS;
   const stageTimeoutMs = options.stageTimeoutMs ?? SWEEP_DEFAULT_STAGE_TIMEOUT_MS;
   const settleMs = options.settleMs ?? SWEEP_DEFAULT_SETTLE_MS;
+  const maxProbeMs = options.maxProbeMs ?? SWEEP_DEFAULT_MAX_PROBE_MS;
+  const confirmTimeoutMs =
+    options.confirmTimeoutMs ?? SWEEP_DEFAULT_CONFIRM_TIMEOUT_MS;
+  const host = options.host ?? "server1.ipsharkk.com";
+  const port = options.port ?? 29_990;
+  let loginResult: CandidateResult;
   try {
     const start = options.start ?? startSession;
     const session = await start({
-      host: options.host ?? "server1.ipsharkk.com",
-      port: options.port ?? 29_990,
+      host,
+      port,
       email: options.email,
       password: options.password,
       proxy: candidate.proxy,
       stageTimeoutMs,
     });
     try {
-      const deadline = Date.now() + verdictTimeoutMs;
-      let clearSince: number | null = null;
-      let lastFrames: string[] = [];
-      for (;;) {
-        const snapshot = session.snapshot();
-        lastFrames = snapshot.frames;
-        if (
-          snapshot.frames.includes("BANNED_IP_HOSTING") ||
-          snapshot.failure?.reason === "hosting-banned"
-        ) {
-          return {
-            candidate,
-            verdict: "banned",
-            observedIp: snapshot.clientIp,
-            ok: false,
-            detail: snapshot.failure?.message ?? "BANNED_IP_HOSTING",
-            ms: Date.now() - started,
-          };
-        }
-        if (snapshot.state !== "connected") {
-          return {
-            candidate,
-            verdict: "error",
-            observedIp: snapshot.clientIp,
-            ok: false,
-            detail:
-              snapshot.failure?.message ?? `session ended (${snapshot.state}) before a verdict`,
-            ms: Date.now() - started,
-          };
-        }
-        const ready =
-          snapshot.frames.includes("LOGIN_FINISHED") &&
-          snapshot.frames.includes("YOUR_IP") &&
-          snapshot.clientIp !== null &&
-          (snapshot.account.changesLimit !== null || snapshot.frames.includes("LIMITS_INFO"));
-        if (ready) {
-          clearSince ??= Date.now();
-          if (Date.now() - clearSince >= settleMs) {
-            return judgeUnbanned(candidate, snapshot.clientIp!, started, options.ownIp);
-          }
-        } else {
-          clearSince = null;
-        }
-        if (Date.now() >= deadline) {
-          const frames = lastFrames.join(",");
-          return {
-            candidate,
-            verdict: "no-verdict",
-            observedIp: snapshot.clientIp,
-            ok: false,
-            detail: `no login/account/YOUR_IP without BANNED_IP_HOSTING within ${verdictTimeoutMs} ms (frames: ${frames || "none"})`,
-            ms: Date.now() - started,
-          };
-        }
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
+      loginResult = await waitForLoginVerdict(
+        session,
+        candidate,
+        options.ownIp,
+        started,
+        verdictTimeoutMs,
+        settleMs,
+      );
     } finally {
       session.stop();
     }
@@ -309,6 +368,32 @@ export async function probeCandidateViaTuxler(
       ms: Date.now() - started,
     };
   }
+  if (!loginResult.ok) return loginResult;
+  if (maxProbeMs > 0 && loginResult.ms > maxProbeMs) {
+    return {
+      ...loginResult,
+      verdict: "slow",
+      ok: false,
+      detail: `login-only probe took ${loginResult.ms} ms, over the ${maxProbeMs} ms limit`,
+    };
+  }
+  try {
+    const confirm =
+      options.confirmConnection ??
+      ((current: SweepCandidate, timeoutMs: number) =>
+        checkFreshProxyConnection(current, host, port, timeoutMs));
+    await confirm(candidate, confirmTimeoutMs);
+  } catch (error) {
+    return {
+      candidate,
+      verdict: "error",
+      observedIp: loginResult.observedIp,
+      ok: false,
+      detail: `fresh connection check failed: ${error instanceof Error ? error.message : String(error)}`,
+      ms: Date.now() - started,
+    };
+  }
+  return { ...loginResult, ms: Date.now() - started };
 }
 
 function oneLine(text: string): string {

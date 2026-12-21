@@ -9,14 +9,18 @@
  *
  * Pass condition: login and account frames arrived, no BANNED_IP_HOSTING arrived
  * through the settle window, and YOUR_IP is not this runner's own direct egress
- * IP (the proxy actually carried the session). Feed `out_ip` is logged for
- * visibility only. Exits 1 when no candidate passes, so a workflow step can fail
- * before any Tuxler change is spent. Proxy credentials are never logged.
+ * IP (the proxy actually carried the session). The login must also finish within
+ * `--max-probe-ms` and the proxy must carry one fresh second connection to the
+ * Tuxler entry host. Feed `out_ip` is logged for visibility only. Exits 1 when no
+ * candidate passes, so a workflow step can fail before any Tuxler change is
+ * spent. Proxy credentials are never logged.
  */
 import { appendFileSync } from "node:fs";
 import {
   STORMSIA_FEED_URL,
+  SWEEP_DEFAULT_CONFIRM_TIMEOUT_MS,
   SWEEP_DEFAULT_LIMIT,
+  SWEEP_DEFAULT_MAX_PROBE_MS,
   SWEEP_DEFAULT_STAGE_TIMEOUT_MS,
   SWEEP_DEFAULT_VERDICT_TIMEOUT_MS,
   fetchOwnEgressIp,
@@ -50,6 +54,11 @@ if (!email || !password) {
 const limit = positiveInt("--limit", SWEEP_DEFAULT_LIMIT);
 const verdictTimeoutMs = positiveInt("--verdict-timeout-ms", SWEEP_DEFAULT_VERDICT_TIMEOUT_MS);
 const stageTimeoutMs = positiveInt("--stage-timeout-ms", SWEEP_DEFAULT_STAGE_TIMEOUT_MS);
+const maxProbeMs = positiveInt("--max-probe-ms", SWEEP_DEFAULT_MAX_PROBE_MS);
+const confirmTimeoutMs = positiveInt(
+  "--confirm-timeout-ms",
+  SWEEP_DEFAULT_CONFIRM_TIMEOUT_MS,
+);
 const feedUrl = arg("--feed", process.env.TUXLER_SWEEP_FEED ?? STORMSIA_FEED_URL);
 const writeEnv = process.argv.includes("--write-env");
 
@@ -107,6 +116,8 @@ const { winner, results } = await sweepCandidates(candidates, {
       ownIp,
       verdictTimeoutMs,
       stageTimeoutMs,
+      maxProbeMs,
+      confirmTimeoutMs,
     }),
   log: (line) => console.log(line),
 });

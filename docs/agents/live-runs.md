@@ -146,7 +146,10 @@ The api log is `/home/cipherlogs/Repos/AI/cpaa/logs/api.log`.
   with login-only Tuxler sessions (zero Changes), and exports the first proxy whose
   session returns login/account frames + `YOUR_IP` with no `BANNED_IP_HOSTING`
   through the settle window and `YOUR_IP` different from the runner's direct egress
-  IP as `TUXLER_PROXY` in `$GITHUB_ENV`. Feed `out_ip` is logged for visibility but
+  IP as `TUXLER_PROXY` in `$GITHUB_ENV`. A passing login slower than 30 s is
+  rejected, and the proxy must also carry one fresh second connection to Tuxler's
+  entry host before it is accepted; otherwise the sweep moves to the next candidate.
+  Feed `out_ip` is logged for visibility but
   is not trusted (multi-exit proxies advertise stale values). Rows with a non-empty
   `auth_pass` use the feed's real proxy credentials, and the full credential URL is
   written silently to `$GITHUB_ENV`; logs only ever print the credential-free

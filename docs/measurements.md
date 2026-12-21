@@ -846,4 +846,46 @@ login and returned the named `BANNED_IP_HOSTING` verdict instead of failing with
 "requires username/password", and candidate 2 passed with `YOUR_IP=66.80.2.252`
 different from the direct egress `41.142.173.169`.
 
-**Stage 2 re-run evidence:** pending re-dispatch after the fix commit.
+The next dispatch, [50863869366](https://github.com/nkverse/tuxpool/actions/runs/50863869366)
+(commit `8c6d2957`), swept and selected a proxy but the slot failed bucket read;
+both cycles spent **0 Tuxler changes**:
+
+```
+sweep: direct egress ip=130.131.119.176
+sweep: feed=https://raw.githubusercontent.com/stormsia/proxy-list/main/data/proxies.json rows=925 selected=30 limit=30
+sweep 1/30 socks5://45.61.188.134:44499 country=US asn="PONYNET" class=consumer uptime=86.1 rtt=3081ms verdict=banned observed=? expected=2605:6404:18a:67b6:8c60:a76c:4dd8:cd75 ok=no ms=3925 detail="the relay marked this egress IP as hosting (BANNED_IP_HOSTING); exit traffic is blocked"
+sweep 2/30 socks5://171.253.93.203:1080 country=VN asn="Viettel Group" class=consumer uptime=76.1 rtt=3752ms verdict=error observed=? expected=171.224.214.93 ok=no ms=15010 detail="connect to 171.253.93.203:1080 timed out"
+sweep 3/30 http://64.188.29.191:8080 country=US asn="MADGEN-01" class=consumer uptime=94.8 rtt=805ms verdict=error observed=? expected=64.188.29.191 ok=no ms=107 detail="proxy http://64.188.29.191:8080 CONNECT server1.ipsharkk.com:29990 failed: HTTP proxy CONNECT refused with status 400"
+sweep 4/30 socks5://171.253.93.203:1088 country=VN asn="Viettel Group" class=consumer uptime=65.7 rtt=3143ms verdict=unbanned observed=171.253.93.203 expected=117.7.83.190 ok=yes ms=37787 detail="feed out_ip 117.7.83.190 differs from observed 171.253.93.203 (accepted: YOUR_IP is not direct egress)"
+selected proxy=socks5://171.253.93.203:1088 (exported TUXLER_PROXY)
+runner config: branch=2 roots=3 holdMinutes=10 refillBudget=unset rotateBelow=250 probeIntervalMs=30000 proxy=socks5://171.253.93.203:1088
+bucket read failed: connect to 171.253.93.203:1088 timed out
+recycle=yes reason=bucket-unreadable egress_ip=unknown unique_ips=0 leasable=0 changes_spent=0
+```
+
+Its auto-recycled Cycle 2 ([run 50864270686](https://github.com/nkverse/tuxpool/actions/runs/50864270686))
+re-swept (`direct egress ip=74.179.102.246`, rows=964), picked the same proxy at
+4/30 after `ms=43307`, then failed `bucket read failed: proxy
+socks5://171.253.93.203:1088 CONNECT server17.ipsharkk.com:31155 failed: SOCKS5
+method choice timed out`, again `reason=bucket-unreadable`, 0 changes.
+
+**What the failed slot run showed and changed:** the proxy passed one slow login
+(38–43 s) but stalled on the runner's next connection. The sweep now rejects a
+login slower than 30 s and, after a passing login, requires one fresh second
+proxied connection to Tuxler's entry host before accepting the proxy; if that check
+fails, the sweep continues to the next candidate.
+
+Local rerun of the reliability-gated sweep on the same day (0 Tuxler changes;
+credentials never printed):
+
+```
+sweep: direct egress ip=41.142.173.169
+sweep: feed=https://raw.githubusercontent.com/stormsia/proxy-list/main/data/proxies.json rows=878 selected=30 limit=30
+sweep 1/30 socks5://171.253.93.203:1080 country=VN asn="Viettel Group" class=consumer uptime=76.1 rtt=3752ms verdict=unbanned observed=171.253.88.221 expected=171.224.214.93 ok=yes ms=35443 detail="feed out_ip 171.224.214.93 differs from observed 171.253.88.221 (accepted: YOUR_IP is not direct egress)"
+winner: socks5://171.253.93.203:1080
+```
+
+The login passed within the 30 s gate and the fresh second connection succeeded;
+the `ms` shown is total probe time including that confirmation.
+
+**Stage 2 re-run evidence:** pending re-dispatch after the reliability-gate commit.

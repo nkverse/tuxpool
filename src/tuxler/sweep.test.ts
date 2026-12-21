@@ -5,8 +5,9 @@
  * metadata and dial with no auth; rows with a non-empty `auth_pass` use the real
  * credentials silently. Tuxler now sends no positive hosting frame, so a
  * candidate passes when login/account frames and YOUR_IP arrived, no
- * BANNED_IP_HOSTING arrived through the settle window, and YOUR_IP is not this
- * runner's own direct egress IP. Feed `out_ip` is informational only.
+ * BANNED_IP_HOSTING arrived through the settle window, YOUR_IP is not this
+ * runner's own direct egress IP, the login is not too slow, and the proxy
+ * carries a fresh second connection. Feed `out_ip` is informational only.
  */
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -192,6 +193,7 @@ const OWN_IP = "203.0.113.50";
 test("login/account/YOUR_IP with no BANNED and a non-direct IP passes and stops the session", async () => {
   const stops = { count: 0 };
   const starts: SessionOptions[] = [];
+  let confirmCalls = 0;
   const result = await probeCandidateViaTuxler(candidate(), {
     email: "e",
     password: "p",
@@ -208,13 +210,61 @@ test("login/account/YOUR_IP with no BANNED and a non-direct IP passes and stops 
         stops,
       );
     },
+    confirmConnection: async () => {
+      confirmCalls += 1;
+      // The login session is stopped before the fresh connection check.
+      assert.equal(stops.count, 1);
+    },
   });
   assert.equal(result.verdict, "unbanned");
   assert.equal(result.ok, true);
   assert.equal(result.observedIp, "192.0.2.1");
   assert.equal(result.detail, null);
   assert.equal(stops.count, 1);
+  assert.equal(confirmCalls, 1);
   assert.deepEqual(starts[0]?.proxy, { protocol: "socks5", host: "192.0.2.1", port: 1080 });
+});
+
+test("a failing fresh connection check rejects an otherwise clean login", async () => {
+  const stops = { count: 0 };
+  const result = await probeCandidateViaTuxler(candidate(), {
+    email: "e",
+    password: "p",
+    ownIp: OWN_IP,
+    verdictTimeoutMs: 500,
+    settleMs: 0,
+    start: async () =>
+      fakeSession([snapshot({ frames: CLEAR_FRAMES, clientIp: "192.0.2.1" })], stops),
+    confirmConnection: async () => {
+      throw new Error("SOCKS5 method choice timed out");
+    },
+  });
+  assert.equal(result.verdict, "error");
+  assert.equal(result.ok, false);
+  assert.equal(stops.count, 1);
+  assert.match(result.detail ?? "", /fresh connection check failed: SOCKS5 method choice timed out/);
+});
+
+test("a passing login slower than maxProbeMs is rejected without confirming", async () => {
+  const stops = { count: 0 };
+  let confirmCalls = 0;
+  const result = await probeCandidateViaTuxler(candidate(), {
+    email: "e",
+    password: "p",
+    ownIp: OWN_IP,
+    verdictTimeoutMs: 500,
+    settleMs: 50,
+    maxProbeMs: 10,
+    start: async () =>
+      fakeSession([snapshot({ frames: CLEAR_FRAMES, clientIp: "192.0.2.1" })], stops),
+    confirmConnection: async () => {
+      confirmCalls += 1;
+    },
+  });
+  assert.equal(result.verdict, "slow");
+  assert.equal(result.ok, false);
+  assert.equal(confirmCalls, 0);
+  assert.match(result.detail ?? "", /over the 10 ms limit/);
 });
 
 test("a matching YOUR_IP is not enough without the login/account frames", async () => {
@@ -232,6 +282,36 @@ test("a matching YOUR_IP is not enough without the login/account frames", async 
   assert.equal(result.ok, false);
 });
 
+test("sweepCandidates skips a candidate whose fresh connection check fails", async () => {
+  const first = candidate({ proxy: { protocol: "socks5", host: "192.0.2.1", port: 1080 } });
+  const second = candidate({ proxy: { protocol: "socks5", host: "192.0.2.2", port: 1080 } });
+  const stops = { count: 0 };
+  const confirmations: string[] = [];
+  const lines: string[] = [];
+  const outcome = await sweepCandidates([first, second], {
+    probe: (current) =>
+      probeCandidateViaTuxler(current, {
+        email: "e",
+        password: "p",
+        ownIp: OWN_IP,
+        verdictTimeoutMs: 500,
+        settleMs: 0,
+        start: async () =>
+          fakeSession([snapshot({ frames: CLEAR_FRAMES, clientIp: current.proxy.host })], stops),
+        confirmConnection: async (confirmed) => {
+          confirmations.push(confirmed.url);
+          if (confirmed.url === first.url) throw new Error("SOCKS5 method choice timed out");
+        },
+      }),
+    log: (line) => lines.push(line),
+  });
+  assert.equal(outcome.winner, second);
+  assert.deepEqual(confirmations, [first.url, second.url]);
+  assert.equal(outcome.results.length, 2);
+  assert.match(lines[0]!, /verdict=error .* detail="fresh connection check failed/);
+  assert.match(lines[1]!, /verdict=unbanned .* ok=yes/);
+});
+
 test("a stale feed out_ip is accepted when YOUR_IP differs from the direct egress IP", async () => {
   const stops = { count: 0 };
   const result = await probeCandidateViaTuxler(candidate({ outIp: "192.0.2.99" }), {
@@ -242,6 +322,7 @@ test("a stale feed out_ip is accepted when YOUR_IP differs from the direct egres
     settleMs: 0,
     start: async () =>
       fakeSession([snapshot({ frames: CLEAR_FRAMES, clientIp: "198.51.100.7" })], stops),
+    confirmConnection: async () => {},
   });
   assert.equal(result.verdict, "unbanned");
   assert.equal(result.ok, true);
