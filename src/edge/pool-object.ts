@@ -256,6 +256,13 @@ const MAX_COMMANDS = 50;
  */
 export const RECONCILE_MS = 30_000;
 /**
+ * How long after a dispatch the alarm starts reading GitHub run evidence for an
+ * awaiting slot. A dispatched run normally appears within a second; after this
+ * grace, a completed/failed run is detected on the next alarm instead of being
+ * treated as alive until the full awaiting deadline.
+ */
+const AWAITING_EVIDENCE_GRACE_MS = 60_000;
+/**
  * How long one GitHub dispatch (or run-evidence read) may take before it is
  * abandoned. Dispatches run one after another in a reconcile pass, so a hung
  * call would otherwise stall every slot behind it; the bound turns it into a
@@ -2548,32 +2555,60 @@ export class PoolObject implements DurableObject {
     let changed = this.expireLeases(now);
     const justLost = new Set<string>();
 
-    // One evidence read serves every expired awaiting slot in this pass.
+    // One evidence read serves every awaiting slot that needs it in this pass.
     let evidenceRead = false;
     let evidence: LiveRun[] | null = null;
     for (const slot of Object.keys(this.state.slots)) {
       const view = this.state.slots[slot];
-      if (view === undefined || view.deadlineAt === null || now < view.deadlineAt) continue;
-      // A live GitHub run proves provisioning, however slow: roll the
-      // awaiting window forward instead of flipping a queued run to lost
-      // and dispatching a duplicate behind it. No evidence (a completed or
-      // absent run, an unreadable read) keeps the deadline as the backstop.
-      if (
+      if (view === undefined || view.deadlineAt === null) continue;
+      const expired = now >= view.deadlineAt;
+      const desiredRunning = (this.state.desired[slot]?.state ?? "running") === "running";
+      const awaiting =
         view.runtime === "awaiting-supervisor" &&
-        (this.state.desired[slot]?.state ?? "running") === "running"
+        desiredRunning &&
+        !view.connected &&
+        this.runnerSockets(slot).length === 0;
+      if (
+        awaiting &&
+        (expired || now - view.runtimeSince >= AWAITING_EVIDENCE_GRACE_MS)
       ) {
         if (!evidenceRead) {
           evidence = await this.liveGitHubRuns();
           evidenceRead = true;
         }
         const workflowSlot = slot.replace(/^slot-/, "");
-        if (evidence?.some((run) => isSlotRunAlive(run, workflowSlot))) {
-          if (this.applySlotTransition(slot, { type: "RUN_OBSERVED", at: now }, now)) {
-            changed = true;
+        const liveRun = evidence?.some((run) => isSlotRunAlive(run, workflowSlot));
+        if (liveRun) {
+          // A live GitHub run proves provisioning, however slow: at the
+          // deadline roll the window forward instead of flipping a queued run
+          // to lost and dispatching a duplicate behind it.
+          if (expired) {
+            if (this.applySlotTransition(slot, { type: "RUN_OBSERVED", at: now }, now)) {
+              changed = true;
+            }
+          }
+          continue;
+        }
+        if (!expired) {
+          // Before the deadline, a successful evidence read with no live run
+          // means the dispatched run already finished (for example, a failed
+          // proxy sweep). Drop the slot now instead of waiting out the full
+          // awaiting window. A failed read (`null`) stays on the deadline.
+          if (evidence !== null) {
+            if (this.applySlotTransition(slot, { type: "DISPATCH_FAILED", at: now }, now)) {
+              changed = true;
+              justLost.add(slot);
+              this.state.spawnLedger = reconcileRunnerMinutes(
+                this.state.spawnLedger,
+                slot,
+                now,
+              ).ledger;
+            }
           }
           continue;
         }
       }
+      if (!expired) continue;
       if (this.applySlotTransition(slot, { type: "DEADLINE_ELAPSED", at: now }, now)) {
         changed = true;
         justLost.add(slot);
