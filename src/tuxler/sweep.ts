@@ -14,16 +14,24 @@
  * `UNBANNED_IP_HOSTING` frame even on a direct residential login; it only sends
  * `BANNED_IP_HOSTING` for a hosting egress. So a candidate passes when login and
  * account frames arrived, the session stayed connected, no `BANNED_IP_HOSTING`
- * arrived through a short settle window after `YOUR_IP`, and `YOUR_IP` is NOT the
+ * arrived through a short settle window after `YOUR_IP`, `YOUR_IP` is NOT the
  * runner's own direct egress IP (the proxy actually carried the session; stormsia's
- * advertised `out_ip` is stale for multi-exit proxies and stays informational).
+ * advertised `out_ip` is stale for multi-exit proxies and stays informational),
+ * and the bucket on that egress IP is fresh (`changesUsed === 0`). The runner
+ * refuses any bucket with changes already spent (`egress-ip-reused`), so skipping
+ * spent buckets here keeps the sweep from reselecting a reused proxy every cycle.
  * A slow login is rejected, and after the login passes the proxy must carry one
  * fresh second connection to Tuxler's entry host (the runner immediately needs
  * further connections; a free proxy that works once can stall the slot's bucket
  * read). Stage 2 proves real exit traffic.
  */
 import net from "node:net";
-import { TuxlerSessionError, startSession, type TuxlerSession } from "./control";
+import {
+  TuxlerSessionError,
+  startSession,
+  type SessionSnapshot,
+  type TuxlerSession,
+} from "./control";
 import { ControlReader } from "./frames";
 import {
   connectViaProxy,
@@ -161,7 +169,14 @@ export function selectSweepCandidates(
   return selected;
 }
 
-type SweepVerdict = "unbanned" | "banned" | "mismatch" | "slow" | "no-verdict" | "error";
+type SweepVerdict =
+  | "unbanned"
+  | "banned"
+  | "spent"
+  | "mismatch"
+  | "slow"
+  | "no-verdict"
+  | "error";
 
 export interface CandidateResult {
   candidate: SweepCandidate;
@@ -195,10 +210,11 @@ export interface ProbeCandidateOptions {
 
 function judgeUnbanned(
   candidate: SweepCandidate,
-  observedIp: string,
+  snapshot: SessionSnapshot,
   started: number,
   ownIp: string,
 ): CandidateResult {
+  const observedIp = snapshot.clientIp!;
   if (observedIp === ownIp) {
     return {
       candidate,
@@ -206,6 +222,28 @@ function judgeUnbanned(
       observedIp,
       ok: false,
       detail: `YOUR_IP ${observedIp} equals the runner's direct egress IP; the proxy did not carry the session`,
+      ms: Date.now() - started,
+    };
+  }
+  const changesUsed = snapshot.account.changesUsed;
+  if (changesUsed === null) {
+    return {
+      candidate,
+      verdict: "no-verdict",
+      observedIp,
+      ok: false,
+      detail: "account frames did not report bucket usage (no ACCOUNT_INFO)",
+      ms: Date.now() - started,
+    };
+  }
+  if (changesUsed > 0) {
+    const limit = snapshot.account.changesLimit ?? "?";
+    return {
+      candidate,
+      verdict: "spent",
+      observedIp,
+      ok: false,
+      detail: `bucket on this egress IP has already spent its changes (used ${changesUsed}/${limit}); the runner refuses a spent bucket`,
       ms: Date.now() - started,
     };
   }
@@ -264,11 +302,12 @@ async function waitForLoginVerdict(
       snapshot.frames.includes("LOGIN_FINISHED") &&
       snapshot.frames.includes("YOUR_IP") &&
       snapshot.clientIp !== null &&
-      (snapshot.account.changesLimit !== null || snapshot.frames.includes("LIMITS_INFO"));
+      snapshot.account.changesUsed !== null &&
+      snapshot.account.changesLimit !== null;
     if (ready) {
       clearSince ??= Date.now();
       if (Date.now() - clearSince >= settleMs) {
-        return judgeUnbanned(candidate, snapshot.clientIp!, started, ownIp);
+        return judgeUnbanned(candidate, snapshot, started, ownIp);
       }
     } else {
       clearSince = null;

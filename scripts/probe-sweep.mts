@@ -8,12 +8,13 @@
  *   npm run probe:sweep -- --write-env   # export TUXLER_PROXY to $GITHUB_ENV
  *
  * Pass condition: login and account frames arrived, no BANNED_IP_HOSTING arrived
- * through the settle window, and YOUR_IP is not this runner's own direct egress
- * IP (the proxy actually carried the session). The login must also finish within
- * `--max-probe-ms` and the proxy must carry one fresh second connection to the
- * Tuxler entry host. Feed `out_ip` is logged for visibility only. Exits 1 when no
- * candidate passes, so a workflow step can fail before any Tuxler change is
- * spent. Proxy credentials are never logged.
+ * through the settle window, YOUR_IP is not this runner's own direct egress IP
+ * (the proxy actually carried the session), and the bucket on that egress IP is
+ * fresh (`changesUsed === 0`, matching the runner's spent-bucket check). The
+ * login must also finish within `--max-probe-ms` and the proxy must carry one
+ * fresh second connection to the Tuxler entry host. Feed `out_ip` is logged for
+ * visibility only. Exits 1 when no candidate passes, so a workflow step can fail
+ * before any Tuxler change is spent. Proxy credentials are never logged.
  */
 import { appendFileSync } from "node:fs";
 import {
