@@ -1,12 +1,12 @@
 /**
  * Candidate selection from the stormsia feed and the login-only verdict logic.
  *
- * The feed's `url`/`auth_user` fields are malformed (the country name becomes the
- * username with a null password), so selection ignores them and builds `ip:port`
- * candidates with no authentication. Tuxler now sends no positive hosting frame,
- * so a candidate passes when login/account frames and YOUR_IP arrived, no
- * BANNED_IP_HOSTING arrived through the settle window, and YOUR_IP equals the
- * feed's `out_ip`.
+ * Feed rows with a country-name `auth_user` and null `auth_pass` are bogus
+ * metadata and dial with no auth; rows with a non-empty `auth_pass` use the real
+ * credentials silently. Tuxler now sends no positive hosting frame, so a
+ * candidate passes when login/account frames and YOUR_IP arrived, no
+ * BANNED_IP_HOSTING arrived through the settle window, and YOUR_IP is not this
+ * runner's own direct egress IP. Feed `out_ip` is informational only.
  */
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -14,6 +14,7 @@ import { emptyAccountState } from "./account";
 import { TuxlerSessionError, type SessionOptions, type SessionSnapshot, type TuxlerSession } from "./control";
 import { formatProxyLabel, type ProxyConfig } from "./proxy";
 import {
+  fetchOwnEgressIp,
   formatCandidateResult,
   probeCandidateViaTuxler,
   selectSweepCandidates,
@@ -85,6 +86,47 @@ test("selectSweepCandidates filters, dedupes, ranks consumer ASNs and interleave
   assert.deepEqual(selectSweepCandidates("nope", 10), []);
 });
 
+test("selectSweepCandidates uses real auth silently and ignores country-name metadata", () => {
+  const authRow = row({
+    ip: "192.0.2.40",
+    port: 42000,
+    has_auth: true,
+    auth_user: "route164JIa2CBPxfy",
+    auth_pass: "VAwyJQX0iKMJiyCw5UVK9wGH",
+    url: "socks5://route164JIa2CBPxfy:VAwyJQX0iKMJiyCw5UVK9wGH@192.0.2.40:42000",
+    uptime_pct: 98,
+  });
+  const bogusRow = row({
+    ip: "192.0.2.41",
+    port: 1080,
+    has_auth: true,
+    auth_user: "Vietnam",
+    auth_pass: null,
+    url: "socks5://Vietnam@192.0.2.41:1080",
+    uptime_pct: 97,
+  });
+  const selected = selectSweepCandidates([bogusRow, authRow], 10);
+  assert.deepEqual(
+    selected.map((candidate) => candidate.url),
+    ["socks5://192.0.2.40:42000", "socks5://192.0.2.41:1080"],
+  );
+  const real = selected[0]!;
+  assert.deepEqual(real.proxy, {
+    protocol: "socks5",
+    host: "192.0.2.40",
+    port: 42000,
+    username: "route164JIa2CBPxfy",
+    password: "VAwyJQX0iKMJiyCw5UVK9wGH",
+  });
+  assert.equal(real.proxyUrl, "socks5://route164JIa2CBPxfy:VAwyJQX0iKMJiyCw5UVK9wGH@192.0.2.40:42000");
+  assert.equal(real.url.includes("route164JIa2CBPxfy"), false);
+  const bogus = selected[1]!;
+  assert.deepEqual(bogus.proxy, { protocol: "socks5", host: "192.0.2.41", port: 1080 });
+  assert.equal("username" in bogus.proxy, false);
+  assert.equal("password" in bogus.proxy, false);
+  assert.equal(bogus.proxyUrl, "socks5://192.0.2.41:1080");
+});
+
 function snapshot(overrides: Partial<SessionSnapshot> = {}): SessionSnapshot {
   return {
     state: "connected",
@@ -137,15 +179,23 @@ function candidate(overrides: Partial<SweepCandidate> = {}): SweepCandidate {
     asnClass: "consumer",
     ...overrides,
     url: overrides.url ?? formatProxyLabel(proxy),
+    proxyUrl:
+      overrides.proxyUrl ??
+      (proxy.username === undefined
+        ? formatProxyLabel(proxy)
+        : `${proxy.protocol}://${proxy.username}:${proxy.password ?? ""}@${proxy.host}:${proxy.port}`),
   };
 }
 
-test("login/account/YOUR_IP with no BANNED and a matching IP passes and stops the session", async () => {
+const OWN_IP = "203.0.113.50";
+
+test("login/account/YOUR_IP with no BANNED and a non-direct IP passes and stops the session", async () => {
   const stops = { count: 0 };
   const starts: SessionOptions[] = [];
   const result = await probeCandidateViaTuxler(candidate(), {
     email: "e",
     password: "p",
+    ownIp: OWN_IP,
     verdictTimeoutMs: 500,
     settleMs: 0,
     start: async (options) => {
@@ -162,6 +212,7 @@ test("login/account/YOUR_IP with no BANNED and a matching IP passes and stops th
   assert.equal(result.verdict, "unbanned");
   assert.equal(result.ok, true);
   assert.equal(result.observedIp, "192.0.2.1");
+  assert.equal(result.detail, null);
   assert.equal(stops.count, 1);
   assert.deepEqual(starts[0]?.proxy, { protocol: "socks5", host: "192.0.2.1", port: 1080 });
 });
@@ -171,6 +222,7 @@ test("a matching YOUR_IP is not enough without the login/account frames", async 
   const result = await probeCandidateViaTuxler(candidate(), {
     email: "e",
     password: "p",
+    ownIp: OWN_IP,
     verdictTimeoutMs: 60,
     settleMs: 0,
     start: async () =>
@@ -180,19 +232,37 @@ test("a matching YOUR_IP is not enough without the login/account frames", async 
   assert.equal(result.ok, false);
 });
 
-test("a different YOUR_IP is a mismatch, not a pass", async () => {
+test("a stale feed out_ip is accepted when YOUR_IP differs from the direct egress IP", async () => {
   const stops = { count: 0 };
   const result = await probeCandidateViaTuxler(candidate({ outIp: "192.0.2.99" }), {
     email: "e",
     password: "p",
+    ownIp: OWN_IP,
     verdictTimeoutMs: 500,
     settleMs: 0,
     start: async () =>
-      fakeSession([snapshot({ frames: CLEAR_FRAMES, clientIp: "192.0.2.1" })], stops),
+      fakeSession([snapshot({ frames: CLEAR_FRAMES, clientIp: "198.51.100.7" })], stops),
+  });
+  assert.equal(result.verdict, "unbanned");
+  assert.equal(result.ok, true);
+  assert.equal(result.observedIp, "198.51.100.7");
+  assert.match(result.detail ?? "", /feed out_ip 192\.0\.2\.99 differs from observed 198\.51\.100\.7/);
+});
+
+test("YOUR_IP equal to the runner's own direct egress IP is a mismatch, not a pass", async () => {
+  const stops = { count: 0 };
+  const result = await probeCandidateViaTuxler(candidate({ outIp: "192.0.2.99" }), {
+    email: "e",
+    password: "p",
+    ownIp: OWN_IP,
+    verdictTimeoutMs: 500,
+    settleMs: 0,
+    start: async () =>
+      fakeSession([snapshot({ frames: CLEAR_FRAMES, clientIp: OWN_IP })], stops),
   });
   assert.equal(result.verdict, "mismatch");
   assert.equal(result.ok, false);
-  assert.match(result.detail ?? "", /does not equal advertised out_ip/);
+  assert.match(result.detail ?? "", /equals the runner's direct egress IP/);
 });
 
 test("BANNED_IP_HOSTING is a named ban, including when startSession throws", async () => {
@@ -200,6 +270,7 @@ test("BANNED_IP_HOSTING is a named ban, including when startSession throws", asy
   const framed = await probeCandidateViaTuxler(candidate(), {
     email: "e",
     password: "p",
+    ownIp: OWN_IP,
     verdictTimeoutMs: 500,
     settleMs: 0,
     start: async () =>
@@ -221,6 +292,7 @@ test("BANNED_IP_HOSTING is a named ban, including when startSession throws", asy
   const thrown = await probeCandidateViaTuxler(candidate(), {
     email: "e",
     password: "p",
+    ownIp: OWN_IP,
     verdictTimeoutMs: 500,
     settleMs: 0,
     start: async () => {
@@ -234,6 +306,7 @@ test("BANNED_IP_HOSTING is a named ban, including when startSession throws", asy
   const late = await probeCandidateViaTuxler(candidate(), {
     email: "e",
     password: "p",
+    ownIp: OWN_IP,
     verdictTimeoutMs: 500,
     settleMs: 200,
     start: async () =>
@@ -259,6 +332,7 @@ test("a connected session with no verdict times out, and start errors are errors
   const timedOut = await probeCandidateViaTuxler(candidate(), {
     email: "e",
     password: "p",
+    ownIp: OWN_IP,
     verdictTimeoutMs: 60,
     settleMs: 0,
     start: async () => fakeSession([snapshot({ frames: ["TIMEVAL"] })], stops),
@@ -270,6 +344,7 @@ test("a connected session with no verdict times out, and start errors are errors
   const errored = await probeCandidateViaTuxler(candidate(), {
     email: "e",
     password: "p",
+    ownIp: OWN_IP,
     verdictTimeoutMs: 500,
     settleMs: 0,
     start: async () => {
@@ -279,6 +354,35 @@ test("a connected session with no verdict times out, and start errors are errors
   assert.equal(errored.verdict, "error");
   assert.equal(errored.ok, false);
   assert.match(errored.detail ?? "", /proxy handshake failed/);
+});
+
+test("fetchOwnEgressIp reads the first JSON IP, falls back to ipwho.is, and fails clearly", async () => {
+  const urls: string[] = [];
+  const fromFirst = await fetchOwnEgressIp((async (input: string | URL | Request) => {
+    urls.push(String(input));
+    return new Response(JSON.stringify({ ip: "203.0.113.10" }), { status: 200 });
+  }) as typeof fetch);
+  assert.equal(fromFirst, "203.0.113.10");
+  assert.deepEqual(urls, ["https://api.ipify.org?format=json"]);
+
+  const fallbackUrls: string[] = [];
+  const fromFallback = await fetchOwnEgressIp((async (input: string | URL | Request) => {
+    const url = String(input);
+    fallbackUrls.push(url);
+    if (url.includes("ipify")) return new Response("nope", { status: 503 });
+    return new Response(JSON.stringify({ ip: "203.0.113.11" }), { status: 200 });
+  }) as typeof fetch);
+  assert.equal(fromFallback, "203.0.113.11");
+  assert.equal(fallbackUrls.length, 2);
+
+  await assert.rejects(
+    fetchOwnEgressIp((async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("ipify")) return new Response(JSON.stringify({ ip: "not-an-ip" }), { status: 200 });
+      throw new Error("network down");
+    }) as typeof fetch),
+    /could not read this runner's direct egress IP.*no valid IP.*network down/,
+  );
 });
 
 test("sweepCandidates stops at the first pass and logs no proxy credentials", async () => {
@@ -330,6 +434,7 @@ test("sweepCandidates stops at the first pass and logs no proxy credentials", as
     log: (line) => lines.push(line),
   });
   assert.equal(outcome.winner, second);
+  assert.equal(outcome.winner?.proxyUrl, "socks5://192.0.2.2:1080");
   assert.equal(outcome.results.length, 2);
   assert.deepEqual(calls, [first.url, second.url]);
   assert.equal(lines.length, 2);

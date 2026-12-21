@@ -141,16 +141,21 @@ The api log is `/home/cipherlogs/Repos/AI/cpaa/logs/api.log`.
 ## What the run does
 
 - Before the runner step, every cycle runs `Select egress proxy`: `npm run
-  probe:sweep -- --write-env` fetches stormsia's free proxy list, tests up to 30
-  candidates with login-only Tuxler sessions (zero Changes), and exports the first
-  proxy that logs in with account frames + `YOUR_IP` equal to the feed's advertised
-  `out_ip` and no `BANNED_IP_HOSTING` as `TUXLER_PROXY` in `$GITHUB_ENV`. If none
-  passes, the step fails before the slot spends a Change. Each recycled cycle
-  re-runs the sweep for a fresh proxy. The same `npm run probe:sweep` runs locally
-  (with `.env` credentials) for Stage 1 evidence. Tuxler currently sends no positive
-  `UNBANNED_IP_HOSTING` frame even on residential egress; absence of
-  `BANNED_IP_HOSTING` through a short settle window is the login-only pass signal,
-  and the slot's own exit probe proves real exit traffic.
+  probe:sweep -- --write-env` reads this runner's direct egress IP (ipify/ipwho, no
+  Tuxler credentials), fetches stormsia's free proxy list, tests up to 30 candidates
+  with login-only Tuxler sessions (zero Changes), and exports the first proxy whose
+  session returns login/account frames + `YOUR_IP` with no `BANNED_IP_HOSTING`
+  through the settle window and `YOUR_IP` different from the runner's direct egress
+  IP as `TUXLER_PROXY` in `$GITHUB_ENV`. Feed `out_ip` is logged for visibility but
+  is not trusted (multi-exit proxies advertise stale values). Rows with a non-empty
+  `auth_pass` use the feed's real proxy credentials, and the full credential URL is
+  written silently to `$GITHUB_ENV`; logs only ever print the credential-free
+  protocol/host/port label. If none passes, the step fails before the slot spends a
+  Change. Each recycled cycle re-runs the sweep for a fresh proxy. The same `npm run
+  probe:sweep` runs locally (with `.env` credentials) for Stage 1 evidence. Tuxler
+  currently sends no positive `UNBANNED_IP_HOSTING` frame even on residential egress;
+  absence of `BANNED_IP_HOSTING` through a short settle window is the login-only pass
+  signal, and the slot's own exit probe proves real exit traffic.
 - Production `slot.yml` accepts an optional `TUXLER_PROXY` repository secret as a
   direct override for the runner's direct Tuxler sockets; blank keeps direct egress.
   It does not run the sweep.

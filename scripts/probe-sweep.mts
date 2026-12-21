@@ -8,9 +8,10 @@
  *   npm run probe:sweep -- --write-env   # export TUXLER_PROXY to $GITHUB_ENV
  *
  * Pass condition: login and account frames arrived, no BANNED_IP_HOSTING arrived
- * through the settle window, and YOUR_IP equals the feed's advertised out_ip.
- * Exits 1 when no candidate passes, so a workflow step can fail before any
- * Tuxler change is spent.
+ * through the settle window, and YOUR_IP is not this runner's own direct egress
+ * IP (the proxy actually carried the session). Feed `out_ip` is logged for
+ * visibility only. Exits 1 when no candidate passes, so a workflow step can fail
+ * before any Tuxler change is spent. Proxy credentials are never logged.
  */
 import { appendFileSync } from "node:fs";
 import {
@@ -18,6 +19,7 @@ import {
   SWEEP_DEFAULT_LIMIT,
   SWEEP_DEFAULT_STAGE_TIMEOUT_MS,
   SWEEP_DEFAULT_VERDICT_TIMEOUT_MS,
+  fetchOwnEgressIp,
   probeCandidateViaTuxler,
   selectSweepCandidates,
   sweepCandidates,
@@ -56,6 +58,15 @@ if (writeEnv && (process.env.GITHUB_ENV ?? "") === "") {
   process.exit(1);
 }
 
+let ownIp: string;
+try {
+  ownIp = await fetchOwnEgressIp();
+} catch (error) {
+  console.error(`sweep: ${error instanceof Error ? error.message : String(error)}`);
+  process.exit(1);
+}
+console.log(`sweep: direct egress ip=${ownIp}`);
+
 let response: Response;
 try {
   response = await fetch(feedUrl, {
@@ -93,6 +104,7 @@ const { winner, results } = await sweepCandidates(candidates, {
     probeCandidateViaTuxler(candidate, {
       email,
       password,
+      ownIp,
       verdictTimeoutMs,
       stageTimeoutMs,
     }),
@@ -108,7 +120,9 @@ if (winner === null) {
 }
 
 if (writeEnv) {
-  appendFileSync(process.env.GITHUB_ENV!, `TUXLER_PROXY=${winner.url}\n`);
+  // Full URL (with credentials when present) goes silently to GITHUB_ENV; only
+  // the credential-free label is printed.
+  appendFileSync(process.env.GITHUB_ENV!, `TUXLER_PROXY=${winner.proxyUrl}\n`);
   console.log(`selected proxy=${winner.url} (exported TUXLER_PROXY)`);
 } else {
   console.log(`winner: ${winner.url}`);

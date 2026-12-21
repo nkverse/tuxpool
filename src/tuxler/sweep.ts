@@ -4,21 +4,29 @@
  * Tuxler does not refuse as hosting.
  *
  * A login spends no Tuxler change, so the sweep is free on the Tuxler account.
- * The stormsia JSON has no residential flag and its `url`/`auth_user` fields carry
- * the country name as a bogus username with a null password (`socks5://TH@ip`),
- * so candidates are built from `ip:port` with no authentication; a proxy that
- * really needs credentials simply fails its handshake and is recorded.
+ * The stormsia JSON has no residential flag. Rows with a country name as
+ * `auth_user` and a null `auth_pass` are bogus metadata (`socks5://TH@ip`) and
+ * are dialed with no authentication; rows with a non-empty `auth_pass` carry the
+ * proxy's real credentials and are dialed with them, never logging or echoing
+ * those credentials.
  *
  * Pass condition (measured 2026-12-21): Tuxler currently sends no positive
  * `UNBANNED_IP_HOSTING` frame even on a direct residential login; it only sends
  * `BANNED_IP_HOSTING` for a hosting egress. So a candidate passes when login and
  * account frames arrived, the session stayed connected, no `BANNED_IP_HOSTING`
- * arrived through a short settle window after `YOUR_IP`, and `YOUR_IP` equals the
- * feed's `out_ip` (no direct-egress leak). Stage 2 proves real exit traffic.
+ * arrived through a short settle window after `YOUR_IP`, and `YOUR_IP` is NOT the
+ * runner's own direct egress IP (the proxy actually carried the session; stormsia's
+ * advertised `out_ip` is stale for multi-exit proxies and stays informational).
+ * Stage 2 proves real exit traffic.
  */
 import net from "node:net";
 import { TuxlerSessionError, startSession } from "./control";
-import { formatProxyLabel, type ProxyConfig, type ProxyProtocol } from "./proxy";
+import {
+  formatProxyLabel,
+  formatProxyUrl,
+  type ProxyConfig,
+  type ProxyProtocol,
+} from "./proxy";
 import { classifyAsn, type AsnClass } from "./validate";
 
 export const STORMSIA_FEED_URL =
@@ -30,12 +38,14 @@ const SWEEP_DEFAULT_SETTLE_MS = 250;
 
 export interface SweepCandidate {
   proxy: ProxyConfig;
-  /** Canonical credential-free URL, for logs and TUXLER_PROXY. */
+  /** Credential-free URL, safe to log. */
   url: string;
+  /** Full URL including credentials when the feed supplied real auth; never log it. */
+  proxyUrl: string;
   protocol: ProxyProtocol;
   country: string | null;
   asnOrg: string | null;
-  /** The proxy's advertised external IP from the feed; compared to YOUR_IP. */
+  /** The proxy's advertised external IP from the feed; informational only. */
   outIp: string | null;
   rttMs: number | null;
   uptimePct: number | null;
@@ -96,13 +106,25 @@ export function selectSweepCandidates(
     const protocol = protocolRaw as ProxyProtocol;
     const key = `${protocol}:${ip}:${port}`;
     if (byKey.has(key)) continue;
-    const proxy: ProxyConfig = { protocol, host: ip, port };
+    // Country-name + null-password rows are the feed's bogus metadata shape;
+    // rows with a non-empty auth_pass carry real credentials for that proxy.
+    const authUser = stringOrNull(row.auth_user);
+    const authPass = stringOrNull(row.auth_pass);
+    const proxy: ProxyConfig = {
+      protocol,
+      host: ip,
+      port,
+      ...(authUser !== null && authPass !== null
+        ? { username: authUser, password: authPass }
+        : {}),
+    };
     const asnOrg = stringOrNull(row.asn_org);
     const asn = finiteNumberOrNull(row.asn) ?? 0;
     const asnClass = classifyAsn({ asn, prefix: "", country: null, name: asnOrg });
     byKey.set(key, {
       proxy,
       url: formatProxyLabel(proxy),
+      proxyUrl: formatProxyUrl(proxy),
       protocol,
       country: stringOrNull(row.country),
       asnOrg,
@@ -146,6 +168,8 @@ export interface CandidateResult {
 export interface ProbeCandidateOptions {
   email: string;
   password: string;
+  /** This runner's direct public IP, fetched once before the sweep. */
+  ownIp: string;
   host?: string;
   port?: number;
   verdictTimeoutMs?: number;
@@ -160,33 +184,28 @@ function judgeUnbanned(
   candidate: SweepCandidate,
   observedIp: string,
   started: number,
+  ownIp: string,
 ): CandidateResult {
-  if (candidate.outIp === null) {
+  if (observedIp === ownIp) {
     return {
       candidate,
       verdict: "mismatch",
       observedIp,
       ok: false,
-      detail: "feed row has no out_ip to compare with YOUR_IP",
+      detail: `YOUR_IP ${observedIp} equals the runner's direct egress IP; the proxy did not carry the session`,
       ms: Date.now() - started,
     };
   }
-  if (observedIp !== candidate.outIp) {
-    return {
-      candidate,
-      verdict: "mismatch",
-      observedIp,
-      ok: false,
-      detail: `YOUR_IP ${observedIp} does not equal advertised out_ip ${candidate.outIp}`,
-      ms: Date.now() - started,
-    };
-  }
+  const detail =
+    candidate.outIp !== null && candidate.outIp !== observedIp
+      ? `feed out_ip ${candidate.outIp} differs from observed ${observedIp} (accepted: YOUR_IP is not direct egress)`
+      : null;
   return {
     candidate,
     verdict: "unbanned",
     observedIp,
     ok: true,
-    detail: null,
+    detail,
     ms: Date.now() - started,
   };
 }
@@ -249,7 +268,7 @@ export async function probeCandidateViaTuxler(
         if (ready) {
           clearSince ??= Date.now();
           if (Date.now() - clearSince >= settleMs) {
-            return judgeUnbanned(candidate, snapshot.clientIp!, started);
+            return judgeUnbanned(candidate, snapshot.clientIp!, started, options.ownIp);
           }
         } else {
           clearSince = null;
@@ -326,6 +345,43 @@ export function formatCandidateResult(
 export interface SweepOptions {
   probe: (candidate: SweepCandidate) => Promise<CandidateResult>;
   log?: (line: string) => void;
+}
+
+/** Read this machine's direct public IP. No Tuxler credentials are sent. */
+export async function fetchOwnEgressIp(
+  fetchImpl: typeof fetch = fetch,
+): Promise<string> {
+  const urls = ["https://api.ipify.org?format=json", "https://ipwho.is/"];
+  const failures: string[] = [];
+  for (const url of urls) {
+    try {
+      const response = await fetchImpl(url, {
+        headers: { accept: "application/json" },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) {
+        failures.push(`${url}: HTTP ${response.status}`);
+        continue;
+      }
+      const text = await response.text();
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        failures.push(`${url}: body was not JSON`);
+        continue;
+      }
+      const ip =
+        parsed !== null && typeof parsed === "object" && typeof (parsed as { ip?: unknown }).ip === "string"
+          ? (parsed as { ip: string }).ip.trim()
+          : "";
+      if (ip !== "" && net.isIP(ip) !== 0) return ip;
+      failures.push(`${url}: no valid IP in body`);
+    } catch (error) {
+      failures.push(`${url}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  throw new Error(`could not read this runner's direct egress IP (${failures.join("; ")})`);
 }
 
 /** Sweep sequentially and stop at the first passing candidate. */

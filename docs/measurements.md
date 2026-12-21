@@ -753,6 +753,10 @@ There is no `UNBANNED_IP_HOSTING` in a residential login; only a hosting egress 
 a verdict (`BANNED_IP_HOSTING`, §17). Therefore Stage 1 passes a candidate when
 login and account frames arrive, no `BANNED_IP_HOSTING` arrives through a 250 ms
 settle window after `YOUR_IP`, and `YOUR_IP` equals the feed's advertised `out_ip`.
+(The first Stage 2 dispatch, §19, showed the feed's `out_ip` is stale for some
+multi-exit proxies and that many high-uptime rows carry real proxy credentials, so
+the rule now compares `YOUR_IP` against the runner's own direct egress IP and uses
+real `auth_user`/`auth_pass` rows silently; the log below records the earlier rule.)
 
 An earlier 30-candidate sweep under the original strict `UNBANNED_IP_HOSTING`
 rule recorded 6 full logins with matching `YOUR_IP` and no ban (e.g. Korea Telecom
@@ -785,4 +789,61 @@ winner: socks5://121.169.46.116:1090
 - The sorted candidate list ranked consumer-looking ASNs first, sampled SOCKS5 and
   HTTP CONNECT (2:1), and stopped at the first pass after 7 of 30 candidates.
 - Cost: **0 Tuxler changes**. Stage 2 (`live-slot.yml` production-shaped run) is
-  pending the branch push/dispatch review gate.
+  recorded in §19.
+
+## 19. Stage 2 GitHub-hosted proxy sweep and slot run (2026-12-21)
+
+Production-shaped dispatch on `ticket/egress-proxy`:
+
+```bash
+gh workflow run live-slot.yml --ref ticket/egress-proxy \
+  -f roots=3 -f branch=2 -f holdMinutes=10 -f maxCycles=2
+```
+
+The first run, [50859822446](https://github.com/nkverse/tuxpool/actions/runs/50859822446)
+(commit `df7f49d1`), failed at `Select egress proxy` after 30 candidates and spent
+**0 Tuxler changes** (no slot runner started). Verbatim excerpt:
+
+```
+sweep: feed=https://raw.githubusercontent.com/stormsia/proxy-list/main/data/proxies.json rows=622 selected=30 limit=30
+sweep 1/30 socks5://171.253.93.203:1083 country=VN asn="Viettel Group" class=consumer uptime=100.0 rtt=4484ms verdict=mismatch observed=42.112.99.189 expected=171.224.214.93 ok=no ms=25222 detail="YOUR_IP 42.112.99.189 does not equal advertised out_ip 171.224.214.93"
+sweep 2/30 socks5://145.220.227.14:3128 country=NL asn="SURF B.V." class=consumer uptime=100.0 rtt=6321ms verdict=error observed=? expected=145.220.227.14 ok=no ms=20338 detail="control socket closed"
+sweep 7/30 socks5://216.132.114.27:62000 country=US asn="GTT Communications Inc." class=consumer uptime=97.2 rtt=1222ms verdict=error observed=? expected=216.132.114.27 ok=no ms=70 detail="proxy socks5://216.132.114.27:62000 CONNECT server1.ipsharkk.com:29990 failed: SOCKS5 proxy requires username/password, but the URL has none"
+sweep 20/30 socks5://65.21.252.66:10805 country=US asn="Datacamp Limited" class=consumer uptime=59.1 rtt=5582ms verdict=error observed=? expected=149.40.50.106 ok=no ms=45084 detail="proxy socks5://65.21.252.66:10805 CONNECT server54.ipsharkk.com:30563 failed: SOCKS5 method choice timed out"
+sweep 30/30 http://41.220.22.7:80 country=ZW asn="TELONE" class=consumer uptime=89.4 rtt=2127ms verdict=error observed=? expected=41.220.17.62 ok=no ms=522 detail="proxy http://41.220.22.7:80 CONNECT server1.ipsharkk.com:29990 failed: proxy closed the connection during HTTP CONNECT response"
+sweep: no passing proxy after 30 candidate(s) (mismatch=1 error=29)
+```
+
+**What the failed run showed and changed:**
+
+- Candidate 1 (`socks5://171.253.93.203:1083`, Viettel) completed a full Tuxler
+  login through the GitHub runner with `YOUR_IP=42.112.99.189` and no
+  `BANNED_IP_HOSTING`; it was rejected only because stormsia's advertised `out_ip`
+  (`171.224.214.93`) was stale. The pass rule now fetches the runner's own direct
+  egress IP once and requires `YOUR_IP != direct egress IP`, keeping `out_ip` as
+  visibility only.
+- Most high-uptime rows failed with `SOCKS5 proxy requires username/password, but
+  the URL has none`: the feed now carries real `auth_user`/`auth_pass` credentials.
+  Selection now sends them when `auth_pass` is non-empty, ignores the bogus
+  country-name/`null`-password metadata rows, and never logs credentials (only the
+  credential-free `protocol://host:port` label; the full URL goes silently to
+  `$GITHUB_ENV`).
+- Cost: **0 Tuxler changes**.
+
+Local rerun of the fixed login-only sweep on the same day (still **0 Tuxler
+changes**, credentials never printed):
+
+```
+sweep: direct egress ip=41.142.173.169
+sweep: feed=https://raw.githubusercontent.com/stormsia/proxy-list/main/data/proxies.json rows=1528 selected=30 limit=30
+sweep 1/30 socks5://216.132.114.27:62000 country=US asn="GTT Communications Inc." class=consumer uptime=97.2 rtt=15883ms verdict=banned observed=? expected=216.132.114.27 ok=no ms=4496 detail="the relay marked this egress IP as hosting (BANNED_IP_HOSTING); exit traffic is blocked"
+sweep 2/30 socks5://66.80.2.252:62000 country=SG asn="GTT Communications Inc." class=consumer uptime=96.5 rtt=1490ms verdict=unbanned observed=66.80.2.252 expected=66.80.2.252 ok=yes ms=17518
+winner: socks5://66.80.2.252:62000
+```
+
+The authenticated row (`socks5://216.132.114.27:62000`) now completed a Tuxler
+login and returned the named `BANNED_IP_HOSTING` verdict instead of failing with
+"requires username/password", and candidate 2 passed with `YOUR_IP=66.80.2.252`
+different from the direct egress `41.142.173.169`.
+
+**Stage 2 re-run evidence:** pending re-dispatch after the fix commit.
