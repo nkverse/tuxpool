@@ -45,6 +45,7 @@ import {
 import { bucketReport, type HealthBucket, type HealthPool } from "./health";
 import type { EndpointResolver } from "./transport";
 import { exitTunnelDialer } from "./transport";
+import type { ProxyConfig } from "./proxy";
 import type { TunnelDialer } from "./socks";
 import { POOL_ACQUIRE_WAIT_MS } from "./timing";
 import type { AsnLookup } from "./validate";
@@ -266,6 +267,8 @@ export interface ExitPoolOptions {
   lookup?: AsnLookup;
   resolveEndpoint?: EndpointResolver;
   dial?: TunnelDialer;
+  /** Dial direct root relay connections through this proxy. */
+  proxy?: ProxyConfig;
   /**
    * Open a session for a child bucket (`link`) or to replace a silent root (`null`).
    * Absent means the pool never grows a tree and never reconnects: it reports the
@@ -789,6 +792,7 @@ export function createExitPool(options: ExitPoolOptions): ExitPool {
         lookup: options.lookup,
         resolveEndpoint: options.resolveEndpoint,
         dial: bucket.dialBase,
+        ...(options.proxy === undefined ? {} : { proxy: options.proxy }),
         changeTimeoutMs,
         log: options.log,
       });
@@ -836,6 +840,7 @@ export function createExitPool(options: ExitPoolOptions): ExitPool {
         relayHosts: [bucket.relayHost, entryHost],
         exitPort: exit.port,
         resolve: options.resolveEndpoint,
+        ...(options.proxy === undefined ? {} : { proxy: options.proxy }),
         dial: bucket.dialBase,
         // No data channel here: this dialer opens a child session's control socket,
         // which is held for that session's whole life — lending it the one channel

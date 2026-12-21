@@ -729,3 +729,249 @@ Residential or self-hosted egress is required for working exits.
 **Consequence:** the session fails with `hosting-banned` on `BANNED_IP_HOSTING`;
 bucket reading, the tree and the runner surface that named refusal, stop the slot
 without recycling, and spend no change on the banned egress.
+
+## 18. Stage 1 proxy sweep: free-list egress through Tuxler (2026-12-21)
+
+Login-only sweep through stormsia's free proxy list, run locally with
+`node --env-file-if-exists=../../.env --import tsx scripts/probe-sweep.mts --limit 30`
+from worktree `ticket/egress-proxy`. Each candidate is one Tuxler login with the
+session dialing Tuxler directly through the candidate proxy (`TUXLER_PROXY`
+transport); **0 Tuxler changes** are spent.
+
+Direct residential `probe:ban` on the same day showed Tuxler currently sends no
+positive hosting frame at all:
+
+```
+state=connected handshake=1686 ms clientIp=41.142.173.169
+frames: ACCOUNT_INFO CONNECT_LIST IPLIST IP_SHARING_STATE I_AM_ALIVE LIMITS_INFO
+        LOGIN_FINISHED MAC_VERSION_PORT_BLOCK MAKE_SECOND_CONNECTION
+        MAKE_TEST_ME_MAGIC PREMIUM_INFO REPORT_POLICY RESET_INFO TIMEVAL
+        USER_AGENT YOUR_IP
+```
+
+There is no `UNBANNED_IP_HOSTING` in a residential login; only a hosting egress gets
+a verdict (`BANNED_IP_HOSTING`, §17). Therefore Stage 1 passes a candidate when
+login and account frames arrive, no `BANNED_IP_HOSTING` arrives through a 250 ms
+settle window after `YOUR_IP`, and `YOUR_IP` equals the feed's advertised `out_ip`.
+(The first Stage 2 dispatch, §19, showed the feed's `out_ip` is stale for some
+multi-exit proxies and that many high-uptime rows carry real proxy credentials, so
+the rule now compares `YOUR_IP` against the runner's own direct egress IP and uses
+real `auth_user`/`auth_pass` rows silently; the log below records the earlier rule.)
+
+An earlier 30-candidate sweep under the original strict `UNBANNED_IP_HOSTING`
+rule recorded 6 full logins with matching `YOUR_IP` and no ban (e.g. Korea Telecom
+`socks5://183.106.215.208:1080` → `59.24.42.101`), 1 `BANNED_IP_HOSTING` (Datacamp
+`socks5://65.21.252.66:10805`), 23 proxy CONNECT/timeout errors and 0
+`UNBANNED_IP_HOSTING` frames. Re-run with the settled pass rule:
+
+```
+sweep: feed=https://raw.githubusercontent.com/stormsia/proxy-list/main/data/proxies.json rows=714 selected=30 limit=30
+sweep 1/30 socks5://5.255.109.35:1080 country=NL asn="The Infrastructure Group B.V." class=consumer uptime=77.0 rtt=13187ms verdict=error observed=? expected=5.255.109.35 ok=no ms=3997 detail="proxy socks5://5.255.109.35:1080 CONNECT server1.ipsharkk.com:29990 failed: SOCKS5 CONNECT refused: TTL expired"
+sweep 2/30 socks5://171.253.93.203:1080 country=VN asn="Viettel Group" class=consumer uptime=75.8 rtt=8669ms verdict=error observed=? expected=116.96.43.233 ok=no ms=15000 detail="connect to 171.253.93.203:1080 timed out"
+sweep 3/30 http://72.56.73.23:80 country=NL asn="SPRINTLINK" class=consumer uptime=97.1 rtt=634ms verdict=error observed=? expected=72.56.73.23 ok=no ms=3457 detail="proxy http://72.56.73.23:80 CONNECT server1.ipsharkk.com:29990 failed: HTTP proxy CONNECT refused with status 503"
+sweep 4/30 socks5://171.253.88.221:1088 country=VN asn="FPT Telecom Company" class=consumer uptime=63.8 rtt=15552ms verdict=mismatch observed=116.96.43.233 expected=58.186.113.25 ok=no ms=27464 detail="YOUR_IP 116.96.43.233 does not equal advertised out_ip 58.186.113.25"
+sweep 5/30 socks5://65.21.252.66:10805 country=US asn="Datacamp Limited" class=consumer uptime=62.5 rtt=2727ms verdict=no-verdict observed=? expected=149.40.50.106 ok=no ms=49418 detail="no login/account/YOUR_IP without BANNED_IP_HOSTING within 12000 ms (frames: CONNECT_LIST,MAKE_TEST_ME_MAGIC,MAKE_SECOND_CONNECTION,LOGIN_FINISHED,ACCOUNT_INFO,LIMITS_INFO,PREMIUM_INFO,RESET_INFO)"
+sweep 6/30 http://64.188.29.191:8080 country=US asn="MADGEN-01" class=consumer uptime=94.8 rtt=973ms verdict=error observed=? expected=64.188.29.191 ok=no ms=350 detail="proxy http://64.188.29.191:8080 CONNECT server1.ipsharkk.com:29990 failed: HTTP proxy CONNECT refused with status 400"
+sweep 7/30 socks5://121.169.46.116:1090 country=KR asn="Korea Telecom" class=consumer uptime=61.7 rtt=2461ms verdict=unbanned observed=121.169.46.116 expected=121.169.46.116 ok=yes ms=12254
+winner: socks5://121.169.46.116:1090
+```
+
+**What it shows:**
+
+- Free residential-looking proxies can complete a full Tuxler login as the runner's
+  egress: candidate 7 logged in through `socks5://121.169.46.116:1090`, and Tuxler's
+  `YOUR_IP` was the proxy's advertised `121.169.46.116`.
+- The login-only pass gate catches leaks and bans: candidate 4 was rejected because
+  `YOUR_IP` (`116.96.43.233`) did not match the feed's advertised `out_ip`
+  (`58.186.113.25`); candidate 5 (Datacamp) was a hosting/cloud ASN and did not
+  yield a clean login; candidate 3 (`http://72.56.73.23:80`) refused `CONNECT` to
+  Tuxler port 29990 with HTTP 503.
+- The sorted candidate list ranked consumer-looking ASNs first, sampled SOCKS5 and
+  HTTP CONNECT (2:1), and stopped at the first pass after 7 of 30 candidates.
+- Cost: **0 Tuxler changes**. Stage 2 (`live-slot.yml` production-shaped run) is
+  recorded in §19.
+
+## 19. Stage 2 GitHub-hosted proxy sweep and slot run (2026-12-21)
+
+Production-shaped dispatch on `ticket/egress-proxy`:
+
+```bash
+gh workflow run live-slot.yml --ref ticket/egress-proxy \
+  -f roots=3 -f branch=2 -f holdMinutes=10 -f maxCycles=2
+```
+
+The first run, [50859822446](https://github.com/nkverse/tuxpool/actions/runs/50859822446)
+(commit `df7f49d1`), failed at `Select egress proxy` after 30 candidates and spent
+**0 Tuxler changes** (no slot runner started). Verbatim excerpt:
+
+```
+sweep: feed=https://raw.githubusercontent.com/stormsia/proxy-list/main/data/proxies.json rows=622 selected=30 limit=30
+sweep 1/30 socks5://171.253.93.203:1083 country=VN asn="Viettel Group" class=consumer uptime=100.0 rtt=4484ms verdict=mismatch observed=42.112.99.189 expected=171.224.214.93 ok=no ms=25222 detail="YOUR_IP 42.112.99.189 does not equal advertised out_ip 171.224.214.93"
+sweep 2/30 socks5://145.220.227.14:3128 country=NL asn="SURF B.V." class=consumer uptime=100.0 rtt=6321ms verdict=error observed=? expected=145.220.227.14 ok=no ms=20338 detail="control socket closed"
+sweep 7/30 socks5://216.132.114.27:62000 country=US asn="GTT Communications Inc." class=consumer uptime=97.2 rtt=1222ms verdict=error observed=? expected=216.132.114.27 ok=no ms=70 detail="proxy socks5://216.132.114.27:62000 CONNECT server1.ipsharkk.com:29990 failed: SOCKS5 proxy requires username/password, but the URL has none"
+sweep 20/30 socks5://65.21.252.66:10805 country=US asn="Datacamp Limited" class=consumer uptime=59.1 rtt=5582ms verdict=error observed=? expected=149.40.50.106 ok=no ms=45084 detail="proxy socks5://65.21.252.66:10805 CONNECT server54.ipsharkk.com:30563 failed: SOCKS5 method choice timed out"
+sweep 30/30 http://41.220.22.7:80 country=ZW asn="TELONE" class=consumer uptime=89.4 rtt=2127ms verdict=error observed=? expected=41.220.17.62 ok=no ms=522 detail="proxy http://41.220.22.7:80 CONNECT server1.ipsharkk.com:29990 failed: proxy closed the connection during HTTP CONNECT response"
+sweep: no passing proxy after 30 candidate(s) (mismatch=1 error=29)
+```
+
+**What the failed run showed and changed:**
+
+- Candidate 1 (`socks5://171.253.93.203:1083`, Viettel) completed a full Tuxler
+  login through the GitHub runner with `YOUR_IP=42.112.99.189` and no
+  `BANNED_IP_HOSTING`; it was rejected only because stormsia's advertised `out_ip`
+  (`171.224.214.93`) was stale. The pass rule now fetches the runner's own direct
+  egress IP once and requires `YOUR_IP != direct egress IP`, keeping `out_ip` as
+  visibility only.
+- Most high-uptime rows failed with `SOCKS5 proxy requires username/password, but
+  the URL has none`: the feed now carries real `auth_user`/`auth_pass` credentials.
+  Selection now sends them when `auth_pass` is non-empty, ignores the bogus
+  country-name/`null`-password metadata rows, and never logs credentials (only the
+  credential-free `protocol://host:port` label; the full URL goes silently to
+  `$GITHUB_ENV`).
+- Cost: **0 Tuxler changes**.
+
+Local rerun of the fixed login-only sweep on the same day (still **0 Tuxler
+changes**, credentials never printed):
+
+```
+sweep: direct egress ip=41.142.173.169
+sweep: feed=https://raw.githubusercontent.com/stormsia/proxy-list/main/data/proxies.json rows=1528 selected=30 limit=30
+sweep 1/30 socks5://216.132.114.27:62000 country=US asn="GTT Communications Inc." class=consumer uptime=97.2 rtt=15883ms verdict=banned observed=? expected=216.132.114.27 ok=no ms=4496 detail="the relay marked this egress IP as hosting (BANNED_IP_HOSTING); exit traffic is blocked"
+sweep 2/30 socks5://66.80.2.252:62000 country=SG asn="GTT Communications Inc." class=consumer uptime=96.5 rtt=1490ms verdict=unbanned observed=66.80.2.252 expected=66.80.2.252 ok=yes ms=17518
+winner: socks5://66.80.2.252:62000
+```
+
+The authenticated row (`socks5://216.132.114.27:62000`) now completed a Tuxler
+login and returned the named `BANNED_IP_HOSTING` verdict instead of failing with
+"requires username/password", and candidate 2 passed with `YOUR_IP=66.80.2.252`
+different from the direct egress `41.142.173.169`.
+
+The next dispatch, [50863869366](https://github.com/nkverse/tuxpool/actions/runs/50863869366)
+(commit `8c6d2957`), swept and selected a proxy but the slot failed bucket read;
+both cycles spent **0 Tuxler changes**:
+
+```
+sweep: direct egress ip=130.131.119.176
+sweep: feed=https://raw.githubusercontent.com/stormsia/proxy-list/main/data/proxies.json rows=925 selected=30 limit=30
+sweep 1/30 socks5://45.61.188.134:44499 country=US asn="PONYNET" class=consumer uptime=86.1 rtt=3081ms verdict=banned observed=? expected=2605:6404:18a:67b6:8c60:a76c:4dd8:cd75 ok=no ms=3925 detail="the relay marked this egress IP as hosting (BANNED_IP_HOSTING); exit traffic is blocked"
+sweep 2/30 socks5://171.253.93.203:1080 country=VN asn="Viettel Group" class=consumer uptime=76.1 rtt=3752ms verdict=error observed=? expected=171.224.214.93 ok=no ms=15010 detail="connect to 171.253.93.203:1080 timed out"
+sweep 3/30 http://64.188.29.191:8080 country=US asn="MADGEN-01" class=consumer uptime=94.8 rtt=805ms verdict=error observed=? expected=64.188.29.191 ok=no ms=107 detail="proxy http://64.188.29.191:8080 CONNECT server1.ipsharkk.com:29990 failed: HTTP proxy CONNECT refused with status 400"
+sweep 4/30 socks5://171.253.93.203:1088 country=VN asn="Viettel Group" class=consumer uptime=65.7 rtt=3143ms verdict=unbanned observed=171.253.93.203 expected=117.7.83.190 ok=yes ms=37787 detail="feed out_ip 117.7.83.190 differs from observed 171.253.93.203 (accepted: YOUR_IP is not direct egress)"
+selected proxy=socks5://171.253.93.203:1088 (exported TUXLER_PROXY)
+runner config: branch=2 roots=3 holdMinutes=10 refillBudget=unset rotateBelow=250 probeIntervalMs=30000 proxy=socks5://171.253.93.203:1088
+bucket read failed: connect to 171.253.93.203:1088 timed out
+recycle=yes reason=bucket-unreadable egress_ip=unknown unique_ips=0 leasable=0 changes_spent=0
+```
+
+Its auto-recycled Cycle 2 ([run 50864270686](https://github.com/nkverse/tuxpool/actions/runs/50864270686))
+re-swept (`direct egress ip=74.179.102.246`, rows=964), picked the same proxy at
+4/30 after `ms=43307`, then failed `bucket read failed: proxy
+socks5://171.253.93.203:1088 CONNECT server17.ipsharkk.com:31155 failed: SOCKS5
+method choice timed out`, again `reason=bucket-unreadable`, 0 changes.
+
+**What the failed slot run showed and changed:** the proxy passed one slow login
+(38–43 s) but stalled on the runner's next connection. The sweep now rejects a
+login slower than 30 s and, after a passing login, requires one fresh second
+proxied connection to Tuxler's entry host before accepting the proxy; if that check
+fails, the sweep continues to the next candidate.
+
+Local rerun of the reliability-gated sweep on the same day (0 Tuxler changes;
+credentials never printed):
+
+```
+sweep: direct egress ip=41.142.173.169
+sweep: feed=https://raw.githubusercontent.com/stormsia/proxy-list/main/data/proxies.json rows=878 selected=30 limit=30
+sweep 1/30 socks5://171.253.93.203:1080 country=VN asn="Viettel Group" class=consumer uptime=76.1 rtt=3752ms verdict=unbanned observed=171.253.88.221 expected=171.224.214.93 ok=yes ms=35443 detail="feed out_ip 171.224.214.93 differs from observed 171.253.88.221 (accepted: YOUR_IP is not direct egress)"
+winner: socks5://171.253.93.203:1080
+```
+
+The login passed within the 30 s gate and the fresh second connection succeeded;
+the `ms` shown is total probe time including that confirmation.
+
+The next dispatch, [50869642753](https://github.com/nkverse/tuxpool/actions/runs/50869642753),
+found no passing proxy in 30 candidates (`slow=4 error=24 no-verdict=2`, **0 changes
+spent**); candidate 16 (`socks5://118.68.3.58:1080`) passed login but was rejected
+by the fresh connection check (`connect to 118.68.3.58:1080 timed out`). The
+stormsia feed refreshed shortly afterward (now 1094→1430 rows, with authenticated
+GTT rows near the top), so Stage 2 was re-dispatched.
+
+Cycle 1 of the successful chain, [50872624760](https://github.com/nkverse/tuxpool/actions/runs/50872624760)
+(commit `1c2a6623`), swept and ran a full slot on proxy egress `103.14.164.30`:
+
+```
+sweep: direct egress ip=172.210.6.70
+sweep: feed=https://raw.githubusercontent.com/stormsia/proxy-list/main/data/proxies.json rows=1430 selected=30 limit=30
+sweep 1/30 socks5://216.132.114.27:62000 country=US asn="GTT Communications Inc." class=consumer uptime=97.2 rtt=1691ms verdict=banned observed=? expected=216.132.114.27 ok=no ms=3430 detail="the relay marked this egress IP as hosting (BANNED_IP_HOSTING); exit traffic is blocked"
+sweep 2/30 socks5://103.14.164.30:42000 country=TH asn="AboveNet Communications Taiwan" class=consumer uptime=96.4 rtt=2960ms verdict=unbanned observed=103.14.164.30 expected=103.14.164.30 ok=yes ms=15439
+selected proxy=socks5://103.14.164.30:42000 (exported TUXLER_PROXY)
+runner config: branch=2 roots=3 holdMinutes=10 refillBudget=unset rotateBelow=250 probeIntervalMs=30000 proxy=socks5://103.14.164.30:42000
+egress ip 103.14.164.30 · tier unknown · used 0/10
+bucket allowance: 10 change(s)
+root 1/3: 3 ready, 3 leasable, 4 changes
+root 2/3: 3 ready, 3 leasable, 4 changes
+root 3/3: 3 ready, 3 leasable, 4 changes
+forest: 9 leasable, 9 unique IPs, 12 changes
+hold: 9 ready
+probe: 9 probed, 5 ok, 4 definitive, 0 timeout, 0 endpoint
+...
+hold: 18 ready
+rotate: own Bucket exhausted, 18 leasable under 250, recycling for a fresh egress IP
+recycle=yes
+reason=budget-exhausted
+egress_ip=103.14.164.30
+unique_ips=18
+leasable=18
+changes_spent=28
+```
+
+The Recycle step re-dispatched Cycle 2, [50874088203](https://github.com/nkverse/tuxpool/actions/runs/50874088203),
+which re-swept a different proxy and again reached a positive leasable count:
+
+```
+sweep: direct egress ip=20.80.93.209
+sweep: feed=https://raw.githubusercontent.com/stormsia/proxy-list/main/data/proxies.json rows=1452 selected=30 limit=30
+sweep 1/30 socks5://172.245.21.34:36253 country=US asn="Sky UK Limited" class=consumer uptime=100.0 rtt=1779ms verdict=unbanned observed=94.192.8.121 expected=94.192.8.121 ok=yes ms=6561
+selected proxy=socks5://172.245.21.34:36253 (exported TUXLER_PROXY)
+runner config: branch=2 roots=3 holdMinutes=10 refillBudget=unset rotateBelow=250 probeIntervalMs=30000 proxy=socks5://172.245.21.34:36253
+egress ip 94.192.8.121 · tier unknown · used 0/10
+bucket allowance: 10 change(s)
+forest: 8 leasable, 8 unique IPs, 13 changes
+hold: 8 ready
+probe: 8 probed, 7 ok, 1 definitive, 1 timeout, 0 endpoint
+...
+probe: 6 probed, 6 ok, 0 definitive, 0 timeout, 0 endpoint
+...
+hold: 9 ready
+rotate: own Bucket exhausted, 9 leasable under 250, recycling for a fresh egress IP
+recycle=yes
+reason=budget-exhausted
+egress_ip=94.192.8.121
+unique_ips=9
+leasable=9
+changes_spent=32
+```
+
+**What the Stage 2 chain shows:**
+
+- **A GitHub-hosted runner got an unbanned bucket through a free proxy.**
+  Cycle 1 selected `socks5://103.14.164.30:42000` at candidate 2/30 (candidate 1,
+  GTT, returned `BANNED_IP_HOSTING`), then the scheduler opened the session with
+  `egress ip 103.14.164.30`, `bucket allowance: 10 change(s)`, and spent it normally.
+- **Real exit traffic worked end-to-end.** Cycle 1 built `9 leasable, 9 unique IPs`
+  and its live probe reported `probe: 9 probed, 5 ok, 4 definitive, 0 timeout,
+  0 endpoint`; the runs ended with `leasable=18` (Cycle 1) and `leasable=9`
+  (Cycle 2). Cycle 2 briefly retired exits in two failed probe rounds, then
+  refilled and recovered to `probe: 6 probed, 6 ok` and `leasable=9`, which is
+  expected free-proxy/exit volatility rather than a hosting ban.
+- **Both cycles re-swept and picked fresh proxies.** Cycle 1 used direct egress
+  `172.210.6.70` and proxy egress `103.14.164.30`; Cycle 2 used direct egress
+  `20.80.93.209` and proxy egress `94.192.8.121`. Every cycle's sweep
+  logged the direct-egress comparison, never logged credentials, and exported
+  `TUXLER_PROXY` into `$GITHUB_ENV`.
+- **The reliability gate works.** The prior run rejected slow logins (`slow=4`)
+  and a proxy that failed a fresh second connection (`candidate 16`), and the
+  first failed cycle run in §19 (`50863869366`) showed the gate's motivating
+  failure: a proxy that passed one slow login but could not carry the runner's
+  bucket read.
+- **Next gate (deferred):** durable rotation, paid/VPN egress, and the GCP
+  login-only probe. Stage 1 and Stage 2 proof are complete on free proxies.

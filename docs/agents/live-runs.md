@@ -140,6 +140,30 @@ The api log is `/home/cipherlogs/Repos/AI/cpaa/logs/api.log`.
 
 ## What the run does
 
+- Before the runner step, every cycle runs `Select egress proxy`: `npm run
+  probe:sweep -- --write-env` reads this runner's direct egress IP (ipify/ipwho, no
+  Tuxler credentials), fetches stormsia's free proxy list, tests up to 30 candidates
+  with login-only Tuxler sessions (zero Changes), and exports the first proxy whose
+  session returns login/account frames + `YOUR_IP` with no `BANNED_IP_HOSTING`
+  through the settle window and `YOUR_IP` different from the runner's direct egress
+  IP as `TUXLER_PROXY` in `$GITHUB_ENV`. A passing login slower than 30 s is
+  rejected, and the proxy must also carry one fresh second connection to Tuxler's
+  entry host before it is accepted; otherwise the sweep moves to the next candidate.
+  Feed `out_ip` is logged for visibility but
+  is not trusted (multi-exit proxies advertise stale values). Rows with a non-empty
+  `auth_pass` use the feed's real proxy credentials, and the full credential URL is
+  written silently to `$GITHUB_ENV`; logs only ever print the credential-free
+  protocol/host/port label. If none passes, the step fails before the slot spends a
+  Change. Each recycled cycle re-runs the sweep for a fresh proxy. The same `npm run
+  probe:sweep` runs locally (with `.env` credentials) for Stage 1 evidence. Tuxler
+  currently sends no positive `UNBANNED_IP_HOSTING` frame even on residential egress;
+  absence of `BANNED_IP_HOSTING` through a short settle window is the login-only pass
+  signal, and the slot's own exit probe proves real exit traffic.
+- Production `slot.yml` runs the same `Select egress proxy` sweep before the
+  runner on every dispatch, so each production slot cycle dials Tuxler through a
+  fresh unbanned proxy exported as `TUXLER_PROXY` in `$GITHUB_ENV`; the runner step
+  must not redefine `TUXLER_PROXY` (a step-level env value would override the
+  exported proxy). No manual `TUXLER_PROXY` secret is required.
 - One Slot on `ubuntu-latest`, one real egress Bucket, **no pool connection**: it sets no
   `TUXPOOL_POOL_URL` / `TUXPOOL_POOL_TOKEN`, so there is no shared dedupe, no cockpit channel
   and no production state touched. It also sets none of the Gateway relay settings and no

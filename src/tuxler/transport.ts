@@ -17,6 +17,7 @@
 import net from "node:net";
 import { Duplex } from "node:stream";
 import { once } from "node:events";
+import { connectViaProxy, type ProxyConfig } from "./proxy.ts";
 
 export interface RelayEndpoint {
   host: string;
@@ -106,11 +107,21 @@ export interface Transport {
   openSecond: (port: number) => Promise<Duplex>;
 }
 
+/** A proxy handshake adds round trips, so proxy dials get more time than direct ones. */
+const DIRECT_CONNECT_TIMEOUT_MS = 9_000;
+const PROXY_CONNECT_TIMEOUT_MS = 15_000;
+
+function connectTimeoutMs(proxy: ProxyConfig | undefined, explicit: number | undefined): number {
+  return explicit ?? (proxy === undefined ? DIRECT_CONNECT_TIMEOUT_MS : PROXY_CONNECT_TIMEOUT_MS);
+}
+
 export interface DirectTransportOptions {
   host: string;
   port: number;
   resolve?: EndpointResolver;
   connectTimeoutMs?: number;
+  /** Dial through this proxy instead of directly from the runner's own egress. */
+  proxy?: ProxyConfig;
 }
 
 async function dial(endpoint: RelayEndpoint, timeoutMs: number): Promise<net.Socket> {
@@ -139,13 +150,27 @@ async function dial(endpoint: RelayEndpoint, timeoutMs: number): Promise<net.Soc
   return socket;
 }
 
+/**
+ * Dial one endpoint, directly or through a proxy. The single choke point for
+ * direct outbound Tuxler sockets; parent-exit chains pass their own dial instead.
+ */
+export function dialEndpoint(
+  endpoint: RelayEndpoint,
+  timeoutMs: number = DIRECT_CONNECT_TIMEOUT_MS,
+  proxy?: ProxyConfig,
+): Promise<net.Socket> {
+  return proxy === undefined ? dial(endpoint, timeoutMs) : connectViaProxy(proxy, endpoint, timeoutMs);
+}
+
 export function directTransport(options: DirectTransportOptions): Transport {
   const resolve = options.resolve ?? identityResolver;
-  const timeoutMs = options.connectTimeoutMs ?? 9_000;
+  const timeoutMs = connectTimeoutMs(options.proxy, options.connectTimeoutMs);
   return {
     label: `direct ${options.host}`,
-    openControl: async () => dial(resolve(options.host, options.port), timeoutMs),
-    openSecond: async (port: number) => dial(resolve(options.host, port), timeoutMs),
+    openControl: async () =>
+      dialEndpoint(resolve(options.host, options.port), timeoutMs, options.proxy),
+    openSecond: async (port: number) =>
+      dialEndpoint(resolve(options.host, port), timeoutMs, options.proxy),
   };
 }
 
@@ -156,10 +181,11 @@ export function directTransport(options: DirectTransportOptions): Transport {
 export function tunnelTransport(
   parent: { host: string; port: number },
   relayHost: string,
-  options: { connectTimeoutMs?: number } = {},
+  options: { connectTimeoutMs?: number; proxy?: ProxyConfig } = {},
 ): Transport {
+  const timeoutMs = connectTimeoutMs(options.proxy, options.connectTimeoutMs);
   const connect = async (port: number): Promise<Duplex> => {
-    const raw = await dial({ host: parent.host, port: parent.port }, options.connectTimeoutMs ?? 9_000);
+    const raw = await dialEndpoint({ host: parent.host, port: parent.port }, timeoutMs, options.proxy);
     const tunnel = new XorSocket(raw);
     tunnel.write(Buffer.from(`<h>${relayHost}<p>${port}</p></h>`, "latin1"));
     return tunnel;
@@ -199,6 +225,8 @@ export interface ExitTunnelOptions {
   /** Where host names resolve. Identity in production; loopback in tests. */
   resolve?: EndpointResolver;
   connectTimeoutMs?: number;
+  /** Dial through this proxy instead of directly from the runner's own egress. */
+  proxy?: ProxyConfig;
   /** Dial the relay through something else — a parent exit — instead of directly. */
   dial?: (endpoint: RelayEndpoint) => Promise<Duplex>;
   /**
@@ -342,9 +370,10 @@ export function exitTunnelDialer(
   options: ExitTunnelOptions,
 ): (target: RelayEndpoint) => Promise<Duplex> {
   const resolve = options.resolve ?? identityResolver;
-  const timeoutMs = options.connectTimeoutMs ?? 9_000;
+  const timeoutMs = connectTimeoutMs(options.proxy, options.connectTimeoutMs);
   const connect =
-    options.dial ?? ((endpoint: RelayEndpoint) => dial(endpoint, timeoutMs));
+    options.dial ??
+    ((endpoint: RelayEndpoint) => dialEndpoint(endpoint, timeoutMs, options.proxy));
   const log = options.log ?? (() => {});
   const hosts = [
     ...new Set(options.relayHosts.map((host) => host.trim()).filter((host) => host !== "")),

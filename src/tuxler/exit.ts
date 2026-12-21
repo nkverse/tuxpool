@@ -14,6 +14,7 @@ import type { ChangeOutcome, ChangeRequest, ExitLocation } from "./change";
 import { TuxlerSessionError, type TuxlerSession } from "./control";
 import { startSocksServer, type SocksServer, type TunnelDialer } from "./socks";
 import { exitTunnelDialer, type EndpointResolver } from "./transport";
+import type { ProxyConfig } from "./proxy";
 import type { Duplex } from "node:stream";
 import {
   cymruLookup,
@@ -93,6 +94,8 @@ export interface OpenExitOptions {
   changeTimeoutMs?: number;
   /** Override how the relay is reached — a parent exit, for a nested tunnel. */
   dial?: TunnelDialer;
+  /** Dial the relay port through this proxy when no parent-exit dial is given. */
+  proxy?: ProxyConfig;
   refusalWindowMs?: number;
   /**
    * One line per tunnel decision, so a click that fails below the pool can say
@@ -167,6 +170,7 @@ export async function openUsExit(options: OpenExitOptions): Promise<TuxlerExit> 
     relayHosts: [options.relayHost, options.entryHost ?? DEFAULT_RELAY_ENTRY_HOST],
     exitPort: outcome.port,
     resolve: options.resolveEndpoint,
+    ...(options.proxy === undefined ? {} : { proxy: options.proxy }),
     dial: options.dial,
     label,
     log: options.log,

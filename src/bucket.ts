@@ -18,6 +18,7 @@
  * would mistake for a fresh one.
  */
 import { TuxlerSessionError, startSession, type SessionSnapshot } from "./tuxler/control.ts";
+import type { ProxyConfig } from "./tuxler/proxy.ts";
 
 export interface BucketState {
   /** The address the relay sees this client from — not the machine's LAN IP. */
@@ -33,6 +34,8 @@ export interface BucketOptions {
   email: string;
   password: string;
   relayHost?: string;
+  /** Dial Tuxler through this proxy instead of the runner's own egress. */
+  proxy?: ProxyConfig;
   /** How long to wait for the account frames before failing closed. */
   waitMs?: number;
 }
@@ -128,6 +131,7 @@ export async function readBucket(options: BucketOptions): Promise<BucketState> {
     port: 29_990,
     email: options.email,
     password: options.password,
+    ...(options.proxy === undefined ? {} : { proxy: options.proxy }),
   });
 
   try {
