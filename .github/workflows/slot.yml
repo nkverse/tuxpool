@@ -83,6 +83,10 @@ jobs:
         env:
           TUXLER_USERNAME: ${{ secrets.TUXLER_USERNAME }}
           TUXLER_PASSWD: ${{ secrets.TUXLER_PASSWD }}
+          # Read-only snapshot for excluding a running slot's previous bucket
+          # egress IP; the sweep never logs the token.
+          TUXPOOL_POOL_URL: ${{ vars.TUXPOOL_POOL_URL }}
+          TUXPOOL_POOL_TOKEN: ${{ secrets.TUXPOOL_POOL_TOKEN }}
         run: npm run probe:sweep -- --write-env
 
       - name: Write relay SSH key

@@ -5,24 +5,28 @@
  *
  *   npm run probe:sweep
  *   npm run probe:sweep -- --limit 20
- *   npm run probe:sweep -- --concurrency 4
+ *   npm run probe:sweep -- --concurrency 6
  *   npm run probe:sweep -- --write-env   # export TUXLER_PROXY to $GITHUB_ENV
  *
- * Candidates are probed in small concurrent batches so a 60-candidate sweep does
+ * Candidates are probed by a concurrent worker pool so a 60-candidate sweep does
  * not spend ten minutes waiting on dead proxies one at a time. Pass condition:
  * login and account frames arrived, no BANNED_IP_HOSTING arrived
  * through the settle window, YOUR_IP is not this runner's own direct egress IP
- * (the proxy actually carried the session), and the bucket on that egress IP is
- * fresh (`changesUsed === 0`, matching the runner's spent-bucket check). The
- * login must also finish within `--max-probe-ms` and the proxy must carry one
- * fresh second connection to the Tuxler entry host. Feed `out_ip` is logged for
- * visibility only. Exits 1 when no candidate passes, so a workflow step can fail
- * before any Tuxler change is spent. Proxy credentials are never logged.
+ * (the proxy actually carried the session), the bucket on that egress IP is
+ * fresh (`changesUsed === 0`, matching the runner's spent-bucket check), and the
+ * egress IP is not a running slot's previous bucket (read from the pool snapshot
+ * when pool env is present). The login must also finish within `--max-probe-ms`
+ * and the proxy must carry several fresh connections to the Tuxler entry host.
+ * Feed `out_ip` is logged for visibility only. Exits 1 when no candidate passes,
+ * so a workflow step can fail before any Tuxler change is spent. Proxy
+ * credentials and the pool token are never logged.
  */
 import { appendFileSync } from "node:fs";
+import { isIP } from "node:net";
 import {
   STORMSIA_FEED_URL,
   SWEEP_DEFAULT_CONCURRENCY,
+  SWEEP_DEFAULT_CONFIRM_CONNECTIONS,
   SWEEP_DEFAULT_CONFIRM_TIMEOUT_MS,
   SWEEP_DEFAULT_CONNECT_TIMEOUT_MS,
   SWEEP_DEFAULT_LIMIT,
@@ -35,6 +39,50 @@ import {
   selectSweepCandidates,
   sweepCandidates,
 } from "../src/tuxler/sweep.ts";
+
+/**
+ * Previous bucket egress IPs reported by running slots. Re-sweeping one of them
+ * repeats a spent or failed bucket (for example a flaky proxy whose root logins
+ * all failed without spending a change), so the sweep skips them. Best effort:
+ * a missing or unreadable snapshot leaves the list empty.
+ */
+async function fetchExcludedBucketIps(): Promise<Set<string>> {
+  const excluded = new Set<string>();
+  const poolUrl = process.env.TUXPOOL_POOL_URL;
+  const poolToken = process.env.TUXPOOL_POOL_TOKEN;
+  if (!poolUrl || !poolToken) return excluded;
+  try {
+    const response = await fetch(`${poolUrl.replace(/\/+$/, "")}/v1/snapshot`, {
+      headers: { authorization: `Bearer ${poolToken}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) {
+      console.log(`sweep: pool snapshot unavailable (HTTP ${response.status})`);
+      return excluded;
+    }
+    const body: unknown = await response.json();
+    const slots =
+      body !== null && typeof body === "object" && Array.isArray((body as { slots?: unknown }).slots)
+        ? ((body as { slots: unknown[] }).slots)
+        : [];
+    for (const raw of slots) {
+      if (raw === null || typeof raw !== "object") continue;
+      const slot = raw as Record<string, unknown>;
+      if (slot.desired === "stopped") continue;
+      if (typeof slot.bucket === "string" && isIP(slot.bucket) !== 0) {
+        excluded.add(slot.bucket);
+      }
+    }
+    if (excluded.size > 0) {
+      console.log(`sweep: excluding previous bucket egress IP(s)=${[...excluded].sort().join(",")}`);
+    }
+  } catch (error) {
+    console.log(
+      `sweep: pool snapshot unavailable (${error instanceof Error ? error.message : String(error)})`,
+    );
+  }
+  return excluded;
+}
 
 function arg(name: string, fallback: string): string {
   const index = process.argv.indexOf(name);
@@ -67,6 +115,10 @@ const confirmTimeoutMs = positiveInt(
   "--confirm-timeout-ms",
   SWEEP_DEFAULT_CONFIRM_TIMEOUT_MS,
 );
+const confirmConnections = positiveInt(
+  "--confirm-connections",
+  SWEEP_DEFAULT_CONFIRM_CONNECTIONS,
+);
 const maxConnectAttempts = positiveInt(
   "--max-connect-attempts",
   SWEEP_DEFAULT_MAX_CONNECT_ATTEMPTS,
@@ -91,6 +143,7 @@ try {
   process.exit(1);
 }
 console.log(`sweep: direct egress ip=${ownIp}`);
+const excludedIps = await fetchExcludedBucketIps();
 
 let response: Response;
 try {
@@ -114,10 +167,14 @@ try {
   process.exit(1);
 }
 
-const candidates = selectSweepCandidates(feed, limit);
+const rawCandidates = selectSweepCandidates(feed, limit + excludedIps.size);
+const candidates = rawCandidates
+  .filter((candidate) => !excludedIps.has(candidate.proxy.host))
+  .slice(0, limit);
 console.log(
   `sweep: feed=${feedUrl} rows=${Array.isArray(feed) ? feed.length : "?"} ` +
-    `selected=${candidates.length} limit=${limit} concurrency=${concurrency}`,
+    `selected=${candidates.length} limit=${limit} concurrency=${concurrency}` +
+    ` excluded=${excludedIps.size > 0 ? [...excludedIps].sort().join(",") : "none"}`,
 );
 if (candidates.length === 0) {
   console.error("sweep: no usable SOCKS5/HTTP proxy candidate in the feed");
@@ -134,8 +191,10 @@ const { winner, results } = await sweepCandidates(candidates, {
       stageTimeoutMs,
       maxProbeMs,
       confirmTimeoutMs,
+      confirmConnections,
       maxConnectAttempts,
       connectTimeoutMs,
+      excludeIps: excludedIps,
     }),
   log: (line) => console.log(line),
   concurrency,
