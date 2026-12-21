@@ -145,8 +145,11 @@ The api log is `/home/cipherlogs/Repos/AI/cpaa/logs/api.log`.
   Tuxler credentials), fetches stormsia's free proxy list, tests up to 30 candidates
   with login-only Tuxler sessions (zero Changes), and exports the first proxy whose
   session returns login/account frames + `YOUR_IP` with no `BANNED_IP_HOSTING`
-  through the settle window and `YOUR_IP` different from the runner's direct egress
-  IP as `TUXLER_PROXY` in `$GITHUB_ENV`. A passing login slower than 30 s is
+  through the settle window, `YOUR_IP` different from the runner's direct egress
+  IP, and a fresh bucket on that egress IP (`changesUsed === 0`; the runner refuses
+  any bucket with changes already spent, so a proxy that already spent its bucket
+  is skipped instead of recycling forever) as `TUXLER_PROXY` in `$GITHUB_ENV`. A
+  passing login slower than 30 s is
   rejected, and the proxy must also carry one fresh second connection to Tuxler's
   entry host before it is accepted; otherwise the sweep moves to the next candidate.
   Feed `out_ip` is logged for visibility but

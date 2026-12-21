@@ -6,8 +6,9 @@
  * credentials silently. Tuxler now sends no positive hosting frame, so a
  * candidate passes when login/account frames and YOUR_IP arrived, no
  * BANNED_IP_HOSTING arrived through the settle window, YOUR_IP is not this
- * runner's own direct egress IP, the login is not too slow, and the proxy
- * carries a fresh second connection. Feed `out_ip` is informational only.
+ * runner's own direct egress IP, the bucket on that egress IP is fresh
+ * (`changesUsed === 0`), the login is not too slow, and the proxy carries a
+ * fresh second connection. Feed `out_ip` is informational only.
  */
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -128,6 +129,12 @@ test("selectSweepCandidates uses real auth silently and ignores country-name met
   assert.equal(bogus.proxyUrl, "socks5://192.0.2.41:1080");
 });
 
+const FRESH_ACCOUNT = {
+  ...emptyAccountState(),
+  changesUsed: 0,
+  changesLimit: 10,
+};
+
 function snapshot(overrides: Partial<SessionSnapshot> = {}): SessionSnapshot {
   return {
     state: "connected",
@@ -137,7 +144,7 @@ function snapshot(overrides: Partial<SessionSnapshot> = {}): SessionSnapshot {
     clientIp: null,
     silentForMs: 0,
     frames: [],
-    account: emptyAccountState(),
+    account: FRESH_ACCOUNT,
     failure: null,
     ...overrides,
   };
@@ -223,6 +230,66 @@ test("login/account/YOUR_IP with no BANNED and a non-direct IP passes and stops 
   assert.equal(stops.count, 1);
   assert.equal(confirmCalls, 1);
   assert.deepEqual(starts[0]?.proxy, { protocol: "socks5", host: "192.0.2.1", port: 1080 });
+});
+
+test("a bucket that already spent changes is rejected as spent, not accepted", async () => {
+  const stops = { count: 0 };
+  let confirmCalls = 0;
+  const result = await probeCandidateViaTuxler(candidate(), {
+    email: "e",
+    password: "p",
+    ownIp: OWN_IP,
+    verdictTimeoutMs: 500,
+    settleMs: 0,
+    start: async () =>
+      fakeSession(
+        [
+          snapshot({
+            frames: CLEAR_FRAMES,
+            clientIp: "192.0.2.1",
+            account: { ...FRESH_ACCOUNT, changesUsed: 10 },
+          }),
+        ],
+        stops,
+      ),
+    confirmConnection: async () => {
+      confirmCalls += 1;
+    },
+  });
+  assert.equal(result.verdict, "spent");
+  assert.equal(result.ok, false);
+  assert.equal(result.observedIp, "192.0.2.1");
+  assert.equal(confirmCalls, 0);
+  assert.match(result.detail ?? "", /used 10\/10.*runner refuses a spent bucket/);
+});
+
+test("a login without account usage figures is not accepted as fresh", async () => {
+  const stops = { count: 0 };
+  let confirmCalls = 0;
+  const result = await probeCandidateViaTuxler(candidate(), {
+    email: "e",
+    password: "p",
+    ownIp: OWN_IP,
+    verdictTimeoutMs: 60,
+    settleMs: 0,
+    start: async () =>
+      fakeSession(
+        [
+          snapshot({
+            frames: ["LOGIN_FINISHED", "LIMITS_INFO", "YOUR_IP"],
+            clientIp: "192.0.2.1",
+            account: { ...emptyAccountState(), changesLimit: 10 },
+          }),
+        ],
+        stops,
+      ),
+    confirmConnection: async () => {
+      confirmCalls += 1;
+    },
+  });
+  assert.equal(result.verdict, "no-verdict");
+  assert.equal(result.ok, false);
+  assert.equal(confirmCalls, 0);
 });
 
 test("a failing fresh connection check rejects an otherwise clean login", async () => {
