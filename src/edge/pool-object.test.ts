@@ -993,7 +993,14 @@ test("a slot with an outstanding dispatch is not dispatched twice", async () => 
   const calls: string[] = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async (input: RequestInfo | URL) => {
-    calls.push(String(input));
+    const url = String(input);
+    calls.push(url);
+    if (url.includes("/runs")) {
+      return new Response(
+        JSON.stringify({ workflow_runs: [{ name: "tuxpool slot a c1", status: "queued" }] }),
+        { status: 200 },
+      );
+    }
     return new Response(null, { status: 204 });
   }) as typeof fetch;
 
@@ -1003,7 +1010,8 @@ test("a slot with an outstanding dispatch is not dispatched twice", async () => 
     globalThis.fetch = originalFetch;
   }
 
-  assert.deepEqual(calls, [], "a dispatch still inside its window owns the slot");
+  assert.equal(calls.filter((url) => url.includes("/dispatches")).length, 0, "no duplicate dispatch");
+  assert.equal(calls.filter((url) => url.includes("/runs")).length, 1, "run evidence was checked");
   assert.equal(pool.snapshot().commands.length, 0);
 });
 
@@ -1121,10 +1129,15 @@ test("a queued run at the awaiting deadline rolls the window forward instead of 
       "no duplicate run is dispatched while the first is queued",
     );
 
-    // Inside the rolled window the alarm does not even re-read the runs.
+    // The next alarm re-checks the live run and still dispatches nothing.
     const reads = calls.filter((url) => url.includes("/runs")).length;
     await pool.alarm();
-    assert.equal(calls.filter((url) => url.includes("/runs")).length, reads);
+    assert.equal(calls.filter((url) => url.includes("/runs")).length, reads + 1);
+    assert.equal(
+      calls.filter((url) => url.includes("/dispatches")).length,
+      0,
+      "the queued run still owns the slot",
+    );
     assert.equal(
       pool.snapshot().slots.find((entry) => entry.slot === "slot-a")?.runtime,
       "awaiting-supervisor",
@@ -1194,6 +1207,72 @@ test("an awaiting slot with no live run at its deadline is lost, then replaced",
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("an awaiting slot whose dispatched run finished early is lost, then replaced", async () => {
+  const dispatchEnv = {
+    ...env,
+    GITHUB_DISPATCH_TOKEN: "dispatch-token",
+    GITHUB_API_BASE: "https://github.test",
+  };
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-a"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
+      slots: {
+        "slot-a": storedView("slot-a", {
+          runtime: "awaiting-supervisor",
+          runtimeSince: NOW - 2 * MINUTE,
+          connected: false,
+          deadlineAt: NOW + 5 * MINUTE,
+        }),
+      },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  await settle();
+
+  const dispatches: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("/runs")) {
+      return new Response(
+        JSON.stringify({
+          workflow_runs: [
+            { name: "tuxpool slot a c1", status: "completed", conclusion: "failure" },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    dispatches.push(url);
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+
+  try {
+    await pool.alarm();
+    assert.equal(
+      pool.snapshot().slots.find((slot) => slot.slot === "slot-a")?.runtime,
+      "lost",
+      "a finished run is not a live dispatch",
+    );
+    assert.deepEqual(dispatches, [], "the loss is reported before the replacement");
+
+    await pool.alarm();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.equal(dispatches.length, 1, "the next tick replaces the finished run");
+  assert.equal(
+    pool.snapshot().slots.find((slot) => slot.slot === "slot-a")?.runtime,
+    "awaiting-supervisor",
+  );
 });
 
 test("a failed run-evidence read is no evidence, so the slot is lost at its deadline", async () => {

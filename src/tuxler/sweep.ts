@@ -44,11 +44,14 @@ import { classifyAsn, type AsnClass } from "./validate";
 
 export const STORMSIA_FEED_URL =
   "https://raw.githubusercontent.com/stormsia/proxy-list/main/data/proxies.json";
-export const SWEEP_DEFAULT_LIMIT = 30;
+export const SWEEP_DEFAULT_LIMIT = 60;
+export const SWEEP_DEFAULT_CONCURRENCY = 4;
 export const SWEEP_DEFAULT_VERDICT_TIMEOUT_MS = 12_000;
 export const SWEEP_DEFAULT_STAGE_TIMEOUT_MS = 25_000;
 export const SWEEP_DEFAULT_MAX_PROBE_MS = 30_000;
 export const SWEEP_DEFAULT_CONFIRM_TIMEOUT_MS = 12_000;
+export const SWEEP_DEFAULT_MAX_CONNECT_ATTEMPTS = 3;
+export const SWEEP_DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 const SWEEP_DEFAULT_SETTLE_MS = 250;
 
 export interface SweepCandidate {
@@ -202,6 +205,10 @@ export interface ProbeCandidateOptions {
   maxProbeMs?: number;
   /** Deadline for the post-login fresh connection check. */
   confirmTimeoutMs?: number;
+  /** Relay servers one login may try before giving up. */
+  maxConnectAttempts?: number;
+  /** Timeout for each proxy-to-relay TCP connect during the login probe. */
+  connectTimeoutMs?: number;
   /** Test seam: defaults to the real Tuxler session starter. */
   start?: typeof startSession;
   /** Test seam: defaults to a real fresh proxied Tuxler control connection. */
@@ -362,6 +369,10 @@ export async function probeCandidateViaTuxler(
   const maxProbeMs = options.maxProbeMs ?? SWEEP_DEFAULT_MAX_PROBE_MS;
   const confirmTimeoutMs =
     options.confirmTimeoutMs ?? SWEEP_DEFAULT_CONFIRM_TIMEOUT_MS;
+  const maxConnectAttempts =
+    options.maxConnectAttempts ?? SWEEP_DEFAULT_MAX_CONNECT_ATTEMPTS;
+  const connectTimeoutMs =
+    options.connectTimeoutMs ?? SWEEP_DEFAULT_CONNECT_TIMEOUT_MS;
   const host = options.host ?? "server1.ipsharkk.com";
   const port = options.port ?? 29_990;
   let loginResult: CandidateResult;
@@ -374,6 +385,8 @@ export async function probeCandidateViaTuxler(
       password: options.password,
       proxy: candidate.proxy,
       stageTimeoutMs,
+      maxConnectAttempts,
+      connectTimeoutMs,
     });
     try {
       loginResult = await waitForLoginVerdict(
@@ -469,6 +482,8 @@ export function formatCandidateResult(
 export interface SweepOptions {
   probe: (candidate: SweepCandidate) => Promise<CandidateResult>;
   log?: (line: string) => void;
+  /** Candidates probed at once; a batch stops the sweep once any passes. */
+  concurrency?: number;
 }
 
 /** Read this machine's direct public IP. No Tuxler credentials are sent. */
@@ -508,18 +523,28 @@ export async function fetchOwnEgressIp(
   throw new Error(`could not read this runner's direct egress IP (${failures.join("; ")})`);
 }
 
-/** Sweep sequentially and stop at the first passing candidate. */
+/**
+ * Sweep candidates in batches and stop after the first batch with a passing
+ * candidate (lowest index wins when several pass in the same batch).
+ */
 export async function sweepCandidates(
   candidates: readonly SweepCandidate[],
   options: SweepOptions,
 ): Promise<{ winner: SweepCandidate | null; results: CandidateResult[] }> {
   const results: CandidateResult[] = [];
-  for (let index = 0; index < candidates.length; index += 1) {
-    const candidate = candidates[index]!;
-    const result = await options.probe(candidate);
-    results.push(result);
-    options.log?.(formatCandidateResult(result, index + 1, candidates.length));
-    if (result.ok) return { winner: candidate, results };
+  const batchSize = Math.max(1, Math.floor(options.concurrency ?? 1));
+  for (let start = 0; start < candidates.length; start += batchSize) {
+    const batch = candidates.slice(start, start + batchSize);
+    const batchResults = await Promise.all(batch.map((candidate) => options.probe(candidate)));
+    for (let offset = 0; offset < batch.length; offset += 1) {
+      const result = batchResults[offset]!;
+      results.push(result);
+      options.log?.(formatCandidateResult(result, start + offset + 1, candidates.length));
+    }
+    const winnerIndex = batchResults.findIndex((result) => result.ok);
+    if (winnerIndex !== -1) {
+      return { winner: batch[winnerIndex]!, results };
+    }
   }
   return { winner: null, results };
 }

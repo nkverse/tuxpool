@@ -107,6 +107,10 @@ export interface SessionOptions {
   heartbeatSeconds?: number;
   /** Timeout for each handshake stage; the pump waits longer. */
   stageTimeoutMs?: number;
+  /** Relay servers one login may try before giving up; default 8. */
+  maxConnectAttempts?: number;
+  /** Timeout for each relay TCP connect; defaults to the transport's own. */
+  connectTimeoutMs?: number;
   /** How long a change may take before the session counts as silent. */
   changeTimeoutMs?: number;
   /**
@@ -602,6 +606,9 @@ async function dialSecond(
     port: options.port,
     resolve: options.resolveEndpoint,
     ...(options.proxy === undefined ? {} : { proxy: options.proxy }),
+    ...(options.connectTimeoutMs === undefined
+      ? {}
+      : { connectTimeoutMs: options.connectTimeoutMs }),
   });
   return transport.openSecond(port);
 }
@@ -620,8 +627,9 @@ async function openControl(
   const pending: string[] = [];
   let attempts = 0;
   let host = options.host;
+  const maxAttempts = options.maxConnectAttempts ?? MAX_CONNECT_ATTEMPTS;
 
-  while (attempts < MAX_CONNECT_ATTEMPTS) {
+  while (attempts < maxAttempts) {
     attempts += 1;
     const target = pending.shift() ?? host;
     const isEntry = attempts === 1 && redirects.length === 0;
@@ -634,6 +642,9 @@ async function openControl(
         port: options.port,
         resolve: options.resolveEndpoint,
         ...(options.proxy === undefined ? {} : { proxy: options.proxy }),
+        ...(options.connectTimeoutMs === undefined
+          ? {}
+          : { connectTimeoutMs: options.connectTimeoutMs }),
       });
     let socket: Duplex;
     try {
