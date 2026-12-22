@@ -259,6 +259,61 @@ function slotOptions(relay: FakeRelay, extra: Partial<SlotOptions> = {}): SlotOp
   };
 }
 
+test("bucket-day counters attribute changes and acquisitions per bucket and day window", async () => {
+  const lines: string[] = [];
+  const reports: RunnerReport[] = [];
+  const relay = await FakeRelay.start({
+    changes: distinctChanges(12),
+    changesUsed: 0,
+    changesLimit: 10,
+    viaExitChangesUsed: 8,
+    resetAt: "2026-11-26T08:26:00-05:00",
+    tunnelHosts: TUNNELS,
+  });
+  try {
+    const result = await runSlot({
+      ...slotOptions(relay, {
+        bucketReader: async () => ({
+          ...idleBucket(),
+          changesLimit: 10,
+          resetAt: "2026-11-25T13:26:00.000Z",
+        }),
+        log: (line) => lines.push(line),
+      }),
+      report: (report) => reports.push(report),
+    });
+
+    assert.equal(result.reason, "hold-complete");
+    assert.equal(relay.stats().changeRequests, 3, "one root and two children, unchanged");
+    assert.deepEqual(result.bucketDays, [
+      {
+        bucket: "198.51.100.10",
+        day: "2026-11-26",
+        changesSpent: 2,
+        exitsAcquired: 2,
+      },
+      {
+        bucket: "203.0.113.9",
+        day: "2026-11-25",
+        changesSpent: 1,
+        exitsAcquired: 1,
+      },
+    ]);
+
+    const logged = lines
+      .filter((line) => line.startsWith("bucket-day: "))
+      .map((line) => JSON.parse(line.slice("bucket-day: ".length)) as unknown);
+    assert.deepEqual(logged, result.bucketDays, "each bucket-day is logged with attribution");
+    assert.deepEqual(
+      reports.at(-1)?.bucketDays,
+      result.bucketDays,
+      "the runner report carries the same counters",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
 function rotateCommand(arg: string): CommandRecord {
   return {
     id: `cmd-${arg}`,
