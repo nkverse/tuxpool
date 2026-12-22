@@ -50,6 +50,8 @@ import {
   proxySettingsDraft,
   proxySettingsError,
   removeSlot,
+  removeSlotConfirmation,
+  removeSlotToast,
   spawnCapBoundsText,
   spawnCapFieldError,
 } from "./config-editor-model.ts";
@@ -393,7 +395,7 @@ export function ConfigEditor({ config, proxyHealth }: ConfigEditorProps) {
 
     setRemoveTarget(null);
     showToast({
-      body: `${slot} removed. It stays stopped until you add it back.`,
+      body: removeSlotToast(slot),
       uniqueID: `config-remove-${slot}`,
     });
   }
@@ -716,7 +718,7 @@ export function ConfigEditor({ config, proxyHealth }: ConfigEditorProps) {
         title={`Remove ${removeTarget}?`}
         description={
           requestErrorText(removeRequest.state) ??
-          "The slot leaves the inventory and stays stopped across supervisor cycles. A connected runner is stopped now. Add it back and start it to bring it up again."
+          removeSlotConfirmation(removeTarget)
         }
         actionLabel="Remove slot"
         actionVariant="destructive"

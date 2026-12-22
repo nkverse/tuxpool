@@ -255,9 +255,20 @@ export function addSlot(
   };
 }
 
+/** Confirmation text for permanent Slot removal, including Runner stop and run cancel. */
+export function removeSlotConfirmation(slot: string): string {
+  return `Removing ${slot} permanently removes it from inventory and its Snapshot row disappears. An attached Runner is stopped and its queued or running GitHub workflow run is cancelled. Add it back and start it to bring it up again.`;
+}
+
+/** Success toast for permanent Slot removal. */
+export function removeSlotToast(slot: string): string {
+  return `${slot} removed permanently. Its Snapshot row is gone, an attached Runner is stopped, and its workflow run is cancelled.`;
+}
+
 /**
- * Drop one slot from the inventory. The server keeps the stopped intent and
- * stops a connected runner; this body only removes the name.
+ * Drop one slot from the inventory. The server hard-deletes the Slot, stops
+ * an attached Runner and cancels its workflow run; this body only removes the
+ * name from the complete replacement document.
  */
 export function removeSlot(
   config: PoolConfig,
