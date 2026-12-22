@@ -170,6 +170,12 @@ function envNumber(name: string): number {
   return raw === undefined || raw.trim() === "" ? Number.NaN : Number(raw);
 }
 
+/** A boolean environment flag: only `1` or `true` (case-insensitive) turns it on. */
+function envFlag(name: string): boolean {
+  const raw = (process.env[name] ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true";
+}
+
 const probeIntervalMs = envNumber("EXIT_PROBE_INTERVAL_MS");
 // The Gateway's credential guards: how often an open socket is re-checked, and
 // how many sockets one Lease may hold. Both have library defaults.
@@ -185,6 +191,8 @@ const saturationCooldownMs = envNumber("TUXPOOL_SATURATION_COOLDOWN_MS");
 const rotateBelow = envNumber("TUXPOOL_ROTATE_BELOW");
 // Refill pass budget: trees one refill pass may buy, from the pool config.
 const refillBudget = envNumber("TUXPOOL_REFILL_BUDGET");
+// Spent-bucket gate relaxation: off by default, enabled by configuration only.
+const allowPartiallySpentBucket = envFlag("TUXPOOL_ALLOW_PARTIALLY_SPENT_BUCKET");
 
 const roots = Number(arg("--roots", "10"));
 const branch = Number(arg("--branch", "10"));
@@ -201,7 +209,8 @@ log(
     `refillBudget=${Number.isFinite(refillBudget) && refillBudget > 0 ? refillBudget : "unset"} ` +
     `rotateBelow=${Number.isFinite(rotateBelow) ? rotateBelow : "unset"} ` +
     `probeIntervalMs=${Number.isFinite(probeIntervalMs) && probeIntervalMs > 0 ? probeIntervalMs : "unset"} ` +
-    `proxy=${proxy === undefined ? "direct" : formatProxyLabel(proxy)}`,
+    `proxy=${proxy === undefined ? "direct" : formatProxyLabel(proxy)} ` +
+    `allowPartiallySpentBucket=${allowPartiallySpentBucket ? "on" : "off"}`,
 );
 
 const result = await runSlot({
@@ -221,6 +230,7 @@ const result = await runSlot({
     : {}),
   ...(Number.isFinite(rotateBelow) ? { rotateBelow } : {}),
   ...(Number.isFinite(refillBudget) && refillBudget > 0 ? { refillBudget } : {}),
+  ...(allowPartiallySpentBucket ? { allowPartiallySpentBucket } : {}),
   ...(registry === undefined ? {} : { registry }),
   ...(proxy === undefined ? {} : { proxy }),
   ...(channel === undefined ? {} : { report: (report) => channel.report(report) }),

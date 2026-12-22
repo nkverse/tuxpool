@@ -147,8 +147,19 @@ export async function readBucket(options: BucketOptions): Promise<BucketState> {
  * Fails closed: an unread `changesUsed` is spent, not fresh. Before this, a null
  * bucket was treated as free and a slot spent 13 changes with a null limit — the
  * exact spend the recycler exists to prevent.
+ *
+ * With `allowPartiallySpentBucket` on, a metered bucket may start while its
+ * remaining allowance (`changesLimit - changesUsed`) is known positive. Unknown
+ * used or limit values and zero remaining still refuse; an unmetered bucket keeps
+ * the untouched-entry condition.
  */
-export function isSpent(bucket: BucketState): boolean {
+export function isSpent(bucket: BucketState, allowPartiallySpentBucket = false): boolean {
   if (bucket.changesUsed === null) return true;
-  return bucket.changesUsed > 0;
+  if (!allowPartiallySpentBucket) return bucket.changesUsed > 0;
+  if (!Number.isFinite(bucket.changesUsed) || bucket.changesUsed < 0) return true;
+  const limit = bucket.changesLimit;
+  // A null or negative limit is the relay's unmetered account: keep untouched-only.
+  if (limit === null || limit < 0) return bucket.changesUsed > 0;
+  if (!Number.isFinite(limit)) return true;
+  return !(limit - bucket.changesUsed > 0);
 }
