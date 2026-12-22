@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] `PoolConfig` accepts a valid `proxies` block, rejects or normalizes invalid fields, and loads an old config with no `proxies` block using the documented defaults.
 - [ ] An authenticated verdict report through the Pool HTTP seam updates the matching proxy record, and an unauthenticated report is refused.
