@@ -28,6 +28,7 @@
  * Stage 2 proves real exit traffic.
  */
 import net from "node:net";
+import type { ProxyCandidateRecord } from "@tuxpool/protocol";
 import {
   TuxlerSessionError,
   startSession,
@@ -859,6 +860,11 @@ export interface SweepOptions {
   timeBoxMs?: number;
   /** Test seam: defaults to `Date.now`. */
   now?: () => number;
+  /**
+   * Best-effort verdict reporter (the Pool client). A failed report is logged
+   * without failing the sweep or including credentials.
+   */
+  reportVerdict?: (result: CandidateResult) => Promise<void> | void;
 }
 
 /** Read this machine's direct public IP. No Tuxler credentials are sent. */
@@ -903,6 +909,18 @@ export async function fetchOwnEgressIp(
  * pool. A passing candidate stops new probes from starting; in-flight probes
  * settle before returning, keeping the caller's resources clean.
  */
+async function reportSweepVerdict(
+  result: CandidateResult,
+  options: SweepOptions,
+): Promise<void> {
+  if (options.reportVerdict === undefined) return;
+  try {
+    await options.reportVerdict(result);
+  } catch {
+    options.log?.("sweep: verdict report failed");
+  }
+}
+
 export async function sweepCandidates(
   candidates: readonly SweepCandidate[],
   options: SweepOptions,
@@ -918,6 +936,7 @@ export async function sweepCandidates(
       const result = await options.probe(candidate);
       results.push(result);
       options.log?.(formatCandidateResult(result, index + 1, candidates.length));
+      await reportSweepVerdict(result, options);
       if (result.ok) return { winner: candidate, results };
     }
     return { winner: null, results };
@@ -936,6 +955,7 @@ export async function sweepCandidates(
         const result = await options.probe(candidate);
         results.push(result);
         options.log?.(formatCandidateResult(result, index + 1, candidates.length));
+        await reportSweepVerdict(result, options);
         if (result.ok && winner === null) {
           winner = candidate;
           return;
@@ -945,4 +965,290 @@ export async function sweepCandidates(
   );
   await Promise.all(workers);
   return { winner, results };
+}
+
+export interface PoolProxyResponse {
+  records: ProxyCandidateRecord[];
+  cooling: Array<{ key: string; cooldownUntil: number }>;
+}
+
+export interface ProxyVerdictReport {
+  key: string;
+  verdict: SweepVerdict;
+  protocol: ProxyProtocol;
+  host: string;
+  port: number;
+  source: string | null;
+  country: string | null;
+  asnOrg: string | null;
+  asnClass: AsnClass | null;
+  uptimePct: number | null;
+  rttMs: number | null;
+}
+
+/** Client seam for the Pool's authenticated proxy memory endpoints. */
+export interface PoolProxyClient {
+  fetchCandidates(): Promise<PoolProxyResponse>;
+  reportVerdicts(verdicts: readonly ProxyVerdictReport[]): Promise<void>;
+}
+
+export interface HttpPoolProxyClientOptions {
+  url: string;
+  token: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}
+
+function safePoolRequestError(error: unknown): string {
+  if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
+    return "timed out";
+  }
+  return "network error";
+}
+
+/**
+ * HTTP client for the Pool's candidate and verdict endpoints. Bearers and
+ * proxy credentials never appear in thrown messages or returned summaries.
+ */
+export function httpPoolProxyClient(options: HttpPoolProxyClientOptions): PoolProxyClient {
+  const base = options.url.replace(/\/+$/, "");
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const timeoutMs = options.timeoutMs ?? 10_000;
+  const request = async (path: string, init: RequestInit): Promise<unknown> => {
+    let response: Response;
+    try {
+      response = await fetchImpl(`${base}${path}`, {
+        ...init,
+        headers: {
+          authorization: `Bearer ${options.token}`,
+          accept: "application/json",
+          ...(init.body === undefined ? {} : { "content-type": "application/json" }),
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (error) {
+      throw new Error(`pool request failed (${safePoolRequestError(error)})`);
+    }
+    if (!response.ok) throw new Error(`pool request failed (HTTP ${response.status})`);
+    try {
+      return (await response.json()) as unknown;
+    } catch {
+      throw new Error("pool request failed (invalid body)");
+    }
+  };
+  return {
+    async fetchCandidates() {
+      const body = await request("/v1/proxy-candidates", { method: "GET" });
+      if (body === null || typeof body !== "object" || Array.isArray(body)) {
+        throw new Error("pool request failed (invalid body)");
+      }
+      const raw = body as { records?: unknown; cooling?: unknown };
+      const records = Array.isArray(raw.records)
+        ? raw.records.filter(
+            (entry): entry is ProxyCandidateRecord =>
+              entry !== null && typeof entry === "object",
+          )
+        : [];
+      const cooling = Array.isArray(raw.cooling)
+        ? raw.cooling.flatMap((entry) => {
+            if (entry === null || typeof entry !== "object") return [];
+            const value = entry as { key?: unknown; cooldownUntil?: unknown };
+            if (typeof value.key !== "string") return [];
+            return [
+              {
+                key: value.key,
+                cooldownUntil:
+                  typeof value.cooldownUntil === "number" ? value.cooldownUntil : 0,
+              },
+            ];
+          })
+        : [];
+      return { records, cooling };
+    },
+    async reportVerdicts(verdicts) {
+      await request("/v1/proxy-verdicts", {
+        method: "POST",
+        body: JSON.stringify({ verdicts }),
+      });
+    },
+  };
+}
+
+function poolRecordCandidate(record: ProxyCandidateRecord): SweepCandidate {
+  const proxy: ProxyConfig = {
+    protocol: record.protocol,
+    host: record.host,
+    port: record.port,
+    ...(record.username === undefined ? {} : { username: record.username }),
+    ...(record.password === undefined ? {} : { password: record.password }),
+  };
+  return {
+    proxy,
+    url: formatProxyLabel(proxy),
+    proxyUrl: formatProxyUrl(proxy),
+    protocol: proxy.protocol,
+    country: record.country,
+    asnOrg: record.asnOrg,
+    outIp: null,
+    rttMs: record.rttMs,
+    uptimePct: record.uptimePct,
+    asnClass:
+      record.asnClass ??
+      classifyAsn({ asn: 0, prefix: "", country: null, name: record.asnOrg }),
+    source: record.source ?? "pool",
+  };
+}
+
+function recordInCooldown(record: ProxyCandidateRecord, now: number): boolean {
+  if (record.status === "cooling") return true;
+  return typeof record.cooldownUntil === "number" && record.cooldownUntil > now;
+}
+
+export interface OrderSweepCandidatesInput {
+  feed: readonly SweepCandidate[];
+  pool: PoolProxyResponse | null;
+  excludeIps?: ReadonlySet<string>;
+  limit?: number;
+  now?: number;
+}
+
+/**
+ * Build the sweep's probe order: known-good Pool records first, then ranked
+ * feed candidates (skipping cooling keys and Pool duplicates), then remaining
+ * Pool records. Excluded previous-bucket IPs are dropped before ordering.
+ */
+export function orderSweepCandidates(input: OrderSweepCandidatesInput): SweepCandidate[] {
+  const limit = input.limit ?? SWEEP_DEFAULT_LIMIT;
+  if (!Number.isInteger(limit) || limit <= 0) return [];
+  const now = input.now ?? Date.now();
+  const excluded = input.excludeIps ?? new Set<string>();
+  const poolRecords = input.pool?.records ?? [];
+  const poolKeys = new Set(poolRecords.map((record) => record.key));
+  const coolingKeys = new Set<string>();
+  for (const entry of input.pool?.cooling ?? []) {
+    if (entry.cooldownUntil > now) coolingKeys.add(entry.key);
+  }
+  for (const record of poolRecords) {
+    if (recordInCooldown(record, now)) coolingKeys.add(record.key);
+  }
+  const usablePool = poolRecords.filter(
+    (record) => !recordInCooldown(record, now) && !excluded.has(record.host),
+  );
+  const knownGood = usablePool
+    .filter((record) => record.status === "known-good")
+    .map(poolRecordCandidate);
+  const knownGoodKeys = new Set(knownGood.map((candidate) => formatProxyKey(candidate.proxy)));
+  const remainingPool = usablePool
+    .filter((record) => record.status !== "known-good")
+    .map(poolRecordCandidate)
+    .filter((candidate) => !knownGoodKeys.has(formatProxyKey(candidate.proxy)));
+  const usableFeed = input.feed.filter((candidate) => {
+    const key = formatProxyKey(candidate.proxy);
+    if (coolingKeys.has(key) || poolKeys.has(key)) return false;
+    return !excluded.has(candidate.proxy.host);
+  });
+  const feedBudget = Math.max(0, limit - knownGood.length);
+  const rankedFeed = rankSweepCandidates(usableFeed, feedBudget);
+  return [...knownGood, ...rankedFeed, ...remainingPool].slice(0, limit);
+}
+
+/** Credential-free verdict report for one probed candidate. */
+export function proxyVerdictReport(result: CandidateResult): ProxyVerdictReport {
+  const candidate = result.candidate;
+  return {
+    key: formatProxyKey(candidate.proxy),
+    verdict: result.verdict,
+    protocol: candidate.protocol,
+    host: candidate.proxy.host,
+    port: candidate.proxy.port,
+    source: candidate.source ?? null,
+    country: candidate.country,
+    asnOrg: candidate.asnOrg,
+    asnClass: candidate.asnClass,
+    uptimePct: candidate.uptimePct,
+    rttMs: candidate.rttMs,
+  };
+}
+
+export interface SweepWithPoolOptions {
+  feeds: readonly SweepFeed[];
+  pool?: PoolProxyClient | null;
+  fetchImpl?: typeof fetch;
+  limit?: number;
+  concurrency?: number;
+  timeBoxMs?: number;
+  now?: () => number;
+  excludeIps?: ReadonlySet<string>;
+  probe: (candidate: SweepCandidate) => Promise<CandidateResult>;
+  log?: (line: string) => void;
+}
+
+export interface SweepWithPoolOutcome {
+  winner: SweepCandidate | null;
+  results: CandidateResult[];
+  candidates: SweepCandidate[];
+  feedReports: FetchedSweepFeed[];
+  pool: PoolProxyResponse | null;
+}
+
+/** Fetch feeds and Pool candidates best-effort, order, probe and report verdicts. */
+export async function sweepWithPool(
+  options: SweepWithPoolOptions,
+): Promise<SweepWithPoolOutcome> {
+  const log = options.log;
+  let feedReports: FetchedSweepFeed[] = [];
+  let feedCandidates: SweepCandidate[] = [];
+  try {
+    const fetched = await fetchSweepFeeds(options.feeds, {
+      ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),
+      log: options.log,
+    });
+    feedReports = fetched.reports;
+    feedCandidates = fetched.candidates;
+  } catch {
+    log?.("sweep: feed fetch failed");
+  }
+
+  const poolClient = options.pool ?? null;
+  let pool: PoolProxyResponse | null = null;
+  if (poolClient !== null) {
+    try {
+      pool = await poolClient.fetchCandidates();
+    } catch {
+      log?.("sweep: pool candidates unavailable");
+    }
+  }
+
+  const now = (options.now ?? Date.now)();
+  const candidates = orderSweepCandidates({
+    feed: feedCandidates,
+    pool,
+    ...(options.excludeIps === undefined ? {} : { excludeIps: options.excludeIps }),
+    ...(options.limit === undefined ? {} : { limit: options.limit }),
+    now,
+  });
+  const selected = candidates.length;
+  log?.(
+    `sweep: feeds=${options.feeds.map((feed) => feed.name).join(",")} ` +
+      `normalized=${feedCandidates.length} selected=${selected} ` +
+      `limit=${options.limit ?? SWEEP_DEFAULT_LIMIT} ` +
+      `concurrency=${options.concurrency ?? SWEEP_DEFAULT_CONCURRENCY} ` +
+      `timeBoxMs=${options.timeBoxMs ?? SWEEP_DEFAULT_TIME_BOX_MS}`,
+  );
+
+  const outcome = await sweepCandidates(candidates, {
+    probe: options.probe,
+    ...(options.log === undefined ? {} : { log: options.log }),
+    ...(options.concurrency === undefined ? {} : { concurrency: options.concurrency }),
+    ...(options.timeBoxMs === undefined ? {} : { timeBoxMs: options.timeBoxMs }),
+    ...(options.now === undefined ? {} : { now: options.now }),
+    ...(poolClient === null
+      ? {}
+      : {
+          reportVerdict: async (result: CandidateResult) => {
+            await poolClient.reportVerdicts([proxyVerdictReport(result)]);
+          },
+        }),
+  });
+  return { ...outcome, candidates, feedReports, pool };
 }

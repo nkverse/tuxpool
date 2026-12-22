@@ -36,11 +36,10 @@ import {
   SWEEP_DEFAULT_TIME_BOX_MS,
   SWEEP_DEFAULT_VERDICT_TIMEOUT_MS,
   fetchOwnEgressIp,
-  fetchSweepFeeds,
+  httpPoolProxyClient,
   probeCandidateViaTuxler,
-  rankSweepCandidates,
   resolveSweepFeeds,
-  sweepCandidates,
+  sweepWithPool,
 } from "../src/tuxler/sweep.ts";
 
 /**
@@ -161,23 +160,24 @@ try {
 console.log(`sweep: direct egress ip=${ownIp}`);
 const excludedIps = await fetchExcludedBucketIps();
 
-const fetched = await fetchSweepFeeds(feeds, { log: (line) => console.log(line) });
-const rawCandidates = rankSweepCandidates(fetched.candidates, limit + excludedIps.size);
-const candidates = rawCandidates
-  .filter((candidate) => !excludedIps.has(candidate.proxy.host))
-  .slice(0, limit);
+const poolUrl = process.env.TUXPOOL_POOL_URL ?? "";
+const poolToken = process.env.TUXPOOL_POOL_TOKEN ?? "";
+const poolClient =
+  poolUrl !== "" && poolToken !== ""
+    ? httpPoolProxyClient({ url: poolUrl, token: poolToken })
+    : null;
 console.log(
-  `sweep: feeds=${feeds.map((feed) => feed.name).join(",")} ` +
-    `normalized=${fetched.candidates.length} selected=${candidates.length} limit=${limit} ` +
-    `concurrency=${concurrency} timeBoxMs=${timeBoxMs}` +
-    ` excluded=${excludedIps.size > 0 ? [...excludedIps].sort().join(",") : "none"}`,
+  `sweep: excluded=${excludedIps.size > 0 ? [...excludedIps].sort().join(",") : "none"} ` +
+    `poolMemory=${poolClient === null ? "off" : "on"}`,
 );
-if (candidates.length === 0) {
-  console.error("sweep: no usable SOCKS5/HTTP proxy candidate in the active feeds");
-  process.exit(1);
-}
 
-const { winner, results } = await sweepCandidates(candidates, {
+const { winner, results, candidates } = await sweepWithPool({
+  feeds,
+  pool: poolClient,
+  limit,
+  concurrency,
+  timeBoxMs,
+  excludeIps: excludedIps,
   probe: (candidate) =>
     probeCandidateViaTuxler(candidate, {
       email,
@@ -193,9 +193,11 @@ const { winner, results } = await sweepCandidates(candidates, {
       excludeIps: excludedIps,
     }),
   log: (line) => console.log(line),
-  concurrency,
-  timeBoxMs,
 });
+if (candidates.length === 0) {
+  console.error("sweep: no usable SOCKS5/HTTP proxy candidate in the active feeds or pool memory");
+  process.exit(1);
+}
 
 if (winner === null) {
   const counts = new Map<string, number>();
