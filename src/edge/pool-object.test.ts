@@ -5787,3 +5787,256 @@ test("command history mentioning a removed slot stays in the server log and Snap
     true,
   );
 });
+
+// ---------------------------------------------------------------------------
+// Slot removal cancels the GitHub workflow run (ticket 09).
+// ---------------------------------------------------------------------------
+
+const cancelEnv = {
+  ...env,
+  GITHUB_DISPATCH_TOKEN: "dispatch-token",
+  GITHUB_API_BASE: "https://github.test",
+};
+
+function configWithSlots(...slots: string[]): PoolConfig {
+  return {
+    slots,
+    defaults: defaultPoolConfig(0).defaults,
+    updatedAt: 1,
+  };
+}
+
+test("removing a connected slot cancels its correlated workflow run by run id", async () => {
+  const runner = fakeSocket({
+    role: "runner",
+    slot: "slot-a",
+    runId: "run-77",
+    socketId: "socket-slot-a",
+  });
+  const fake = fakeContext(
+    storedState({
+      config: configWithSlots("slot-a"),
+      slots: {
+        "slot-a": storedView("slot-a", { runId: "run-77", ownerSocketId: "socket-slot-a" }),
+      },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, cancelEnv as never);
+  await settle();
+  const calls: Array<{ url: string; method: string; auth: string | null }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({
+      url: String(input),
+      method: init?.method ?? "GET",
+      auth: new Headers(init?.headers).get("authorization"),
+    });
+    return new Response(null, { status: 202 });
+  }) as typeof fetch;
+  try {
+    const response = await pool.fetch(
+      new Request("https://pool/config", {
+        method: "PUT",
+        headers: { "content-type": "application/json", "x-pool-role": "ui" },
+        body: JSON.stringify(configWithSlots()),
+      }),
+    );
+    assert.equal(response.status, 200);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.deepEqual(calls, [
+    {
+      url: "https://github.test/repos/owner/repo/actions/runs/run-77/cancel",
+      method: "POST",
+      auth: "Bearer dispatch-token",
+    },
+  ]);
+  assert.equal(pool.snapshot().slots.some((slot) => slot.slot === "slot-a"), false);
+  assert.equal(
+    pool.snapshot().commands.some((command) => command.action === "stop" && command.slot === "slot-a"),
+    true,
+    "the attached runner still gets its stop command",
+  );
+});
+
+test("removing an unattached slot cancels only its queued run found by display title", async () => {
+  const fake = fakeContext(
+    storedState({
+      config: configWithSlots("slot-a", "slot-b"),
+      slots: {
+        "slot-a": storedView("slot-a", {
+          runId: null,
+          connected: false,
+          runtime: "awaiting-supervisor",
+          deadlineAt: NOW + 5 * MINUTE,
+          ownerSocketId: null,
+        }),
+        "slot-b": storedView("slot-b", { runId: "run-b", connected: true }),
+      },
+      desired: {
+        "slot-a": { state: "running", updatedAt: NOW },
+        "slot-b": { state: "running", updatedAt: NOW },
+      },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, cancelEnv as never);
+  await settle();
+  const calls: Array<{ url: string; method: string }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    calls.push({ url, method: init?.method ?? "GET" });
+    if (url.endsWith("/runs?per_page=100")) {
+      return new Response(
+        JSON.stringify({
+          workflow_runs: [
+            { id: 101, display_title: "tuxpool slot a c1", status: "queued" },
+            { id: 102, display_title: "tuxpool slot b c1", status: "in_progress" },
+            { id: 103, display_title: "tuxpool slot a c1", status: "completed" },
+            { id: 104, display_title: "tuxpool slot ab c1", status: "in_progress" },
+            { id: 105, name: "tuxpool slot a c2", status: "requested" },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(null, { status: 202 });
+  }) as typeof fetch;
+  try {
+    const response = await pool.fetch(
+      new Request("https://pool/config", {
+        method: "PUT",
+        headers: { "content-type": "application/json", "x-pool-role": "ui" },
+        body: JSON.stringify(configWithSlots("slot-b")),
+      }),
+    );
+    assert.equal(response.status, 200);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.equal(
+    calls.some((call) => call.url.endsWith("/actions/workflows/slot.yml/runs?per_page=100")),
+    true,
+  );
+  const cancels = calls.filter((call) => call.url.endsWith("/cancel"));
+  assert.deepEqual(
+    cancels.map((call) => [call.url, call.method]),
+    [
+      ["https://github.test/repos/owner/repo/actions/runs/101/cancel", "POST"],
+      ["https://github.test/repos/owner/repo/actions/runs/105/cancel", "POST"],
+    ],
+    "only live runs titled for slot a are cancelled",
+  );
+  const snapshot = pool.snapshot();
+  assert.equal(snapshot.slots.some((slot) => slot.slot === "slot-a"), false);
+  assert.equal(snapshot.slots.some((slot) => slot.slot === "slot-b"), true);
+  assert.deepEqual(snapshot.config.slots, ["slot-b"]);
+  assert.equal(
+    snapshot.commands.some((command) => command.slot === "slot-a"),
+    false,
+    "an unattached removal records no stop command",
+  );
+});
+
+test("cancel failures are logged safely and never block slot removal", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalError = console.error;
+  const failures: Array<{ label: string; respond: () => Promise<Response> }> = [
+    { label: "500", respond: async () => new Response("server", { status: 500 }) },
+    { label: "403", respond: async () => new Response("rate", { status: 403 }) },
+    { label: "404", respond: async () => new Response("missing", { status: 404 }) },
+    {
+      label: "network",
+      respond: async () => {
+        throw new Error("network down dispatch-token");
+      },
+    },
+  ];
+  try {
+    for (const failure of failures) {
+      const logs: string[] = [];
+      console.error = (...args: unknown[]) => {
+        logs.push(args.map(String).join(" "));
+      };
+      const fake = fakeContext(
+        storedState({
+          config: configWithSlots("slot-a"),
+          slots: { "slot-a": storedView("slot-a", { runId: "run-fail", connected: true }) },
+          desired: { "slot-a": { state: "running", updatedAt: NOW } },
+        }),
+      );
+      const pool = new PoolObject(fake.ctx, cancelEnv as never);
+      await settle();
+      globalThis.fetch = (async () => failure.respond()) as typeof fetch;
+      const response = await pool.fetch(
+        new Request("https://pool/config", {
+          method: "PUT",
+          headers: { "content-type": "application/json", "x-pool-role": "ui" },
+          body: JSON.stringify(configWithSlots()),
+        }),
+      );
+      assert.equal(response.status, 200, `${failure.label}: removal succeeds`);
+      assert.equal(
+        pool.snapshot().slots.some((slot) => slot.slot === "slot-a"),
+        false,
+        `${failure.label}: no slot record remains`,
+      );
+      assert.equal(
+        logs.some((line) => line.includes("slot-cancel-failed slot=slot-a")),
+        true,
+        `${failure.label}: cancel failure is logged`,
+      );
+      assert.equal(
+        logs.some((line) => line.includes("dispatch-token")),
+        false,
+        `${failure.label}: token never appears in the log`,
+      );
+      // A late runner from the cancelled run is still refused.
+      const late = await pool.fetch(
+        new Request("https://pool/socket", {
+          headers: {
+            upgrade: "websocket",
+            "x-pool-role": "runner",
+            "x-pool-slot": "slot-a",
+          },
+        }),
+      );
+      assert.equal(late.status, 409, `${failure.label}: late runner refused`);
+    }
+
+    // A failed run lookup also stays safe and non-blocking.
+    const logs: string[] = [];
+    console.error = (...args: unknown[]) => {
+      logs.push(args.map(String).join(" "));
+    };
+    const fake = fakeContext(
+      storedState({
+        config: configWithSlots("slot-a"),
+        slots: { "slot-a": storedView("slot-a", { runId: null, connected: false }) },
+        desired: { "slot-a": { state: "running", updatedAt: NOW } },
+      }),
+    );
+    const pool = new PoolObject(fake.ctx, cancelEnv as never);
+    await settle();
+    globalThis.fetch = (async () => new Response("rate", { status: 429 })) as typeof fetch;
+    const response = await pool.fetch(
+      new Request("https://pool/config", {
+        method: "PUT",
+        headers: { "content-type": "application/json", "x-pool-role": "ui" },
+        body: JSON.stringify(configWithSlots()),
+      }),
+    );
+    assert.equal(response.status, 200);
+    assert.equal(pool.snapshot().slots.some((slot) => slot.slot === "slot-a"), false);
+    assert.equal(
+      logs.some((line) => line.includes("run lookup HTTP 429")),
+      true,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    console.error = originalError;
+  }
+});

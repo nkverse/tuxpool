@@ -953,7 +953,7 @@ export class PoolObject implements DurableObject {
 
     for (const slot of current.slots) {
       if (after.has(slot)) continue;
-      this.removeSlotEverywhere(slot, issuedBy, now);
+      await this.removeSlotEverywhere(slot, issuedBy, now);
     }
 
     await this.persist();
@@ -966,11 +966,13 @@ export class PoolObject implements DurableObject {
    * the Slot ends as `slot-gone`, and the Slot joins the removed-slot tombstone
    * set so a late Runner cannot recreate it.
    */
-  private removeSlotEverywhere(
+  private async removeSlotEverywhere(
     slot: string,
     issuedBy: string,
     now: number,
-  ): StoredCommand | null {
+  ): Promise<StoredCommand | null> {
+    const view = this.state.slots[slot];
+    const runId = view?.runId ?? null;
     let stopCommand: StoredCommand | null = null;
     if (this.runnerSockets(slot).length > 0) {
       const command = this.newCommand("stop", slot, null, null, issuedBy, now);
@@ -978,6 +980,7 @@ export class PoolObject implements DurableObject {
       this.recordCommand(command);
       stopCommand = command;
     }
+    await this.cancelSlotWorkflowRun(slot, runId);
     this.loseSlotLeases(slot, "slot-gone");
     for (const [key, record] of Object.entries(this.state.exits)) {
       if (record.slot === slot) delete this.state.exits[key];
@@ -1575,6 +1578,95 @@ export class PoolObject implements DurableObject {
       });
     } catch {
       return null;
+    }
+  }
+
+  /**
+   * Cancel the queued or in-progress workflow run correlated to a removed Slot.
+   * A stored run id is cancelled directly; otherwise the workflow's live runs
+   * are matched by their display title for this Slot only. Every failure is
+   * logged without credentials and never blocks removal.
+   */
+  private async cancelSlotWorkflowRun(slot: string, runId: string | null): Promise<void> {
+    const token = this.env.GITHUB_DISPATCH_TOKEN;
+    const repo = this.env.GITHUB_REPO;
+    if (token === undefined || token === "" || repo === undefined || repo === "") return;
+    const workflow = this.env.SLOT_WORKFLOW ?? "slot.yml";
+    const apiBase = (this.env.GITHUB_API_BASE ?? "https://api.github.com").replace(/\/+$/, "");
+    const headers = {
+      authorization: `Bearer ${token}`,
+      accept: "application/vnd.github+json",
+      "x-github-api-version": "2022-11-28",
+      "user-agent": "tuxpool-edge",
+    };
+    const cancel = async (id: string): Promise<void> => {
+      try {
+        const response = await this.githubFetch(
+          `${apiBase}/repos/${repo}/actions/runs/${encodeURIComponent(id)}/cancel`,
+          { method: "POST", headers },
+        );
+        if (!response.ok) {
+          console.error(`slot-cancel-failed slot=${slot} run=${id}: HTTP ${response.status}`);
+        }
+      } catch (error) {
+        console.error(
+          `slot-cancel-failed slot=${slot} run=${id}: ${
+            isAbortError(error) ? "timed out" : "network error"
+          }`,
+        );
+      }
+    };
+
+    const storedRunId = runId === null ? "" : runId.trim();
+    if (storedRunId !== "") {
+      await cancel(storedRunId);
+      return;
+    }
+
+    try {
+      const response = await this.githubFetch(
+        `${apiBase}/repos/${repo}/actions/workflows/${workflow}/runs?per_page=100`,
+        { method: "GET", headers },
+      );
+      if (!response.ok) {
+        console.error(`slot-cancel-failed slot=${slot}: run lookup HTTP ${response.status}`);
+        return;
+      }
+      const parsed = (await response.json()) as { workflow_runs?: unknown };
+      if (!Array.isArray(parsed.workflow_runs)) {
+        console.error(`slot-cancel-failed slot=${slot}: invalid run lookup body`);
+        return;
+      }
+      const workflowSlot = slot.replace(/^slot-/, "");
+      const matching: string[] = [];
+      for (const raw of parsed.workflow_runs) {
+        if (raw === null || typeof raw !== "object") continue;
+        const entry = raw as Record<string, unknown>;
+        const id =
+          typeof entry.id === "number"
+            ? String(entry.id)
+            : typeof entry.id === "string"
+              ? entry.id
+              : null;
+        const displayTitle =
+          typeof entry.display_title === "string"
+            ? entry.display_title
+            : typeof entry.name === "string"
+              ? entry.name
+              : "";
+        const status = typeof entry.status === "string" ? entry.status : "";
+        if (
+          id !== null &&
+          isSlotRunAlive({ displayTitle, status }, workflowSlot)
+        ) {
+          matching.push(id);
+        }
+      }
+      for (const id of matching) await cancel(id);
+    } catch (error) {
+      console.error(
+        `slot-cancel-failed slot=${slot}: ${isAbortError(error) ? "timed out" : "network error"}`,
+      );
     }
   }
 
