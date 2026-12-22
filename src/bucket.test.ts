@@ -121,6 +121,42 @@ test("isSpent fails closed: an unread bucket is spent, not fresh", () => {
   assert.equal(isSpent({ ...emptyBucketState(), changesUsed: 3 }), true);
 });
 
+test("isSpent covers the spent-bucket gate predicate with the relaxation flag off and on", () => {
+  const cases: Array<{
+    name: string;
+    changesUsed: number | null;
+    changesLimit: number | null;
+    off: boolean;
+    on: boolean;
+  }> = [
+    { name: "unreadable used and limit", changesUsed: null, changesLimit: null, off: true, on: true },
+    { name: "unknown used with a metered limit", changesUsed: null, changesLimit: 10, off: true, on: true },
+    { name: "unknown used with relay unmetered limit", changesUsed: null, changesLimit: -1, off: true, on: true },
+    { name: "untouched metered bucket", changesUsed: 0, changesLimit: 10, off: false, on: false },
+    { name: "partially spent with positive remaining", changesUsed: 3, changesLimit: 10, off: true, on: false },
+    { name: "one change remaining", changesUsed: 9, changesLimit: 10, off: true, on: false },
+    { name: "zero remaining", changesUsed: 10, changesLimit: 10, off: true, on: true },
+    { name: "over-spent past the limit", changesUsed: 11, changesLimit: 10, off: true, on: true },
+    { name: "untouched with zero limit", changesUsed: 0, changesLimit: 0, off: false, on: true },
+    { name: "partially spent with zero limit", changesUsed: 3, changesLimit: 0, off: true, on: true },
+    { name: "untouched unmetered with null limit", changesUsed: 0, changesLimit: null, off: false, on: false },
+    { name: "spent unmetered with null limit", changesUsed: 3, changesLimit: null, off: true, on: true },
+    { name: "untouched unmetered with relay -1 limit", changesUsed: 0, changesLimit: -1, off: false, on: false },
+    { name: "spent unmetered with relay -1 limit", changesUsed: 3, changesLimit: -1, off: true, on: true },
+  ];
+  for (const entry of cases) {
+    const bucket = {
+      ...emptyBucketState(),
+      clientIp: "203.0.113.9",
+      changesUsed: entry.changesUsed,
+      changesLimit: entry.changesLimit,
+    };
+    assert.equal(isSpent(bucket), entry.off, `${entry.name}: flag off by default`);
+    assert.equal(isSpent(bucket, false), entry.off, `${entry.name}: explicit flag off`);
+    assert.equal(isSpent(bucket, true), entry.on, `${entry.name}: flag on`);
+  }
+});
+
 test("emptyBucketState reports nothing known rather than a free bucket", () => {
   const empty = emptyBucketState();
   assert.equal(empty.clientIp, null);

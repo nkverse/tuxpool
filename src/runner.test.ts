@@ -17,7 +17,7 @@ import assert from "node:assert/strict";
 import net from "node:net";
 import test from "node:test";
 
-import type { BucketState } from "./bucket.ts";
+import { BucketUnreadableError, type BucketState } from "./bucket.ts";
 import { CommandInbox } from "./pool/command-inbox.ts";
 import type { CommandRecord, RunnerReport } from "./pool/protocol.ts";
 import {
@@ -355,6 +355,105 @@ test("a hosting-banned bucket stops the slot without recycling or spending a cha
   } finally {
     await relay.close();
   }
+});
+
+test("a partially spent bucket is refused when the relaxation flag is off", async () => {
+  const relay = await FakeRelay.start({
+    changes: distinctChanges(2),
+    changesUsed: 3,
+    changesLimit: 10,
+    tunnelHosts: TUNNELS,
+  });
+  try {
+    const result = await runSlot(
+      slotOptions(relay, {
+        roots: 1,
+        branch: 1,
+        bucketReader: async () => ({ ...idleBucket(), changesUsed: 3, changesLimit: 10 }),
+      }),
+    );
+    assert.equal(result.recycle, true);
+    assert.equal(result.reason, "egress-ip-reused");
+    assert.equal(result.leasable, 0);
+    assert.equal(result.changesSpent, 0);
+    assert.equal(relay.stats().changeRequests, 0, "the untouched-only gate refuses before any purchase");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a pre-spent bucket starts with the relaxation flag on and spends only its remaining allowance", async () => {
+  const relay = await FakeRelay.start({
+    changes: distinctChanges(12),
+    changesUsed: 8,
+    changesLimit: 10,
+    tunnelHosts: TUNNELS,
+  });
+  try {
+    const result = await runSlot(
+      slotOptions(relay, {
+        roots: 3,
+        branch: 1,
+        allowPartiallySpentBucket: true,
+        bucketReader: async () => ({ ...idleBucket(), changesUsed: 8, changesLimit: 10 }),
+      }),
+    );
+    // 8 of 10 already spent: only the remaining 2 home changes may buy roots,
+    // even though the slot asked for 3. Each bought root still builds its Child
+    // on the exit's own bucket.
+    assert.equal(result.leasable, 4, "two root trees are leasable on the reused bucket");
+    assert.equal(result.reason, "budget-exhausted", "the third Root was refused by the remaining allowance");
+    assert.equal(result.recycle, true);
+    assert.equal(relay.stats().changeRequests, 4, "two home roots and their two Children");
+    assert.equal(result.changesSpent, 4);
+  } finally {
+    await relay.close();
+  }
+});
+
+test("the relaxation flag still refuses zero remaining, unknown used or limit, and unreadable buckets", async () => {
+  const refusals: BucketState[] = [
+    { ...idleBucket(), changesUsed: 10, changesLimit: 10 },
+    { ...idleBucket(), changesUsed: 11, changesLimit: 10 },
+    { ...idleBucket(), changesUsed: null, changesLimit: 10 },
+    { ...idleBucket(), changesUsed: null, changesLimit: null },
+    { ...idleBucket(), changesUsed: 3, changesLimit: null },
+    { ...idleBucket(), changesUsed: 3, changesLimit: -1 },
+  ];
+  for (const bucket of refusals) {
+    const result = await runSlot({
+      email: EMAIL,
+      password: PASSWORD,
+      roots: 1,
+      branch: 1,
+      country: "any",
+      holdMinutes: 0,
+      allowPartiallySpentBucket: true,
+      bucketReader: async () => bucket,
+      log: () => {},
+    });
+    assert.equal(result.recycle, true, `used=${bucket.changesUsed} limit=${bucket.changesLimit} recycles`);
+    assert.equal(result.reason, "egress-ip-reused", `used=${bucket.changesUsed} limit=${bucket.changesLimit}`);
+    assert.equal(result.leasable, 0);
+    assert.equal(result.changesSpent, 0);
+  }
+  const unreadable = await runSlot({
+    email: EMAIL,
+    password: PASSWORD,
+    roots: 1,
+    branch: 1,
+    country: "any",
+    holdMinutes: 0,
+    allowPartiallySpentBucket: true,
+    bucketReader: async () => {
+      throw new BucketUnreadableError("the relay reported no bucket");
+    },
+    log: () => {},
+  });
+  assert.equal(unreadable.recycle, true);
+  assert.equal(unreadable.reason, "bucket-unreadable");
+  assert.equal(unreadable.leasable, 0);
+  assert.equal(unreadable.changesSpent, 0);
 });
 
 test("a hosting ban during the build stops the slot after one root", async () => {

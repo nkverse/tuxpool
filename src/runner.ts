@@ -167,6 +167,12 @@ export interface SlotOptions {
   /** Read this slot's bucket; injected so tests never log in to the real relay. */
   bucketReader?: (options: BucketOptions) => Promise<BucketState>;
   /**
+   * Allow a slot to start on a partially spent metered bucket when its remaining
+   * allowance is known positive. Defaults off: the gate requires an untouched
+   * bucket. `TUXPOOL_ALLOW_PARTIALLY_SPENT_BUCKET` overrides it in the script.
+   */
+  allowPartiallySpentBucket?: boolean;
+  /**
    * The leasable pool size below which a dry own Bucket ends the Cycle. Defaults
    * to seven Roots, capped by the configured `roots` when the operator asked for
    * fewer than seven; an explicit value is clamped to `0..1000`. `0` disables
@@ -411,7 +417,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     `egress ip ${bucket.clientIp ?? "?"} · tier ${bucket.tier} · used ${bucket.changesUsed ?? "?"}/${bucket.changesLimit ?? "?"}`,
   );
 
-  if (isSpent(bucket)) {
+  if (isSpent(bucket, options.allowPartiallySpentBucket ?? false)) {
     // This address already produced its IPs today. Another forest here would inherit
     // a spent bucket, so the only useful move is a new runner.
     log("this egress IP has already spent its changes — recycling");
