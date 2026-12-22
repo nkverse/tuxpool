@@ -14,6 +14,7 @@
  * `package.json` is 180 s to leave margin over that runtime.
  */
 import assert from "node:assert/strict";
+import net from "node:net";
 import test from "node:test";
 
 import type { BucketState } from "./bucket.ts";
@@ -3499,4 +3500,33 @@ test("an egress-ip-reused bucket reports its proxy outcome as hard-cooldown feed
   const last = reports.at(-1);
   assert.equal(last?.proxyKey, "http:192.0.2.201:3128");
   assert.equal(last?.proxyOutcome, "egress-ip-reused");
+});
+
+
+test("repeated root login failures report the root-login-failed proxy outcome", async () => {
+  const relay = await FakeRelay.start({ changes: distinctChanges(2), tunnelHosts: TUNNELS });
+  const probeServer = net.createServer();
+  await new Promise<void>((resolve) => probeServer.listen(0, "127.0.0.1", () => resolve()));
+  const address = probeServer.address();
+  const closedPort =
+    address !== null && typeof address === "object" ? address.port : 1;
+  await new Promise<void>((resolve) => probeServer.close(() => resolve()));
+  try {
+    const reports: RunnerReport[] = [];
+    const result = await runSlot({
+      ...slotOptions(relay, {
+        roots: 2,
+        branch: 1,
+        proxy: { protocol: "socks5", host: "127.0.0.1", port: closedPort },
+      }),
+      report: (report) => reports.push(report),
+    });
+    assert.equal(result.reason, "build-failed");
+    assert.equal(result.changesSpent, 0);
+    const last = reports.at(-1);
+    assert.equal(last?.proxyKey, `socks5:127.0.0.1:${closedPort}`);
+    assert.equal(last?.proxyOutcome, "root-login-failed");
+  } finally {
+    await relay.close();
+  }
 });

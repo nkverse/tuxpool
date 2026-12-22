@@ -666,6 +666,9 @@ export class PoolObject implements DurableObject {
   private async handleRegister(body: unknown): Promise<Response> {
     const record = parseRecord((body as { record?: unknown } | null)?.record);
     if (record instanceof Response) return record;
+    if (!this.slotAvailable(record.slot)) {
+      return fail("register refused: slot is not configured");
+    }
     // The boundary refuses before anything is stored: a country mismatch is a
     // fact about the slot's request, not a refresh of an existing exit.
     const refusal = countryRefusal(record, this.state.slots[record.slot]?.country ?? null);
@@ -988,7 +991,7 @@ export class PoolObject implements DurableObject {
     if (this.state.config === null) return false;
     const configured = new Set(this.config().slots);
     const stale = this.staleSlotNames(configured).filter(
-      (slot) => issuedBy !== "alarm" || this.runnerSockets(slot).length === 0,
+      (slot) => issuedBy !== "alarm" || /^slot-[a-z0-9-]{1,24}$/.test(slot),
     );
     for (const slot of stale) {
       await this.removeSlotEverywhere(slot, issuedBy, now);
@@ -1016,6 +1019,9 @@ export class PoolObject implements DurableObject {
       this.recordCommand(command);
       stopCommand = command;
     }
+    // Tombstone before awaiting the GitHub cancel so a late Runner cannot slip
+    // in during the network wait and recreate the Slot.
+    this.state.removedSlots[slot] = now;
     await this.cancelSlotWorkflowRun(slot, runId);
     this.loseSlotLeases(slot, "slot-gone");
     for (const [key, record] of Object.entries(this.state.exits)) {
@@ -1025,7 +1031,6 @@ export class PoolObject implements DurableObject {
     delete this.state.desired[slot];
     this.slotActors.delete(slot);
     this.state.spawnLedger = releaseRunnerMinutes(this.state.spawnLedger, slot, now);
-    this.state.removedSlots[slot] = now;
     return stopCommand;
   }
 

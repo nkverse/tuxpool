@@ -185,8 +185,16 @@ function proxyOutcomeForResult(result: SlotResult): string {
     case "login-rejected":
     case "bucket-unreadable":
     case "egress-ip-reused":
-    case "build-failed":
       return result.reason;
+    case "build-failed": {
+      const repeatedLoginFailures = result.reports.reduce(
+        (total, report) => total + (report.failures.login ?? 0),
+        0,
+      );
+      return result.changesSpent === 0 && repeatedLoginFailures >= 2
+        ? "root-login-failed"
+        : "build-failed";
+    }
     case "stop-requested":
       return "stop-requested";
     case "drained":

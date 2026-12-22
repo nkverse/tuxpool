@@ -5712,6 +5712,32 @@ test("a late runner socket or report for a removed slot is refused and does not 
   assert.deepEqual(await refused.json(), { error: "slot is not configured" });
   assert.equal(pool.snapshot().slots.some((entry) => entry.slot === "slot-a"), false);
   assert.equal(pool.snapshot().config.slots.includes("slot-a"), false);
+
+  // A late register for the removed slot is refused and stores no exit.
+  const lateRegister = await pool.fetch(
+    new Request("https://pool/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        record: {
+          ip: "198.51.100.99",
+          relayHost: "server1.test",
+          port: 30_099,
+          depth: 0,
+          via: [],
+          country: "US",
+          slot: "slot-a",
+          firstSeen: NOW,
+          lastSeen: NOW,
+        },
+      }),
+    }),
+  );
+  assert.equal(lateRegister.status, 400);
+  assert.deepEqual(await lateRegister.json(), {
+    error: "register refused: slot is not configured",
+  });
+  assert.deepEqual(pool.snapshot().exits, []);
 });
 
 test("a configured stopped slot stays in Config and Snapshot after a config save", async () => {
@@ -6103,7 +6129,7 @@ test("saving config auto-cleans stale slot-1 and slot-3 state while keeping conf
       config,
       slots: {
         "slot-1": storedView("slot-1", { ownerSocketId: null, connected: false }),
-        "slot-3": storedView("slot-3", { ownerSocketId: null, connected: false }),
+        "slot-3": storedView("slot-3", { ownerSocketId: "socket-slot-3" }),
         "slot-2": storedView("slot-2", { connected: false, runtime: "stopped" }),
       },
       desired: {
@@ -6193,6 +6219,12 @@ test("saving config auto-cleans stale slot-1 and slot-3 state while keeping conf
 
 test("alarm reconcile auto-cleans stale slots absent from config without another config save", async () => {
   const consumer = consumerSocket("consumer-1");
+  const runner = fakeSocket({
+    role: "runner",
+    slot: "slot-3",
+    runId: null,
+    socketId: "socket-slot-3",
+  });
   const config: PoolConfig = {
     slots: ["slot-0"],
     defaults: defaultPoolConfig(0).defaults,
@@ -6235,7 +6267,7 @@ test("alarm reconcile auto-cleans stale slots absent from config without another
         },
       ],
     }),
-    [consumer],
+    [consumer, runner],
   );
   const pool = new PoolObject(fake.ctx, env as never);
   await settle();
@@ -6266,7 +6298,14 @@ test("alarm reconcile auto-cleans stale slots absent from config without another
   );
   assert.equal(
     snapshot.commands.some((command) => command.action === "stop" && command.slot === "slot-3"),
-    false,
-    "a stale slot with no attached runner records no stop command",
+    true,
+    "an attached runner on an alarm-cleaned stale slot receives the stop command",
+  );
+  assert.equal(
+    runner.sent.some((raw) => {
+      const message = JSON.parse(raw) as { type?: string; command?: { action?: string } };
+      return message.type === "command" && message.command?.action === "stop";
+    }),
+    true,
   );
 });

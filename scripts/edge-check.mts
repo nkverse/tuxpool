@@ -2721,7 +2721,9 @@ async function main(): Promise<void> {
     verdict: "unbanned",
   });
   assert.equal(proxyUnauthorized.status, 401);
-  ok("an unauthenticated proxy verdict report is refused");
+  const candidateUnauthorized = await fetch(`${url}/v1/proxy-candidates`);
+  assert.equal(candidateUnauthorized.status, 401);
+  ok("unauthenticated proxy verdict and candidate reports are refused");
 
   if (!isLoopbackPool) {
     console.log("  --  proxy health mutation skipped: it needs a loopback pool");
