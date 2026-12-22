@@ -4,9 +4,15 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] Per bucket-day changes spent and acquisitions are emitted with bucket attribution.
-- [ ] Lease counters distinguish issued, expired while held, ended by demand reduction, and ended by loss.
-- [ ] Counters are observable in runner and edge reporting without new external surfaces.
-- [ ] Allocation, building, and leasing behaviour is unchanged; existing edge and runner suites pass with added counter assertions.
+- [x] Per bucket-day changes spent and acquisitions are emitted with bucket attribution.
+- [x] Lease counters distinguish issued, expired while held, ended by demand reduction, and ended by loss.
+- [x] Counters are observable in runner and edge reporting without new external surfaces.
+- [x] Allocation, building, and leasing behaviour is unchanged; existing edge and runner suites pass with added counter assertions.
+
+## Comments
+
+Resolved on branch `demand-driven-pool/06-pool-side-counters` (commit 45f91551, merged into `demand-driven-pool-integration` at f0b8ab24; review fixes at ee445b80).
+
+Checks: tuxpool gates passed: npm run check:issues, npm run lint, targeted edge/runner/rotation suites, npm test 1093/1093.

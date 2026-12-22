@@ -4,9 +4,15 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] Runner state exposes current demand and leasable counts, updated whenever pool reports arrive.
-- [ ] Tests can inject a demand change and observe the runner's demand-exceeds-leasable condition change, with no purchase behaviour attached.
-- [ ] Startup shape, refill, probe, and rotation behaviour are unchanged; existing runner suites pass.
-- [ ] No floor, growth, or bucket-gate changes land in this ticket.
+- [x] Runner state exposes current demand and leasable counts, updated whenever pool reports arrive.
+- [x] Tests can inject a demand change and observe the runner's demand-exceeds-leasable condition change, with no purchase behaviour attached.
+- [x] Startup shape, refill, probe, and rotation behaviour are unchanged; existing runner suites pass.
+- [x] No floor, growth, or bucket-gate changes land in this ticket.
+
+## Comments
+
+Resolved on branch `demand-driven-pool/03-runner-demand-visibility` (commit b147c0a0, merged into `demand-driven-pool-integration` at f6b95434; review fixes at ee445b80).
+
+Checks: tuxpool gates passed: npm run check:issues, npm run lint, targeted runner/edge/bucket/rotation suites, npm test 1093/1093.

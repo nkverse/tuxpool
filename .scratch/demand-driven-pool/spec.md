@@ -1,6 +1,6 @@
 # Demand-driven pool acquisition
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
 ## Problem Statement
 
