@@ -1494,7 +1494,7 @@ export class PoolObject implements DurableObject {
     const decision = decideSpawn({
       concurrentRunners: this.concurrentRunnerCount(now, slot),
       inventory: this.snapshot().counts.leasable,
-      demand: [...this.demands.values()].reduce((sum, entry) => sum + entry.parallel, 0),
+      demand: this.totalDemand(),
       freshYield: deriveFreshYield(
         this.state.rootYieldObservations,
         isSupplyHealthy(
@@ -2501,6 +2501,13 @@ export class PoolObject implements DurableObject {
     }
   }
 
+  /** Total consumer demand currently declared across connected consumers. */
+  private totalDemand(): number {
+    let total = 0;
+    for (const entry of this.demands.values()) total += entry.parallel;
+    return total;
+  }
+
   // --- snapshot -----------------------------------------------------------
 
   snapshot(): PoolSnapshot {
@@ -2543,6 +2550,7 @@ export class PoolObject implements DurableObject {
           slots,
           now,
         }),
+        demand: this.totalDemand(),
         slots: slots.length,
         connectedSlots: connected.length,
         leased: leases.length,
@@ -2695,7 +2703,7 @@ export class PoolObject implements DurableObject {
     for (const socket of sockets) {
       const attachment = socket.deserializeAttachment() as SocketAttachment | null;
       const role = attachment?.role;
-      if (role !== "ui" && role !== "consumer") continue;
+      if (role !== "ui" && role !== "consumer" && role !== "runner") continue;
       if (role === "consumer") {
         consumer ??= JSON.stringify({
           type: "snapshot",

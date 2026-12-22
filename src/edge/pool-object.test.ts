@@ -347,7 +347,10 @@ test("removing a connected slot still delivers one stop command", async () => {
   assert.equal(commands.length, 1);
   assert.equal(commands[0]?.action, "stop");
   assert.equal(commands[0]?.status, "delivered");
-  assert.equal(runner.sent.length, 1);
+  assert.equal(
+    runner.sent.filter((raw) => (JSON.parse(raw) as { type: string }).type === "command").length,
+    1,
+  );
   assert.equal(
     "slot-a" in (fake.state().slots as Record<string, unknown>),
     false,
@@ -3512,6 +3515,43 @@ test("a consumer snapshot carries neither exits nor leases while the UI snapshot
   const uiSnapshot = sentSnapshots(ui).at(-1);
   assert.equal(uiSnapshot?.exits.length, 2, "the UI keeps every Exit");
   assert.equal(uiSnapshot?.leases.length, 2, "the UI keeps its Lease rows");
+});
+
+test("a runner snapshot broadcast carries current consumer demand and allocator leasable exits", async () => {
+  const consumer = consumerSocket("consumer-1");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {
+    "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
+    "198.51.100.2:30002": liveRecord({ ip: "198.51.100.2", port: 30_002, slot: "slot-a" }),
+    "198.51.100.3:30003": liveRecord({ ip: "198.51.100.3", port: 30_003, slot: "slot-a" }),
+  });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  const first = sentSnapshots(runner).at(-1);
+  assert.equal(first?.counts.demand, 1, "the runner sees the declared demand");
+  assert.equal(first?.counts.leasable, 2, "two of the three live exits are still leasable");
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 3 }),
+  );
+  const second = sentSnapshots(runner).at(-1);
+  assert.equal(second?.counts.demand, 3, "the runner sees the raised demand");
+  assert.equal(second?.counts.leasable, 0, "all three live exits are leased under demand");
+  assert.equal(pool.snapshot().counts.demand, 3);
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 0 }),
+  );
+  const third = sentSnapshots(runner).at(-1);
+  assert.equal(third?.counts.demand, 0, "the runner sees the demand go idle");
+  assert.equal(third?.counts.leasable, 3, "reducing demand releases the surplus exits");
 });
 
 /** Node's Response refuses status 101; the hello is sent before the response is built. */

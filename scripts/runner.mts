@@ -135,6 +135,7 @@ if (poolReady) registry = new RemoteRegistry({ url: poolUrl, token: poolToken })
 // The command channel: the cockpit's stop/rotate/drain reach the runner here and
 // are applied by the slot loop, which is the only thing that may touch the tree.
 const inbox = new CommandInbox();
+const poolState = { demand: 0, leasable: 0 };
 let channel: SlotChannel | undefined;
 if (poolReady) {
   channel = new SlotChannel({
@@ -145,6 +146,10 @@ if (poolReady) {
     bucket: null,
     country,
     onCommand: inbox.push,
+    onSnapshot: (snapshot) => {
+      poolState.demand = snapshot.counts.demand;
+      poolState.leasable = snapshot.counts.leasable;
+    },
     log,
   });
   try {
@@ -224,6 +229,7 @@ const result = await runSlot({
   ...(registry === undefined ? {} : { registry }),
   ...(proxy === undefined ? {} : { proxy }),
   ...(channel === undefined ? {} : { report: (report) => channel.report(report) }),
+  poolState,
   ...(tunnel === undefined ? {} : { tunnel }),
   ...(relayOptions === undefined ? {} : { relay: relayOptions }),
   inbox,
