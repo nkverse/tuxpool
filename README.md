@@ -57,7 +57,7 @@ npm run worktree:new -- --ticket <name>      # isolated worktree under .worktree
 deploy cannot leave the Durable Object on its previous class. `prod:check` reads
 `TUXPOOL_POOL_URL` and `TUXPOOL_POOL_TOKEN` from the environment, or from a
 repo-root `.env`, and never prints the token or cookie. It asserts the live
-snapshot is schema 6, so an object still on old code fails the release gate
+snapshot is schema 7, so an object still on old code fails the release gate
 instead of passing. It exits non-zero with a named failed check. Run it after
 `npm run deploy`; it does not deploy anything.
 
@@ -66,8 +66,9 @@ instead of passing. It exits non-zero with a named failed check. Run it after
 The single source of truth for order, compatibility, rollback, and the
 post-deploy checklist is the cpaa runbook
 (`docs/live-proxy-funnel-deploy.md` in the cpaa repo): **tuxpool deploys
-first** (additive contract changes only; snapshot schema stays 6, no
-migration), then cpaa. Deploy only after the live campaign ends: ticket 05
+first** (additive contract changes; snapshot schema 7 adds the credential-free
+proxy health summary and config block, and old configs load with defaults),
+then cpaa. Deploy only after the live campaign ends: ticket 05
 removes the slot workflow's self-recycle step, so worker and workflow must
 land together. Tuxpool-side steps:
 
@@ -160,6 +161,14 @@ node --import tsx scripts/edge-check.mts \
 npx wrangler deploy
 ```
 
+### Cockpit Destinations
+
+The cockpit has three Destinations: **Slots**, **Exits** and **Config**. The
+server-side **Command log**, the Snapshot `commands` array and `/v1/command`
+remain for Slot controls; there is no Commands Destination and the Slot
+Inspector no longer embeds Recent commands. Unknown hashes such as the retired
+`#/commands` fall back to Slots.
+
 ### Cockpit browser scenario
 
 `npm run e2e:browser` proves the cockpit in a real browser (agent-browser). In
@@ -167,11 +176,15 @@ local mode it builds the web app, starts a throwaway `wrangler dev` on free
 ports with a fresh persist directory, points workflow dispatch at a local
 GitHub stub, seeds one running slot and one exit, and then drives the UI:
 
-- logs in with the pool token;
+- logs in with the pool token, opening the retired `#/commands` hash to prove
+  it falls back to Slots;
 - asserts the slot and exit tables render live data;
 - stops a slot, sees `delivered` then `acked`, and confirms its desired state is
   `stopped`;
-- starts the slot and sees `workflow dispatched`;
+- starts the slot and sees `workflow dispatched` on its Slot control;
+- checks the Proxy health section and summary in Config;
+- removes a Slot with the permanent-removal dialog and toast, sees its row
+  disappear from Config and Slots, and adds it back;
 - fails non-zero on any page error, console error, missing ack or missing row.
 
 Everything is torn down afterwards (browser session, worker, stub, persist
