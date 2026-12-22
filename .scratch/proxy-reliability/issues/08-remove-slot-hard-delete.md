@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] Saving a Config without a Slot through `PUT /v1/config` removes it from `config.slots`, desired state, the Snapshot Slot list, exits, spawn ledger entries, and slot actors.
 - [ ] Leases held on the removed Slot's exits end with reason `slot-gone` and consumers receive `lease-lost`.
