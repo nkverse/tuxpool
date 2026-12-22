@@ -4,7 +4,7 @@
 
 **Blocked by:** 08
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] Removing a Slot with an attached Runner cancels the GitHub workflow run correlated to that Slot by run id or display title.
 - [ ] Removing a Slot with no attached Runner but a queued or in-progress run cancels that run through the existing GitHub API client seam.
