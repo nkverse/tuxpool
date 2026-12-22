@@ -177,6 +177,44 @@ test("the runner echoes its resolved config once at startup", () => {
   );
 });
 
+test("both slot workflows default rollout flags off and forward configured values to the runner", () => {
+  for (const name of ["slot.yml", "live-slot.yml"]) {
+    const text = readFileSync(join(here, "..", ".github", "workflows", name), "utf8");
+    const env = runStep(text);
+    for (const [input, envName, fallback] of [
+      ["allowPartiallySpentBucket", "TUXPOOL_ALLOW_PARTIALLY_SPENT_BUCKET", "false"],
+      ["demandDrivenGrowth", "TUXPOOL_DEMAND_DRIVEN_GROWTH", "false"],
+      ["branchFloor", "TUXPOOL_BRANCH_FLOOR", "0"],
+    ] as const) {
+      assert.match(
+        text,
+        new RegExp(`${input}:[\\s\\S]*?default:\\s*"${fallback}"`),
+        `${name} must define ${input} with the old-behaviour default ${fallback}`,
+      );
+      assert.match(
+        env,
+        new RegExp(`^\\s*${envName}:\\s*\\$\\{\\{\\s*inputs\\.${input}\\s*\\}\\}\\s*$`, "m"),
+        `${name} must hand inputs.${input} to the runner as ${envName}`,
+      );
+    }
+  }
+  const live = readFileSync(join(here, "..", ".github", "workflows", "live-slot.yml"), "utf8");
+  for (const input of ["allowPartiallySpentBucket", "demandDrivenGrowth", "branchFloor"]) {
+    assert.match(
+      live,
+      new RegExp(`-f ${input}="\\$\\{\\{\\s*inputs\\.${input}\\s*\\}\\}"`),
+      `live-slot.yml must carry ${input} through its recycle dispatch`,
+    );
+  }
+});
+
+test("the runner config echo reports the demand-driven rollout flags", () => {
+  const script = readFileSync(join(here, "..", "scripts", "runner.mts"), "utf8");
+  assert.ok(script.includes('envFlag("TUXPOOL_DEMAND_DRIVEN_GROWTH")'));
+  assert.ok(script.includes('envFlag("TUXPOOL_ALLOW_PARTIALLY_SPENT_BUCKET")'));
+  assert.ok(script.includes('envNumber("TUXPOOL_BRANCH_FLOOR")'));
+});
+
 test("the slot workflow probes held exits every 30 seconds", () => {
   const text = readFileSync(workflow, "utf8");
   const env = runStep(text);

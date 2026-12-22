@@ -347,7 +347,10 @@ test("removing a connected slot still delivers one stop command", async () => {
   assert.equal(commands.length, 1);
   assert.equal(commands[0]?.action, "stop");
   assert.equal(commands[0]?.status, "delivered");
-  assert.equal(runner.sent.length, 1);
+  assert.equal(
+    runner.sent.filter((raw) => (JSON.parse(raw) as { type: string }).type === "command").length,
+    1,
+  );
   assert.equal(
     "slot-a" in (fake.state().slots as Record<string, unknown>),
     false,
@@ -1329,6 +1332,51 @@ test("a failed run-evidence read is no evidence, so the slot is lost at its dead
     pool.snapshot().slots.find((slot) => slot.slot === "slot-a")?.runtime,
     "lost",
   );
+});
+
+test("a dispatch forwards configured demand-driven rollout flags; defaults keep them off", async () => {
+  const dispatchEnv = {
+    ...env,
+    GITHUB_DISPATCH_TOKEN: "dispatch-token",
+    GITHUB_API_BASE: "https://github.test",
+  };
+  const configuredDefaults = {
+    ...defaultPoolConfig(0).defaults,
+    allowPartiallySpentBucket: true,
+    demandDrivenGrowth: true,
+    branchFloor: 1,
+  };
+  for (const [defaults, expected] of [
+    [defaultPoolConfig(0).defaults, { allowPartiallySpentBucket: "false", demandDrivenGrowth: "false", branchFloor: "0" }],
+    [configuredDefaults, { allowPartiallySpentBucket: "true", demandDrivenGrowth: "true", branchFloor: "1" }],
+  ] as const) {
+    const fake = fakeContext(
+      storedState({
+        config: { slots: ["slot-a"], defaults, updatedAt: 1 },
+        slots: {
+          "slot-a": storedView("slot-a", { runtime: "lost", connected: false, deadlineAt: null }),
+        },
+        desired: { "slot-a": { state: "running", updatedAt: NOW } },
+      }),
+    );
+    const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+    await settle();
+    let inputs: Record<string, string> | undefined;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { inputs?: Record<string, string> };
+      inputs = body.inputs;
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    try {
+      await pool.alarm();
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.equal(inputs?.allowPartiallySpentBucket, expected.allowPartiallySpentBucket);
+    assert.equal(inputs?.demandDrivenGrowth, expected.demandDrivenGrowth);
+    assert.equal(inputs?.branchFloor, expected.branchFloor);
+  }
 });
 
 test("a hung dispatch times out and the same pass still dispatches the next slot", async (t) => {
@@ -2604,10 +2652,10 @@ test("an old record with no probe fields loads unverified", async () => {
   assert.equal((await pool.list())[0]?.live, false);
 });
 
-test("the snapshot reports schema 7", () => {
+test("the snapshot reports schema 8", () => {
   const fake = fakeContext(undefined);
   const pool = new PoolObject(fake.ctx, env as never);
-  assert.equal(pool.snapshot().schema, 7);
+  assert.equal(pool.snapshot().schema, 8);
 });
 
 test("register refuses a record without a relay host and stores nothing", async () => {
@@ -3030,7 +3078,7 @@ test("a consumer demand receives one signed Lease per live Exit and the snapshot
     "two Leases from one Slot are unique under (host, port, username)",
   );
 
-  assert.equal(snapshot.schema, 7);
+  assert.equal(snapshot.schema, 8);
   assert.equal(snapshot.leases.length, 2);
   assert.equal(snapshot.counts.leased, 2);
   assert.deepEqual(
@@ -3512,6 +3560,43 @@ test("a consumer snapshot carries neither exits nor leases while the UI snapshot
   const uiSnapshot = sentSnapshots(ui).at(-1);
   assert.equal(uiSnapshot?.exits.length, 2, "the UI keeps every Exit");
   assert.equal(uiSnapshot?.leases.length, 2, "the UI keeps its Lease rows");
+});
+
+test("a runner snapshot broadcast carries current consumer demand and allocator leasable exits", async () => {
+  const consumer = consumerSocket("consumer-1");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {
+    "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
+    "198.51.100.2:30002": liveRecord({ ip: "198.51.100.2", port: 30_002, slot: "slot-a" }),
+    "198.51.100.3:30003": liveRecord({ ip: "198.51.100.3", port: 30_003, slot: "slot-a" }),
+  });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  const first = sentSnapshots(runner).at(-1);
+  assert.equal(first?.counts.demand, 1, "the runner sees the declared demand");
+  assert.equal(first?.counts.leasable, 2, "two of the three live exits are still leasable");
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 3 }),
+  );
+  const second = sentSnapshots(runner).at(-1);
+  assert.equal(second?.counts.demand, 3, "the runner sees the raised demand");
+  assert.equal(second?.counts.leasable, 0, "all three live exits are leased under demand");
+  assert.equal(pool.snapshot().counts.demand, 3);
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 0 }),
+  );
+  const third = sentSnapshots(runner).at(-1);
+  assert.equal(third?.counts.demand, 0, "the runner sees the demand go idle");
+  assert.equal(third?.counts.leasable, 3, "reducing demand releases the surplus exits");
 });
 
 /** Node's Response refuses status 101; the hello is sent before the response is built. */
@@ -4168,6 +4253,10 @@ test("a runner disconnect loses every Lease on its Slot as slot-gone", async () 
     ["slot-gone", "slot-gone"],
   );
   assert.deepEqual(pool.snapshot().leases, []);
+  assert.equal(pool.snapshot().counts.leasesIssued, 2);
+  assert.equal(pool.snapshot().counts.leasesEndedByLoss, 2);
+  assert.equal(pool.snapshot().counts.leasesExpiredWhileHeld, 0);
+  assert.equal(pool.snapshot().counts.leasesEndedByDemandReduction, 0);
 });
 
 test("a Slot disconnect hands the consumer a Lease from another Slot", async () => {
@@ -4322,6 +4411,11 @@ test("the alarm expires a Lease at the injected ceiling and offers its Exit agai
     false,
     "the expired Lease leaves the snapshot",
   );
+  const counts = pool.snapshot().counts;
+  assert.equal(counts.leasesIssued, 2, "the expired Lease and its replacement were issued");
+  assert.equal(counts.leasesExpiredWhileHeld, 1);
+  assert.equal(counts.leasesEndedByDemandReduction, 0);
+  assert.equal(counts.leasesEndedByLoss, 0);
 });
 
 test("a Lease ends at the Slot's hold deadline when it comes before the ceiling", async () => {
@@ -4758,6 +4852,56 @@ test("a lower demand ends the newest surplus as demand-reduced and leaves the ol
     [oldest.id],
     "the oldest identity survives a lower demand",
   );
+  const counts = pool.snapshot().counts;
+  assert.equal(counts.leasesIssued, 2);
+  assert.equal(counts.leasesEndedByDemandReduction, 1);
+  assert.equal(counts.leasesExpiredWhileHeld, 0);
+  assert.equal(counts.leasesEndedByLoss, 0);
+  assert.equal(counts.leasesReleased, 0);
+});
+
+test("lease counters distinguish issued, lost and released leases and persist", async () => {
+  const consumer = consumerSocket("consumer-counters");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {
+    "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
+  });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  assert.equal(pool.snapshot().counts.leasesIssued, 1);
+
+  const [first] = sentLeases(consumer);
+  assert.ok(first !== undefined);
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "release", id: first.id }),
+  );
+  const second = sentLeases(consumer).find((lease) => lease.id !== first.id);
+  assert.ok(second !== undefined, "the released Exit is offered as a new Lease");
+  let counts = pool.snapshot().counts;
+  assert.equal(counts.leasesIssued, 2);
+  assert.equal(counts.leasesReleased, 1);
+  assert.equal(counts.leasesEndedByLoss, 0);
+
+  await pool.webSocketClose(runner as unknown as WebSocket);
+  counts = pool.snapshot().counts;
+  assert.equal(counts.leasesIssued, 2);
+  assert.equal(counts.leasesReleased, 1);
+  assert.equal(counts.leasesEndedByLoss, 1);
+  assert.equal(counts.leasesExpiredWhileHeld, 0);
+  assert.equal(counts.leasesEndedByDemandReduction, 0);
+
+  const recreated = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const persisted = recreated.snapshot().counts;
+  assert.equal(persisted.leasesIssued, 2);
+  assert.equal(persisted.leasesReleased, 1);
+  assert.equal(persisted.leasesEndedByLoss, 1);
 });
 
 test("a demand-reduced Exit is offered to another consumer in the same pass", async () => {

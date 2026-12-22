@@ -220,6 +220,24 @@ interface StoredDemand extends LeaseDemand {
   socketId: string;
 }
 
+/**
+ * Lease lifecycle counters, persisted with the pool document. Terminal counters
+ * are monotonic; `issued` rolls back when a Lease is never sent (failed persist,
+ * eviction, or send failure), so it counts Leases actually handed out.
+ */
+interface LeaseCounters {
+  issued: number;
+  /**
+   * Ticket-06 approximation of expired-unused: every Lease ended by its expiry
+   * while held, whether or not a consumer used it. Completion-side usage is
+   * measured separately by the pump's allocation marker.
+   */
+  expiredWhileHeld: number;
+  demandReduced: number;
+  loss: number;
+  released: number;
+}
+
 interface StoredState {
   version: 2;
   exits: Record<string, ExitRecord>;
@@ -231,6 +249,7 @@ interface StoredState {
   commands: StoredCommand[];
   /** Active Leases, with the signed token the consumer must present. */
   leases: StoredLease[];
+  leaseCounters: LeaseCounters;
   duplicatesRemoved: number;
   /** Runner-minutes backstop ledger: consumed today plus live reservations. */
   spawnLedger: RunnerMinutesLedger;
@@ -304,6 +323,14 @@ const SLOT_TTL_MS = 30 * 60_000;
 const DEFAULT_EXIT_TTL_MS = 180_000;
 const MAX_EXIT_TTL_MS = 60 * 60_000;
 
+const emptyLeaseCounters = (): LeaseCounters => ({
+  issued: 0,
+  expiredWhileHeld: 0,
+  demandReduced: 0,
+  loss: 0,
+  released: 0,
+});
+
 const emptyState = (): StoredState => ({
   version: 2,
   exits: {},
@@ -312,6 +339,7 @@ const emptyState = (): StoredState => ({
   config: null,
   commands: [],
   leases: [],
+  leaseCounters: emptyLeaseCounters(),
   duplicatesRemoved: 0,
   spawnLedger: emptyRunnerMinutesLedger(Date.now()),
   rootYieldObservations: [],
@@ -420,6 +448,8 @@ export class PoolObject implements DurableObject {
     for (const [key, value] of Object.entries(stored.exits ?? {})) {
       exits[key] = normaliseStoredRecord(value as Partial<ExitRecord>);
     }
+    // A document written before Leases existed simply has none.
+    const leases = readStoredLeases(stored.leases);
     return {
       version: 2,
       exits,
@@ -429,8 +459,8 @@ export class PoolObject implements DurableObject {
       desired,
       config: readStoredConfig(stored.config),
       commands: (stored.commands ?? []).map((command) => migrateCommand(command, now)),
-      // A document written before Leases existed simply has none.
-      leases: readStoredLeases(stored.leases),
+      leases,
+      leaseCounters: readLeaseCounters(stored.leaseCounters, leases.length),
       duplicatesRemoved: stored.duplicatesRemoved ?? 0,
       spawnLedger: readSpawnLedger(stored.spawnLedger, now),
       rootYieldObservations: readRootYieldObservations(stored.rootYieldObservations),
@@ -1494,7 +1524,7 @@ export class PoolObject implements DurableObject {
     const decision = decideSpawn({
       concurrentRunners: this.concurrentRunnerCount(now, slot),
       inventory: this.snapshot().counts.leasable,
-      demand: [...this.demands.values()].reduce((sum, entry) => sum + entry.parallel, 0),
+      demand: this.totalDemand(),
       freshYield: deriveFreshYield(
         this.state.rootYieldObservations,
         isSupplyHealthy(
@@ -1869,6 +1899,7 @@ export class PoolObject implements DurableObject {
         // backoff; demand-reduced/slot-gone/expiry losses travel `loseLease`.
         this.noteRapidRelease(lease, Date.now());
         this.state.leases = this.state.leases.filter((entry) => entry.id !== lease.id);
+        this.state.leaseCounters.released += 1;
         await this.fulfillDemands();
         await this.persist();
         this.broadcast();
@@ -1961,9 +1992,13 @@ export class PoolObject implements DurableObject {
       if (attachment?.role === "consumer") {
         // A consumer's demand and every Lease it holds end with its socket.
         this.demands.delete(attachment.socketId);
+        const closed = this.state.leases.filter(
+          (lease) => lease.socketId === attachment.socketId,
+        );
         this.state.leases = this.state.leases.filter(
           (lease) => lease.socketId !== attachment.socketId,
         );
+        this.state.leaseCounters.loss += closed.length;
         await this.fulfillDemands();
         await this.persist();
         this.broadcast();
@@ -2097,6 +2132,11 @@ export class PoolObject implements DurableObject {
     return null;
   }
 
+  /** Roll back an issued counter for a Lease that was never sent. */
+  private unissueLeases(count: number): void {
+    this.state.leaseCounters.issued = Math.max(0, this.state.leaseCounters.issued - count);
+  }
+
   /**
    * End one Lease and tell the one socket that owns it. A lost Lease is removed
    * and never revived; its Exit may be offered again as a new Lease.
@@ -2107,6 +2147,9 @@ export class PoolObject implements DurableObject {
     // receive exactly one terminal event for it, however many paths observe it.
     if (index === -1) return;
     this.state.leases.splice(index, 1);
+    if (reason === "expired") this.state.leaseCounters.expiredWhileHeld += 1;
+    else if (reason === "demand-reduced") this.state.leaseCounters.demandReduced += 1;
+    else this.state.leaseCounters.loss += 1;
     const socket = this.consumerSocket(lease.socketId);
     if (socket !== null) this.send(socket, { type: "lease-lost", id: lease.id, reason });
   }
@@ -2307,6 +2350,7 @@ export class PoolObject implements DurableObject {
       // across the storage write. Releasing them first keeps a slow write from
       // holding supply against another allocation pass.
       for (const entry of ready) this.state.leases.push(entry.stored);
+      this.state.leaseCounters.issued += ready.length;
       for (const key of reserved) this.reservedExits.delete(key);
 
       try {
@@ -2316,6 +2360,7 @@ export class PoolObject implements DurableObject {
         // Lease and the Pool must not keep a credential it cannot remember.
         const ids = new Set(ready.map((entry) => entry.lease.id));
         this.state.leases = this.state.leases.filter((entry) => !ids.has(entry.id));
+        this.unissueLeases(ids.size);
         const detail = error instanceof Error ? error.message : String(error);
         console.error(`lease-persist-failed count=${ids.size}: ${detail}`);
         return changed;
@@ -2324,13 +2369,17 @@ export class PoolObject implements DurableObject {
       for (const { lease, socket } of ready) {
         // An eviction during the storage write may already have ended it. Never
         // send a credential the Pool has forgotten.
-        if (!this.state.leases.some((entry) => entry.id === lease.id)) continue;
+        if (!this.state.leases.some((entry) => entry.id === lease.id)) {
+          this.unissueLeases(1);
+          continue;
+        }
         if (this.trySend(socket, { type: "lease", lease })) {
           changed = true;
           continue;
         }
         // The consumer never saw it, so release it and persist the release.
         this.state.leases = this.state.leases.filter((entry) => entry.id !== lease.id);
+        this.unissueLeases(1);
         try {
           await this.persist();
         } catch (error) {
@@ -2501,6 +2550,13 @@ export class PoolObject implements DurableObject {
     }
   }
 
+  /** Total consumer demand currently declared across connected consumers. */
+  private totalDemand(): number {
+    let total = 0;
+    for (const entry of this.demands.values()) total += entry.parallel;
+    return total;
+  }
+
   // --- snapshot -----------------------------------------------------------
 
   snapshot(): PoolSnapshot {
@@ -2543,11 +2599,17 @@ export class PoolObject implements DurableObject {
           slots,
           now,
         }),
+        demand: this.totalDemand(),
         slots: slots.length,
         connectedSlots: connected.length,
         leased: leases.length,
         leaseErrors: this.leaseErrors,
         duplicatesRemoved: this.state.duplicatesRemoved,
+        leasesIssued: this.state.leaseCounters.issued,
+        leasesExpiredWhileHeld: this.state.leaseCounters.expiredWhileHeld,
+        leasesEndedByDemandReduction: this.state.leaseCounters.demandReduced,
+        leasesEndedByLoss: this.state.leaseCounters.loss,
+        leasesReleased: this.state.leaseCounters.released,
       },
       commands: this.state.commands.map(toWireCommand),
       config: this.config(),
@@ -2695,7 +2757,7 @@ export class PoolObject implements DurableObject {
     for (const socket of sockets) {
       const attachment = socket.deserializeAttachment() as SocketAttachment | null;
       const role = attachment?.role;
-      if (role !== "ui" && role !== "consumer") continue;
+      if (role !== "ui" && role !== "consumer" && role !== "runner") continue;
       if (role === "consumer") {
         consumer ??= JSON.stringify({
           type: "snapshot",
@@ -3045,6 +3107,21 @@ function readStoredLeases(value: unknown): StoredLease[] {
     if (lease !== null) leases.push(lease);
   }
   return leases;
+}
+
+/** Stored Lease counters; a pre-counter document seeds issued from its active Leases. */
+function readLeaseCounters(value: unknown, existingLeases: number): LeaseCounters {
+  if (value === null || typeof value !== "object") {
+    return { ...emptyLeaseCounters(), issued: existingLeases };
+  }
+  const record = value as Record<string, unknown>;
+  return {
+    issued: readCount(record.issued) ?? 0,
+    expiredWhileHeld: readCount(record.expiredWhileHeld) ?? 0,
+    demandReduced: readCount(record.demandReduced) ?? 0,
+    loss: readCount(record.loss) ?? 0,
+    released: readCount(record.released) ?? 0,
+  };
 }
 
 /** An attachment demand survives only when both fields still parse. */

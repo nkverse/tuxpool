@@ -26,7 +26,7 @@ export const PROTOCOL_VERSION = 1;
  * release can prove the live object is running the code just deployed, instead
  * of an old instance kept alive by its sockets.
  */
-export const SNAPSHOT_SCHEMA = 7;
+export const SNAPSHOT_SCHEMA = 8;
 
 export type { RuntimeState, SlotIntent } from "./deadlines.ts";
 export {
@@ -242,6 +242,8 @@ export interface PoolCounts {
   exits: number;
   uniqueIps: number;
   leasable: number;
+  /** Total consumer demand currently declared across connected consumers. */
+  demand: number;
   slots: number;
   connectedSlots: number;
   /** Exits currently held by an active Lease. */
@@ -253,6 +255,16 @@ export interface PoolCounts {
   leaseErrors: number;
   /** Duplicates evicted since this pool document was created. */
   duplicatesRemoved: number;
+  /** Leases issued to consumers since this pool document was created. */
+  leasesIssued: number;
+  /** Leases that reached their expiry deadline while still held. */
+  leasesExpiredWhileHeld: number;
+  /** Leases ended because declared consumer demand fell below the leases held. */
+  leasesEndedByDemandReduction: number;
+  /** Leases ended by loss: dead, unregistered, slot-gone, gateway-changed or a vanished consumer. */
+  leasesEndedByLoss: number;
+  /** Leases returned by their consumer before expiry. */
+  leasesReleased: number;
 }
 
 /**
@@ -365,6 +377,15 @@ export interface PoolDefaults {
   runnerMinutesReserveMinutes?: number;
   /** Trees one refill pass may buy; absent means the raised default of ten. */
   refillBudget?: number;
+  /**
+   * Allow a slot to start on a partially spent metered bucket when its remaining
+   * allowance is known positive. Absent means false (untouched bucket required).
+   */
+  allowPartiallySpentBucket?: boolean;
+  /** Demand-driven minimal floor and growth; absent means false (proactive shape). */
+  demandDrivenGrowth?: boolean;
+  /** Children built with the minimal startup root; clamped to 0..1. Absent means 0. */
+  branchFloor?: number;
 }
 
 export interface PoolConfig {
@@ -524,6 +545,16 @@ export interface RunnerMinutesQuotaView {
   headroomMinutes: number;
 }
 
+/** Changes spent and exits acquired for one bucket in one day window. */
+export interface BucketDayCounter {
+  /** The bucket's egress IP, or `null` when the runner could not attribute one. */
+  bucket: string | null;
+  /** The relay reset date when known, otherwise the event's UTC date. */
+  day: string;
+  changesSpent: number;
+  exitsAcquired: number;
+}
+
 /** A runner's periodic self-report; the cockpit shows it without guessing. */
 export interface RunnerReport {
   slot: string;
@@ -557,6 +588,8 @@ export interface RunnerReport {
   emptyChanges?: number;
   /** When supply last produced an accepted exit; `null` when none did. */
   lastProductiveAt?: number | null;
+  /** Per bucket-day changes spent and exits acquired in this Cycle. */
+  bucketDays?: BucketDayCounter[];
   /**
    * Named supply/cooldown reason (ticket 01, additive). Optional so a report
    * from a runner predating it still loads; `allowance` and `changesSpent`
@@ -575,6 +608,15 @@ export interface RunnerReport {
   spawnDecision?: SpawnDecisionView;
   /** Runner-minutes quota backstop state (ticket 01, additive). */
   runnerMinutes?: RunnerMinutesQuotaView;
+  /**
+   * Current consumer demand and pool-wide leasable exits from the latest pool
+   * snapshot the runner received, plus whether demand exceeds the pool's
+   * usable supply (leasable plus leased exits). Optional so a report from a
+   * runner without the pool feed still loads.
+   */
+  demand?: number;
+  poolLeasable?: number;
+  demandExceedsLeasable?: boolean;
   /** Selected proxy's credential-free key `protocol:host:port`, when one was used. */
   proxyKey?: string | null;
   /**

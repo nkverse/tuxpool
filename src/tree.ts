@@ -32,6 +32,7 @@ import type { ChangeRequest } from "./tuxler/change.ts";
 import { IpLedger } from "./ip-ledger.ts";
 import { HOME_SUPPLY_KEY, SupplyTracker } from "./supply.ts";
 import { MAX_BRANCH } from "./limits.ts";
+import type { BucketDayCounter } from "./pool/protocol.ts";
 
 /** Distinguishes builder instances in the ledger's owner ids. */
 let treeSequence = 0;
@@ -173,6 +174,12 @@ export interface TreeOptions {
    * as an empty purchase instead of resetting the streak.
    */
   supplyConfirmedBySettlement?: boolean;
+  /**
+   * Whether a definitively dead leaf Child is replaced from its Root's Bucket
+   * inside `probeHeld`. Defaults to true. The demand-driven runner turns this off
+   * so its demand-gated refill decides whether the death warrants a purchase.
+   */
+  autoReplaceRetired?: boolean;
   onEvent?: (event: TreeEvent) => void;
 }
 
@@ -182,6 +189,23 @@ export interface TreeOptions {
  */
 export function limitIsThrottle(remaining: number | null): boolean {
   return remaining === null || remaining > 0;
+}
+
+/** The home bucket's attribution: its egress IP and relay reset instant. */
+export interface ChangeLedgerHome {
+  /** The runner's own egress IP. */
+  bucket?: string | null;
+  /** The relay reset instant, used to label the current day window. */
+  resetAt?: string | null;
+}
+
+type BucketAttribution = Required<ChangeLedgerHome>;
+
+/** The day window a purchase belongs to: the relay reset date, or the UTC date. */
+function bucketDayWindow(resetAt: string | null, at: number): string {
+  const parsed = resetAt === null ? Number.NaN : Date.parse(resetAt);
+  const time = Number.isFinite(parsed) ? parsed : at;
+  return new Date(time).toISOString().slice(0, 10);
 }
 
 /**
@@ -203,9 +227,60 @@ export class ChangeLedger {
   spent = 0;
   /** In-flight Changes reserved against a Bucket, keyed like the ledger's buckets. */
   private readonly reserved = new Map<string, number>();
+  /** The egress IP and relay reset instant behind each paying key. */
+  private readonly attributions = new Map<string, BucketAttribution>();
+  /** Changes spent and exits acquired, per bucket-day. */
+  private readonly bucketDays = new Map<string, BucketDayCounter>();
 
-  constructor(home: number | null) {
+  constructor(home: number | null, homeBucket: ChangeLedgerHome = {}) {
     this.home = home;
+    this.attributions.set(HOME_SUPPLY_KEY, {
+      bucket: homeBucket.bucket ?? null,
+      resetAt: homeBucket.resetAt ?? null,
+    });
+  }
+
+  /** Attribute a paying key to its egress bucket and relay reset instant. */
+  attribute(
+    parentKey: string | null,
+    bucket: string | null,
+    resetAt: string | null = null,
+  ): void {
+    const key = parentKey ?? HOME_SUPPLY_KEY;
+    const previous = this.attributions.get(key);
+    this.attributions.set(key, {
+      bucket: bucket ?? previous?.bucket ?? null,
+      resetAt: resetAt ?? previous?.resetAt ?? null,
+    });
+  }
+
+  private bump(parentKey: string | null, field: "changesSpent" | "exitsAcquired"): void {
+    const attribution = this.attributions.get(parentKey ?? HOME_SUPPLY_KEY);
+    const bucket = attribution?.bucket ?? null;
+    const day = bucketDayWindow(attribution?.resetAt ?? null, Date.now());
+    const key = JSON.stringify([bucket, day]);
+    let counter = this.bucketDays.get(key);
+    if (counter === undefined) {
+      counter = { bucket, day, changesSpent: 0, exitsAcquired: 0 };
+      this.bucketDays.set(key, counter);
+    }
+    counter[field] += 1;
+  }
+
+  /** Count one exit acquired for the bucket that paid for it. */
+  acquire(parentKey: string | null): void {
+    this.bump(parentKey, "exitsAcquired");
+  }
+
+  /** Per bucket-day counters, sorted for a stable report and log line. */
+  counters(): BucketDayCounter[] {
+    return [...this.bucketDays.values()]
+      .map((counter) => ({ ...counter }))
+      .sort(
+        (left, right) =>
+          (left.bucket ?? "").localeCompare(right.bucket ?? "") ||
+          left.day.localeCompare(right.day),
+      );
   }
 
   /** The home bucket's live remainder; `null` when the account is unmetered. */
@@ -274,6 +349,7 @@ export class ChangeLedger {
     if (count === 1) this.reserved.delete(key);
     else if (count > 1) this.reserved.set(key, count - 1);
     this.spent += 1;
+    this.bump(parentKey, "changesSpent");
   }
 
   /**
@@ -380,6 +456,7 @@ const DEFAULTS = {
   retries: 2,
   concurrency: 4,
   holdMinutes: 0,
+  autoReplaceRetired: true,
 };
 
 const noop = () => {};
@@ -1143,6 +1220,9 @@ export class TreeBuilder {
         // outage does not kill the forest.
         node.status = "ready";
         node.lastError = null;
+        // Counting only: a ready held Exit is one acquisition against the Bucket
+        // that paid for it, pairing with the metered Change charged above.
+        this.options.changes?.acquire(paying);
         // A unique live Exit resets the Bucket's streak and clears its cooldown —
         // but only once the registry has kept it. A slot without a shared registry
         // has no shadowing to wait for, so its builder confirms immediately.
@@ -1238,13 +1318,19 @@ export class TreeBuilder {
    */
   private async seedBucket(parent: TreeNode, session: TuxlerSession): Promise<void> {
     const changes = this.options.changes;
+    if (changes === undefined) return;
+    const key = this.bucketKey(parent.id);
+    const parentIp = this.nodes.get(parent.id)?.ip ?? null;
+    const account = session.snapshot().account;
+    changes.attribute(key, parentIp, account.resetAt);
     // An unmetered account has no per-exit figure worth reading.
-    if (changes === undefined || changes.homeRemaining === null) return;
+    if (changes.homeRemaining === null) return;
     const deadline = Date.now() + SEED_BUCKET_WAIT_MS;
     for (;;) {
       const remaining = changesRemaining(session.snapshot().account);
       if (remaining !== null) {
-        changes.seed(this.bucketKey(parent.id), remaining);
+        changes.attribute(key, parentIp, session.snapshot().account.resetAt);
+        changes.seed(key, remaining);
         return;
       }
       // A relay that never reports leaves the bucket unknown, and then only its
@@ -1537,7 +1623,11 @@ export class TreeBuilder {
     // listener can capture the exit it must unregister in the same turn.
     if (old !== null) this.emit(node.id, "dead", node.probeFailure ?? "probe:retired");
 
-    if (node.children.length === 0 && node.parent !== null) {
+    if (
+      this.options.autoReplaceRetired &&
+      node.children.length === 0 &&
+      node.parent !== null
+    ) {
       const allowance = this.options.changes?.remainingFor(this.payingBucket(node)) ?? null;
       // `null` is unmetered or unknown; only a reported zero forbids a replacement.
       if (allowance === null || allowance > 0) {

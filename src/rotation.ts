@@ -58,6 +58,12 @@ export interface RotationInput {
   now: number;
   /** Drain finishes its hold: it is never silently converted into a recycle. */
   draining: boolean;
+  /**
+   * Whether current pool demand exceeds leasable exits. Explicitly false (demand
+   * met) keeps a dry minimal slot from rotating solely for its low exit count;
+   * undefined keeps the supply-only policy.
+   */
+  demandExceedsLeasable?: boolean;
 }
 
 export interface RotationDecision {
@@ -85,8 +91,9 @@ export function decideRotation(input: RotationInput): RotationDecision {
   ];
   const dry = dryConditions.find(([matches]) => matches);
   const below = input.leasable < input.rotateBelow;
+  const demandMet = input.demandExceedsLeasable === false;
   return {
-    rotate: !input.draining && input.rotateBelow > 0 && dry !== undefined && below,
+    rotate: !input.draining && !demandMet && input.rotateBelow > 0 && dry !== undefined && below,
     detail:
       `own Bucket ${dry?.[1] ?? input.supply}, ${input.leasable} leasable ` +
       `${below ? "under" : "at or above"} ${input.rotateBelow}`,

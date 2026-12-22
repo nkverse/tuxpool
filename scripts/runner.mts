@@ -135,6 +135,7 @@ if (poolReady) registry = new RemoteRegistry({ url: poolUrl, token: poolToken })
 // The command channel: the cockpit's stop/rotate/drain reach the runner here and
 // are applied by the slot loop, which is the only thing that may touch the tree.
 const inbox = new CommandInbox();
+const poolState = { demand: 0, leasable: 0, leased: 0 };
 let channel: SlotChannel | undefined;
 if (poolReady) {
   channel = new SlotChannel({
@@ -145,6 +146,11 @@ if (poolReady) {
     bucket: null,
     country,
     onCommand: inbox.push,
+    onSnapshot: (snapshot) => {
+      poolState.demand = snapshot.counts.demand;
+      poolState.leasable = snapshot.counts.leasable;
+      poolState.leased = snapshot.counts.leased;
+    },
     log,
   });
   try {
@@ -170,6 +176,12 @@ function envNumber(name: string): number {
   return raw === undefined || raw.trim() === "" ? Number.NaN : Number(raw);
 }
 
+/** A boolean environment flag: only `1` or `true` (case-insensitive) turns it on. */
+function envFlag(name: string): boolean {
+  const raw = (process.env[name] ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true";
+}
+
 const probeIntervalMs = envNumber("EXIT_PROBE_INTERVAL_MS");
 // The Gateway's credential guards: how often an open socket is re-checked, and
 // how many sockets one Lease may hold. Both have library defaults.
@@ -185,6 +197,12 @@ const saturationCooldownMs = envNumber("TUXPOOL_SATURATION_COOLDOWN_MS");
 const rotateBelow = envNumber("TUXPOOL_ROTATE_BELOW");
 // Refill pass budget: trees one refill pass may buy, from the pool config.
 const refillBudget = envNumber("TUXPOOL_REFILL_BUDGET");
+// Spent-bucket gate relaxation: off by default, enabled by configuration only.
+const allowPartiallySpentBucket = envFlag("TUXPOOL_ALLOW_PARTIALLY_SPENT_BUCKET");
+// Demand-driven acquisition: minimal floor and demand-gated growth, off by
+// default. The floor branch is clamped to 0..1 by the runner.
+const demandDrivenGrowth = envFlag("TUXPOOL_DEMAND_DRIVEN_GROWTH");
+const branchFloor = envNumber("TUXPOOL_BRANCH_FLOOR");
 
 const roots = Number(arg("--roots", "10"));
 const branch = Number(arg("--branch", "10"));
@@ -201,7 +219,10 @@ log(
     `refillBudget=${Number.isFinite(refillBudget) && refillBudget > 0 ? refillBudget : "unset"} ` +
     `rotateBelow=${Number.isFinite(rotateBelow) ? rotateBelow : "unset"} ` +
     `probeIntervalMs=${Number.isFinite(probeIntervalMs) && probeIntervalMs > 0 ? probeIntervalMs : "unset"} ` +
-    `proxy=${proxy === undefined ? "direct" : formatProxyLabel(proxy)}`,
+    `proxy=${proxy === undefined ? "direct" : formatProxyLabel(proxy)} ` +
+    `allowPartiallySpentBucket=${allowPartiallySpentBucket ? "on" : "off"} ` +
+    `branchFloor=${Number.isFinite(branchFloor) ? branchFloor : "unset"} ` +
+    `demandDrivenGrowth=${demandDrivenGrowth ? "on" : "off"}`,
 );
 
 const result = await runSlot({
@@ -221,9 +242,13 @@ const result = await runSlot({
     : {}),
   ...(Number.isFinite(rotateBelow) ? { rotateBelow } : {}),
   ...(Number.isFinite(refillBudget) && refillBudget > 0 ? { refillBudget } : {}),
+  ...(allowPartiallySpentBucket ? { allowPartiallySpentBucket } : {}),
+  ...(demandDrivenGrowth ? { demandDrivenGrowth } : {}),
+  ...(Number.isFinite(branchFloor) ? { branchFloor } : {}),
   ...(registry === undefined ? {} : { registry }),
   ...(proxy === undefined ? {} : { proxy }),
   ...(channel === undefined ? {} : { report: (report) => channel.report(report) }),
+  poolState,
   ...(tunnel === undefined ? {} : { tunnel }),
   ...(relayOptions === undefined ? {} : { relay: relayOptions }),
   inbox,

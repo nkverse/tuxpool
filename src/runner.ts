@@ -20,7 +20,7 @@ import {
 import { TuxlerSessionError } from "./tuxler/control.ts";
 import { IpLedger } from "./ip-ledger.ts";
 import type { CommandInbox } from "./pool/command-inbox.ts";
-import type { GatewayNullReason, RunnerReport } from "./pool/protocol.ts";
+import type { BucketDayCounter, GatewayNullReason, RunnerReport } from "./pool/protocol.ts";
 import { startPublisher, type Publisher, type RelayPublishOptions } from "./tunnel-publish.ts";
 import type { TunnelConfig } from "./tunnel.ts";
 import type { PoolRegistry } from "./pool/registry.ts";
@@ -52,6 +52,35 @@ type RecycleReason =
   | "stop-requested"
   /** The cockpit drained it: stop buying, finish the hold, then recycle. */
   | "drained";
+
+/** Current pool demand and supply, read from the latest pool snapshot. */
+export interface PoolState {
+  /** Total consumer demand currently declared at the pool edge. */
+  demand: number;
+  /** Pool-wide leasable exits, from the edge allocator's snapshot. */
+  leasable: number;
+  /**
+   * Exits currently held under active Leases. Snapshot `leasable` excludes
+   * these, so together `leasable + leased` is the pool's total usable supply.
+   */
+  leased: number;
+}
+
+interface PoolDemandView extends PoolState {
+  demandExceedsLeasable: boolean;
+}
+
+const countOrZero = (value: number | undefined): number =>
+  typeof value === "number" && Number.isFinite(value) ? Math.max(0, value) : 0;
+
+function poolDemandView(state: PoolState | undefined): PoolDemandView {
+  const demand = countOrZero(state?.demand);
+  const leasable = countOrZero(state?.leasable);
+  const leased = countOrZero(state?.leased);
+  // A leased exit is already supply for a waiting consumer; only demand beyond
+  // both leasable and leased exits is unmet. Equivalently max(0, demand - leased) > leasable.
+  return { demand, leasable, leased, demandExceedsLeasable: demand > leasable + leased };
+}
 
 export interface SlotOptions {
   email: string;
@@ -118,6 +147,12 @@ export interface SlotOptions {
   inbox?: CommandInbox;
   /** Publish the slot's state for the cockpit; best-effort. */
   report?: (report: RunnerReport) => void;
+  /**
+   * Current consumer demand and pool supply (leasable plus leased exits) from
+   * the latest pool snapshot. The slot channel updates this object on every
+   * broadcast; tests inject a change by mutating it. Absent means zeros.
+   */
+  poolState?: PoolState;
   /** GitHub Actions run id, so the cockpit can cancel a stuck slot. */
   runId?: string | null;
   /** Where `serverN.ipsharkk.com` resolves; identity in production, loopback in tests. */
@@ -139,6 +174,26 @@ export interface SlotOptions {
   saturationCooldownMs?: number;
   /** Read this slot's bucket; injected so tests never log in to the real relay. */
   bucketReader?: (options: BucketOptions) => Promise<BucketState>;
+  /**
+   * Allow a slot to start on a partially spent metered bucket when its remaining
+   * allowance is known positive. Defaults off: the gate requires an untouched
+   * bucket. `TUXPOOL_ALLOW_PARTIALLY_SPENT_BUCKET` overrides it in the script.
+   */
+  allowPartiallySpentBucket?: boolean;
+  /**
+   * Demand-driven acquisition: startup builds one Root with `branchFloor`
+   * Children, and growth buys one exit at a time only while demand exceeds
+   * leasable exits. Defaults off, which builds the previous proactive full shape
+   * and grows without a demand check. `TUXPOOL_DEMAND_DRIVEN_GROWTH` overrides it
+   * in the script.
+   */
+  demandDrivenGrowth?: boolean;
+  /**
+   * Children built with the minimal startup Root when `demandDrivenGrowth` is on.
+   * Clamped to `0..1`; the configured `branch` remains the growth target and
+   * ceiling behavior. Defaults to 0. `TUXPOOL_BRANCH_FLOOR` overrides it.
+   */
+  branchFloor?: number;
   /**
    * The leasable pool size below which a dry own Bucket ends the Cycle. Defaults
    * to seven Roots, capped by the configured `roots` when the operator asked for
@@ -164,6 +219,8 @@ export interface SlotResult {
   uniqueIps: number;
   leasable: number;
   changesSpent: number;
+  /** Changes spent and exits acquired per bucket-day in this Cycle. */
+  bucketDays: BucketDayCounter[];
 }
 
 /** Default cadence for the hold-time live probe. */
@@ -225,6 +282,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         };
   const result = await runSlotCore(coreOptions);
   if (reportSink !== undefined && proxyKey !== null) {
+    const poolDemand = poolDemandView(options.poolState);
     const base: RunnerReport = lastReport ?? {
       slot: options.slot ?? "local",
       bucket: result.bucket.clientIp,
@@ -233,8 +291,12 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       leasable: result.leasable,
       uniqueIps: result.uniqueIps,
       changesSpent: result.changesSpent,
+      bucketDays: result.bucketDays,
       allowance: null,
       runId: options.runId ?? null,
+      demand: poolDemand.demand,
+      poolLeasable: poolDemand.leasable,
+      demandExceedsLeasable: poolDemand.demandExceedsLeasable,
     };
     try {
       reportSink({
@@ -242,6 +304,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         leasable: result.leasable,
         uniqueIps: result.uniqueIps,
         changesSpent: result.changesSpent,
+        bucketDays: result.bucketDays,
         gateway: null,
         holdUntil: null,
         proxyKey,
@@ -258,12 +321,24 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
 
 async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   const log = options.log ?? ((line: string) => console.log(line));
+  const currentPoolDemand = (): PoolDemandView => poolDemandView(options.poolState);
+  const demandExceedsLeasable = (): boolean => currentPoolDemand().demandExceedsLeasable;
+  const demandDrivenGrowth = options.demandDrivenGrowth === true;
+  const demandAllowsGrowth = (): boolean =>
+    !demandDrivenGrowth || demandExceedsLeasable();
+  const rawBranchFloor = options.branchFloor;
+  const branchFloor =
+    typeof rawBranchFloor === "number" && Number.isFinite(rawBranchFloor)
+      ? Math.max(0, Math.min(1, Math.trunc(rawBranchFloor)))
+      : 0;
   // `roots` is the starting floor and initial shape. Clamping it to the same
   // maximum growth enforces means an oversized config cannot outgrow the cap.
   const roots = Math.max(1, Math.min(options.roots ?? 10, MAX_ROOTS));
   // `branch` is the starting floor and initial fan-out. Clamping it to the same
   // maximum growth enforces means an oversized config cannot outgrow the cap.
   const branch = Math.max(1, Math.min(options.branch ?? 10, MAX_BRANCH));
+  // Minimal-floor startup ignores the proactive root count and builds one root.
+  const startingRoots = demandDrivenGrowth ? 1 : roots;
   const probeInterval = options.probeIntervalMs ?? EXIT_PROBE_INTERVAL_MS;
   // Early rotation ends the Cycle when the runner's own Bucket can no longer buy
   // a Root and the pool is under the shape the operator asked for.
@@ -366,6 +441,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       uniqueIps: 0,
       leasable: 0,
       changesSpent: 0,
+      bucketDays: [],
     };
   }
 
@@ -373,7 +449,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     `egress ip ${bucket.clientIp ?? "?"} · tier ${bucket.tier} · used ${bucket.changesUsed ?? "?"}/${bucket.changesLimit ?? "?"}`,
   );
 
-  if (isSpent(bucket)) {
+  if (isSpent(bucket, options.allowPartiallySpentBucket ?? false)) {
     // This address already produced its IPs today. Another forest here would inherit
     // a spent bucket, so the only useful move is a new runner.
     log("this egress IP has already spent its changes — recycling");
@@ -385,6 +461,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       uniqueIps: 0,
       leasable: 0,
       changesSpent: 0,
+      bucketDays: [],
     };
   }
 
@@ -422,8 +499,16 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     bucket.changesLimit !== null && bucket.changesLimit >= 0
       ? Math.max(0, bucket.changesLimit - (bucket.changesUsed ?? 0))
       : null;
-  const changes = new ChangeLedger(remaining);
+  const changes = new ChangeLedger(remaining, {
+    bucket: bucket.clientIp,
+    resetAt: bucket.resetAt,
+  });
   log(`bucket allowance: ${remaining === null ? "unmetered" : `${remaining} change(s)`}`);
+  const emitBucketDays = (): void => {
+    for (const counter of changes.counters()) {
+      log(`bucket-day: ${JSON.stringify(counter)}`);
+    }
+  };
 
   // One supply tracker for the whole slot: every builder and every refill shares
   // it, so two Children under one Root share one streak and one quiet clock.
@@ -518,6 +603,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     const publishedGateway = publisher?.gateway() ?? null;
     const leaseSecretBlank = (options.leaseSecret ?? "").trim() === "";
     const currentTotals = totals();
+    const poolDemand = currentPoolDemand();
     const proxyOutcome = stopRequested
       ? "stop-requested"
       : draining
@@ -532,6 +618,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
         country: options.country ?? "US",
         phase: stopRequested ? "stopped" : draining ? "draining" : holding ? "holding" : "building",
         ...currentTotals,
+        bucketDays: changes.counters(),
         ...(options.proxy === undefined ? {} : { proxyKey: formatProxyKey(options.proxy) }),
         ...(proxyOutcome === undefined ? {} : { proxyOutcome }),
         // The live remainder across home and every exit bucket, not the home
@@ -559,6 +646,9 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
               : gatewayNullReason,
         // The same deadline the hold loop uses; a Lease must not outlive it.
         holdUntil,
+        demand: poolDemand.demand,
+        poolLeasable: poolDemand.leasable,
+        demandExceedsLeasable: poolDemand.demandExceedsLeasable,
       });
     } catch (error) {
       log(`report failed (${(error as Error).message})`);
@@ -759,14 +849,14 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
    * slot shares the duplicate-IP ledger and the change ledger, so a refilled tree
    * cannot re-hand an address or spend a bucket another tree already spent.
    */
-  const createBuilder = (): TreeBuilder => {
+  const createBuilder = (treeBranch = branch): TreeBuilder => {
     let builderRef!: TreeBuilder;
     const builder = new TreeBuilder({
       email: options.email,
       password: options.password,
       ...(options.relayHost === undefined ? {} : { relayHost: options.relayHost }),
       depth: 1,
-      branch,
+      branch: treeBranch,
       country: options.country ?? "US",
       pacingMs: options.pacingMs ?? 5_000,
       concurrency: 3,
@@ -777,6 +867,9 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       // below confirms a kept exit as productive. A shadowed one must not reset
       // the streak it just earned.
       supplyConfirmedBySettlement: options.registry !== undefined,
+      // Demand-driven growth decides replacement in the demand-gated refill pass,
+      // not inside a probe sweep.
+      ...(demandDrivenGrowth ? { autoReplaceRetired: false } : {}),
       ...(options.resolveEndpoint === undefined
         ? {}
         : { resolveEndpoint: options.resolveEndpoint }),
@@ -1043,15 +1136,17 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   };
 
   /**
-   * Buy one new Root tree from the home bucket.
+   * Buy one new Root exit from the home bucket.
    *
-   * A dead Root cannot be revived: every Child was dialled through its tunnel, so
-   * the replacement is the Root and its Children together. A build that yields no
-   * ready exit returns null so the pass stops instead of buying against the same
-   * refusal; the attempt's Changes still show in the totals.
+   * With demand-driven growth the purchase is root-only: one exit per change,
+   * and Children arrive one at a time through `growOneChild` while demand stays
+   * unmet. With the flag off it keeps the previous proactive full-shape tree
+   * (Root plus its configured Children). A build that yields no ready exit
+   * returns null so the pass stops instead of buying against the same refusal;
+   * the attempt's Changes still show in the totals.
    */
   const buyRootTree = async (): Promise<TreeBuilder | null> => {
-    const builder = createBuilder();
+    const builder = createBuilder(demandDrivenGrowth ? 0 : branch);
     builders.push(builder);
     buildingBuilders.add(builder);
     try {
@@ -1135,33 +1230,39 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   };
 
   /**
-   * Build the configured shape, then keep buying while Allowance and supply last.
+   * Restore and grow the forest while Allowance and supply last.
    *
-   * `roots` is a floor, not a ceiling: with Allowance and supply left, a pass
-   * grows the forest past it until `MAX_ROOTS` or the paying Bucket's Allowance
-   * runs out. `branch` is the Child refill target, not a floor: a pass grows a
-   * Root only up to `branch` — replacements after a Child retires included, since
-   * the count then sits below it — never past it toward `MAX_BRANCH`, which stays
-   * the tree builder's hard backstop. A dead Root cannot be revived (every Child was
-   * dialled through its tunnel), so either way the purchase is a new depth-1 tree
-   * from the home Bucket.
+   * With demand-driven growth the pass runs only while demand exceeds leasable
+   * plus leased exits and buys one exit at a time: a Child under a live Root
+   * with capacity alternating with one root-only Root from the home Bucket.
+   * With the flag off it keeps the previous proactive behaviour and a new Root
+   * brings its full configured branch tree. `branch` remains the Child target,
+   * never past `MAX_BRANCH`; a dead Root cannot be revived (every Child was
+   * dialled through its tunnel), so its purchase is a new Root from home.
    *
-   * One Child purchase and one new Root tree alternate inside the pass, Child
-   * first: a productive home Bucket opens new Root Buckets and a productive Root
-   * Bucket fills its Children in the same pass, so per-Root Allowance is spent
-   * alongside home rather than after it. Every purchase settles, publishes and
-   * applies commands, bounded by the configured pass budget. A pass with
-   * nothing to buy returns at once: the next attempt is the next probe sweep or
-   * command, never a spin.
+   * One Child purchase and one new Root purchase alternate inside the pass,
+   * Child first: a productive home Bucket opens new Root Buckets and a
+   * productive Root Bucket fills its Children in the same pass, so per-Root
+   * Allowance is spent alongside home rather than after it. Every purchase
+   * settles, publishes and applies commands, bounded by the configured pass
+   * budget. A pass with nothing to buy returns at once: the next attempt is the
+   * next probe sweep or command, never a spin.
    */
   const refill = async (): Promise<void> => {
     // This pass is the refill decision the pending request asked for; events
     // during the pass itself may request a further one.
     pendingRefill = false;
     await applyCommands();
+    if (!demandAllowsGrowth()) return;
     const skip = new Set<TreeBuilder>();
     let purchases = 0;
-    while (purchases < passBudget && !stopRequested && !draining && !hostingBanned) {
+    while (
+      purchases < passBudget &&
+      !stopRequested &&
+      !draining &&
+      !hostingBanned &&
+      demandAllowsGrowth()
+    ) {
       let bought = false;
       // A productive Root Bucket's Allowance is spent before home's, so a death is
       // restored even when home is saturated.
@@ -1169,7 +1270,14 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
         purchases += 1;
         bought = true;
       }
-      if (stopRequested || draining || purchases >= passBudget) break;
+      if (
+        stopRequested ||
+        draining ||
+        purchases >= passBudget ||
+        !demandAllowsGrowth()
+      ) {
+        break;
+      }
 
       if (
         liveRootCount() < MAX_ROOTS &&
@@ -1197,11 +1305,11 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   const settledInBuild = new Set<TreeBuilder>();
   let droppedInBuild = 0;
   let flushedDroppedInBuild = 0;
-  for (let root = 0; root < roots; root += 1) {
+  for (let root = 0; root < startingRoots; root += 1) {
     await applyCommands();
     if (stopRequested || draining || hostingBanned) break;
 
-    const builder = createBuilder();
+    const builder = createBuilder(demandDrivenGrowth ? branchFloor : branch);
     builders.push(builder);
     buildingBuilders.add(builder);
 
@@ -1210,7 +1318,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       report = await builder.build();
     } catch (error) {
       buildingBuilders.delete(builder);
-      log(`root ${root + 1}/${roots} failed: ${(error as Error).message}`);
+      log(`root ${root + 1}/${startingRoots} failed: ${(error as Error).message}`);
       builder.stop();
       break;
     }
@@ -1218,7 +1326,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     reports.push(report);
 
     log(
-      `root ${root + 1}/${roots}: ${report.ready} ready, ${report.leasable} leasable, ` +
+      `root ${root + 1}/${startingRoots}: ${report.ready} ready, ${report.leasable} leasable, ` +
         `${report.changesSpent} changes`,
     );
 
@@ -1297,6 +1405,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     log(
       "hosting-banned: the relay blocks exit traffic from this egress IP — stopping without recycling",
     );
+    emitBucketDays();
     return {
       recycle: false,
       reason: "hosting-banned",
@@ -1305,6 +1414,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       uniqueIps: summary.uniqueIps,
       leasable: summary.leasable,
       changesSpent: summary.changesSpent,
+      bucketDays: changes.counters(),
     };
   };
 
@@ -1371,7 +1481,9 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   // the snapshots above, so its drop is visible only as a pending request.
   // Drops the between-Roots pass already flushed do not buy a second time.
   await flushReactions();
-  if (droppedBeforeHold > flushedDroppedInBuild || pendingRefill) await refill();
+  if (demandDrivenGrowth || droppedBeforeHold > flushedDroppedInBuild || pendingRefill) {
+    await refill();
+  }
   if (hostingBanned) return endHostingBanned();
 
   const snapshots = builders.map((builder) => builder.snapshot());
@@ -1389,6 +1501,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     options.inbox?.failAll("slot ended before the command was applied");
     for (const builder of builders) builder.stop();
     await releaseRegistry();
+    emitBucketDays();
     return {
       recycle: true,
       reason: "build-failed",
@@ -1397,6 +1510,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       uniqueIps,
       leasable,
       changesSpent,
+      bucketDays: changes.counters(),
     };
   }
 
@@ -1496,6 +1610,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       holdEndsAt: until,
       now,
       draining,
+      ...(demandDrivenGrowth ? { demandExceedsLeasable: demandExceedsLeasable() } : {}),
     });
     if (decision.rotate) {
       log(`rotate: ${decision.detail}, recycling for a fresh egress IP`);
@@ -1516,6 +1631,8 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   ).size;
   const finalLeasable = finalSnapshots.reduce((total, snap) => total + snap.leasable, 0);
   const finalChangesSpent = finalSnapshots.reduce((total, snap) => total + snap.changesSpent, 0);
+  const finalBucketDays = changes.counters();
+  emitBucketDays();
   // The cockpit's last word: every path out of the loop above (hold-complete,
   // rotation, drain, stop) ends without another heartbeat, so publish the forest
   // the Slot actually held before the builders are stopped. Without this the
@@ -1540,7 +1657,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
         ? "hosting-banned"
         : draining
           ? "drained"
-          : rotated || budgetHit || builtRoots < roots
+          : rotated || budgetHit || builtRoots < startingRoots
             ? "budget-exhausted"
             : "hold-complete",
     bucket,
@@ -1548,5 +1665,6 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     uniqueIps: finalUniqueIps,
     leasable: finalLeasable,
     changesSpent: finalChangesSpent,
+    bucketDays: finalBucketDays,
   };
 }

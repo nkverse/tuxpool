@@ -55,6 +55,18 @@ on:
         description: Leasable exits below which a dry home bucket ends the Cycle
         required: true
         default: "2"
+      allowPartiallySpentBucket:
+        description: Allow a start on a partially spent bucket with known positive remaining allowance
+        required: true
+        default: "false"
+      demandDrivenGrowth:
+        description: Minimal floor and demand-gated one-at-a-time growth
+        required: true
+        default: "false"
+      branchFloor:
+        description: Children built with the minimal startup root (0 or 1)
+        required: true
+        default: "0"
 
 run-name: "tuxpool slot ${{ inputs.slot }} c${{ inputs.cycle }}"
 
@@ -134,6 +146,10 @@ jobs:
           # Branch-2 forests hold ~6-15 leasable exits, so the library floor of 7
           # would rotate on the first death wave; 2 ends a Cycle only near-empty.
           TUXPOOL_ROTATE_BELOW: ${{ inputs.rotateBelow }}
+          # Rollout flags: defaults preserve the pre-demand-driven behaviour.
+          TUXPOOL_ALLOW_PARTIALLY_SPENT_BUCKET: ${{ inputs.allowPartiallySpentBucket }}
+          TUXPOOL_DEMAND_DRIVEN_GROWTH: ${{ inputs.demandDrivenGrowth }}
+          TUXPOOL_BRANCH_FLOOR: ${{ inputs.branchFloor }}
         run: |
           if [ -f "$RUNNER_TEMP/tuxpool_relay_key" ]; then
             export TUXPOOL_RELAY_KEY_PATH="$RUNNER_TEMP/tuxpool_relay_key"

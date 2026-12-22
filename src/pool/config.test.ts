@@ -51,6 +51,9 @@ test("the default pool is the two-slot baseline with the documented start defaul
     runnerMinutesCeilingMinutes: 720,
     runnerMinutesReserveMinutes: 55,
     refillBudget: 10,
+    allowPartiallySpentBucket: false,
+    demandDrivenGrowth: false,
+    branchFloor: 0,
   });
   assert.equal(defaults.updatedAt, 0);
 });
@@ -340,6 +343,9 @@ test("dispatch inputs fall back to the config defaults", () => {
     holdMinutes: "30",
     maxCycles: "25",
     refillBudget: "10",
+    allowPartiallySpentBucket: "false",
+    demandDrivenGrowth: "false",
+    branchFloor: "0",
   });
   assert.deepEqual(buildDispatchInputs("slot-4", null, {}, defaults), {
     slot: "4",
@@ -349,6 +355,9 @@ test("dispatch inputs fall back to the config defaults", () => {
     holdMinutes: "30",
     maxCycles: "25",
     refillBudget: "10",
+    allowPartiallySpentBucket: "false",
+    demandDrivenGrowth: "false",
+    branchFloor: "0",
   });
 });
 
@@ -370,6 +379,9 @@ test("dispatch inputs prefer command values over the config defaults", () => {
       holdMinutes: "180",
       maxCycles: "500",
       refillBudget: "10",
+      allowPartiallySpentBucket: "false",
+      demandDrivenGrowth: "false",
+      branchFloor: "0",
     },
   );
   assert.deepEqual(
@@ -382,6 +394,9 @@ test("dispatch inputs prefer command values over the config defaults", () => {
       holdMinutes: "30",
       maxCycles: "500",
       refillBudget: "10",
+      allowPartiallySpentBucket: "false",
+      demandDrivenGrowth: "false",
+      branchFloor: "0",
     },
   );
   assert.deepEqual(
@@ -394,8 +409,53 @@ test("dispatch inputs prefer command values over the config defaults", () => {
       holdMinutes: "30",
       maxCycles: "500",
       refillBudget: "10",
+      allowPartiallySpentBucket: "false",
+      demandDrivenGrowth: "false",
+      branchFloor: "0",
     },
     "a start with no arguments sends exactly the documented defaults",
+  );
+});
+
+test("dispatch inputs forward configured rollout flags and validate their ranges", () => {
+  const defaults: PoolDefaults = {
+    country: "US",
+    roots: 10,
+    branch: 2,
+    holdMinutes: 30,
+    maxCycles: 500,
+    allowPartiallySpentBucket: true,
+    demandDrivenGrowth: true,
+    branchFloor: 1,
+  };
+  assert.deepEqual(buildDispatchInputs("slot-1", null, null, defaults), {
+    slot: "1",
+    country: "US",
+    roots: "10",
+    branch: "2",
+    holdMinutes: "30",
+    maxCycles: "500",
+    refillBudget: "10",
+    allowPartiallySpentBucket: "true",
+    demandDrivenGrowth: "true",
+    branchFloor: "1",
+  });
+  const poolDefaults = defaultPoolConfig(0).defaults;
+  assert.equal(poolDefaults.allowPartiallySpentBucket, false);
+  assert.equal(poolDefaults.demandDrivenGrowth, false);
+  assert.equal(poolDefaults.branchFloor, 0);
+  const base = defaultPoolConfig(0);
+  assert.equal(
+    validatePoolConfig({ ...base, defaults: { ...base.defaults, allowPartiallySpentBucket: "yes" } }),
+    "defaults.allowPartiallySpentBucket must be a boolean",
+  );
+  assert.equal(
+    validatePoolConfig({ ...base, defaults: { ...base.defaults, demandDrivenGrowth: 1 } }),
+    "defaults.demandDrivenGrowth must be a boolean",
+  );
+  assert.equal(
+    validatePoolConfig({ ...base, defaults: { ...base.defaults, branchFloor: 2 } }),
+    "defaults.branchFloor must be an integer between 0 and 1",
   );
 });
 
