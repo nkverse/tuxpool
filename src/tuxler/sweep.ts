@@ -46,8 +46,9 @@ import { classifyAsn, type AsnClass } from "./validate";
 
 export const STORMSIA_FEED_URL =
   "https://raw.githubusercontent.com/stormsia/proxy-list/main/data/proxies.json";
-export const SWEEP_DEFAULT_LIMIT = 60;
-export const SWEEP_DEFAULT_CONCURRENCY = 6;
+export const SWEEP_DEFAULT_LIMIT = 150;
+export const SWEEP_DEFAULT_CONCURRENCY = 8;
+export const SWEEP_DEFAULT_TIME_BOX_MS = 6 * 60_000;
 export const SWEEP_DEFAULT_VERDICT_TIMEOUT_MS = 12_000;
 export const SWEEP_DEFAULT_STAGE_TIMEOUT_MS = 25_000;
 export const SWEEP_DEFAULT_MAX_PROBE_MS = 30_000;
@@ -515,6 +516,10 @@ export interface SweepOptions {
   log?: (line: string) => void;
   /** Candidates probed at once; a batch stops the sweep once any passes. */
   concurrency?: number;
+  /** Hard wall-clock budget for starting probes; defaults to six minutes. */
+  timeBoxMs?: number;
+  /** Test seam: defaults to `Date.now`. */
+  now?: () => number;
 }
 
 /** Read this machine's direct public IP. No Tuxler credentials are sent. */
@@ -565,8 +570,11 @@ export async function sweepCandidates(
 ): Promise<{ winner: SweepCandidate | null; results: CandidateResult[] }> {
   const results: CandidateResult[] = [];
   const concurrency = Math.max(1, Math.floor(options.concurrency ?? 1));
+  const clock = options.now ?? Date.now;
+  const deadline = clock() + Math.max(1, options.timeBoxMs ?? SWEEP_DEFAULT_TIME_BOX_MS);
   if (concurrency === 1) {
     for (let index = 0; index < candidates.length; index += 1) {
+      if (clock() >= deadline) break;
       const candidate = candidates[index]!;
       const result = await options.probe(candidate);
       results.push(result);
@@ -581,7 +589,7 @@ export async function sweepCandidates(
   const workers = Array.from(
     { length: Math.min(concurrency, candidates.length) },
     async () => {
-      while (winner === null) {
+      while (winner === null && clock() < deadline) {
         const index = nextIndex;
         nextIndex += 1;
         if (index >= candidates.length) return;

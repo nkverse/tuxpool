@@ -21,6 +21,10 @@ import {
   probeCandidateViaTuxler,
   selectSweepCandidates,
   sweepCandidates,
+  SWEEP_DEFAULT_CONCURRENCY,
+  SWEEP_DEFAULT_CONFIRM_CONNECTIONS,
+  SWEEP_DEFAULT_LIMIT,
+  SWEEP_DEFAULT_TIME_BOX_MS,
   type CandidateResult,
   type SweepCandidate,
 } from "./sweep";
@@ -672,4 +676,84 @@ test("sweepCandidates stops at the first pass and logs no proxy credentials", as
     assert.ok(!line.includes("secret-pass"));
   }
   assert.match(formatCandidateResult(results[first.url]!, 1, 3), /detail="BANNED_IP_HOSTING"/);
+});
+
+
+test("sweep defaults are a six-minute time-box, 150 candidates, concurrency 8 and three confirmations", () => {
+  assert.equal(SWEEP_DEFAULT_TIME_BOX_MS, 6 * 60_000);
+  assert.equal(SWEEP_DEFAULT_LIMIT, 150);
+  assert.equal(SWEEP_DEFAULT_CONCURRENCY, 8);
+  assert.equal(SWEEP_DEFAULT_CONFIRM_CONNECTIONS, 3);
+});
+
+test("sweepCandidates never probes more candidates than the cap", () => {
+  const feed = Array.from({ length: 200 }, (_, index) =>
+    row({ ip: "192.0.2.10", port: 10_000 + index }),
+  );
+  assert.equal(selectSweepCandidates(feed, SWEEP_DEFAULT_LIMIT).length, 150);
+});
+
+test("sweepCandidates stops starting probes at the time-box and settles in-flight probes", async () => {
+  const candidates = [1, 2, 3, 4].map((n) =>
+    candidate({ proxy: { protocol: "socks5", host: `192.0.2.${n}`, port: 1080 } }),
+  );
+  const started: string[] = [];
+  let clock = 1_000;
+  const resolvers: Array<(result: CandidateResult) => void> = [];
+  const outcomePromise = sweepCandidates(candidates, {
+    concurrency: 2,
+    timeBoxMs: 100,
+    now: () => clock,
+    probe: (current) =>
+      new Promise<CandidateResult>((resolve) => {
+        started.push(current.url);
+        resolvers.push(resolve);
+      }),
+  });
+  while (started.length < 2) await new Promise((resolve) => setTimeout(resolve, 1));
+  clock += 100;
+  assert.equal(resolvers.length, 2, "both in-flight probes remain outstanding");
+  for (const [index, resolve] of resolvers.entries()) {
+    const current = candidates[index]!;
+    resolve({
+      candidate: current,
+      verdict: "banned",
+      observedIp: null,
+      ok: false,
+      detail: null,
+      ms: 5,
+    });
+  }
+  const outcome = await outcomePromise;
+  assert.deepEqual(started, [candidates[0]!.url, candidates[1]!.url]);
+  assert.equal(outcome.winner, null);
+  assert.equal(outcome.results.length, 2);
+});
+
+test("sweepCandidates stops starting new probes as soon as one passes", async () => {
+  const candidates = [1, 2, 3, 4].map((n) =>
+    candidate({ proxy: { protocol: "socks5", host: `192.0.2.${n}`, port: 1080 } }),
+  );
+  const started: string[] = [];
+  let clock = 0;
+  const outcomePromise = sweepCandidates(candidates, {
+    concurrency: 1,
+    timeBoxMs: 10_000,
+    now: () => clock,
+    probe: async (current) => {
+      started.push(current.url);
+      clock += 10;
+      return {
+        candidate: current,
+        verdict: "unbanned",
+        observedIp: current.proxy.host,
+        ok: true,
+        detail: null,
+        ms: 10,
+      };
+    },
+  });
+  const outcome = await outcomePromise;
+  assert.deepEqual(started, [candidates[0]!.url]);
+  assert.equal(outcome.winner, candidates[0]);
 });
