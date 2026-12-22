@@ -53,6 +53,27 @@ type RecycleReason =
   /** The cockpit drained it: stop buying, finish the hold, then recycle. */
   | "drained";
 
+/** Current pool demand and leasable supply, read from the latest pool snapshot. */
+export interface PoolState {
+  /** Total consumer demand currently declared at the pool edge. */
+  demand: number;
+  /** Pool-wide leasable exits, from the edge allocator's snapshot. */
+  leasable: number;
+}
+
+interface PoolDemandView extends PoolState {
+  demandExceedsLeasable: boolean;
+}
+
+const countOrZero = (value: number | undefined): number =>
+  typeof value === "number" && Number.isFinite(value) ? Math.max(0, value) : 0;
+
+function poolDemandView(state: PoolState | undefined): PoolDemandView {
+  const demand = countOrZero(state?.demand);
+  const leasable = countOrZero(state?.leasable);
+  return { demand, leasable, demandExceedsLeasable: demand > leasable };
+}
+
 export interface SlotOptions {
   email: string;
   password: string;
@@ -118,6 +139,12 @@ export interface SlotOptions {
   inbox?: CommandInbox;
   /** Publish the slot's state for the cockpit; best-effort. */
   report?: (report: RunnerReport) => void;
+  /**
+   * Current consumer demand and pool-wide leasable exits from the latest pool
+   * snapshot. The slot channel updates this object on every broadcast; tests
+   * inject a change by mutating it. Absent means demand 0 and leasable 0.
+   */
+  poolState?: PoolState;
   /** GitHub Actions run id, so the cockpit can cancel a stuck slot. */
   runId?: string | null;
   /** Where `serverN.ipsharkk.com` resolves; identity in production, loopback in tests. */
@@ -227,6 +254,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         };
   const result = await runSlotCore(coreOptions);
   if (reportSink !== undefined && proxyKey !== null) {
+    const poolDemand = poolDemandView(options.poolState);
     const base: RunnerReport = lastReport ?? {
       slot: options.slot ?? "local",
       bucket: result.bucket.clientIp,
@@ -238,6 +266,9 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       bucketDays: result.bucketDays,
       allowance: null,
       runId: options.runId ?? null,
+      demand: poolDemand.demand,
+      poolLeasable: poolDemand.leasable,
+      demandExceedsLeasable: poolDemand.demandExceedsLeasable,
     };
     try {
       reportSink({
@@ -262,6 +293,8 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
 
 async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   const log = options.log ?? ((line: string) => console.log(line));
+  const currentPoolDemand = (): PoolDemandView => poolDemandView(options.poolState);
+  const demandExceedsLeasable = (): boolean => currentPoolDemand().demandExceedsLeasable;
   // `roots` is the starting floor and initial shape. Clamping it to the same
   // maximum growth enforces means an oversized config cannot outgrow the cap.
   const roots = Math.max(1, Math.min(options.roots ?? 10, MAX_ROOTS));
@@ -532,6 +565,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     const publishedGateway = publisher?.gateway() ?? null;
     const leaseSecretBlank = (options.leaseSecret ?? "").trim() === "";
     const currentTotals = totals();
+    const poolDemand = currentPoolDemand();
     const proxyOutcome = stopRequested
       ? "stop-requested"
       : draining
@@ -574,6 +608,9 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
               : gatewayNullReason,
         // The same deadline the hold loop uses; a Lease must not outlive it.
         holdUntil,
+        demand: poolDemand.demand,
+        poolLeasable: poolDemand.leasable,
+        demandExceedsLeasable: demandExceedsLeasable(),
       });
     } catch (error) {
       log(`report failed (${(error as Error).message})`);

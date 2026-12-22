@@ -194,6 +194,8 @@ interface PoolCounts {
   exits: number;
   uniqueIps: number;
   leasable: number;
+  /** Total consumer demand currently declared across connected consumers. */
+  demand: number;
   slots: number;
   connectedSlots: number;
   /** Exits currently held by an active Lease. */
@@ -466,6 +468,14 @@ interface RunnerReport {
   spawnDecision?: SpawnDecisionView;
   /** Runner-minutes quota backstop state (ticket 01, additive). */
   runnerMinutes?: RunnerMinutesQuotaView;
+  /**
+   * Current consumer demand and pool-wide leasable exits from the latest pool
+   * snapshot the runner received, plus whether demand exceeds leasable.
+   * Optional so a report from a runner without the pool feed still loads.
+   */
+  demand?: number;
+  poolLeasable?: number;
+  demandExceedsLeasable?: boolean;
   /** Selected proxy's credential-free key `protocol:host:port`, when one was used. */
   proxyKey?: string | null;
   /**

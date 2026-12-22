@@ -26,7 +26,13 @@ import {
   type PoolRegistry,
   type RegisterResult,
 } from "./pool/registry.ts";
-import { MAX_BRANCH, MAX_ROOTS, runSlot, type SlotOptions } from "./runner.ts";
+import {
+  MAX_BRANCH,
+  MAX_ROOTS,
+  runSlot,
+  type PoolState,
+  type SlotOptions,
+} from "./runner.ts";
 import {
   ChangeLedger,
   TreeBuilder,
@@ -3557,6 +3563,51 @@ test("an egress-ip-reused bucket reports its proxy outcome as hard-cooldown feed
   assert.equal(last?.proxyOutcome, "egress-ip-reused");
 });
 
+
+test("a demand change updates the runner's pool state without changing buying behaviour", async () => {
+  const relay = await FakeRelay.start({
+    changes: distinctChanges(12),
+    changesUsed: 0,
+    changesLimit: 10,
+    tunnelHosts: TUNNELS,
+  });
+  const poolState: PoolState = { demand: 0, leasable: 3 };
+  const reports: RunnerReport[] = [];
+  try {
+    const result = await runSlot({
+      ...slotOptions(relay),
+      holdMinutes: 0.03,
+      tickMs: 5,
+      heartbeatMs: 20,
+      probeIntervalMs: 60_000,
+      poolState,
+      report: (report) => {
+        reports.push(report);
+        if (report.phase === "holding" && poolState.demand === 0) {
+          poolState.demand = 5;
+        }
+      },
+    });
+
+    const holding = reports.filter((report) => report.phase === "holding");
+    const met = holding.find((report) => report.demand === 0);
+    const unmet = holding.find((report) => report.demand === 5);
+    assert.ok(met !== undefined, "a holding report before the demand change carries demand 0");
+    assert.equal(met.poolLeasable, 3);
+    assert.equal(met.demandExceedsLeasable, false);
+    assert.ok(unmet !== undefined, "a later holding report carries the injected demand");
+    assert.equal(unmet.poolLeasable, 3);
+    assert.equal(unmet.demandExceedsLeasable, true, "demand above leasable is observable");
+    assert.equal(
+      relay.stats().changeRequests,
+      3,
+      "demand above leasable buys nothing in this prefactor",
+    );
+    assert.equal(result.leasable, 3, "the held forest is unchanged");
+  } finally {
+    await relay.close();
+  }
+});
 
 test("repeated root login failures report the root-login-failed proxy outcome", async () => {
   const relay = await FakeRelay.start({ changes: distinctChanges(2), tunnelHosts: TUNNELS });

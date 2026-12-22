@@ -337,6 +337,12 @@ export class SlotChannel {
     if (message === null || typeof message !== "object") return;
 
     switch (message.type) {
+      case "hello": {
+        // The connection's first pool report: seed the runner's pool state so
+        // demand and supply are current before the next broadcast arrives.
+        this.#onSnapshot?.(message.snapshot);
+        return;
+      }
       case "command": {
         const command = message.command;
         try {

@@ -129,7 +129,7 @@ function snapshot(): PoolSnapshot {
     exits: [],
     slots: [],
     leases: [],
-    counts: { exits: 0, uniqueIps: 0, leasable: 0, slots: 0, connectedSlots: 0, leased: 0, leaseErrors: 0, duplicatesRemoved: 0, leasesIssued: 0, leasesExpiredWhileHeld: 0, leasesEndedByDemandReduction: 0, leasesEndedByLoss: 0, leasesReleased: 0 },
+    counts: { exits: 0, uniqueIps: 0, leasable: 0, demand: 0, slots: 0, connectedSlots: 0, leased: 0, leaseErrors: 0, duplicatesRemoved: 0, leasesIssued: 0, leasesExpiredWhileHeld: 0, leasesEndedByDemandReduction: 0, leasesEndedByLoss: 0, leasesReleased: 0 },
     commands: [],
     config: {
       slots: [],
@@ -544,6 +544,31 @@ test("a snapshot message reaches onSnapshot", async () => {
     await started;
 
     const message: ServerMessage = { type: "snapshot", snapshot: snapshot() };
+    socket.receive(message);
+    await waitFor(() => received.length === 1);
+
+    assert.deepEqual(received[0], snapshot());
+  } finally {
+    channel.stop();
+  }
+});
+
+test("a hello snapshot reaches onSnapshot", async () => {
+  const received: PoolSnapshot[] = [];
+  const { channel, sockets } = harness({ onSnapshot: (value) => received.push(value) });
+  try {
+    const started = channel.start();
+    await waitFor(() => sockets.length === 1);
+    const socket = sockets[0]!;
+    socket.open();
+    await started;
+
+    const message: ServerMessage = {
+      type: "hello",
+      role: "runner",
+      slot: "slot-0",
+      snapshot: snapshot(),
+    };
     socket.receive(message);
     await waitFor(() => received.length === 1);
 
