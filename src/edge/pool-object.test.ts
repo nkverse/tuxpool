@@ -807,6 +807,11 @@ test("a stopped slot stays stopped after its old view is pruned", async () => {
 test("a slot past its awaiting deadline becomes lost on the alarm", async () => {
   const fake = fakeContext(
     storedState({
+      config: {
+        slots: ["slot-a"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
       slots: {
         "slot-a": storedView("slot-a", {
           runtime: "awaiting-supervisor",
@@ -2956,6 +2961,11 @@ function leaseFixture(
 ): ReturnType<typeof fakeContext> {
   return fakeContext(
     storedState({
+      config: {
+        slots: ["slot-a"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
       exits,
       slots: {
         "slot-a": storedView("slot-a", {
@@ -6039,4 +6049,224 @@ test("cancel failures are logged safely and never block slot removal", async () 
     globalThis.fetch = originalFetch;
     console.error = originalError;
   }
+});
+
+// ---------------------------------------------------------------------------
+// Auto-clean stale removed Slots (ticket 10).
+// ---------------------------------------------------------------------------
+
+function staleLease(slot: string, exit: string, socketId: string): Record<string, unknown> {
+  return {
+    id: `lease-${slot}`,
+    slot,
+    exit,
+    exitIp: exit.split(":")[0],
+    gateway: { host: "127.0.0.1", port: 41_000 },
+    username: `lease-${slot}`,
+    password: "signed-token",
+    country: "US",
+    issuedAt: NOW,
+    expiresAt: NOW + 10 * MINUTE,
+    issuedExpiresAt: NOW + 10 * MINUTE,
+    consumer: "consumer-1",
+    socketId,
+  };
+}
+
+test("saving config auto-cleans stale slot-1 and slot-3 state while keeping configured stopped slots and history", async () => {
+  const consumer = consumerSocket("consumer-1");
+  const runner1 = fakeSocket({ role: "runner", slot: "slot-1", runId: null, socketId: "socket-slot-1" });
+  const runner3 = fakeSocket({ role: "runner", slot: "slot-3", runId: null, socketId: "socket-slot-3" });
+  const staleExit = (ip: string, port: number, slot: string) =>
+    liveRecord({ ip, port, slot });
+  const oldCommand = {
+    id: "cmd-stale-slot",
+    action: "start",
+    slot: "slot-1",
+    arg: "US",
+    params: null,
+    issuedAt: NOW - MINUTE,
+    issuedBy: "ui",
+    status: "delivered",
+    result: "workflow dispatched",
+    ackDeadlineAt: null,
+    landedRuntime: "awaiting-supervisor",
+    deliveredTo: null,
+  };
+  const config: PoolConfig = {
+    slots: ["slot-0", "slot-2"],
+    defaults: defaultPoolConfig(0).defaults,
+    updatedAt: 1,
+  };
+  const fake = fakeContext(
+    storedState({
+      config,
+      slots: {
+        "slot-1": storedView("slot-1", { ownerSocketId: null, connected: false }),
+        "slot-3": storedView("slot-3", { ownerSocketId: null, connected: false }),
+        "slot-2": storedView("slot-2", { connected: false, runtime: "stopped" }),
+      },
+      desired: {
+        "slot-1": { state: "running", updatedAt: NOW },
+        "slot-3": { state: "running", updatedAt: NOW },
+        "slot-2": { state: "stopped", updatedAt: NOW },
+      },
+      exits: {
+        "198.51.100.31:30031": staleExit("198.51.100.31", 30_031, "slot-1"),
+        "198.51.100.33:30033": staleExit("198.51.100.33", 30_033, "slot-3"),
+      },
+      leases: [
+        staleLease("slot-1", "198.51.100.31:30031", "socket-consumer-1"),
+        staleLease("slot-3", "198.51.100.33:30033", "socket-consumer-1"),
+      ],
+      spawnLedger: {
+        day: new Date().toISOString().slice(0, 10),
+        consumedMinutes: 0,
+        reservations: [
+          { slot: "slot-1", reservedMinutes: 55, dispatchedAt: NOW },
+          { slot: "slot-3", reservedMinutes: 55, dispatchedAt: NOW },
+          { slot: "slot-2", reservedMinutes: 55, dispatchedAt: NOW },
+        ],
+      },
+      commands: [oldCommand],
+    }),
+    [consumer, runner1, runner3],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const seeded = pool.snapshot();
+  assert.equal(seeded.slots.some((slot) => slot.slot === "slot-1"), true);
+  assert.equal(seeded.slots.some((slot) => slot.slot === "slot-3"), true);
+  assert.equal(seeded.leases.length, 2);
+
+  const response = await pool.fetch(
+    new Request("https://pool/config", {
+      method: "PUT",
+      headers: { "content-type": "application/json", "x-pool-role": "ui" },
+      body: JSON.stringify({ ...config, updatedAt: 0 }),
+    }),
+  );
+  assert.equal(response.status, 200);
+  const saved = pool.snapshot();
+  assert.deepEqual(
+    saved.slots.map((slot) => [slot.slot, slot.desired, slot.runtime]),
+    [
+      ["slot-0", "running", "awaiting-supervisor"],
+      ["slot-2", "stopped", "stopped"],
+    ],
+  );
+  assert.deepEqual(saved.exits, []);
+  assert.deepEqual(saved.leases, []);
+  const losses = sentLosses(consumer);
+  assert.deepEqual(
+    losses.map((loss) => [loss.id, loss.reason]).sort(),
+    [
+      ["lease-slot-1", "slot-gone"],
+      ["lease-slot-3", "slot-gone"],
+    ],
+  );
+  const ledger = fake.state().spawnLedger as { reservations: Array<{ slot: string }> };
+  assert.deepEqual(ledger.reservations.map((entry) => entry.slot), ["slot-2"]);
+  assert.equal(
+    (fake.state().commands as Array<{ id: string }>).some((command) => command.id === "cmd-stale-slot"),
+    true,
+  );
+  assert.equal(
+    saved.commands.some((command) => command.id === "cmd-stale-slot" && command.slot === "slot-1"),
+    true,
+  );
+  for (const runner of [runner1, runner3]) {
+    assert.equal(
+      runner.sent.some((raw) => {
+        const message = JSON.parse(raw) as { type?: string; command?: { action?: string; slot?: string } };
+        return message.type === "command" && message.command?.action === "stop";
+      }),
+      true,
+      "an attached runner on a cleaned stale slot receives the stop command",
+    );
+  }
+  assert.equal((fake.state().slots as Record<string, unknown>)["slot-1"], undefined);
+  assert.equal((fake.state().slots as Record<string, unknown>)["slot-3"], undefined);
+  assert.equal((fake.state().desired as Record<string, unknown>)["slot-1"], undefined);
+  assert.equal((fake.state().desired as Record<string, unknown>)["slot-3"], undefined);
+});
+
+test("alarm reconcile auto-cleans stale slots absent from config without another config save", async () => {
+  const consumer = consumerSocket("consumer-1");
+  const config: PoolConfig = {
+    slots: ["slot-0"],
+    defaults: defaultPoolConfig(0).defaults,
+    updatedAt: 1,
+  };
+  const fake = fakeContext(
+    storedState({
+      config,
+      slots: {
+        "slot-0": storedView("slot-0", { connected: false, runtime: "stopped" }),
+        "slot-3": storedView("slot-3", { ownerSocketId: null, connected: false }),
+      },
+      desired: {
+        "slot-0": { state: "stopped", updatedAt: NOW },
+        "slot-3": { state: "running", updatedAt: NOW },
+      },
+      exits: {
+        "198.51.100.43:30043": liveRecord({ ip: "198.51.100.43", port: 30_043, slot: "slot-3" }),
+      },
+      leases: [staleLease("slot-3", "198.51.100.43:30043", "socket-consumer-1")],
+      spawnLedger: {
+        day: new Date().toISOString().slice(0, 10),
+        consumedMinutes: 0,
+        reservations: [{ slot: "slot-3", reservedMinutes: 55, dispatchedAt: NOW }],
+      },
+      commands: [
+        {
+          id: "cmd-mentions-slot-3",
+          action: "start",
+          slot: "slot-3",
+          arg: "US",
+          params: null,
+          issuedAt: NOW - MINUTE,
+          issuedBy: "ui",
+          status: "delivered",
+          result: "workflow dispatched",
+          ackDeadlineAt: null,
+          landedRuntime: "awaiting-supervisor",
+          deliveredTo: null,
+        },
+      ],
+    }),
+    [consumer],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.alarm();
+
+  const snapshot = pool.snapshot();
+  assert.deepEqual(
+    snapshot.slots.map((slot) => [slot.slot, slot.desired, slot.runtime]),
+    [["slot-0", "stopped", "stopped"]],
+  );
+  assert.deepEqual(snapshot.exits, []);
+  assert.deepEqual(snapshot.leases, []);
+  assert.deepEqual(sentLosses(consumer), [{ id: "lease-slot-3", reason: "slot-gone" }]);
+  const ledger = fake.state().spawnLedger as { reservations: unknown[] };
+  assert.deepEqual(ledger.reservations, []);
+  assert.equal(
+    (fake.state().slots as Record<string, unknown>)["slot-3"],
+    undefined,
+  );
+  assert.equal(
+    (fake.state().desired as Record<string, unknown>)["slot-3"],
+    undefined,
+  );
+  assert.equal(
+    snapshot.commands.some((command) => command.id === "cmd-mentions-slot-3"),
+    true,
+  );
+  assert.equal(
+    snapshot.commands.some((command) => command.action === "stop" && command.slot === "slot-3"),
+    false,
+    "a stale slot with no attached runner records no stop command",
+  );
 });

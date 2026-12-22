@@ -1590,6 +1590,29 @@ async function main(): Promise<void> {
     );
     ok("removing an idle slot hard-deletes it with no stop command");
 
+    // A stale runtime slot whose name is absent from config is auto-cleaned on
+    // the next config save, and its attached runner receives a stop.
+    const staleSlot = "slot-stale-edge";
+    const staleRunner = await socket({ role: "runner", slot: staleSlot, runId: "run-stale" });
+    await waitFor(staleRunner.state, (m) => m.type === "hello", "stale runner hello");
+    const staleStop = waitNext(
+      staleRunner.state,
+      (m) => m.type === "command" && m.command.action === "stop" && m.command.slot === staleSlot,
+      "stale removal stop",
+    );
+    const cleanupConfig = await readConfig();
+    const cleanupPut = await putConfig({ ...cleanupConfig, slots: cleanupConfig.slots });
+    assert.equal(cleanupPut.status, 200);
+    await staleStop;
+    const afterCleanup = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(
+      afterCleanup.slots.some((slot) => slot.slot === staleSlot),
+      false,
+      "the stale slot leaves the Snapshot on config save",
+    );
+    ok("config save auto-cleans stale slots absent from config");
+    staleRunner.ws.close();
+
     extraRunner.ws.send(
       JSON.stringify({ type: "ack", id: stopCommand.command.id, ok: true, result: "stopped" }),
     );

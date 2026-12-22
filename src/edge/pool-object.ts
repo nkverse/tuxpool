@@ -955,9 +955,45 @@ export class PoolObject implements DurableObject {
       if (after.has(slot)) continue;
       await this.removeSlotEverywhere(slot, issuedBy, now);
     }
+    await this.cleanupStaleSlots(issuedBy, now);
 
     await this.persist();
     this.broadcast();
+  }
+
+  /** Every Slot name still referenced by Pool state outside the configured inventory. */
+  private staleSlotNames(configured: ReadonlySet<string>): string[] {
+    const names = new Set<string>();
+    for (const slot of Object.keys(this.state.slots)) names.add(slot);
+    for (const slot of Object.keys(this.state.desired)) names.add(slot);
+    for (const record of Object.values(this.state.exits)) names.add(record.slot);
+    for (const lease of this.state.leases) names.add(lease.slot);
+    for (const reservation of this.state.spawnLedger.reservations) {
+      names.add(reservation.slot);
+    }
+    for (const slot of this.slotActors.keys()) names.add(slot);
+    return [...names].filter(
+      (slot) => !configured.has(slot) && this.state.removedSlots[slot] === undefined,
+    );
+  }
+
+  /**
+   * Auto-clean stale Slot state whose name is absent from config.slots, using
+   * the same hard-delete path as an operator removal. Configured stopped Slots
+   * stay; Command history is never pruned.
+   */
+  private async cleanupStaleSlots(issuedBy: string, now: number): Promise<boolean> {
+    // A pool with no stored config yet has only synthetic defaults and may hold
+    // pre-config runtime slots; cleanup starts once a config is stored.
+    if (this.state.config === null) return false;
+    const configured = new Set(this.config().slots);
+    const stale = this.staleSlotNames(configured).filter(
+      (slot) => issuedBy !== "alarm" || this.runnerSockets(slot).length === 0,
+    );
+    for (const slot of stale) {
+      await this.removeSlotEverywhere(slot, issuedBy, now);
+    }
+    return stale.length > 0;
   }
 
   /**
@@ -2773,7 +2809,8 @@ export class PoolObject implements DurableObject {
   async alarm(): Promise<void> {
     await this.prune(DEFAULT_EXIT_TTL_MS);
     const now = Date.now();
-    let changed = this.expireLeases(now);
+    let changed = await this.cleanupStaleSlots("alarm", now);
+    if (this.expireLeases(now)) changed = true;
     const justLost = new Set<string>();
 
     // One evidence read serves every awaiting slot that needs it in this pass.
