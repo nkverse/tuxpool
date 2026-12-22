@@ -198,6 +198,14 @@ const rotateBelow = envNumber("TUXPOOL_ROTATE_BELOW");
 const refillBudget = envNumber("TUXPOOL_REFILL_BUDGET");
 // Spent-bucket gate relaxation: off by default, enabled by configuration only.
 const allowPartiallySpentBucket = envFlag("TUXPOOL_ALLOW_PARTIALLY_SPENT_BUCKET");
+// Demand-driven acquisition: minimal floor and demand-gated growth, off by
+// default. The floor branch is clamped to 0..1 by the runner.
+const demandDrivenGrowthRaw = (process.env.TUXPOOL_DEMAND_DRIVEN_GROWTH ?? "")
+  .trim()
+  .toLowerCase();
+const demandDrivenGrowth =
+  demandDrivenGrowthRaw === "1" || demandDrivenGrowthRaw === "true";
+const branchFloor = envNumber("TUXPOOL_BRANCH_FLOOR");
 
 const roots = Number(arg("--roots", "10"));
 const branch = Number(arg("--branch", "10"));
@@ -215,7 +223,9 @@ log(
     `rotateBelow=${Number.isFinite(rotateBelow) ? rotateBelow : "unset"} ` +
     `probeIntervalMs=${Number.isFinite(probeIntervalMs) && probeIntervalMs > 0 ? probeIntervalMs : "unset"} ` +
     `proxy=${proxy === undefined ? "direct" : formatProxyLabel(proxy)} ` +
-    `allowPartiallySpentBucket=${allowPartiallySpentBucket ? "on" : "off"}`,
+    `allowPartiallySpentBucket=${allowPartiallySpentBucket ? "on" : "off"} ` +
+    `branchFloor=${Number.isFinite(branchFloor) ? branchFloor : "unset"} ` +
+    `demandDrivenGrowth=${demandDrivenGrowth ? "on" : "off"}`,
 );
 
 const result = await runSlot({
@@ -236,6 +246,8 @@ const result = await runSlot({
   ...(Number.isFinite(rotateBelow) ? { rotateBelow } : {}),
   ...(Number.isFinite(refillBudget) && refillBudget > 0 ? { refillBudget } : {}),
   ...(allowPartiallySpentBucket ? { allowPartiallySpentBucket } : {}),
+  ...(demandDrivenGrowth ? { demandDrivenGrowth } : {}),
+  ...(Number.isFinite(branchFloor) ? { branchFloor } : {}),
   ...(registry === undefined ? {} : { registry }),
   ...(proxy === undefined ? {} : { proxy }),
   ...(channel === undefined ? {} : { report: (report) => channel.report(report) }),

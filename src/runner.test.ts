@@ -3610,6 +3610,365 @@ test("a refill that spends the last Change rotates in the same tick and reports 
   }
 });
 
+// ---------------------------------------------------------------------------
+// Minimal floor and demand-gated growth (demand-driven-pool ticket 04).
+//
+// Flag on: startup builds one Root plus the configured branch floor (0 or 1).
+// Growth buys one exit at a time only while pool demand exceeds leasable exits,
+// rechecks after every settled purchase, and replaces a dead exit only when
+// demand is still unmet. Flag off keeps the previous proactive shape.
+// ---------------------------------------------------------------------------
+
+test("flag on builds only the minimal floor at startup", async () => {
+  for (const [floorBranch, expectedChildren] of [
+    [0, 0],
+    [1, 1],
+  ] as const) {
+    const relay = await FakeRelay.start({
+      changes: distinctChanges(20),
+      changesUsed: 0,
+      changesLimit: 10,
+      tunnelHosts: TUNNELS,
+    });
+    try {
+      const result = await runSlot(
+        refillOptions(relay, {
+          roots: 5,
+          branch: 3,
+          branchFloor: floorBranch,
+          demandDrivenGrowth: true,
+          holdMinutes: 0,
+          poolState: { demand: 0, leasable: 0 },
+        }),
+      );
+
+      assert.equal(
+        result.reports.length,
+        1,
+        `floor branch ${floorBranch}: one root tree, not the configured five`,
+      );
+      assert.equal(
+        relay.stats().changeRequests,
+        1 + expectedChildren,
+        `floor branch ${floorBranch}: one root plus its floor children only`,
+      );
+      assert.equal(
+        result.leasable,
+        1 + expectedChildren,
+        `floor branch ${floorBranch}: the floor is leasable`,
+      );
+      assert.equal(
+        result.reports[0]?.exits.filter((exit) => exit.depth === 1).length,
+        expectedChildren,
+        `floor branch ${floorBranch}: children are capped by the branch floor`,
+      );
+    } finally {
+      await relay.close();
+    }
+  }
+});
+
+test("flag off builds the previous proactive shape at startup", async () => {
+  const relay = await FakeRelay.start({
+    changes: distinctChanges(20),
+    changesUsed: 0,
+    changesLimit: 10,
+    tunnelHosts: TUNNELS,
+  });
+  try {
+    const result = await runSlot(
+      refillOptions(relay, {
+        roots: 2,
+        branch: 2,
+        branchFloor: 0,
+        demandDrivenGrowth: false,
+        holdMinutes: 0,
+        poolState: { demand: 0, leasable: 0 },
+      }),
+    );
+
+    assert.equal(result.reports.length, 2, "two roots built up front");
+    assert.equal(relay.stats().changeRequests, 6, "both roots and both children each");
+    assert.equal(result.leasable, 6);
+  } finally {
+    await relay.close();
+  }
+});
+
+test("demand met at the minimal floor buys nothing", async () => {
+  const relay = await FakeRelay.start({
+    changes: distinctChanges(20),
+    changesUsed: 0,
+    changesLimit: 10,
+    tunnelHosts: TUNNELS,
+  });
+  try {
+    const result = await runSlot(
+      refillOptions(relay, {
+        roots: 5,
+        branch: 2,
+        branchFloor: 0,
+        demandDrivenGrowth: true,
+        holdMinutes: 0.02,
+        tickMs: 2,
+        probeIntervalMs: 0,
+        poolState: { demand: 1, leasable: 1 },
+      }),
+    );
+
+    assert.equal(relay.stats().changeRequests, 1, "no purchase beyond the floor Root");
+    assert.equal(result.leasable, 1);
+    assert.equal(result.reason, "hold-complete");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("demand-gated growth rechecks demand after each purchase settles", async () => {
+  const relay = await FakeRelay.start({
+    changes: distinctChanges(20),
+    changesUsed: 0,
+    changesLimit: 10,
+    tunnelHosts: TUNNELS,
+  });
+  const poolState: PoolState = { demand: 2, leasable: 0 };
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay, {
+        roots: 5,
+        branch: 2,
+        branchFloor: 0,
+        demandDrivenGrowth: true,
+        holdMinutes: 0,
+        poolState,
+      }),
+      report: (report) => {
+        if (poolState.demand === 0) return;
+        if (report.leasable >= 2) {
+          poolState.demand = 2;
+          poolState.leasable = 2;
+        }
+      },
+    });
+
+    assert.equal(
+      relay.stats().changeRequests,
+      2,
+      "the first child purchase met demand; no root purchase followed",
+    );
+    assert.equal(result.leasable, 2, "the floor Root and one child are held");
+    assert.equal(result.reports.length, 1, "no extra Root tree was bought");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("unmet demand grows children and roots alternately on their own buckets", async () => {
+  const relay = await FakeRelay.start({
+    changes: distinctChanges(40),
+    changesUsed: 0,
+    changesLimit: 10,
+    viaExitChangesUsed: 8,
+    tunnelHosts: TUNNELS,
+  });
+  const registry = new RefillRegistry();
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay, {
+        roots: 5,
+        branch: 2,
+        branchFloor: 0,
+        demandDrivenGrowth: true,
+        holdMinutes: 0,
+        poolState: { demand: 100, leasable: 0 },
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 3 }),
+      }),
+      registry,
+      slot: "local",
+    });
+
+    assert.equal(relay.stats().changeRequests, 9, "three roots and their six children");
+    assert.equal(result.reports.length, 3, "floor root plus two grown root trees");
+    assert.equal(result.leasable, 9);
+    const byBucket = new Map(result.bucketDays.map((counter) => [counter.bucket, counter]));
+    assert.equal(byBucket.get("203.0.113.9")?.changesSpent, 3, "home paid for the three roots");
+    assert.equal(byBucket.get("203.0.113.9")?.exitsAcquired, 3, "home acquired only roots");
+    for (const bucket of ["198.51.100.10", "198.51.100.12", "198.51.100.16"]) {
+      assert.equal(byBucket.get(bucket)?.changesSpent, 2, `${bucket} paid for its children`);
+      assert.equal(byBucket.get(bucket)?.exitsAcquired, 2, `${bucket} acquired only children`);
+    }
+    const firstRegister = (ip: string): number =>
+      registry.calls.findIndex((call) => call.kind === "register" && call.ip === ip);
+    assert.ok(
+      firstRegister("198.51.100.11") < firstRegister("198.51.100.12"),
+      "a child under the floor root was bought before the first grown root",
+    );
+    assert.ok(
+      firstRegister("198.51.100.12") < firstRegister("198.51.100.15"),
+      "the first grown root tree was bought before the next floor child",
+    );
+    assert.ok(
+      firstRegister("198.51.100.15") < firstRegister("198.51.100.16"),
+      "the next floor child was bought before the second grown root",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("demand-gated growth preserves per-bucket pacing and charging", async () => {
+  const relay = await FakeRelay.start({
+    changes: distinctChanges(20),
+    changesUsed: 0,
+    changesLimit: 10,
+    viaExitChangesUsed: 8,
+    tunnelHosts: TUNNELS,
+  });
+  try {
+    const result = await runSlot(
+      refillOptions(relay, {
+        roots: 5,
+        branch: 2,
+        branchFloor: 0,
+        demandDrivenGrowth: true,
+        pacingMs: 120,
+        holdMinutes: 0,
+        poolState: { demand: 100, leasable: 0 },
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+      }),
+    );
+
+    assert.equal(relay.stats().changeRequests, 3, "one root and its two grown children");
+    assert.equal(result.reports.length, 1, "growth stayed on the floor root tree");
+    assert.equal(result.leasable, 3, "the root and its two children are held");
+    const times = relay.stats().changeRequestTimes;
+    assert.ok(
+      (times[2] ?? 0) - (times[1] ?? 0) >= 100,
+      "the second child waited the root bucket's quiet window",
+    );
+    const byBucket = new Map(result.bucketDays.map((counter) => [counter.bucket, counter]));
+    assert.equal(byBucket.get("203.0.113.9")?.changesSpent, 1, "home paid only for the root");
+    assert.equal(byBucket.get("198.51.100.10")?.changesSpent, 2, "the root bucket paid the children");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("a death in surplus buys no replacement; a death leaving demand unmet does", async () => {
+  for (const deadLeavesDemandUnmet of [false, true]) {
+    const relay = await FakeRelay.start({
+      changes: distinctChanges(12),
+      changesUsed: 0,
+      changesLimit: 10,
+      tunnelHosts: TUNNELS,
+    });
+    const registry = new RefillRegistry();
+    const state = { holding: false };
+    const poolState: PoolState = deadLeavesDemandUnmet
+      ? { demand: 3, leasable: 1 }
+      : { demand: 0, leasable: 2 };
+    try {
+      const result = await runSlot({
+        ...refillOptions(relay, {
+          roots: 5,
+          branch: 1,
+          branchFloor: 1,
+          demandDrivenGrowth: true,
+          rotateBelow: 0,
+          holdMinutes: 0.02,
+          tickMs: 5,
+          probeIntervalMs: 0,
+          poolState,
+          bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+        }),
+        registry,
+        slot: "local",
+        probe: holdingProbe(new Set(["198.51.100.11"]), state),
+        report: (report) => {
+          if (report.phase === "holding") state.holding = true;
+        },
+      });
+
+      if (deadLeavesDemandUnmet) {
+        assert.equal(relay.stats().changeRequests, 3, "one replacement child was bought");
+        assert.ok(
+          registry.registered.some(
+            (record) => record.slot === "local" && record.ip === "198.51.100.12" && record.depth === 1,
+          ),
+          "the replacement child registered",
+        );
+        assert.equal(result.leasable, 2, "the root and its replacement are held");
+      } else {
+        assert.equal(relay.stats().changeRequests, 2, "no replacement was bought in surplus");
+        assert.equal(
+          registry.registered.some(
+            (record) => record.slot === "local" && record.ip === "198.51.100.12",
+          ),
+          false,
+          "no replacement child registered",
+        );
+        assert.equal(result.leasable, 1, "only the surviving root is held");
+      }
+    } finally {
+      await relay.close();
+    }
+  }
+});
+
+test("a demand-met minimal slot holds when its home bucket is dry; unmet demand still rotates", async () => {
+  for (const demandUnmet of [false, true]) {
+    const relay = await FakeRelay.start({
+      changes: distinctChanges(4),
+      changesUsed: 0,
+      changesLimit: 10,
+      viaExitChangesUsed: 10,
+      tunnelHosts: TUNNELS,
+    });
+    const lines: string[] = [];
+    const started = Date.now();
+    try {
+      const result = await runSlot(
+        refillOptions(relay, {
+          roots: 3,
+          branch: 1,
+          branchFloor: 0,
+          demandDrivenGrowth: true,
+          rotateBelow: 3,
+          holdMinutes: 0.01,
+          tickMs: 5,
+          probeIntervalMs: 60_000,
+          poolState: demandUnmet
+            ? { demand: 2, leasable: 0 }
+            : { demand: 0, leasable: 1 },
+          bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+          log: (line) => lines.push(line),
+        }),
+      );
+
+      if (demandUnmet) {
+        assert.equal(result.reason, "budget-exhausted", "unmet demand rotates");
+        assert.equal(result.recycle, true);
+        assert.ok(heldFor(started, result.reports) < 400, "the dry home rotated early");
+        assert.ok(
+          lines.some((line) => line.startsWith("rotate: own Bucket exhausted")),
+          `the rotation line names the dry home; got ${JSON.stringify(lines)}`,
+        );
+      } else {
+        assert.equal(result.reason, "hold-complete", "demand met keeps the minimal slot");
+        assert.equal(result.recycle, true);
+        assert.ok(heldFor(started, result.reports) >= 400, "the slot held its whole hold");
+        assert.equal(
+          lines.some((line) => line.startsWith("rotate:")),
+          false,
+          `demand met does not rotate for low root count; got ${JSON.stringify(lines)}`,
+        );
+      }
+    } finally {
+      await relay.close();
+    }
+  }
+});
+
 test("runner reports the selected proxy key and outcome when the bucket read fails", async () => {
   const reports: RunnerReport[] = [];
   const proxy = {
