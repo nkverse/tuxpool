@@ -15,6 +15,8 @@ import {
   proxySettingsDraft,
   proxySettingsError,
   removeSlot,
+  removeSlotConfirmation,
+  removeSlotToast,
   spawnCapFieldError,
 } from "./config-editor-model.ts";
 import {
@@ -267,4 +269,23 @@ test("a config write carries saved proxy health values", () => {
     configWrite(config(), DEFAULTS, custom).proxies,
     custom,
   );
+});
+
+
+test("Slot removal wording describes permanent removal, Runner stop and workflow cancellation", () => {
+  const confirm = removeSlotConfirmation("slot-2");
+  assert.match(confirm, /permanently removes it from inventory/);
+  assert.match(confirm, /Snapshot row disappears/);
+  assert.match(confirm, /attached Runner is stopped/);
+  assert.match(confirm, /workflow run is cancelled/);
+  assert.equal(confirm.includes("stays stopped"), false);
+  assert.equal(confirm.includes("supervisor cycles"), false);
+
+  const toast = removeSlotToast("slot-2");
+  assert.match(toast, /slot-2 removed permanently/);
+  assert.match(toast, /Snapshot row is gone/);
+  assert.match(toast, /attached Runner is stopped/);
+  assert.match(toast, /workflow run is cancelled/);
+  assert.equal(toast.includes("stays stopped"), false);
+  assert.equal(toast.includes("supervisor cycles"), false);
 });
