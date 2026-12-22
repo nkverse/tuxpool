@@ -4,6 +4,7 @@ import test from "node:test";
 import { DEFAULT_PROXY_SETTINGS, type ProxySettings } from "@tuxpool/protocol";
 import {
   applyProxyVerdict,
+  applyRunnerProxyOutcome,
   parseProxyKey,
   parseProxyVerdict,
   parseProxyVerdictBatch,
@@ -283,4 +284,78 @@ test("stored records round-trip only well-formed credential-free keys", () => {
   assert.deepEqual(Object.keys(loaded), ["socks5:192.0.2.10:1080"]);
   assert.equal(loaded["socks5:192.0.2.10:1080"]?.username, "u");
   assert.deepEqual(readStoredProxyRecords(undefined), {});
+});
+
+test("runner proxy outcomes map success, failure, hard and neutral without touching neutral health", () => {
+  const records: Record<string, StoredProxyRecord> = {};
+  const key = "socks5:192.0.2.80:1080";
+  assert.equal(applyRunnerProxyOutcome(records, key, "success", 1, SETTINGS, NOW), true);
+  assert.equal(records[key]?.lastSuccessAt, NOW);
+  assert.equal(proxyStatus(records[key]!, SETTINGS, NOW), "known-good");
+
+  // Repeated root login failure aliases and explicit failure names use runner cooldown.
+  for (const [index, outcome] of [
+    "hosting-banned",
+    "login-rejected",
+    "bucket-unreadable",
+    "root-login-failed",
+    "repeated-root-login-failure",
+  ].entries()) {
+    const host = `192.0.2.9${index}`;
+    const other = `socks5:${host}:1080`;
+    applyRunnerProxyOutcome(records, other, "success", 1, SETTINGS, NOW - 100_000);
+    applyRunnerProxyOutcome(records, other, outcome, 0, SETTINGS, NOW);
+    const record = records[other]!;
+    assert.equal(record.cooldownUntil, NOW + SETTINGS.runnerFailureCooldownMs, outcome);
+    assert.equal(record.lastFailureReason, outcome);
+    assert.equal(proxyStatus(record, SETTINGS, NOW), "cooling");
+  }
+
+  // Zero-spend build-failed is punished; spending build-failed is neutral.
+  const zeroKey = "socks5:192.0.2.100:1080";
+  applyRunnerProxyOutcome(records, zeroKey, "success", 1, SETTINGS, NOW - 10_000);
+  const beforeZero = JSON.stringify(records[zeroKey]);
+  applyRunnerProxyOutcome(records, zeroKey, "build-failed", 0, SETTINGS, NOW);
+  assert.notEqual(JSON.stringify(records[zeroKey]), beforeZero);
+  assert.equal(records[zeroKey]?.cooldownUntil, NOW + SETTINGS.runnerFailureCooldownMs);
+
+  const spendKey = "socks5:192.0.2.101:1080";
+  applyRunnerProxyOutcome(records, spendKey, "success", 1, SETTINGS, NOW - 10_000);
+  const beforeSpend = JSON.stringify(records[spendKey]);
+  assert.equal(applyRunnerProxyOutcome(records, spendKey, "build-failed", 2, SETTINGS, NOW), false);
+  assert.equal(JSON.stringify(records[spendKey]), beforeSpend);
+
+  // egress-ip-reused applies the hard cooldown.
+  const reusedKey = "socks5:192.0.2.102:1080";
+  applyRunnerProxyOutcome(records, reusedKey, "success", 1, SETTINGS, NOW - 10_000);
+  applyRunnerProxyOutcome(records, reusedKey, "egress-ip-reused", 0, SETTINGS, NOW);
+  assert.equal(records[reusedKey]?.cooldownUntil, NOW + SETTINGS.hardCooldownMs);
+
+  // Neutral outcomes leave the stored record byte-for-byte unchanged.
+  const neutralKey = "socks5:192.0.2.103:1080";
+  applyRunnerProxyOutcome(records, neutralKey, "success", 1, SETTINGS, NOW - 10_000);
+  const beforeNeutral = JSON.stringify(records[neutralKey]);
+  for (const outcome of [
+    "hold-complete",
+    "budget-exhausted",
+    "rotation",
+    "exhausted",
+    "saturated",
+    "draining",
+    "drained",
+    "stop-requested",
+    "cancelled",
+    "cancelled-removal",
+  ]) {
+    assert.equal(
+      applyRunnerProxyOutcome(records, neutralKey, outcome, 0, SETTINGS, NOW),
+      false,
+      outcome,
+    );
+  }
+  assert.equal(JSON.stringify(records[neutralKey]), beforeNeutral);
+  // Malformed keys and unknown outcomes are ignored without creating records.
+  assert.equal(applyRunnerProxyOutcome(records, "bad@key", "success", 0, SETTINGS, NOW), false);
+  assert.equal(applyRunnerProxyOutcome(records, "socks5:192.0.2.104:1080", "mystery", 0, SETTINGS, NOW), false);
+  assert.equal("socks5:192.0.2.104:1080" in records, false);
 });

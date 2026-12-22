@@ -110,6 +110,7 @@ import {
 } from "./leases.ts";
 import {
   applyProxyVerdict,
+  applyRunnerProxyOutcome,
   parseProxyVerdictBatch,
   proxyCandidatesForSweep,
   proxyHealthSummary,
@@ -2249,6 +2250,23 @@ export class PoolObject implements DurableObject {
         : 0;
     view.spawnDecision = readSpawnDecision(report.spawnDecision);
     view.runnerMinutes = readRunnerMinutes(report.runnerMinutes);
+    // A Runner's selected-proxy outcome is additive: older reports omit it and
+    // malformed keys or unknown outcomes are ignored without failing the report.
+    if (typeof report.proxyKey === "string" && typeof report.proxyOutcome === "string") {
+      const settings = normalizeProxySettings(this.config().proxies);
+      if (
+        applyRunnerProxyOutcome(
+          this.state.proxies,
+          report.proxyKey,
+          report.proxyOutcome,
+          report.changesSpent,
+          settings,
+          now,
+        )
+      ) {
+        pruneProxyRecords(this.state.proxies, settings, now);
+      }
+    }
     view.connected = true;
     view.connectedAt = view.connectedAt ?? now;
     view.lastSeen = now;

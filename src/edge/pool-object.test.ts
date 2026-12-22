@@ -5393,3 +5393,168 @@ test("an old config without a proxies block loads with defaults in the snapshot"
     records: [],
   });
 });
+
+// ---------------------------------------------------------------------------
+// Runner proxy outcome reports (ticket 05).
+// ---------------------------------------------------------------------------
+
+test("a runner report with proxy success marks the proxy known-good and no credentials appear", async () => {
+  const runner = runnerSocket("slot-a");
+  const fake = fakeContext(
+    storedState({
+      slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-slot-a" }) },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", {
+        proxyKey: "socks5:192.0.2.90:1080",
+        proxyOutcome: "success",
+      }),
+    }),
+  );
+  const summary = pool.snapshot().proxyHealth;
+  assert.equal(summary.counts.knownGood, 1);
+  assert.equal(summary.records[0]?.key, "socks5:192.0.2.90:1080");
+  assert.equal(summary.records[0]?.status, "known-good");
+  const serialized = JSON.stringify(pool.snapshot());
+  assert.equal(serialized.includes("@"), false);
+  assert.equal(serialized.includes("://"), false);
+});
+
+test("runner report proxy failures cool down and neutral outcomes leave health unchanged", async () => {
+  const runner = runnerSocket("slot-a");
+  const fake = fakeContext(
+    storedState({
+      slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-slot-a" }) },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const send = (over: Record<string, unknown>) =>
+    pool.webSocketMessage(
+      runner as unknown as WebSocket,
+      JSON.stringify({ type: "report", report: report("slot-a", over) }),
+    );
+
+  await send({ proxyKey: "socks5:192.0.2.91:1080", proxyOutcome: "success" });
+  const before = JSON.stringify(pool.snapshot().proxyHealth);
+  for (const neutral of [
+    "hold-complete",
+    "budget-exhausted",
+    "saturation",
+    "exhaustion",
+    "rotation",
+    "draining",
+    "drained",
+    "stop-requested",
+    "cancelled-removal",
+  ]) {
+    await send({ proxyKey: "socks5:192.0.2.91:1080", proxyOutcome: neutral });
+  }
+  assert.equal(JSON.stringify(pool.snapshot().proxyHealth), before);
+
+  // Zero-spend build-failed applies the runner failure cooldown; nonzero spend is neutral.
+  await send({
+    proxyKey: "socks5:192.0.2.92:1080",
+    proxyOutcome: "hosting-banned",
+    changesSpent: 0,
+  });
+  let summary = pool.snapshot().proxyHealth;
+  assert.equal(
+    summary.records.find((record) => record.key === "socks5:192.0.2.92:1080")?.status,
+    "cooling",
+  );
+  await send({
+    proxyKey: "socks5:192.0.2.93:1080",
+    proxyOutcome: "build-failed",
+    changesSpent: 0,
+  });
+  await send({
+    proxyKey: "socks5:192.0.2.94:1080",
+    proxyOutcome: "build-failed",
+    changesSpent: 1,
+  });
+  await send({
+    proxyKey: "socks5:192.0.2.95:1080",
+    proxyOutcome: "egress-ip-reused",
+    changesSpent: 0,
+  });
+  summary = pool.snapshot().proxyHealth;
+  assert.equal(
+    summary.records.find((record) => record.key === "socks5:192.0.2.93:1080")?.status,
+    "cooling",
+  );
+  assert.equal(
+    summary.records.find((record) => record.key === "socks5:192.0.2.94:1080"),
+    undefined,
+    "nonzero-spend build-failed is neutral",
+  );
+  assert.equal(
+    summary.records.find((record) => record.key === "socks5:192.0.2.95:1080")?.status,
+    "cooling",
+  );
+  const reused = summary.records.find((record) => record.key === "socks5:192.0.2.95:1080");
+  assert.ok((reused?.cooldownUntil ?? 0) > Date.now() + 86_400_000 - 2_000);
+});
+
+test("older runner reports and malformed proxy fields are still accepted without corrupting records", async () => {
+  const runner = runnerSocket("slot-a");
+  const fake = fakeContext(
+    storedState({
+      slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-slot-a" }) },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({ type: "report", report: report("slot-a") }),
+  );
+  assert.deepEqual(pool.snapshot().proxyHealth, {
+    counts: { knownGood: 0, cooling: 0, untested: 0 },
+    total: 0,
+    records: [],
+  });
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", {
+        proxyKey: "socks5:user:pass@192.0.2.96:1080",
+        proxyOutcome: "success",
+      }),
+    }),
+  );
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", {
+        proxyKey: "socks5:192.0.2.97:1080",
+        proxyOutcome: "unknown-outcome",
+      }),
+    }),
+  );
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", {
+        proxyKey: 42,
+        proxyOutcome: "success",
+      }),
+    }),
+  );
+  assert.equal(pool.snapshot().proxyHealth.total, 0);
+});

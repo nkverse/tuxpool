@@ -444,6 +444,13 @@ interface RunnerReport {
   spawnDecision?: SpawnDecisionView;
   /** Runner-minutes quota backstop state (ticket 01, additive). */
   runnerMinutes?: RunnerMinutesQuotaView;
+  /** Selected proxy's credential-free key `protocol:host:port`, when one was used. */
+  proxyKey?: string | null;
+  /**
+   * Named Cycle outcome for proxy health. Optional so an older report without
+   * these fields still loads and is accepted.
+   */
+  proxyOutcome?: string | null;
 }
 
 export type ClientMessage =
