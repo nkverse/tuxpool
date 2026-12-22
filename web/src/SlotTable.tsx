@@ -449,7 +449,7 @@ export function SlotTable({
             <InfoTip content={ALLOWANCE_HELP} label={`About ${ALLOWANCE_LABEL}`} />
           </HStack>
         ),
-        width: proportional(1, { minWidth: 140 }),
+        width: proportional(1, { minWidth: 60 }),
         align: "end",
         sortable: true,
         renderCell: row => (

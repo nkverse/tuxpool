@@ -180,7 +180,7 @@ The operator's web interface to the **pool**.
 _Avoid_: dashboard, console, admin
 
 **Destination**:
-One top-level screen of the **cockpit**: Slots, Exits, Commands or Config.
+One top-level screen of the **cockpit**: Slots, Exits or Config.
 _Avoid_: page, tab, route
 
 **Inspector**:
@@ -188,7 +188,7 @@ The detail panel opened from a table row.
 _Avoid_: drawer, sidebar, detail pane
 
 **Command log**:
-The chronological record of **commands**.
+The server-side chronological record of **commands**, retained in the **snapshot** and behind `/v1/command` for **slot** controls. It is not a **destination**.
 _Avoid_: activity feed, history, events
 
 **Summary line**:
