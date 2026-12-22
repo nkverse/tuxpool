@@ -1,0 +1,361 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { DEFAULT_PROXY_SETTINGS, type ProxySettings } from "@tuxpool/protocol";
+import {
+  applyProxyVerdict,
+  applyRunnerProxyOutcome,
+  parseProxyKey,
+  parseProxyVerdict,
+  parseProxyVerdictBatch,
+  pruneProxyRecords,
+  proxyCandidatesForSweep,
+  proxyHealthSummary,
+  proxyStatus,
+  readStoredProxyRecords,
+  type StoredProxyRecord,
+  type ProxyVerdictInput,
+} from "./proxy-memory.ts";
+
+const NOW = 1_000_000_000;
+const SETTINGS: ProxySettings = { ...DEFAULT_PROXY_SETTINGS };
+
+function input(over: Partial<ProxyVerdictInput> = {}): ProxyVerdictInput {
+  return {
+    key: "socks5:192.0.2.10:1080",
+    protocol: "socks5",
+    host: "192.0.2.10",
+    port: 1080,
+    verdict: "unbanned",
+    source: "unit",
+    country: "US",
+    asnOrg: "Comcast",
+    asnClass: "consumer",
+    ...over,
+  };
+}
+
+test("parseProxyKey accepts credential-free keys and rejects credentials and malformed keys", () => {
+  assert.deepEqual(parseProxyKey("socks5:192.0.2.10:1080"), {
+    protocol: "socks5",
+    host: "192.0.2.10",
+    port: 1080,
+  });
+  assert.deepEqual(parseProxyKey("http:proxy.example:3128"), {
+    protocol: "http",
+    host: "proxy.example",
+    port: 3128,
+  });
+  for (const key of [
+    "",
+    "socks5:user:pass@192.0.2.10:1080",
+    "socks4:192.0.2.10:1080",
+    "socks5:192.0.2.10:0",
+    "socks5:192.0.2.10:99999",
+    "socks5:http://192.0.2.10:1080",
+    "192.0.2.10:1080",
+  ]) {
+    assert.equal(parseProxyKey(key), null, key);
+  }
+});
+
+test("parseProxyVerdict normalizes metadata and skips unknown verdicts or malformed keys", () => {
+  assert.equal(parseProxyVerdict({ key: "socks5:192.0.2.1:1080", verdict: "nope" }), null);
+  assert.equal(parseProxyVerdict({ key: "bad", verdict: "unbanned" }), null);
+  const parsed = parseProxyVerdict({
+    key: "socks5:192.0.2.1:1080",
+    verdict: "unbanned",
+    username: "secret-user",
+    password: "secret-pass",
+    source: "test",
+    country: "US",
+    asnOrg: "Comcast",
+    asnClass: "consumer",
+    uptimePct: 98,
+    rttMs: 25,
+  });
+  assert.deepEqual(parsed, {
+    key: "socks5:192.0.2.1:1080",
+    protocol: "socks5",
+    host: "192.0.2.1",
+    port: 1080,
+    verdict: "unbanned",
+    username: "secret-user",
+    password: "secret-pass",
+    source: "test",
+    country: "US",
+    asnOrg: "Comcast",
+    asnClass: "consumer",
+    uptimePct: 98,
+    rttMs: 25,
+  });
+  const fromParts = parseProxyVerdict({
+    protocol: "http",
+    host: "192.0.2.2",
+    port: 3128,
+    verdict: "banned",
+  });
+  assert.equal(fromParts?.key, "http:192.0.2.2:3128");
+  assert.equal(parseProxyVerdictBatch({ verdicts: [{ key: "bad", verdict: "x" }] })?.length, 0);
+  assert.equal(parseProxyVerdictBatch({ key: "socks5:192.0.2.3:1080", verdict: "error" })?.length, 1);
+  assert.equal(parseProxyVerdictBatch(null), null);
+});
+
+test("verdict mapping sets known-good, hard cooldown, soft cooldown and neutral excluded", () => {
+  const records: Record<string, StoredProxyRecord> = {};
+  applyProxyVerdict(records, input(), SETTINGS, NOW);
+  assert.equal(proxyStatus(records["socks5:192.0.2.10:1080"]!, SETTINGS, NOW), "known-good");
+  assert.equal(records["socks5:192.0.2.10:1080"]!.lastSuccessAt, NOW);
+  assert.equal(records["socks5:192.0.2.10:1080"]!.lastFailureReason, null);
+
+  for (const verdict of ["banned", "spent"] as const) {
+    const key = `socks5:192.0.2.1${verdict === "banned" ? "1" : "2"}:1080`;
+    applyProxyVerdict(records, input({ key, host: `192.0.2.1${verdict === "banned" ? "1" : "2"}`, verdict }), SETTINGS, NOW);
+    const record = records[key]!;
+    assert.equal(record.cooldownUntil, NOW + SETTINGS.hardCooldownMs);
+    assert.equal(record.lastFailureReason, verdict);
+    assert.equal(proxyStatus(record, SETTINGS, NOW), "cooling");
+  }
+
+  let softIndex = 0;
+  for (const verdict of ["error", "slow", "no-verdict", "mismatch"] as const) {
+    softIndex += 1;
+    const host = `192.0.2.3${softIndex}`;
+    const key = `socks5:${host}:1080`;
+    applyProxyVerdict(records, input({ key, host, verdict }), SETTINGS, NOW);
+    const record = records[key]!;
+    assert.equal(record.cooldownUntil, NOW + SETTINGS.softCooldownMs);
+    assert.equal(record.lastFailureReason, verdict);
+    assert.equal(proxyStatus(record, SETTINGS, NOW), "cooling");
+  }
+
+  const good = records["socks5:192.0.2.10:1080"]!;
+  applyProxyVerdict(
+    records,
+    input({ key: good.key, verdict: "excluded" }),
+    SETTINGS,
+    NOW + 1_000,
+  );
+  const after = records[good.key]!;
+  assert.equal(after.lastSuccessAt, NOW);
+  assert.equal(after.cooldownUntil, null);
+  assert.equal(after.lastFailureReason, null);
+  assert.equal(after.lastVerdict, "excluded");
+  assert.equal(proxyStatus(after, SETTINGS, NOW + 1_000), "known-good");
+});
+
+test("known-good expires with knownGoodTtlMs and cooldown expiry reveals known-good again", () => {
+  const records: Record<string, StoredProxyRecord> = {};
+  applyProxyVerdict(records, input(), SETTINGS, NOW);
+  const record = records["socks5:192.0.2.10:1080"]!;
+  assert.equal(proxyStatus(record, SETTINGS, NOW + SETTINGS.knownGoodTtlMs), "known-good");
+  assert.equal(proxyStatus(record, SETTINGS, NOW + SETTINGS.knownGoodTtlMs + 1), "untested");
+
+  const longerKnownGood: ProxySettings = {
+    ...SETTINGS,
+    knownGoodTtlMs: SETTINGS.hardCooldownMs * 2,
+  };
+  applyProxyVerdict(records, input({ verdict: "banned" }), longerKnownGood, NOW + 1);
+  assert.equal(
+    proxyStatus(record, longerKnownGood, NOW + 1 + longerKnownGood.hardCooldownMs + 1),
+    "known-good",
+  );
+});
+
+test("records idle past retention are pruned and maxRecords evicts least-useful oldest first", () => {
+  const records: Record<string, StoredProxyRecord> = {};
+  const base = input({ key: "socks5:192.0.2.1:1080", host: "192.0.2.1" });
+  applyProxyVerdict(records, base, SETTINGS, NOW - SETTINGS.retentionMs - 1);
+  const staleKey = base.key;
+  const removed = pruneProxyRecords(records, SETTINGS, NOW);
+  assert.deepEqual(removed, [staleKey]);
+  assert.deepEqual(records, {});
+
+  const capped: ProxySettings = { ...SETTINGS, maxRecords: 2 };
+  const store: Record<string, StoredProxyRecord> = {};
+  // One cooling record plus three known-good records, oldest first.
+  applyProxyVerdict(store, input({ key: "socks5:192.0.2.1:1080", host: "192.0.2.1" }), capped, NOW - 10_000);
+  applyProxyVerdict(store, input({ key: "socks5:192.0.2.2:1080", host: "192.0.2.2", verdict: "banned" }), capped, NOW - 5_000);
+  applyProxyVerdict(store, input({ key: "socks5:192.0.2.3:1080", host: "192.0.2.3" }), capped, NOW);
+  applyProxyVerdict(store, input({ key: "socks5:192.0.2.4:1080", host: "192.0.2.4" }), capped, NOW + 1);
+  const evicted = pruneProxyRecords(store, capped, NOW + 1);
+  assert.equal(Object.keys(store).length, 2);
+  assert.equal(evicted.includes("socks5:192.0.2.2:1080"), true, "cooling is least useful");
+  assert.equal(evicted.includes("socks5:192.0.2.1:1080"), true, "oldest known-good loses the tie");
+  assert.equal("socks5:192.0.2.3:1080" in store, true);
+  assert.equal("socks5:192.0.2.4:1080" in store, true);
+});
+
+test("snapshot summary counts by status and never includes credentials or full URLs", () => {
+  const records: Record<string, StoredProxyRecord> = {};
+  applyProxyVerdict(
+    records,
+    input({ username: "secret-user", password: "secret-pass" }),
+    SETTINGS,
+    NOW,
+  );
+  applyProxyVerdict(
+    records,
+    input({ key: "socks5:192.0.2.11:1080", host: "192.0.2.11", verdict: "banned" }),
+    SETTINGS,
+    NOW,
+  );
+  applyProxyVerdict(
+    records,
+    input({ key: "socks5:192.0.2.12:1080", host: "192.0.2.12", verdict: "excluded" }),
+    SETTINGS,
+    NOW,
+  );
+  const summary = proxyHealthSummary(records, SETTINGS, NOW);
+  assert.deepEqual(summary.counts, { knownGood: 1, cooling: 1, untested: 1 });
+  assert.equal(summary.total, 3);
+  assert.deepEqual(
+    summary.records.map((record) => [record.key, record.status, record.lastSeen]),
+    [
+      ["socks5:192.0.2.10:1080", "known-good", NOW],
+      ["socks5:192.0.2.11:1080", "cooling", NOW],
+      ["socks5:192.0.2.12:1080", "untested", NOW],
+    ],
+  );
+  const serialized = JSON.stringify(summary);
+  assert.equal(serialized.includes("secret-user"), false);
+  assert.equal(serialized.includes("secret-pass"), false);
+  assert.equal(serialized.includes("://"), false);
+});
+
+test("sweep candidates put known-good first, return credentials server-side and name cooling keys", () => {
+  const records: Record<string, StoredProxyRecord> = {};
+  applyProxyVerdict(
+    records,
+    input({ username: "secret-user", password: "secret-pass" }),
+    SETTINGS,
+    NOW - 10,
+  );
+  applyProxyVerdict(
+    records,
+    input({ key: "socks5:192.0.2.11:1080", host: "192.0.2.11", verdict: "excluded" }),
+    SETTINGS,
+    NOW - 5,
+  );
+  applyProxyVerdict(
+    records,
+    input({ key: "socks5:192.0.2.12:1080", host: "192.0.2.12", verdict: "slow" }),
+    SETTINGS,
+    NOW,
+  );
+  const result = proxyCandidatesForSweep(records, SETTINGS, NOW);
+  assert.deepEqual(
+    result.records.map((record) => [record.key, record.status]),
+    [
+      ["socks5:192.0.2.10:1080", "known-good"],
+      ["socks5:192.0.2.11:1080", "untested"],
+    ],
+  );
+  assert.equal(result.records[0]?.username, "secret-user");
+  assert.equal(result.records[0]?.password, "secret-pass");
+  assert.deepEqual(result.cooling, [
+    { key: "socks5:192.0.2.12:1080", cooldownUntil: NOW + SETTINGS.softCooldownMs },
+  ]);
+});
+
+test("stored records round-trip only well-formed credential-free keys", () => {
+  const loaded = readStoredProxyRecords({
+    "socks5:192.0.2.10:1080": {
+      key: "socks5:192.0.2.10:1080",
+      source: "unit",
+      protocol: "socks5",
+      host: "192.0.2.10",
+      port: 1080,
+      username: "u",
+      password: "p",
+      country: "US",
+      asnOrg: "Comcast",
+      asnClass: "consumer",
+      uptimePct: 90,
+      rttMs: 20,
+      lastSuccessAt: NOW,
+      lastFailureReason: null,
+      lastVerdict: "unbanned",
+      lastSeen: NOW,
+      cooldownUntil: null,
+    },
+    "bad@key": { key: "bad@key" },
+  });
+  assert.deepEqual(Object.keys(loaded), ["socks5:192.0.2.10:1080"]);
+  assert.equal(loaded["socks5:192.0.2.10:1080"]?.username, "u");
+  assert.deepEqual(readStoredProxyRecords(undefined), {});
+});
+
+test("runner proxy outcomes map success, failure, hard and neutral without touching neutral health", () => {
+  const records: Record<string, StoredProxyRecord> = {};
+  const key = "socks5:192.0.2.80:1080";
+  assert.equal(applyRunnerProxyOutcome(records, key, "success", 1, SETTINGS, NOW), true);
+  assert.equal(records[key]?.lastSuccessAt, NOW);
+  assert.equal(proxyStatus(records[key]!, SETTINGS, NOW), "known-good");
+
+  // Repeated root login failure aliases and explicit failure names use runner cooldown.
+  for (const [index, outcome] of [
+    "hosting-banned",
+    "login-rejected",
+    "bucket-unreadable",
+    "root-login-failed",
+    "repeated-root-login-failure",
+  ].entries()) {
+    const host = `192.0.2.9${index}`;
+    const other = `socks5:${host}:1080`;
+    applyRunnerProxyOutcome(records, other, "success", 1, SETTINGS, NOW - 100_000);
+    applyRunnerProxyOutcome(records, other, outcome, 0, SETTINGS, NOW);
+    const record = records[other]!;
+    assert.equal(record.cooldownUntil, NOW + SETTINGS.runnerFailureCooldownMs, outcome);
+    assert.equal(record.lastFailureReason, outcome);
+    assert.equal(proxyStatus(record, SETTINGS, NOW), "cooling");
+  }
+
+  // Zero-spend build-failed is punished; spending build-failed is neutral.
+  const zeroKey = "socks5:192.0.2.100:1080";
+  applyRunnerProxyOutcome(records, zeroKey, "success", 1, SETTINGS, NOW - 10_000);
+  const beforeZero = JSON.stringify(records[zeroKey]);
+  applyRunnerProxyOutcome(records, zeroKey, "build-failed", 0, SETTINGS, NOW);
+  assert.notEqual(JSON.stringify(records[zeroKey]), beforeZero);
+  assert.equal(records[zeroKey]?.cooldownUntil, NOW + SETTINGS.runnerFailureCooldownMs);
+
+  const spendKey = "socks5:192.0.2.101:1080";
+  applyRunnerProxyOutcome(records, spendKey, "success", 1, SETTINGS, NOW - 10_000);
+  const beforeSpend = JSON.stringify(records[spendKey]);
+  assert.equal(applyRunnerProxyOutcome(records, spendKey, "build-failed", 2, SETTINGS, NOW), false);
+  assert.equal(JSON.stringify(records[spendKey]), beforeSpend);
+
+  // egress-ip-reused applies the hard cooldown.
+  const reusedKey = "socks5:192.0.2.102:1080";
+  applyRunnerProxyOutcome(records, reusedKey, "success", 1, SETTINGS, NOW - 10_000);
+  applyRunnerProxyOutcome(records, reusedKey, "egress-ip-reused", 0, SETTINGS, NOW);
+  assert.equal(records[reusedKey]?.cooldownUntil, NOW + SETTINGS.hardCooldownMs);
+
+  // Neutral outcomes leave the stored record byte-for-byte unchanged.
+  const neutralKey = "socks5:192.0.2.103:1080";
+  applyRunnerProxyOutcome(records, neutralKey, "success", 1, SETTINGS, NOW - 10_000);
+  const beforeNeutral = JSON.stringify(records[neutralKey]);
+  for (const outcome of [
+    "hold-complete",
+    "budget-exhausted",
+    "rotation",
+    "exhausted",
+    "saturated",
+    "draining",
+    "drained",
+    "stop-requested",
+    "cancelled",
+    "cancelled-removal",
+  ]) {
+    assert.equal(
+      applyRunnerProxyOutcome(records, neutralKey, outcome, 0, SETTINGS, NOW),
+      false,
+      outcome,
+    );
+  }
+  assert.equal(JSON.stringify(records[neutralKey]), beforeNeutral);
+  // Malformed keys and unknown outcomes are ignored without creating records.
+  assert.equal(applyRunnerProxyOutcome(records, "bad@key", "success", 0, SETTINGS, NOW), false);
+  assert.equal(applyRunnerProxyOutcome(records, "socks5:192.0.2.104:1080", "mystery", 0, SETTINGS, NOW), false);
+  assert.equal("socks5:192.0.2.104:1080" in records, false);
+});

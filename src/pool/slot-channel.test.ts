@@ -136,6 +136,7 @@ function snapshot(): PoolSnapshot {
       defaults: { country: "US", roots: 10, branch: 10, holdMinutes: 30, maxCycles: 500 },
       updatedAt: 0,
     },
+    proxyHealth: { counts: { knownGood: 0, cooling: 0, untested: 0 }, total: 0, records: [] },
     repo: "owner/repo",
   };
 }

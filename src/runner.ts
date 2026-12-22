@@ -25,7 +25,7 @@ import { startPublisher, type Publisher, type RelayPublishOptions } from "./tunn
 import type { TunnelConfig } from "./tunnel.ts";
 import type { PoolRegistry } from "./pool/registry.ts";
 import type { EndpointResolver } from "./tuxler/transport.ts";
-import type { ProxyConfig } from "./tuxler/proxy.ts";
+import { formatProxyKey, type ProxyConfig } from "./tuxler/proxy.ts";
 import { startGateway } from "./tuxler/gateway.ts";
 import type { SocksServer, TunnelDialer } from "./tuxler/socks.ts";
 import {
@@ -178,7 +178,85 @@ const REFILL_PASS_BUDGET = 10;
 /** The Root and Child caps live in `limits.ts`; re-exported here for `runner.ts` importers. */
 export { MAX_BRANCH, MAX_ROOTS };
 
+/** The named proxy outcome for the Cycle ending with this result. */
+function proxyOutcomeForResult(result: SlotResult): string {
+  switch (result.reason) {
+    case "hosting-banned":
+    case "login-rejected":
+    case "bucket-unreadable":
+    case "egress-ip-reused":
+      return result.reason;
+    case "build-failed": {
+      const repeatedLoginFailures = result.reports.reduce(
+        (total, report) => total + (report.failures.login ?? 0),
+        0,
+      );
+      return result.changesSpent === 0 && repeatedLoginFailures >= 2
+        ? "root-login-failed"
+        : "build-failed";
+    }
+    case "stop-requested":
+      return "stop-requested";
+    case "drained":
+      return "drained";
+    case "hold-complete":
+    case "budget-exhausted":
+      return result.leasable > 0 ? "success" : "build-failed";
+  }
+}
+
+/**
+ * Run one Slot Cycle and report the selected proxy's credential-free key and
+ * outcome in the existing report payload when the Cycle ends or its build fails.
+ */
 export async function runSlot(options: SlotOptions): Promise<SlotResult> {
+  const proxyKey = options.proxy === undefined ? null : formatProxyKey(options.proxy);
+  const reportSink = options.report;
+  let lastReport: RunnerReport | null = null;
+  const coreOptions: SlotOptions =
+    reportSink === undefined
+      ? options
+      : {
+          ...options,
+          report: (report) => {
+            lastReport = report;
+            reportSink(report);
+          },
+        };
+  const result = await runSlotCore(coreOptions);
+  if (reportSink !== undefined && proxyKey !== null) {
+    const base: RunnerReport = lastReport ?? {
+      slot: options.slot ?? "local",
+      bucket: result.bucket.clientIp,
+      country: options.country ?? "US",
+      phase: "building",
+      leasable: result.leasable,
+      uniqueIps: result.uniqueIps,
+      changesSpent: result.changesSpent,
+      allowance: null,
+      runId: options.runId ?? null,
+    };
+    try {
+      reportSink({
+        ...base,
+        leasable: result.leasable,
+        uniqueIps: result.uniqueIps,
+        changesSpent: result.changesSpent,
+        gateway: null,
+        holdUntil: null,
+        proxyKey,
+        proxyOutcome: proxyOutcomeForResult(result),
+      });
+    } catch (error) {
+      (options.log ?? ((line: string) => console.log(line)))(
+        `report failed (${(error as Error).message})`,
+      );
+    }
+  }
+  return result;
+}
+
+async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   const log = options.log ?? ((line: string) => console.log(line));
   // `roots` is the starting floor and initial shape. Clamping it to the same
   // maximum growth enforces means an oversized config cannot outgrow the cap.
@@ -439,13 +517,23 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     const homeCooldownEnd = supply.cooldownEnd(HOME_SUPPLY_KEY, now);
     const publishedGateway = publisher?.gateway() ?? null;
     const leaseSecretBlank = (options.leaseSecret ?? "").trim() === "";
+    const currentTotals = totals();
+    const proxyOutcome = stopRequested
+      ? "stop-requested"
+      : draining
+        ? "drained"
+        : currentTotals.leasable > 0
+          ? "success"
+          : undefined;
     try {
       options.report({
         slot: slotName,
         bucket: bucket.clientIp,
         country: options.country ?? "US",
         phase: stopRequested ? "stopped" : draining ? "draining" : holding ? "holding" : "building",
-        ...totals(),
+        ...currentTotals,
+        ...(options.proxy === undefined ? {} : { proxyKey: formatProxyKey(options.proxy) }),
+        ...(proxyOutcome === undefined ? {} : { proxyOutcome }),
         // The live remainder across home and every exit bucket, not the home
         // bucket's opening allowance: the cockpit shows this next to
         // `changesSpent`, so the two must add up.

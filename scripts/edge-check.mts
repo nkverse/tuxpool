@@ -1546,8 +1546,19 @@ async function main(): Promise<void> {
 
     const afterRemove = await api<PoolSnapshot>("/v1/snapshot");
     assert.deepEqual(afterRemove.config, removedConfig);
-    assert.equal(afterRemove.slots.find((slot) => slot.slot === "slot-extra")?.desired, "stopped");
-    ok("removal records stopped intent");
+    assert.equal(
+      afterRemove.slots.some((slot) => slot.slot === "slot-extra"),
+      false,
+      "the removed slot leaves the Snapshot",
+    );
+    assert.equal(
+      afterRemove.commands.some(
+        (command) => command.action === "stop" && command.slot === "slot-extra",
+      ),
+      true,
+      "the removal stop stays in Command history",
+    );
+    ok("removal hard-deletes the Slot and keeps the stop in Command history");
 
     // Removing an idle slot is intent only: no runner means no stop command to
     // record, so a first save cannot flood the command log.
@@ -1568,15 +1579,39 @@ async function main(): Promise<void> {
     );
     const afterIdleRemoval = await api<PoolSnapshot>("/v1/snapshot");
     assert.equal(
-      afterIdleRemoval.slots.find((slot) => slot.slot === idleRemovalSlot)?.desired,
-      "stopped",
+      afterIdleRemoval.slots.some((slot) => slot.slot === idleRemovalSlot),
+      false,
+      "the removed idle slot leaves the Snapshot",
     );
     assert.equal(
       afterIdleRemoval.commands.length,
       beforeIdleRemoval.commands.length,
       "removing an idle slot records no stop command",
     );
-    ok("removing an idle slot records stopped intent with no stop command");
+    ok("removing an idle slot hard-deletes it with no stop command");
+
+    // A stale runtime slot whose name is absent from config is auto-cleaned on
+    // the next config save, and its attached runner receives a stop.
+    const staleSlot = "slot-stale-edge";
+    const staleRunner = await socket({ role: "runner", slot: staleSlot, runId: "run-stale" });
+    await waitFor(staleRunner.state, (m) => m.type === "hello", "stale runner hello");
+    const staleStop = waitNext(
+      staleRunner.state,
+      (m) => m.type === "command" && m.command.action === "stop" && m.command.slot === staleSlot,
+      "stale removal stop",
+    );
+    const cleanupConfig = await readConfig();
+    const cleanupPut = await putConfig({ ...cleanupConfig, slots: cleanupConfig.slots });
+    assert.equal(cleanupPut.status, 200);
+    await staleStop;
+    const afterCleanup = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(
+      afterCleanup.slots.some((slot) => slot.slot === staleSlot),
+      false,
+      "the stale slot leaves the Snapshot on config save",
+    );
+    ok("config save auto-cleans stale slots absent from config");
+    staleRunner.ws.close();
 
     extraRunner.ws.send(
       JSON.stringify({ type: "ack", id: stopCommand.command.id, ok: true, result: "stopped" }),
@@ -1589,8 +1624,8 @@ async function main(): Promise<void> {
     assert.deepEqual(await readConfig(), beforePrune);
     const afterPrune = await api<PoolSnapshot>("/v1/snapshot");
     assert.equal(afterPrune.config.slots.includes("slot-extra"), false);
-    assert.equal(afterPrune.slots.find((slot) => slot.slot === "slot-extra")?.desired, "stopped");
-    ok("prune leaves the config and the stopped intent untouched");
+    assert.equal(afterPrune.slots.some((slot) => slot.slot === "slot-extra"), false);
+    ok("prune leaves the config and the removed slot absent");
     configUi.ws.close();
   }
   // --- end pool config ------------------------------------------------------
@@ -1741,7 +1776,7 @@ async function main(): Promise<void> {
       "consumer hello",
     )) as Extract<ServerMessage, { type: "hello" }>;
     assert.equal(consumerHello.role, "consumer");
-    assert.equal(consumerHello.snapshot.schema, 6);
+    assert.equal(consumerHello.snapshot.schema, 7);
     assert.deepEqual(consumerHello.snapshot.exits, [], "a consumer never sees a relay port");
     assert.deepEqual(consumerHello.snapshot.leases, []);
     assert.equal(consumerHello.snapshot.counts.leased, 0);
@@ -1831,7 +1866,7 @@ async function main(): Promise<void> {
     ok("two consumers never hold the same Exit at once");
 
     const withLeases = await api<PoolSnapshot>("/v1/snapshot");
-    assert.equal(withLeases.schema, 6);
+    assert.equal(withLeases.schema, 7);
     assert.equal(withLeases.counts.leased, withLeases.leases.length);
     assert.ok(withLeases.leases.length >= 4);
     assert.ok(
@@ -1844,7 +1879,7 @@ async function main(): Promise<void> {
       ),
       "the snapshot carries Leases with their usernames and without their tokens",
     );
-    ok("the snapshot carries the Lease list, each username and a leased count at schema 6");
+    ok("the snapshot carries the Lease list, each username and a leased count at schema 7");
 
     await api<RegisterResult>("/v1/register", { record: leaseExit(5) });
     const fullTwo = await waitForLeases(consumerTwo.state, 2, "consumer two's second Lease");
@@ -2672,6 +2707,62 @@ async function main(): Promise<void> {
     ok("a start at the allowance passes validation and records running intent");
   }
   // --- end start parameter validation --------------------------------------
+
+  // --- proxy health memory ------------------------------------------------
+  const proxyReport = (body: unknown) =>
+    fetch(`${url}/v1/proxy-verdicts`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+  const proxyUnauthorized = await proxyReport({
+    key: "socks5:203.0.113.220:1080",
+    verdict: "unbanned",
+  });
+  assert.equal(proxyUnauthorized.status, 401);
+  const candidateUnauthorized = await fetch(`${url}/v1/proxy-candidates`);
+  assert.equal(candidateUnauthorized.status, 401);
+  ok("unauthenticated proxy verdict and candidate reports are refused");
+
+  if (!isLoopbackPool) {
+    console.log("  --  proxy health mutation skipped: it needs a loopback pool");
+  } else {
+    const proxyKey = "socks5:203.0.113.220:1080";
+    const verdict = await api<{ ok: boolean; updated: number }>("/v1/proxy-verdicts", {
+      key: proxyKey,
+      verdict: "unbanned",
+      username: "edge-secret-user",
+      password: "edge-secret-pass",
+      source: "edge-check",
+      country: "US",
+      asnOrg: "Comcast",
+      asnClass: "consumer",
+    });
+    assert.equal(verdict.ok, true);
+    assert.equal(verdict.updated, 1);
+
+    const proxySnapshot = await api<PoolSnapshot>("/v1/snapshot");
+    const proxyRecord = proxySnapshot.proxyHealth.records.find(
+      (record) => record.key === proxyKey,
+    );
+    assert.equal(proxyRecord?.status, "known-good");
+    assert.equal(proxySnapshot.proxyHealth.counts.knownGood >= 1, true);
+    assert.equal(proxySnapshot.config.proxies?.maxRecords, 500);
+    const snapshotText = JSON.stringify(proxySnapshot);
+    assert.equal(snapshotText.includes("edge-secret-user"), false);
+    assert.equal(snapshotText.includes("edge-secret-pass"), false);
+    ok("an authenticated proxy verdict updates the credential-free Snapshot summary");
+
+    const candidates = await api<{
+      records: Array<{ key: string; username?: string; password?: string }>;
+      cooling: unknown[];
+    }>("/v1/proxy-candidates");
+    const candidate = candidates.records.find((record) => record.key === proxyKey);
+    assert.equal(candidate?.username, "edge-secret-user");
+    assert.equal(candidate?.password, "edge-secret-pass");
+    ok("the authenticated candidate endpoint returns pool records with server-side credentials");
+  }
 
   console.log(`\n${passed} checks passed`);
 }

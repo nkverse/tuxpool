@@ -28,6 +28,7 @@
  * Stage 2 proves real exit traffic.
  */
 import net from "node:net";
+import type { ProxyCandidateRecord } from "@tuxpool/protocol";
 import {
   TuxlerSessionError,
   startSession,
@@ -37,17 +38,50 @@ import {
 import { ControlReader } from "./frames";
 import {
   connectViaProxy,
+  formatProxyKey,
   formatProxyLabel,
   formatProxyUrl,
+  parseProxyUrl,
   type ProxyConfig,
   type ProxyProtocol,
 } from "./proxy";
 import { classifyAsn, type AsnClass } from "./validate";
 
-export const STORMSIA_FEED_URL =
+const STORMSIA_FEED_URL =
   "https://raw.githubusercontent.com/stormsia/proxy-list/main/data/proxies.json";
-export const SWEEP_DEFAULT_LIMIT = 60;
-export const SWEEP_DEFAULT_CONCURRENCY = 6;
+const MONOSANS_FEED_URL =
+  "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies.json";
+const PROXYSCRAPE_FEED_URL =
+  "https://raw.githubusercontent.com/ProxyScrape/free-proxy-list/main/proxies/all/data.json";
+const PROXY_MONSTER_FEED_URL =
+  "https://raw.githubusercontent.com/proxy-monster/free-proxy-list/main/all.json";
+const IPLOCATE_FEED_URL =
+  "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/all-proxies.txt";
+
+export interface SweepFeed {
+  /** Stable, credential-free name used in logs and source attribution. */
+  name: string;
+  url: string;
+  /** Protocol assumed for plain `ip:port` lines with no scheme. Defaults to http. */
+  defaultProtocol?: ProxyProtocol;
+}
+
+/**
+ * The built-in open-source proxy feeds, fetched best-effort. One dead or slow
+ * source never fails the sweep while another yields usable candidates.
+ */
+export const SWEEP_FEED_REGISTRY: readonly SweepFeed[] = [
+  { name: "stormsia", url: STORMSIA_FEED_URL },
+  { name: "monosans", url: MONOSANS_FEED_URL, defaultProtocol: "http" },
+  { name: "proxyscrape", url: PROXYSCRAPE_FEED_URL },
+  { name: "proxy-monster", url: PROXY_MONSTER_FEED_URL },
+  { name: "iplocate", url: IPLOCATE_FEED_URL, defaultProtocol: "http" },
+];
+
+export const SWEEP_DEFAULT_LIMIT = 150;
+export const SWEEP_DEFAULT_CONCURRENCY = 8;
+export const SWEEP_DEFAULT_TIME_BOX_MS = 6 * 60_000;
+const SWEEP_FEED_FETCH_TIMEOUT_MS = 30_000;
 export const SWEEP_DEFAULT_VERDICT_TIMEOUT_MS = 12_000;
 export const SWEEP_DEFAULT_STAGE_TIMEOUT_MS = 25_000;
 export const SWEEP_DEFAULT_MAX_PROBE_MS = 30_000;
@@ -71,16 +105,8 @@ export interface SweepCandidate {
   rttMs: number | null;
   uptimePct: number | null;
   asnClass: AsnClass;
-}
-
-function stringOrNull(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  return trimmed === "" ? null : trimmed;
-}
-
-function finiteNumberOrNull(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
+  /** Feed registry name that produced this candidate, when known. */
+  source?: string;
 }
 
 const ASN_TIER: Record<AsnClass, number> = {
@@ -102,36 +128,61 @@ function rankCandidates(left: SweepCandidate, right: SweepCandidate): number {
   return host !== 0 ? host : left.proxy.port - right.proxy.port;
 }
 
-/**
- * Filter, dedupe and rank stormsia feed rows, then interleave two SOCKS5
- * candidates per HTTP CONNECT candidate so both supported dialects are sampled.
- * Ranking prefers consumer-looking ASNs, then uptime, then latency; known
- * hosting/cloud ASNs go last.
- */
-export function selectSweepCandidates(
-  feed: unknown,
-  limit: number = SWEEP_DEFAULT_LIMIT,
-): SweepCandidate[] {
-  if (!Array.isArray(feed) || !Number.isInteger(limit) || limit <= 0) return [];
-  const byKey = new Map<string, SweepCandidate>();
-  for (const raw of feed) {
-    if (raw === null || typeof raw !== "object") continue;
-    const row = raw as Record<string, unknown>;
-    if (row.state !== "alive") continue;
-    const protocolRaw = typeof row.protocol === "string" ? row.protocol.toLowerCase() : "";
-    if (protocolRaw !== "socks5" && protocolRaw !== "http") continue;
-    const ip = stringOrNull(row.ip);
-    const port = finiteNumberOrNull(row.port);
-    if (ip === null || net.isIP(ip) === 0) continue;
-    if (port === null || !Number.isInteger(port) || port < 1 || port > 65_535) continue;
-    const protocol = protocolRaw as ProxyProtocol;
-    const key = `${protocol}:${ip}:${port}`;
-    if (byKey.has(key)) continue;
-    // Country-name + null-password rows are the feed's bogus metadata shape;
-    // rows with a non-empty auth_pass carry real credentials for that proxy.
-    const authUser = stringOrNull(row.auth_user);
-    const authPass = stringOrNull(row.auth_pass);
-    const proxy: ProxyConfig = {
+function rowString(row: Record<string, unknown>, names: readonly string[]): string | null {
+  for (const name of names) {
+    const value = row[name];
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (trimmed !== "") return trimmed;
+    }
+  }
+  return null;
+}
+
+function rowNumber(row: Record<string, unknown>, names: readonly string[]): number | null {
+  for (const name of names) {
+    const value = row[name];
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+    if (typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value.trim())) {
+      return Number(value.trim());
+    }
+  }
+  return null;
+}
+
+function normalizeProtocol(value: unknown): ProxyProtocol | null {
+  if (typeof value !== "string") return null;
+  const lower = value.trim().toLowerCase();
+  if (lower === "socks5" || lower === "socks5h") return "socks5";
+  if (lower === "http" || lower === "https") return "http";
+  return null;
+}
+
+function jsonCandidate(
+  raw: unknown,
+  source: string | undefined,
+  defaultProtocol: ProxyProtocol,
+): SweepCandidate | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const row = raw as Record<string, unknown>;
+  // The stormsia list marks dead rows with another state. Its alive rows, and
+  // feeds that omit the field entirely, are both eligible.
+  if ("state" in row && row.state !== "alive") return null;
+
+  let proxy: ProxyConfig | null = null;
+  const ip = rowString(row, ["ip", "host", "address"]);
+  const port = rowNumber(row, ["port"]);
+  if (ip !== null && net.isIP(ip) !== 0 && port !== null) {
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) return null;
+    const protocolRaw = rowString(row, ["protocol", "proxy_type", "proxyType", "type", "scheme"]);
+    const protocols = Array.isArray(row.protocols) ? row.protocols : null;
+    const rawProtocol = protocolRaw ?? (protocols === null ? null : String(protocols[0] ?? ""));
+    const protocol =
+      rawProtocol === null ? defaultProtocol : normalizeProtocol(rawProtocol);
+    if (protocol === null) return null;
+    const authUser = rowString(row, ["auth_user", "username", "user", "userName", "login"]);
+    const authPass = rowString(row, ["auth_pass", "password", "pass", "pwd"]);
+    proxy = {
       protocol,
       host: ip,
       port,
@@ -139,26 +190,337 @@ export function selectSweepCandidates(
         ? { username: authUser, password: authPass }
         : {}),
     };
-    const asnOrg = stringOrNull(row.asn_org);
-    const asn = finiteNumberOrNull(row.asn) ?? 0;
-    const asnClass = classifyAsn({ asn, prefix: "", country: null, name: asnOrg });
-    byKey.set(key, {
-      proxy,
-      url: formatProxyLabel(proxy),
-      proxyUrl: formatProxyUrl(proxy),
-      protocol,
-      country: stringOrNull(row.country),
-      asnOrg,
-      outIp: stringOrNull(row.out_ip),
-      rttMs: finiteNumberOrNull(row.rtt_total_ms),
-      uptimePct: finiteNumberOrNull(row.uptime_pct),
-      asnClass,
-    });
+  } else {
+    const urlText = rowString(row, ["url", "proxyUrl", "proxy_url", "proxy"]);
+    if (urlText !== null && urlText.includes("://")) {
+      try {
+        proxy = parseProxyUrl(urlText);
+      } catch {
+        proxy = null;
+      }
+    }
   }
+  if (proxy === null || net.isIP(proxy.host) === 0) return null;
 
-  const candidates = [...byKey.values()];
-  const socks = candidates.filter((candidate) => candidate.protocol === "socks5").sort(rankCandidates);
-  const http = candidates.filter((candidate) => candidate.protocol === "http").sort(rankCandidates);
+  const nestedAsn =
+    row.asn !== null && typeof row.asn === "object" && !Array.isArray(row.asn)
+      ? (row.asn as Record<string, unknown>)
+      : null;
+  const asnOrg =
+    rowString(row, [
+      "asn_org",
+      "asnOrg",
+      "asn_name",
+      "asnName",
+      "org",
+      "isp",
+      "organization",
+    ]) ??
+    (nestedAsn === null
+      ? null
+      : rowString(nestedAsn, ["autonomous_system_organization", "organization", "name"]));
+  const asnInteger =
+    rowNumber(row, ["asn", "asn_number", "asnNumber"]) ??
+    (nestedAsn === null
+      ? null
+      : rowNumber(nestedAsn, ["autonomous_system_number", "number"]));
+  const asnText = rowString(row, ["asn"]);
+  const asn =
+    asnInteger ??
+    (asnText !== null && /^as\d+$/i.test(asnText) ? Number(asnText.slice(2)) : 0);
+  const asnClass = classifyAsn({ asn, prefix: "", country: null, name: asnOrg });
+  const geolocation =
+    row.geolocation !== null &&
+    typeof row.geolocation === "object" &&
+    !Array.isArray(row.geolocation)
+      ? (row.geolocation as Record<string, unknown>)
+      : null;
+  const geoCountry = geolocation?.country;
+  const country =
+    rowString(row, ["country", "country_code", "countryCode"]) ??
+    (typeof geoCountry === "string"
+      ? geoCountry.trim() || null
+      : geoCountry !== null &&
+          typeof geoCountry === "object" &&
+          !Array.isArray(geoCountry)
+        ? rowString(geoCountry as Record<string, unknown>, ["iso_code", "code"])
+        : null);
+  return {
+    proxy,
+    url: formatProxyLabel(proxy),
+    proxyUrl: formatProxyUrl(proxy),
+    protocol: proxy.protocol,
+    country,
+    asnOrg,
+    outIp: rowString(row, ["out_ip", "outIp", "external_ip"]),
+    rttMs: rowNumber(row, ["rtt_total_ms", "rttMs", "latency", "latency_ms", "latencyMs"]),
+    uptimePct: rowNumber(row, [
+      "uptime_pct",
+      "uptimePct",
+      "uptime_percent",
+      "uptime",
+      "reliability",
+    ]),
+    asnClass,
+    ...(source === undefined ? {} : { source }),
+  };
+}
+
+/** Parse JSON feed rows (array or `{proxies:[...]}` wrapper) into candidates. */
+export function normalizeFeedJson(
+  value: unknown,
+  source?: string,
+  defaultProtocol: ProxyProtocol = "http",
+): SweepCandidate[] {
+  let rows: unknown[] | null = null;
+  if (Array.isArray(value)) rows = value;
+  else if (value !== null && typeof value === "object") {
+    const wrapper = value as Record<string, unknown>;
+    if (Array.isArray(wrapper.proxies)) rows = wrapper.proxies;
+    else if (Array.isArray(wrapper.data)) rows = wrapper.data;
+  }
+  if (rows === null) return [];
+  const out: SweepCandidate[] = [];
+  for (const raw of rows) {
+    const candidate = jsonCandidate(raw, source, defaultProtocol);
+    if (candidate !== null) out.push(candidate);
+  }
+  return out;
+}
+
+function looksLikeHtml(text: string): boolean {
+  return /<(?:!doctype\s+html|html|head|body|table|tr|td|thead|tbody)\b/i.test(text);
+}
+
+function looksLikeClashOrV2RayYaml(text: string): boolean {
+  if (!/^\s*(?:proxies|proxy-providers|outbounds|proxy-groups)\s*:/m.test(text)) return false;
+  return /^\s*(?:-\s*)?(?:type|server|protocol|name)\s*:/m.test(text);
+}
+
+/**
+ * Parse plain-text feed lines: `ip:port`, `scheme://ip:port`, and
+ * `user:pass@host:port` (optionally with a scheme). HTML tables and Clash or
+ * V2Ray YAML are skipped without producing candidates or throwing.
+ */
+export function normalizeFeedText(
+  text: string,
+  source?: string,
+  defaultProtocol: ProxyProtocol = "http",
+): SweepCandidate[] {
+  if (looksLikeHtml(text) || looksLikeClashOrV2RayYaml(text)) return [];
+  const out: SweepCandidate[] = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "" || line.startsWith("#") || line.startsWith("//")) continue;
+    if (/[<>{}]/.test(line)) continue;
+    try {
+      let parsed: ProxyConfig;
+      if (line.includes("://")) {
+        parsed = parseProxyUrl(line);
+      } else {
+        parsed = parseProxyUrl(`${defaultProtocol}://${line}`);
+      }
+      if (net.isIP(parsed.host) === 0) continue;
+      out.push({
+        proxy: parsed,
+        url: formatProxyLabel(parsed),
+        proxyUrl: formatProxyUrl(parsed),
+        protocol: parsed.protocol,
+        country: null,
+        asnOrg: null,
+        outIp: null,
+        rttMs: null,
+        uptimePct: null,
+        asnClass: classifyAsn({ asn: 0, prefix: "", country: null, name: null }),
+        ...(source === undefined ? {} : { source }),
+      });
+    } catch {
+      // A malformed line is skipped silently: never echo it, because it may
+      // carry proxy credentials.
+    }
+  }
+  return out;
+}
+
+/** Normalize one feed body, whether it arrived as parsed JSON or raw text. */
+export function normalizeFeedValue(
+  value: unknown,
+  source?: string,
+  defaultProtocol: ProxyProtocol = "http",
+): SweepCandidate[] {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+      try {
+        return normalizeFeedJson(JSON.parse(trimmed) as unknown, source, defaultProtocol);
+      } catch {
+        // Not JSON; fall through to the plain-text adapter.
+      }
+    }
+    return normalizeFeedText(value, source, defaultProtocol);
+  }
+  return normalizeFeedJson(value, source, defaultProtocol);
+}
+
+/** Strip credentials, query and fragment from a feed URL before logging it. */
+export function formatFeedLabel(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+  } catch {
+    return "custom-feed";
+  }
+}
+
+function namedFeed(url: string, defaultProtocol?: ProxyProtocol): SweepFeed {
+  const trimmed = url.trim();
+  const builtIn = SWEEP_FEED_REGISTRY.find((feed) => feed.url === trimmed);
+  if (builtIn !== undefined) return builtIn;
+  let name = "custom";
+  try {
+    name = new URL(trimmed).host || "custom";
+  } catch {
+    name = "custom";
+  }
+  return {
+    name,
+    url: trimmed,
+    ...(defaultProtocol === undefined ? {} : { defaultProtocol }),
+  };
+}
+
+function splitFeedList(raw: string): string[] {
+  return raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== "");
+}
+
+export interface FeedResolutionInput {
+  /** `--feed` flag value, if given. */
+  feed?: string;
+  /** `--feeds` flag value, if given. */
+  feeds?: string;
+  /** `--extra-feeds` flag value, if given. */
+  extraFeeds?: string;
+  /** Environment variables used when the matching flag is absent. */
+  env?: Record<string, string | undefined>;
+}
+
+/**
+ * Resolve the active feed list: `--feed`/TUXLER_SWEEP_FEED selects one,
+ * `--feeds`/TUXLER_SWEEP_FEEDS replaces the built-in registry, and
+ * `--extra-feeds`/TUXLER_SWEEP_EXTRA_FEEDS appends to the active list.
+ */
+export function resolveSweepFeeds(input: FeedResolutionInput = {}): SweepFeed[] {
+  const env = input.env ?? {};
+  const single = input.feed ?? env.TUXLER_SWEEP_FEED;
+  const multi = input.feeds ?? env.TUXLER_SWEEP_FEEDS;
+  const extra = input.extraFeeds ?? env.TUXLER_SWEEP_EXTRA_FEEDS;
+  let active: SweepFeed[];
+  if (single !== undefined && single.trim() !== "") {
+    active = [namedFeed(single)];
+  } else if (multi !== undefined && multi.trim() !== "") {
+    active = splitFeedList(multi).map((url) => namedFeed(url));
+  } else {
+    active = [...SWEEP_FEED_REGISTRY];
+  }
+  if (extra !== undefined && extra.trim() !== "") {
+    active = [...active, ...splitFeedList(extra).map((url) => namedFeed(url))];
+  }
+  return active;
+}
+
+export interface FetchedSweepFeed {
+  feed: SweepFeed;
+  candidates: SweepCandidate[];
+  error: string | null;
+}
+
+export interface FetchSweepFeedsOptions {
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  log?: (line: string) => void;
+  /** Test seam: defaults to a real timeout. */
+  fetch?: typeof fetch;
+}
+
+/**
+ * Fetch every active feed best-effort and normalize its body. A failing,
+ * slow or malformed feed contributes nothing and is reported by name only;
+ * other feeds still supply candidates.
+ */
+export async function fetchSweepFeeds(
+  feeds: readonly SweepFeed[],
+  options: FetchSweepFeedsOptions = {},
+): Promise<{ reports: FetchedSweepFeed[]; candidates: SweepCandidate[] }> {
+  const fetchImpl = options.fetchImpl ?? options.fetch ?? fetch;
+  const timeoutMs = options.timeoutMs ?? SWEEP_FEED_FETCH_TIMEOUT_MS;
+  const reports = await Promise.all(
+    feeds.map(async (feed): Promise<FetchedSweepFeed> => {
+      try {
+        const response = await fetchImpl(feed.url, {
+          headers: { accept: "application/json, text/plain" },
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (!response.ok) {
+          const error = `HTTP ${response.status}`;
+          options.log?.(`sweep: feed ${feed.name} failed (${error})`);
+          return { feed, candidates: [], error };
+        }
+        const text = await response.text();
+        let body: unknown = text;
+        const trimmed = text.trim();
+        if (
+          response.headers.get("content-type")?.includes("json") === true ||
+          trimmed.startsWith("[") ||
+          trimmed.startsWith("{")
+        ) {
+          try {
+            body = JSON.parse(trimmed) as unknown;
+          } catch {
+            body = text;
+          }
+        }
+        const candidates = normalizeFeedValue(body, feed.name, feed.defaultProtocol);
+        options.log?.(`sweep: feed ${feed.name} candidates=${candidates.length}`);
+        return { feed, candidates, error: null };
+      } catch (error) {
+        const name = error instanceof Error ? error.name : "";
+        const errorText =
+          name === "TimeoutError" || name === "AbortError" ? "timed out" : "network error";
+        options.log?.(`sweep: feed ${feed.name} failed (${errorText})`);
+        return { feed, candidates: [], error: errorText };
+      }
+    }),
+  );
+  return { reports, candidates: reports.flatMap((report) => report.candidates) };
+}
+
+/** Deduplicate by credential-free key, keeping the first occurrence. */
+function dedupeSweepCandidates(candidates: readonly SweepCandidate[]): SweepCandidate[] {
+  const byKey = new Map<string, SweepCandidate>();
+  for (const candidate of candidates) {
+    const key = formatProxyKey(candidate.proxy);
+    if (byKey.has(key)) continue;
+    byKey.set(key, candidate);
+  }
+  return [...byKey.values()];
+}
+
+/**
+ * Rank already-normalized candidates: consumer ASNs first, then uptime
+ * descending, latency ascending, stable host/port ordering, with the 2:1
+ * SOCKS5/HTTP interleave and the candidate cap.
+ */
+export function rankSweepCandidates(
+  candidates: readonly SweepCandidate[],
+  limit: number = SWEEP_DEFAULT_LIMIT,
+): SweepCandidate[] {
+  if (!Number.isInteger(limit) || limit <= 0) return [];
+  const deduped = dedupeSweepCandidates(candidates);
+  const socks = deduped.filter((candidate) => candidate.protocol === "socks5").sort(rankCandidates);
+  const http = deduped.filter((candidate) => candidate.protocol === "http").sort(rankCandidates);
   const selected: SweepCandidate[] = [];
   let socksIndex = 0;
   let httpIndex = 0;
@@ -173,6 +535,20 @@ export function selectSweepCandidates(
     }
   }
   return selected;
+}
+
+/**
+ * Filter, dedupe and rank feed rows, then interleave two SOCKS5 candidates per
+ * HTTP CONNECT candidate so both supported dialects are sampled. Ranking
+ * prefers consumer-looking ASNs, then uptime, then latency; known hosting/cloud
+ * ASNs go last. Accepts any supported JSON feed shape.
+ */
+export function selectSweepCandidates(
+  feed: unknown,
+  limit: number = SWEEP_DEFAULT_LIMIT,
+): SweepCandidate[] {
+  if (!Number.isInteger(limit) || limit <= 0) return [];
+  return rankSweepCandidates(normalizeFeedValue(feed), limit);
 }
 
 type SweepVerdict =
@@ -515,6 +891,15 @@ export interface SweepOptions {
   log?: (line: string) => void;
   /** Candidates probed at once; a batch stops the sweep once any passes. */
   concurrency?: number;
+  /** Hard wall-clock budget for starting probes; defaults to six minutes. */
+  timeBoxMs?: number;
+  /** Test seam: defaults to `Date.now`. */
+  now?: () => number;
+  /**
+   * Best-effort verdict reporter (the Pool client). A failed report is logged
+   * without failing the sweep or including credentials.
+   */
+  reportVerdict?: (result: CandidateResult) => Promise<void> | void;
 }
 
 /** Read this machine's direct public IP. No Tuxler credentials are sent. */
@@ -559,18 +944,34 @@ export async function fetchOwnEgressIp(
  * pool. A passing candidate stops new probes from starting; in-flight probes
  * settle before returning, keeping the caller's resources clean.
  */
+async function reportSweepVerdict(
+  result: CandidateResult,
+  options: SweepOptions,
+): Promise<void> {
+  if (options.reportVerdict === undefined) return;
+  try {
+    await options.reportVerdict(result);
+  } catch {
+    options.log?.("sweep: verdict report failed");
+  }
+}
+
 export async function sweepCandidates(
   candidates: readonly SweepCandidate[],
   options: SweepOptions,
 ): Promise<{ winner: SweepCandidate | null; results: CandidateResult[] }> {
   const results: CandidateResult[] = [];
   const concurrency = Math.max(1, Math.floor(options.concurrency ?? 1));
+  const clock = options.now ?? Date.now;
+  const deadline = clock() + Math.max(1, options.timeBoxMs ?? SWEEP_DEFAULT_TIME_BOX_MS);
   if (concurrency === 1) {
     for (let index = 0; index < candidates.length; index += 1) {
+      if (clock() >= deadline) break;
       const candidate = candidates[index]!;
       const result = await options.probe(candidate);
       results.push(result);
       options.log?.(formatCandidateResult(result, index + 1, candidates.length));
+      await reportSweepVerdict(result, options);
       if (result.ok) return { winner: candidate, results };
     }
     return { winner: null, results };
@@ -581,7 +982,7 @@ export async function sweepCandidates(
   const workers = Array.from(
     { length: Math.min(concurrency, candidates.length) },
     async () => {
-      while (winner === null) {
+      while (winner === null && clock() < deadline) {
         const index = nextIndex;
         nextIndex += 1;
         if (index >= candidates.length) return;
@@ -589,6 +990,7 @@ export async function sweepCandidates(
         const result = await options.probe(candidate);
         results.push(result);
         options.log?.(formatCandidateResult(result, index + 1, candidates.length));
+        await reportSweepVerdict(result, options);
         if (result.ok && winner === null) {
           winner = candidate;
           return;
@@ -598,4 +1000,290 @@ export async function sweepCandidates(
   );
   await Promise.all(workers);
   return { winner, results };
+}
+
+export interface PoolProxyResponse {
+  records: ProxyCandidateRecord[];
+  cooling: Array<{ key: string; cooldownUntil: number }>;
+}
+
+export interface ProxyVerdictReport {
+  key: string;
+  verdict: SweepVerdict;
+  protocol: ProxyProtocol;
+  host: string;
+  port: number;
+  source: string | null;
+  country: string | null;
+  asnOrg: string | null;
+  asnClass: AsnClass | null;
+  uptimePct: number | null;
+  rttMs: number | null;
+}
+
+/** Client seam for the Pool's authenticated proxy memory endpoints. */
+export interface PoolProxyClient {
+  fetchCandidates(): Promise<PoolProxyResponse>;
+  reportVerdicts(verdicts: readonly ProxyVerdictReport[]): Promise<void>;
+}
+
+export interface HttpPoolProxyClientOptions {
+  url: string;
+  token: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}
+
+function safePoolRequestError(error: unknown): string {
+  if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
+    return "timed out";
+  }
+  return "network error";
+}
+
+/**
+ * HTTP client for the Pool's candidate and verdict endpoints. Bearers and
+ * proxy credentials never appear in thrown messages or returned summaries.
+ */
+export function httpPoolProxyClient(options: HttpPoolProxyClientOptions): PoolProxyClient {
+  const base = options.url.replace(/\/+$/, "");
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const timeoutMs = options.timeoutMs ?? 10_000;
+  const request = async (path: string, init: RequestInit): Promise<unknown> => {
+    let response: Response;
+    try {
+      response = await fetchImpl(`${base}${path}`, {
+        ...init,
+        headers: {
+          authorization: `Bearer ${options.token}`,
+          accept: "application/json",
+          ...(init.body === undefined ? {} : { "content-type": "application/json" }),
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (error) {
+      throw new Error(`pool request failed (${safePoolRequestError(error)})`);
+    }
+    if (!response.ok) throw new Error(`pool request failed (HTTP ${response.status})`);
+    try {
+      return (await response.json()) as unknown;
+    } catch {
+      throw new Error("pool request failed (invalid body)");
+    }
+  };
+  return {
+    async fetchCandidates() {
+      const body = await request("/v1/proxy-candidates", { method: "GET" });
+      if (body === null || typeof body !== "object" || Array.isArray(body)) {
+        throw new Error("pool request failed (invalid body)");
+      }
+      const raw = body as { records?: unknown; cooling?: unknown };
+      const records = Array.isArray(raw.records)
+        ? raw.records.filter(
+            (entry): entry is ProxyCandidateRecord =>
+              entry !== null && typeof entry === "object",
+          )
+        : [];
+      const cooling = Array.isArray(raw.cooling)
+        ? raw.cooling.flatMap((entry) => {
+            if (entry === null || typeof entry !== "object") return [];
+            const value = entry as { key?: unknown; cooldownUntil?: unknown };
+            if (typeof value.key !== "string") return [];
+            return [
+              {
+                key: value.key,
+                cooldownUntil:
+                  typeof value.cooldownUntil === "number" ? value.cooldownUntil : 0,
+              },
+            ];
+          })
+        : [];
+      return { records, cooling };
+    },
+    async reportVerdicts(verdicts) {
+      await request("/v1/proxy-verdicts", {
+        method: "POST",
+        body: JSON.stringify({ verdicts }),
+      });
+    },
+  };
+}
+
+function poolRecordCandidate(record: ProxyCandidateRecord): SweepCandidate {
+  const proxy: ProxyConfig = {
+    protocol: record.protocol,
+    host: record.host,
+    port: record.port,
+    ...(record.username === undefined ? {} : { username: record.username }),
+    ...(record.password === undefined ? {} : { password: record.password }),
+  };
+  return {
+    proxy,
+    url: formatProxyLabel(proxy),
+    proxyUrl: formatProxyUrl(proxy),
+    protocol: proxy.protocol,
+    country: record.country,
+    asnOrg: record.asnOrg,
+    outIp: null,
+    rttMs: record.rttMs,
+    uptimePct: record.uptimePct,
+    asnClass:
+      record.asnClass ??
+      classifyAsn({ asn: 0, prefix: "", country: null, name: record.asnOrg }),
+    source: record.source ?? "pool",
+  };
+}
+
+function recordInCooldown(record: ProxyCandidateRecord, now: number): boolean {
+  if (record.status === "cooling") return true;
+  return typeof record.cooldownUntil === "number" && record.cooldownUntil > now;
+}
+
+export interface OrderSweepCandidatesInput {
+  feed: readonly SweepCandidate[];
+  pool: PoolProxyResponse | null;
+  excludeIps?: ReadonlySet<string>;
+  limit?: number;
+  now?: number;
+}
+
+/**
+ * Build the sweep's probe order: known-good Pool records first, then ranked
+ * feed candidates (skipping cooling keys and Pool duplicates), then remaining
+ * Pool records. Excluded previous-bucket IPs are dropped before ordering.
+ */
+export function orderSweepCandidates(input: OrderSweepCandidatesInput): SweepCandidate[] {
+  const limit = input.limit ?? SWEEP_DEFAULT_LIMIT;
+  if (!Number.isInteger(limit) || limit <= 0) return [];
+  const now = input.now ?? Date.now();
+  const excluded = input.excludeIps ?? new Set<string>();
+  const poolRecords = input.pool?.records ?? [];
+  const poolKeys = new Set(poolRecords.map((record) => record.key));
+  const coolingKeys = new Set<string>();
+  for (const entry of input.pool?.cooling ?? []) {
+    if (entry.cooldownUntil > now) coolingKeys.add(entry.key);
+  }
+  for (const record of poolRecords) {
+    if (recordInCooldown(record, now)) coolingKeys.add(record.key);
+  }
+  const usablePool = poolRecords.filter(
+    (record) => !recordInCooldown(record, now) && !excluded.has(record.host),
+  );
+  const knownGood = usablePool
+    .filter((record) => record.status === "known-good")
+    .map(poolRecordCandidate);
+  const knownGoodKeys = new Set(knownGood.map((candidate) => formatProxyKey(candidate.proxy)));
+  const remainingPool = usablePool
+    .filter((record) => record.status !== "known-good")
+    .map(poolRecordCandidate)
+    .filter((candidate) => !knownGoodKeys.has(formatProxyKey(candidate.proxy)));
+  const usableFeed = input.feed.filter((candidate) => {
+    const key = formatProxyKey(candidate.proxy);
+    if (coolingKeys.has(key) || poolKeys.has(key)) return false;
+    return !excluded.has(candidate.proxy.host);
+  });
+  const feedBudget = Math.max(0, limit - knownGood.length);
+  const rankedFeed = rankSweepCandidates(usableFeed, feedBudget);
+  return [...knownGood, ...rankedFeed, ...remainingPool].slice(0, limit);
+}
+
+/** Credential-free verdict report for one probed candidate. */
+export function proxyVerdictReport(result: CandidateResult): ProxyVerdictReport {
+  const candidate = result.candidate;
+  return {
+    key: formatProxyKey(candidate.proxy),
+    verdict: result.verdict,
+    protocol: candidate.protocol,
+    host: candidate.proxy.host,
+    port: candidate.proxy.port,
+    source: candidate.source ?? null,
+    country: candidate.country,
+    asnOrg: candidate.asnOrg,
+    asnClass: candidate.asnClass,
+    uptimePct: candidate.uptimePct,
+    rttMs: candidate.rttMs,
+  };
+}
+
+export interface SweepWithPoolOptions {
+  feeds: readonly SweepFeed[];
+  pool?: PoolProxyClient | null;
+  fetchImpl?: typeof fetch;
+  limit?: number;
+  concurrency?: number;
+  timeBoxMs?: number;
+  now?: () => number;
+  excludeIps?: ReadonlySet<string>;
+  probe: (candidate: SweepCandidate) => Promise<CandidateResult>;
+  log?: (line: string) => void;
+}
+
+export interface SweepWithPoolOutcome {
+  winner: SweepCandidate | null;
+  results: CandidateResult[];
+  candidates: SweepCandidate[];
+  feedReports: FetchedSweepFeed[];
+  pool: PoolProxyResponse | null;
+}
+
+/** Fetch feeds and Pool candidates best-effort, order, probe and report verdicts. */
+export async function sweepWithPool(
+  options: SweepWithPoolOptions,
+): Promise<SweepWithPoolOutcome> {
+  const log = options.log;
+  let feedReports: FetchedSweepFeed[] = [];
+  let feedCandidates: SweepCandidate[] = [];
+  try {
+    const fetched = await fetchSweepFeeds(options.feeds, {
+      ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),
+      log: options.log,
+    });
+    feedReports = fetched.reports;
+    feedCandidates = fetched.candidates;
+  } catch {
+    log?.("sweep: feed fetch failed");
+  }
+
+  const poolClient = options.pool ?? null;
+  let pool: PoolProxyResponse | null = null;
+  if (poolClient !== null) {
+    try {
+      pool = await poolClient.fetchCandidates();
+    } catch {
+      log?.("sweep: pool candidates unavailable");
+    }
+  }
+
+  const now = (options.now ?? Date.now)();
+  const candidates = orderSweepCandidates({
+    feed: feedCandidates,
+    pool,
+    ...(options.excludeIps === undefined ? {} : { excludeIps: options.excludeIps }),
+    ...(options.limit === undefined ? {} : { limit: options.limit }),
+    now,
+  });
+  const selected = candidates.length;
+  log?.(
+    `sweep: feeds=${options.feeds.map((feed) => feed.name).join(",")} ` +
+      `normalized=${feedCandidates.length} selected=${selected} ` +
+      `limit=${options.limit ?? SWEEP_DEFAULT_LIMIT} ` +
+      `concurrency=${options.concurrency ?? SWEEP_DEFAULT_CONCURRENCY} ` +
+      `timeBoxMs=${options.timeBoxMs ?? SWEEP_DEFAULT_TIME_BOX_MS}`,
+  );
+
+  const outcome = await sweepCandidates(candidates, {
+    probe: options.probe,
+    ...(options.log === undefined ? {} : { log: options.log }),
+    ...(options.concurrency === undefined ? {} : { concurrency: options.concurrency }),
+    ...(options.timeBoxMs === undefined ? {} : { timeBoxMs: options.timeBoxMs }),
+    ...(options.now === undefined ? {} : { now: options.now }),
+    ...(poolClient === null
+      ? {}
+      : {
+          reportVerdict: async (result: CandidateResult) => {
+            await poolClient.reportVerdicts([proxyVerdictReport(result)]);
+          },
+        }),
+  });
+  return { ...outcome, candidates, feedReports, pool };
 }

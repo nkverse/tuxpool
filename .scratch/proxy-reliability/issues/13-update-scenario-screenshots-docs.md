@@ -4,11 +4,15 @@
 
 **Blocked by:** 11, 12
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] `npm run e2e:browser` passes against the reduced cockpit, exercising Slots, Exits, Config, Slot controls, and the updated Slot removal dialog and toast.
-- [ ] Browser screenshot outputs for the reduced cockpit are refreshed and contain no Commands Destination, no Commands screen, and no Recent commands section.
-- [ ] The scenario proves that an unknown `#/commands` hash lands on Slots and that Slot controls still issue Commands through `/v1/command`.
-- [ ] Docs and GLOSSARY list the Cockpit Destinations as Slots, Exits, and Config, and describe the Command log as server-side while retaining Slot controls and `/v1/command`.
-- [ ] `npm run check:issues` and `npm run lint` pass.
+- [x] `npm run e2e:browser` passes against the reduced cockpit, exercising Slots, Exits, Config, Slot controls, and the updated Slot removal dialog and toast.
+- [x] Browser screenshot outputs for the reduced cockpit are refreshed and contain no Commands Destination, no Commands screen, and no Recent commands section.
+- [x] The scenario proves that an unknown `#/commands` hash lands on Slots and that Slot controls still issue Commands through `/v1/command`.
+- [x] Docs and GLOSSARY list the Cockpit Destinations as Slots, Exits, and Config, and describe the Command log as server-side while retaining Slot controls and `/v1/command`.
+- [x] `npm run check:issues` and `npm run lint` pass.
 
+
+## Comments
+
+- 2026-12-22: Implemented on branch `proxy-reliability/13-update-scenario-screenshots-docs` at `6ad5f9cf`, merged into `proxy-reliability-integration`. Updated the browser scenario for the three Destinations, retired #/commands fallback to Slots, Proxy health summary, server-side Command log checks, and permanent Slot removal wording/disappearance/add-back; refreshed the screenshot set with no Commands captures; updated README, docs/state-map and GLOSSARY. Checks: `npm run e2e:browser` passed, `npm run check:issues`, `npm test` (1068 pass), `npm run verify:worker` (104 checks), `npm run lint` and `astryx doctor --built dist` passed.

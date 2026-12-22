@@ -14,6 +14,7 @@ import {
   buildDispatchInputs,
   defaultPoolConfig,
   migrateLegacyDefaultPoolConfig,
+  normalizeProxySettings,
   validatePoolConfig,
   validateStartParams,
   type PoolConfig,
@@ -24,6 +25,7 @@ interface ConfigOverrides {
   slots?: string[];
   updatedAt?: number;
   defaults?: Partial<PoolDefaults>;
+  proxies?: unknown;
 }
 
 function config(over: ConfigOverrides = {}): PoolConfig {
@@ -32,6 +34,7 @@ function config(over: ConfigOverrides = {}): PoolConfig {
     slots: over.slots ?? base.slots,
     updatedAt: over.updatedAt ?? base.updatedAt,
     defaults: { ...base.defaults, ...over.defaults },
+    ...(over.proxies === undefined ? {} : { proxies: over.proxies as PoolConfig["proxies"] }),
   };
 }
 
@@ -394,4 +397,61 @@ test("dispatch inputs prefer command values over the config defaults", () => {
     },
     "a start with no arguments sends exactly the documented defaults",
   );
+});
+
+test("the default config carries the documented proxies block", () => {
+  assert.deepEqual(defaultPoolConfig(0).proxies, {
+    knownGoodTtlMs: 86_400_000,
+    hardCooldownMs: 86_400_000,
+    softCooldownMs: 3_600_000,
+    runnerFailureCooldownMs: 86_400_000,
+    retentionMs: 604_800_000,
+    maxRecords: 500,
+  });
+});
+
+test("a config without a proxies block still validates and normalizes to defaults on load", () => {
+  const legacy = {
+    slots: ["slot-0"],
+    defaults: defaultPoolConfig(0).defaults,
+    updatedAt: 7,
+  };
+  assert.equal(validatePoolConfig(legacy), null);
+  assert.deepEqual(normalizeProxySettings((legacy as PoolConfig).proxies), defaultPoolConfig(0).proxies);
+});
+
+test("proxy settings accept valid overrides and refuse invalid values", () => {
+  const valid = config({
+    proxies: {
+      knownGoodTtlMs: 1_000,
+      hardCooldownMs: 2_000,
+      softCooldownMs: 3_000,
+      runnerFailureCooldownMs: 4_000,
+      retentionMs: 5_000,
+      maxRecords: 10,
+    },
+  });
+  assert.equal(validatePoolConfig(valid), null);
+  assert.equal(validatePoolConfig({ ...valid, proxies: [] }), "proxies must be an object");
+  assert.equal(validatePoolConfig({ ...valid, proxies: null }), "proxies must be an object");
+  for (const [field, value] of [
+    ["knownGoodTtlMs", 0],
+    ["knownGoodTtlMs", 1.5],
+    ["hardCooldownMs", -1],
+    ["softCooldownMs", 999],
+    ["runnerFailureCooldownMs", 2_592_000_001],
+    ["retentionMs", 7_776_000_001],
+    ["maxRecords", 0],
+    ["maxRecords", 10_001],
+  ] as const) {
+    assert.match(
+      validatePoolConfig({ ...valid, proxies: { ...valid.proxies, [field]: value } }) ?? "",
+      new RegExp(`^proxies\\.${field} must be an integer between `),
+    );
+  }
+  // Missing fields normalize to defaults, so a partial block loads safely.
+  assert.deepEqual(normalizeProxySettings({ maxRecords: 25 }), {
+    ...defaultPoolConfig(0).proxies,
+    maxRecords: 25,
+  });
 });

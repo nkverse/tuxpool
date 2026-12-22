@@ -1,14 +1,22 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { PoolConfig } from "@tuxpool/protocol";
+import { DEFAULT_PROXY_SETTINGS, type PoolConfig } from "@tuxpool/protocol";
 import {
   MAX_SLOTS,
+  PROXY_FIELD_BOUNDS,
+  PROXY_FIELD_ORDER,
   addSlot,
   configWrite,
   defaultsDraft,
   defaultsError,
+  proxyBoundsText,
+  proxyFieldError,
+  proxySettingsDraft,
+  proxySettingsError,
   removeSlot,
+  removeSlotConfirmation,
+  removeSlotToast,
   spawnCapFieldError,
 } from "./config-editor-model.ts";
 import {
@@ -31,10 +39,13 @@ const DEFAULTS = {
   refillBudget: 10,
 };
 
+const PROXIES = { ...DEFAULT_PROXY_SETTINGS };
+
 function config(overrides: Partial<PoolConfig> = {}): PoolConfig {
   return {
     slots: ["slot-0", "slot-1"],
     defaults: DEFAULTS,
+    proxies: PROXIES,
     updatedAt: 0,
     ...overrides,
   };
@@ -44,6 +55,7 @@ test("a complete write keeps the slot order and carries the defaults", () => {
   assert.deepEqual(configWrite(config(), { ...DEFAULTS, roots: 8 }), {
     slots: ["slot-0", "slot-1"],
     defaults: { ...DEFAULTS, roots: 8 },
+    proxies: PROXIES,
   });
 });
 
@@ -54,6 +66,7 @@ test("a valid add appends the slot without inventing a timestamp", () => {
   if (!result.ok) return;
   assert.deepEqual(result.write.slots, ["slot-0", "slot-1", "slot-2"]);
   assert.deepEqual(result.write.defaults, DEFAULTS);
+  assert.deepEqual(result.write.proxies, PROXIES);
   assert.equal("updatedAt" in result.write, false);
 });
 
@@ -96,6 +109,7 @@ test("removing a slot drops only that slot and keeps the others", () => {
 
   assert.deepEqual(write.slots, ["slot-0", "slot-2"]);
   assert.deepEqual(write.defaults, DEFAULTS);
+  assert.deepEqual(write.proxies, PROXIES);
 });
 
 test("the field descriptions and rejection messages share one set of bounds", () => {
@@ -195,4 +209,83 @@ test("a missing or fractional default is refused before it reaches the server", 
     defaultsError({ ...DEFAULTS, maxCycles: 1.5 }),
     boundsMessage("defaults", "maxCycles"),
   );
+});
+
+
+test("proxy health draft fills defaults for a legacy config and keeps stored values", () => {
+  const legacy = {
+    slots: ["slot-0"],
+    defaults: DEFAULTS,
+    updatedAt: 0,
+  } satisfies PoolConfig;
+  assert.deepEqual(proxySettingsDraft(legacy), PROXIES);
+  const custom = config({
+    proxies: { ...PROXIES, maxRecords: 25, softCooldownMs: 5_000 },
+  });
+  assert.deepEqual(proxySettingsDraft(custom), { ...PROXIES, maxRecords: 25, softCooldownMs: 5_000 });
+});
+
+test("proxy health field errors mirror the server bounds and name the field", () => {
+  assert.deepEqual(PROXY_FIELD_ORDER, [
+    "knownGoodTtlMs",
+    "hardCooldownMs",
+    "softCooldownMs",
+    "runnerFailureCooldownMs",
+    "retentionMs",
+    "maxRecords",
+  ]);
+  for (const field of PROXY_FIELD_ORDER) {
+    const { min, max } = PROXY_FIELD_BOUNDS[field];
+    assert.equal(proxyBoundsText(field), `${min}–${max}`);
+    assert.equal(proxyFieldError(field, min), null);
+    assert.equal(proxyFieldError(field, max), null);
+    assert.equal(
+      proxyFieldError(field, min - 1),
+      `proxies.${field} must be an integer between ${min} and ${max}`,
+    );
+    assert.equal(
+      proxyFieldError(field, max + 1),
+      `proxies.${field} must be an integer between ${min} and ${max}`,
+    );
+    assert.equal(
+      proxyFieldError(field, null),
+      `proxies.${field} must be an integer between ${min} and ${max}`,
+    );
+    assert.equal(
+      proxyFieldError(field, 1.5),
+      `proxies.${field} must be an integer between ${min} and ${max}`,
+    );
+  }
+  assert.equal(proxySettingsError(PROXIES), null);
+  assert.equal(
+    proxySettingsError({ ...PROXIES, knownGoodTtlMs: 0, maxRecords: 0 }),
+    `proxies.knownGoodTtlMs must be an integer between ${PROXY_FIELD_BOUNDS.knownGoodTtlMs.min} and ${PROXY_FIELD_BOUNDS.knownGoodTtlMs.max}`,
+  );
+});
+
+test("a config write carries saved proxy health values", () => {
+  const custom = { ...PROXIES, maxRecords: 25 };
+  assert.deepEqual(
+    configWrite(config(), DEFAULTS, custom).proxies,
+    custom,
+  );
+});
+
+
+test("Slot removal wording describes permanent removal, Runner stop and workflow cancellation", () => {
+  const confirm = removeSlotConfirmation("slot-2");
+  assert.match(confirm, /permanently removes it from inventory/);
+  assert.match(confirm, /Snapshot row disappears/);
+  assert.match(confirm, /attached Runner is stopped/);
+  assert.match(confirm, /workflow run is cancelled/);
+  assert.equal(confirm.includes("stays stopped"), false);
+  assert.equal(confirm.includes("supervisor cycles"), false);
+
+  const toast = removeSlotToast("slot-2");
+  assert.match(toast, /slot-2 removed permanently/);
+  assert.match(toast, /Snapshot row is gone/);
+  assert.match(toast, /attached Runner is stopped/);
+  assert.match(toast, /workflow run is cancelled/);
+  assert.equal(toast.includes("stays stopped"), false);
+  assert.equal(toast.includes("supervisor cycles"), false);
 });

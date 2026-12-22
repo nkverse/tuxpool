@@ -4,13 +4,17 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] Saving a Config without a Slot through `PUT /v1/config` removes it from `config.slots`, desired state, the Snapshot Slot list, exits, spawn ledger entries, and slot actors.
-- [ ] Leases held on the removed Slot's exits end with reason `slot-gone` and consumers receive `lease-lost`.
-- [ ] An attached Runner receives the existing stop Command when its Slot is removed, and the stop appears in Command history.
-- [ ] A late Runner socket or report for a Slot absent from Config is refused or sent stop and does not recreate the Slot in the Snapshot.
-- [ ] A configured Slot with Intent stopped remains in Config and the Snapshot after a config save and alarm reconcile.
-- [ ] Command log history mentioning the removed Slot remains available through the server Command log and Snapshot commands array.
-- [ ] `npm test`, `npm run verify:worker`, and `npm run lint` pass.
+- [x] Saving a Config without a Slot through `PUT /v1/config` removes it from `config.slots`, desired state, the Snapshot Slot list, exits, spawn ledger entries, and slot actors.
+- [x] Leases held on the removed Slot's exits end with reason `slot-gone` and consumers receive `lease-lost`.
+- [x] An attached Runner receives the existing stop Command when its Slot is removed, and the stop appears in Command history.
+- [x] A late Runner socket or report for a Slot absent from Config is refused or sent stop and does not recreate the Slot in the Snapshot.
+- [x] A configured Slot with Intent stopped remains in Config and the Snapshot after a config save and alarm reconcile.
+- [x] Command log history mentioning the removed Slot remains available through the server Command log and Snapshot commands array.
+- [x] `npm test`, `npm run verify:worker`, and `npm run lint` pass.
 
+
+## Comments
+
+- 2026-12-22: Implemented on branch `proxy-reliability/08-remove-slot-hard-delete` at `1644be22`, merged into `proxy-reliability-integration`. Removing a Slot through config now hard-deletes config, intent, runtime view, exits, leases with slot-gone, spawn reservation and slot actor, delivers and records a stop for an attached Runner, keeps Command history, and tombstones removed Slots so late sockets and reports are refused. Checks: `npm test` (1066 pass), `npm run verify:worker` (103 checks) and `npm run lint` passed.

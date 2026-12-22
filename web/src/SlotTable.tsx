@@ -12,6 +12,7 @@ import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { Heading, Text } from "@astryxdesign/core/Text";
 import { Icon } from "@astryxdesign/core/Icon";
 import { IconButton } from "@astryxdesign/core/IconButton";
+import { InfoTip } from "@astryxdesign/core/InfoTip";
 import {
   Layout,
   LayoutContent,
@@ -58,10 +59,13 @@ import type {
   PoolDefaults,
   SlotView,
 } from "@tuxpool/protocol";
-import { CommandTimeline } from "./CommandTimeline.tsx";
-import { commandRowModels } from "./command-log-model.ts";
 import { SlotControls } from "./SlotControls.tsx";
-import { deriveSlotRows, slotRowModel } from "./slot-table-model.ts";
+import {
+  ALLOWANCE_HELP,
+  ALLOWANCE_LABEL,
+  deriveSlotRows,
+  slotRowModel,
+} from "./slot-table-model.ts";
 import type { SlotRowModel } from "./slot-table-model.ts";
 import { COMPACT_SURFACE_QUERY, DENSITY_OPTIONS, densityFrom } from "./table-view.ts";
 import type { Density } from "./table-view.ts";
@@ -127,7 +131,7 @@ const COLUMN_OPTIONS: ReadonlyArray<ColumnSettingsOption<SlotColumnKey>> = [
   { key: "bucket", label: "Bucket" },
   { key: "country", label: "Country" },
   { key: "spent", label: "Spent" },
-  { key: "allowance", label: "Allowance" },
+  { key: "allowance", label: ALLOWANCE_LABEL },
   { key: "supply", label: "Supply" },
   { key: "age", label: "Age" },
   { key: "run", label: "Run" },
@@ -439,7 +443,12 @@ export function SlotTable({
       },
       allowance: {
         key: "allowance",
-        header: "Allowance",
+        header: (
+          <HStack gap={1} vAlign="center" hAlign="end">
+            <Text>{ALLOWANCE_LABEL}</Text>
+            <InfoTip content={ALLOWANCE_HELP} label={`About ${ALLOWANCE_LABEL}`} />
+          </HStack>
+        ),
         width: proportional(1, { minWidth: 60 }),
         align: "end",
         sortable: true,
@@ -513,15 +522,6 @@ export function SlotTable({
       ? null
       : (rows.find(row => row.slot === activeSlot) ?? null);
 
-  const recentCommands = useMemo(
-    () =>
-      activeSlot === null
-        ? []
-        : commandRowModels(
-            commands.filter(command => command.slot === activeSlot),
-          ).slice(-8),
-    [activeSlot, commands],
-  );
 
   function closeInspector() {
     const previousRow = lastRowRef.current;
@@ -622,8 +622,11 @@ export function SlotTable({
             <MetadataListItem label="Spend">
               <Text hasTabularNumbers>{activeRow.spentLabel}</Text>
             </MetadataListItem>
-            <MetadataListItem label="Allowance">
-              <Text hasTabularNumbers>{activeRow.allowanceLabel}</Text>
+            <MetadataListItem label={ALLOWANCE_LABEL}>
+              <HStack gap={1} vAlign="center">
+                <Text hasTabularNumbers>{activeRow.allowanceLabel}</Text>
+                <InfoTip content={ALLOWANCE_HELP} label={`About ${ALLOWANCE_LABEL}`} />
+              </HStack>
             </MetadataListItem>
             <MetadataListItem label="Supply">
               <VStack gap={0.5}>
@@ -682,20 +685,6 @@ export function SlotTable({
           </MetadataList>
         </Section>
 
-        <Divider />
-
-        <Section variant="transparent" padding={4}>
-          <VStack gap={3}>
-            <Heading level={3}>Recent commands</Heading>
-            {recentCommands.length === 0 ? (
-              <Text type="supporting" color="secondary">
-                No commands for this slot yet.
-              </Text>
-            ) : (
-              <CommandTimeline rows={recentCommands} isCompact />
-            )}
-          </VStack>
-        </Section>
       </VStack>
     );
 

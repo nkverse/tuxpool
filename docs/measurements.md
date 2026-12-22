@@ -975,3 +975,20 @@ changes_spent=32
   bucket read.
 - **Next gate (deferred):** durable rotation, paid/VPN egress, and the GCP
   login-only probe. Stage 1 and Stage 2 proof are complete on free proxies.
+
+
+## 20. Allowance is a Pool-wide total, not a country quota (2026-12-21)
+
+The free Tuxler account allows **10 Changes per Bucket**. Every Root adds its
+own Bucket, and the home Bucket pays for new Roots. The Snapshot's per-Slot
+`allowance` is the live total remaining across the home Bucket and every Root
+Bucket, so the number exceeds 10 once Roots exist: it is not a
+country-dependent Tuxler quota.
+
+The production run on egress proxy `103.14.164.30` logged `used 0/10` at
+connection and then reported `allowance=49` after its Root Buckets were added,
+with **37 Changes spent**. The arithmetic is per-Bucket limits summed Pool-wide:
+each Bucket contributes at most its own 10 Change allowance, and the reported
+total is the live remainder across all of them. The cockpit labels the field
+`Allowance (home + roots)` with a tooltip explaining that same Pool-wide total;
+the computation changed neither before nor after this clarification.

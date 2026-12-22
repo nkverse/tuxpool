@@ -16,11 +16,23 @@ import { emptyAccountState } from "./account";
 import { TuxlerSessionError, type SessionOptions, type SessionSnapshot, type TuxlerSession } from "./control";
 import { formatProxyLabel, type ProxyConfig } from "./proxy";
 import {
+  SWEEP_FEED_REGISTRY,
   fetchOwnEgressIp,
+  fetchSweepFeeds,
   formatCandidateResult,
+  formatFeedLabel,
+  normalizeFeedJson,
+  normalizeFeedText,
+  normalizeFeedValue,
   probeCandidateViaTuxler,
+  rankSweepCandidates,
+  resolveSweepFeeds,
   selectSweepCandidates,
   sweepCandidates,
+  SWEEP_DEFAULT_CONCURRENCY,
+  SWEEP_DEFAULT_CONFIRM_CONNECTIONS,
+  SWEEP_DEFAULT_LIMIT,
+  SWEEP_DEFAULT_TIME_BOX_MS,
   type CandidateResult,
   type SweepCandidate,
 } from "./sweep";
@@ -672,4 +684,344 @@ test("sweepCandidates stops at the first pass and logs no proxy credentials", as
     assert.ok(!line.includes("secret-pass"));
   }
   assert.match(formatCandidateResult(results[first.url]!, 1, 3), /detail="BANNED_IP_HOSTING"/);
+});
+
+
+test("sweep defaults are a six-minute time-box, 150 candidates, concurrency 8 and three confirmations", () => {
+  assert.equal(SWEEP_DEFAULT_TIME_BOX_MS, 6 * 60_000);
+  assert.equal(SWEEP_DEFAULT_LIMIT, 150);
+  assert.equal(SWEEP_DEFAULT_CONCURRENCY, 8);
+  assert.equal(SWEEP_DEFAULT_CONFIRM_CONNECTIONS, 3);
+});
+
+test("sweepCandidates never probes more candidates than the cap", () => {
+  const feed = Array.from({ length: 200 }, (_, index) =>
+    row({ ip: "192.0.2.10", port: 10_000 + index }),
+  );
+  assert.equal(selectSweepCandidates(feed, SWEEP_DEFAULT_LIMIT).length, 150);
+});
+
+test("sweepCandidates stops starting probes at the time-box and settles in-flight probes", async () => {
+  const candidates = [1, 2, 3, 4].map((n) =>
+    candidate({ proxy: { protocol: "socks5", host: `192.0.2.${n}`, port: 1080 } }),
+  );
+  const started: string[] = [];
+  let clock = 1_000;
+  const resolvers: Array<(result: CandidateResult) => void> = [];
+  const outcomePromise = sweepCandidates(candidates, {
+    concurrency: 2,
+    timeBoxMs: 100,
+    now: () => clock,
+    probe: (current) =>
+      new Promise<CandidateResult>((resolve) => {
+        started.push(current.url);
+        resolvers.push(resolve);
+      }),
+  });
+  while (started.length < 2) await new Promise((resolve) => setTimeout(resolve, 1));
+  clock += 100;
+  assert.equal(resolvers.length, 2, "both in-flight probes remain outstanding");
+  for (const [index, resolve] of resolvers.entries()) {
+    const current = candidates[index]!;
+    resolve({
+      candidate: current,
+      verdict: "banned",
+      observedIp: null,
+      ok: false,
+      detail: null,
+      ms: 5,
+    });
+  }
+  const outcome = await outcomePromise;
+  assert.deepEqual(started, [candidates[0]!.url, candidates[1]!.url]);
+  assert.equal(outcome.winner, null);
+  assert.equal(outcome.results.length, 2);
+});
+
+test("sweepCandidates stops starting new probes as soon as one passes", async () => {
+  const candidates = [1, 2, 3, 4].map((n) =>
+    candidate({ proxy: { protocol: "socks5", host: `192.0.2.${n}`, port: 1080 } }),
+  );
+  const started: string[] = [];
+  let clock = 0;
+  const outcomePromise = sweepCandidates(candidates, {
+    concurrency: 1,
+    timeBoxMs: 10_000,
+    now: () => clock,
+    probe: async (current) => {
+      started.push(current.url);
+      clock += 10;
+      return {
+        candidate: current,
+        verdict: "unbanned",
+        observedIp: current.proxy.host,
+        ok: true,
+        detail: null,
+        ms: 10,
+      };
+    },
+  });
+  const outcome = await outcomePromise;
+  assert.deepEqual(started, [candidates[0]!.url]);
+  assert.equal(outcome.winner, candidates[0]);
+});
+
+test("resolveSweepFeeds defaults to all five built-in feeds and honors overrides", () => {
+  const defaults = resolveSweepFeeds({ env: {} });
+  assert.deepEqual(
+    defaults.map((feed) => feed.name),
+    ["stormsia", "monosans", "proxyscrape", "proxy-monster", "iplocate"],
+  );
+
+  const single = resolveSweepFeeds({
+    feed: "https://one.example/list.txt",
+    env: { TUXLER_SWEEP_FEED: "https://ignored.example/list.txt" },
+  });
+  assert.deepEqual(single.map((feed) => feed.url), ["https://one.example/list.txt"]);
+
+  const fromEnv = resolveSweepFeeds({ env: { TUXLER_SWEEP_FEED: "https://env.example/list.txt" } });
+  assert.deepEqual(fromEnv.map((feed) => feed.url), ["https://env.example/list.txt"]);
+
+  const replaced = resolveSweepFeeds({
+    feeds: "https://a.example/list,https://b.example/list",
+    env: { TUXLER_SWEEP_FEEDS: "https://ignored.example/list" },
+  });
+  assert.deepEqual(replaced.map((feed) => feed.url), [
+    "https://a.example/list",
+    "https://b.example/list",
+  ]);
+
+  const fromEnvFeeds = resolveSweepFeeds({
+    env: { TUXLER_SWEEP_FEEDS: "https://a.example/list,https://b.example/list" },
+  });
+  assert.equal(fromEnvFeeds.length, 2);
+
+  const appended = resolveSweepFeeds({
+    feeds: "https://a.example/list",
+    extraFeeds: "https://extra.example/list",
+  });
+  assert.deepEqual(appended.map((feed) => feed.url), [
+    "https://a.example/list",
+    "https://extra.example/list",
+  ]);
+  const envAppended = resolveSweepFeeds({
+    env: { TUXLER_SWEEP_EXTRA_FEEDS: "https://extra-env.example/list" },
+  });
+  assert.equal(envAppended.length, 6);
+  assert.equal(envAppended.at(-1)?.url, "https://extra-env.example/list");
+});
+
+test("fetchSweepFeeds fetches all five built-in feeds and normalizes their formats", async () => {
+  const seen: string[] = [];
+  const lines: string[] = [];
+  const bodies: Record<string, string> = {
+    [SWEEP_FEED_REGISTRY[0]!.url]: JSON.stringify([
+      { state: "alive", protocol: "socks5", ip: "192.0.2.10", port: 1080, asn: 7922, asn_org: "Comcast", uptime_pct: 90 },
+    ]),
+    [SWEEP_FEED_REGISTRY[1]!.url]: JSON.stringify([
+      {
+        protocol: "http",
+        host: "192.0.2.11",
+        port: 8080,
+        asn: { autonomous_system_number: 7922, autonomous_system_organization: "Comcast" },
+        geolocation: { country: { iso_code: "US", names: { en: "United States" } } },
+      },
+    ]),
+    [SWEEP_FEED_REGISTRY[2]!.url]: JSON.stringify({
+      proxies: [{ ip: "192.0.2.12", port: 3128, protocol: "http", uptime: 80 }],
+    }),
+    [SWEEP_FEED_REGISTRY[3]!.url]: JSON.stringify({
+      proxies: [{ host: "192.0.2.13", port: 1080, type: "socks5", country: "US" }],
+    }),
+    [SWEEP_FEED_REGISTRY[4]!.url]: "socks5://secret-user:secret-pass@192.0.2.14:1080\n",
+  };
+  const { candidates, reports } = await fetchSweepFeeds(SWEEP_FEED_REGISTRY, {
+    fetchImpl: (async (input: string | URL | Request) => {
+      const url = String(input);
+      seen.push(url);
+      return new Response(bodies[url] ?? "", { status: 200 });
+    }) as typeof fetch,
+    log: (line) => lines.push(line),
+  });
+  assert.deepEqual(seen, SWEEP_FEED_REGISTRY.map((feed) => feed.url));
+  assert.equal(candidates.length, 5);
+  assert.equal(reports.every((report) => report.error === null), true);
+  assert.deepEqual(
+    candidates.map((candidate) => candidate.proxy.host).sort(),
+    ["192.0.2.10", "192.0.2.11", "192.0.2.12", "192.0.2.13", "192.0.2.14"],
+  );
+  assert.equal(candidates.some((candidate) => candidate.source === "proxy-monster"), true);
+  const monosans = candidates.find((candidate) => candidate.proxy.host === "192.0.2.11")!;
+  assert.equal(monosans.source, "monosans");
+  assert.equal(monosans.asnOrg, "Comcast");
+  assert.equal(monosans.country, "US");
+  assert.equal(monosans.asnClass, "consumer");
+  const credentialed = candidates.find((candidate) => candidate.proxy.host === "192.0.2.14")!;
+  assert.deepEqual(credentialed.proxy, {
+    protocol: "socks5",
+    host: "192.0.2.14",
+    port: 1080,
+    username: "secret-user",
+    password: "secret-pass",
+  });
+  assert.equal(credentialed.url, "socks5://192.0.2.14:1080");
+  for (const line of lines) {
+    assert.equal(line.includes("secret-user"), false);
+    assert.equal(line.includes("secret-pass"), false);
+  }
+});
+
+test("a dead, slow or malformed feed does not fail the sweep while another returns candidates", async () => {
+  const lines: string[] = [];
+  const feeds = [
+    { name: "dead", url: "https://dead.example/list" },
+    { name: "http-error", url: "https://error.example/list" },
+    { name: "malformed", url: "https://malformed.example/list" },
+    { name: "slow", url: "https://slow.example/list" },
+    { name: "good", url: "https://good.example/list" },
+  ];
+  const { candidates, reports } = await fetchSweepFeeds(feeds, {
+    fetchImpl: (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("dead")) throw new Error("ECONNREFUSED secret-token");
+      if (url.includes("error")) return new Response("nope", { status: 503 });
+      if (url.includes("malformed")) return new Response("<html><table></table></html>", { status: 200 });
+      if (url.includes("slow")) {
+        const error = new Error("timed out");
+        error.name = "TimeoutError";
+        throw error;
+      }
+      return new Response("192.0.2.50:1080\n", { status: 200 });
+    }) as typeof fetch,
+    log: (line) => lines.push(line),
+  });
+  assert.equal(candidates.length, 1);
+  assert.equal(candidates[0]?.proxy.host, "192.0.2.50");
+  assert.equal(reports.filter((report) => report.error !== null).length, 3);
+  assert.equal(lines.some((line) => line.includes("secret-token")), false);
+  assert.equal(lines.some((line) => line.includes("good candidates=1")), true);
+});
+
+test("JSON field variants and plain-text formats normalize into usable candidates", () => {
+  const json = normalizeFeedJson(
+    [
+      { ip: "192.0.2.20", port: "8080", protocol: "HTTP", username: "u1", password: "p1", country_code: "US", org: "Comcast", latency_ms: 20, uptime: 70.5, outIp: "198.51.100.20" },
+      { address: "192.0.2.21", port: 1081, scheme: "socks5h", user: "u2", pass: "p2", asn_name: "AT&T", asn_number: 7018 },
+      { url: "socks5://192.0.2.22:1082", country: "DE" },
+      { ip: "192.0.2.23", port: 1083, protocol: "socks5", asn: "AS24940", isp: "Hetzner", uptime_percent: 55, latency_ms: 12 },
+    ],
+    "variants",
+  );
+  assert.equal(json.length, 4);
+  assert.deepEqual(json[0]?.proxy, {
+    protocol: "http",
+    host: "192.0.2.20",
+    port: 8080,
+    username: "u1",
+    password: "p1",
+  });
+  assert.equal(json[0]?.url, "http://192.0.2.20:8080");
+  assert.equal(json[0]?.country, "US");
+  assert.equal(json[0]?.asnOrg, "Comcast");
+  assert.equal(json[0]?.rttMs, 20);
+  assert.equal(json[0]?.uptimePct, 70.5);
+  assert.equal(json[0]?.outIp, "198.51.100.20");
+  assert.deepEqual(json[1]?.proxy, {
+    protocol: "socks5",
+    host: "192.0.2.21",
+    port: 1081,
+    username: "u2",
+    password: "p2",
+  });
+  assert.equal(json[1]?.asnClass, "consumer");
+  assert.equal(json[2]?.proxy.host, "192.0.2.22");
+  assert.equal(json[3]?.asnOrg, "Hetzner");
+  assert.equal(json[3]?.uptimePct, 55);
+  assert.equal(json[3]?.rttMs, 12);
+
+  const wrapped = normalizeFeedJson(
+    { proxies: [{ host: "192.0.2.30", port: 3128, type: "http" }] },
+    "proxy-monster",
+  );
+  assert.equal(wrapped.length, 1);
+  assert.equal(wrapped[0]?.proxy.protocol, "http");
+  assert.equal(wrapped[0]?.source, "proxy-monster");
+
+  const text = normalizeFeedText(
+    [
+      "# comment",
+      "192.0.2.40:8080",
+      "socks5://192.0.2.41:1080",
+      "user:pass@192.0.2.42:3128",
+      "http://user2:pass2@192.0.2.43:3129",
+      "not a proxy line",
+    ].join("\n"),
+    "plain",
+  );
+  assert.deepEqual(
+    text.map((candidate) => [candidate.proxy.protocol, candidate.proxy.host, candidate.proxy.port]),
+    [
+      ["http", "192.0.2.40", 8080],
+      ["socks5", "192.0.2.41", 1080],
+      ["http", "192.0.2.42", 3128],
+      ["http", "192.0.2.43", 3129],
+    ],
+  );
+  assert.equal(text[2]?.proxy.username, "user");
+  assert.equal(text[2]?.proxy.password, "pass");
+  assert.equal(text[3]?.proxy.username, "user2");
+  assert.equal(text[2]?.url.includes("pass"), false);
+  assert.equal(text[3]?.url.includes("pass2"), false);
+  // A malformed credential line never echoes its credential in an error.
+  assert.deepEqual(normalizeFeedText("secret-user:secret-pass@not-an-ip:8080"), []);
+});
+
+test("HTML tables and Clash or V2Ray YAML are skipped without candidates or errors", () => {
+  const html = "<html><body><table><tr><td>192.0.2.60</td><td>8080</td></tr></table></body></html>";
+  const clash = "proxies:\n  - name: p1\n    type: socks5\n    server: 192.0.2.61\n    port: 1080\n";
+  const v2ray = "outbounds:\n  - type: socks\n    server: 192.0.2.62\n    port: 1080\n";
+  assert.deepEqual(normalizeFeedText(html), []);
+  assert.deepEqual(normalizeFeedText(clash), []);
+  assert.deepEqual(normalizeFeedText(v2ray), []);
+  assert.deepEqual(normalizeFeedValue(html), []);
+  assert.deepEqual(normalizeFeedValue(clash), []);
+});
+
+test("duplicates across feeds collapse and ranking keeps consumer ASN first with the 2:1 interleave", () => {
+  const merged = [
+    ...normalizeFeedJson(
+      [
+        { ip: "192.0.2.70", port: 1080, protocol: "socks5", asn_org: "Comcast", uptime_pct: 90 },
+        { ip: "192.0.2.71", port: 1080, protocol: "socks5", asn_org: "Cloudflare", uptime_pct: 99 },
+        { ip: "192.0.2.72", port: 3128, protocol: "http", asn_org: "Comcast", uptime_pct: 88 },
+        { ip: "192.0.2.73", port: 3128, protocol: "http", asn_org: "Cloudflare", uptime_pct: 99 },
+      ],
+      "a",
+    ),
+    ...normalizeFeedText(
+      "socks5://192.0.2.70:1080\nsocks5://192.0.2.74:1080\n",
+      "b",
+    ),
+  ];
+  // The duplicate keeps the first (ranked consumer) occurrence.
+  const selected = rankSweepCandidates(merged, 10);
+  assert.deepEqual(
+    selected.map((candidate) => candidate.url),
+    [
+      "socks5://192.0.2.70:1080",
+      "socks5://192.0.2.74:1080",
+      "http://192.0.2.72:3128",
+      "socks5://192.0.2.71:1080",
+      "http://192.0.2.73:3128",
+    ],
+  );
+  assert.equal(selected.length, 5);
+});
+
+test("formatFeedLabel strips credentials, query and fragment before logging", () => {
+  assert.equal(
+    formatFeedLabel("https://secret-user:secret-pass@example.com/path/list.txt?token=secret#frag"),
+    "https://example.com/path/list.txt",
+  );
+  assert.equal(formatFeedLabel("not a url"), "custom-feed");
 });

@@ -48,7 +48,7 @@ rewritten whole on every persist (`:146-148`). One instance named `pool`
 | Phase | `slots[slot].phase` | socket open `:653`, report `:782`, stop `:511`, ack `:716-717`, close `:740`, re-derived on read `:863` | Replaced by the machine's runtime state. `offline` disappears. |
 | Connected | `slots[slot].connected` | `:654, :248, :783, :739` | Stored, but never trusted: the live socket set wins (`:855-858`). Keep as a projection, not state. |
 | Leasable / unique IPs | `slots[slot]` | `:655-656, :784-785`, zeroed on close `:743-744` | A capability report; zeroed when the socket goes. |
-| Changes spent / allowance | `slots[slot]` | `:657-658, :786-787` | `allowance: null` means unmetered (`src/pool/protocol.ts:36`). Gates rotate (`:539`). |
+| Changes spent / allowance | `slots[slot]` | `:657-658, :786-787` | `allowance: null` means unmetered (`src/pool/protocol.ts:36`). The Snapshot allowance is the live total remaining across the home Bucket and every Root Bucket, so it can exceed the 10-per-Bucket limit. Gates rotate (`:539`). |
 | Bucket / country / run id / connectedAt | `slots[slot]` | `:651-652, :659-660`, report `:780-789` | Identity of the runner; from headers at connect, from the report after. |
 | Gateway | `slots[slot].gateway` | report `:1621` | The address the Slot's tunnel published. A Lease is issued only while it is set; a report without one loses the Slot's Leases. |
 | Hold deadline | `slots[slot].holdUntil` | report `:1622` | Epoch ms the Slot's hold ends. Bounds every Lease on the Slot from above; `null` before the hold and after it. |
@@ -61,7 +61,7 @@ rewritten whole on every persist (`:146-148`). One instance named `pool`
 |---|---|---|---|
 | Exit registry | `exits[\`ip:port\`]` | register `:219-224`, heartbeat `:243`, prune `:269`, unregister `:388` | Exactly one record per IP (`src/pool/registry.ts:78`). Only the holding slot may remove (`:383-387`). `firstSeen` preserved so a refresh cannot outrank an older record (`:216`, `registry.ts:68`). |
 | Exit liveness | `exits[*].live` | `register` only | Never re-evaluated after registration; heartbeat touches `lastSeen` only (`:243`). |
-| Command log | `commands[]` | `recordCommand` `:485-487`, status updates `:439, :514, :560, :611-621, :711` | Last 50 (`:84`). `issuedBy` is `"ui"`, `"runner"` or `"alarm"` (the pool's own replacement). |
+| Command log | `commands[]` | `recordCommand` `:485-487`, status updates `:439, :514, :560, :611-621, :711` | Last 50 (`:84`). `issuedBy` is `"ui"`, `"runner"` or `"alarm"` (the pool's own replacement). Server-side only; `/v1/command` and Slot controls remain, with no cockpit Commands Destination. |
 | Duplicates removed | `duplicatesRemoved` | register `:224` | Monotonic counter; never corrected when an evicted exit returns. |
 
 ### 1.4 Leases and the consumer feed
@@ -161,7 +161,7 @@ dialog can show an exit that has already left the snapshot. It should hold the i
 ### 2.7 Derived: never stored
 
 Rows (`SlotTable.tsx:220-227`, `ExitTable.tsx:274-283`), phase options (`:229`), filtered sets
-(`:235`, `ExitTable.tsx:379`), recent commands (`SlotTable.tsx:456`), totals
+(`:235`, `ExitTable.tsx:379`), totals
 (`web/src/totals.ts:23`), action enablement (`web/src/slot-controls-model.ts:26-87`), labels
 (`web/src/slot-table-model.ts:51-94`), badge count (`CockpitShell.tsx:137-140`), stale flag
 (`:141`).
@@ -194,7 +194,7 @@ must make true.
 | Drain | disabled unless connected, reason from server | - | `draining` → `awaiting-supervisor` when the runner leaves (recycle) | command |
 | Rotate | disabled when allowance is 0, reason from server | closes on accept | exit row unchanged until the runner rotates; command status carries the outcome | command |
 | Add slot | per-row save | - | new row `awaiting-supervisor` **with no deadline** (nothing was dispatched) | none; config does not dispatch |
-| Remove slot | confirm | - | intent stopped; `stopped` once the runner leaves | stop command only if a runner is attached (`:363-365`) |
+| Remove slot | confirm | - | hard delete from config, Snapshot, exits and leases; late runner refused | stop command if a runner is attached, history retained |
 | Edit defaults | per-row save | - | nothing until the next dispatch | none |
 
 ## 5. Decisions taken

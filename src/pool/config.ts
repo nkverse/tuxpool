@@ -8,19 +8,27 @@
  */
 
 import {
+  DEFAULT_PROXY_SETTINGS,
   DEFAULT_REFILL_BUDGET,
   DEFAULT_RUNNER_MINUTES_CEILING,
   DEFAULT_RUNNER_MINUTES_RESERVE,
   HARD_MAX_CONCURRENT_RUNNERS,
+  PROXY_COOLDOWN_MS_MAX,
+  PROXY_KNOWN_GOOD_TTL_MS_MAX,
+  PROXY_MAX_RECORDS_MAX,
+  PROXY_MAX_RECORDS_MIN,
+  PROXY_RETENTION_MS_MAX,
+  PROXY_TIME_MS_MIN,
   REFILL_BUDGET_MAX,
   RUNNER_MINUTES_CEILING_MAX,
   RUNNER_MINUTES_RESERVE_MAX,
   type PoolConfig,
   type PoolDefaults,
+  type ProxySettings,
 } from "@tuxpool/protocol";
 import { DAILY_ROOT_CHANGES, MAX_BRANCH } from "../limits.ts";
 
-export type { PoolConfig, PoolDefaults };
+export type { PoolConfig, PoolDefaults, ProxySettings };
 export {
   DEFAULT_REFILL_BUDGET,
   DEFAULT_RUNNER_MINUTES_CEILING,
@@ -49,8 +57,58 @@ export function defaultPoolConfig(updatedAt = 0): PoolConfig {
       runnerMinutesReserveMinutes: DEFAULT_RUNNER_MINUTES_RESERVE,
       refillBudget: DEFAULT_REFILL_BUDGET,
     },
+    proxies: { ...DEFAULT_PROXY_SETTINGS },
     updatedAt,
   };
+}
+
+const PROXY_NUMBER_FIELDS: ReadonlyArray<{
+  field: keyof ProxySettings;
+  min: number;
+  max: number;
+}> = [
+  { field: "knownGoodTtlMs", min: PROXY_TIME_MS_MIN, max: PROXY_KNOWN_GOOD_TTL_MS_MAX },
+  { field: "hardCooldownMs", min: PROXY_TIME_MS_MIN, max: PROXY_COOLDOWN_MS_MAX },
+  { field: "softCooldownMs", min: PROXY_TIME_MS_MIN, max: PROXY_COOLDOWN_MS_MAX },
+  { field: "runnerFailureCooldownMs", min: PROXY_TIME_MS_MIN, max: PROXY_COOLDOWN_MS_MAX },
+  { field: "retentionMs", min: PROXY_TIME_MS_MIN, max: PROXY_RETENTION_MS_MAX },
+  { field: "maxRecords", min: PROXY_MAX_RECORDS_MIN, max: PROXY_MAX_RECORDS_MAX },
+];
+
+/** Fill every missing proxy setting from the documented defaults. */
+export function normalizeProxySettings(value: unknown): ProxySettings {
+  const record =
+    value !== null && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : {};
+  const settings: ProxySettings = { ...DEFAULT_PROXY_SETTINGS };
+  for (const { field, min, max } of PROXY_NUMBER_FIELDS) {
+    const raw = record[field];
+    if (typeof raw === "number" && Number.isInteger(raw) && raw >= min && raw <= max) {
+      settings[field] = raw;
+    }
+  }
+  return settings;
+}
+
+/** One refusal for the proxies block, or `null` when absent or valid. */
+function validateProxySettings(value: unknown): string | null {
+  if (value === undefined) return null;
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return "proxies must be an object";
+  }
+  const record = value as Record<string, unknown>;
+  for (const { field, min, max } of PROXY_NUMBER_FIELDS) {
+    if (record[field] === undefined) continue;
+    const error = rangeError(`proxies.${field}`, record[field], min, max);
+    if (error !== null) return error;
+  }
+  return null;
+}
+
+/** A document loaded from storage or returned by the API always carries proxies. */
+export function withProxyDefaults(config: PoolConfig): PoolConfig {
+  return { ...config, proxies: normalizeProxySettings(config.proxies) };
 }
 
 /** Fill the spawn-cap fields a document written before them never carried. */
@@ -97,7 +155,8 @@ export function migrateLegacyDefaultPoolConfig(config: PoolConfig): PoolConfig {
     defaults.maxConcurrentRunners === undefined &&
     defaults.runnerMinutesCeilingMinutes === undefined &&
     defaults.runnerMinutesReserveMinutes === undefined &&
-    defaults.refillBudget === undefined;
+    defaults.refillBudget === undefined &&
+    config.proxies === undefined;
   if (!isLegacyDefault) return config;
   return {
     ...config,
@@ -156,7 +215,8 @@ export function validatePoolConfig(value: unknown): string | null {
       RUNNER_MINUTES_RESERVE_MAX,
       true,
     ) ??
-    rangeError("defaults.refillBudget", fields.refillBudget, 1, REFILL_BUDGET_MAX, true)
+    rangeError("defaults.refillBudget", fields.refillBudget, 1, REFILL_BUDGET_MAX, true) ??
+    validateProxySettings(config.proxies)
   );
 }
 

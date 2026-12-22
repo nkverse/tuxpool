@@ -9,8 +9,8 @@
  *
  * With no selection every step runs in the order below. login always
  * runs (it opens the browser and signs in); a selected step also runs
- * its prerequisites (commands needs slot-commands, drawer needs
- * commands, lease-errors needs exits-release), in the listed order.
+ * its prerequisites (drawer needs slot-commands, lease-errors needs
+ * exits-release), in the listed order.
  *
  * Local (default) builds the cockpit, starts a throwaway `wrangler dev` on free
  * ports with a fresh persist directory, points dispatch at a local GitHub stub,
@@ -33,7 +33,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
@@ -57,15 +57,13 @@ const STEP_NAMES = [
   "exits-fit",
   "destinations",
   "slot-commands",
-  "commands",
   "config",
   "drawer",
   "lease-errors",
 ] as const;
 type StepName = (typeof STEP_NAMES)[number];
 const STEP_PREREQUISITES: Partial<Record<StepName, readonly StepName[]>> = {
-  commands: ["slot-commands"],
-  drawer: ["commands"],
+  drawer: ["slot-commands"],
   "lease-errors": ["exits-release"],
 };
 
@@ -144,22 +142,12 @@ const SLOTS_DESKTOP_SCREENSHOT = path.join(
 const SLOTS_NARROW_SCREENSHOT = path.join(NOTES_SCREENS, "slots-narrow.png");
 const EXITS_DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "exits-desktop.png");
 const EXITS_NARROW_SCREENSHOT = path.join(NOTES_SCREENS, "exits-390.png");
-const COMMANDS_DESKTOP_SCREENSHOT = path.join(
-  NOTES_SCREENS,
-  "commands-desktop.png",
-);
-const COMMANDS_NARROW_SCREENSHOT = path.join(
-  NOTES_SCREENS,
-  "commands-390.png",
-);
 const ACCEPTANCE_DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "10-desktop.png");
 const ACCEPTANCE_DRAWER_SCREENSHOT = path.join(NOTES_SCREENS, "10-narrow-drawer.png");
 const CONFIG_DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "config-desktop.png");
 const CONFIG_NARROW_SCREENSHOT = path.join(NOTES_SCREENS, "config-390.png");
-const FIX_INSPECTOR_TIMELINE_SCREENSHOT = path.join(
-  NOTES_SCREENS,
-  "fix-inspector-timeline.png",
-);
+const CONFIG_PROXY_SCREENSHOT = path.join(NOTES_SCREENS, "config-proxy-health.png");
+const CONFIG_REMOVE_SCREENSHOT = path.join(NOTES_SCREENS, "config-remove-dialog.png");
 const FIX_DESKTOP_SCREENSHOT = path.join(NOTES_SCREENS, "fix-desktop.png");
 const CONFIG_HOLD_MINUTES = "61";
 const DRAWER_LABEL = "Navigation";
@@ -990,6 +978,11 @@ interface BrowserOutcome {
 async function driveBrowser(): Promise<BrowserOutcome> {
   mkdirSync(path.dirname(SCREENSHOT), { recursive: true });
   mkdirSync(NOTES_SCREENS, { recursive: true });
+  // Remove retired Commands screenshots so the refreshed set cannot carry a
+  // stale Commands Destination or Recent commands capture.
+  for (const retired of ["commands-desktop.png", "commands-390.png", "fix-inspector-timeline.png"]) {
+    rmSync(path.join(NOTES_SCREENS, retired), { force: true });
+  }
 
   // State shared across steps: the outcome lines main() reports, the stamp
   // anchors whose stamps land in a later step, and the lease cells the
@@ -1049,9 +1042,9 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       assert.deepEqual(await rowOrder(), expected, label);
     };
 
-  // A step picked on its own starts from wherever login landed (#/commands),
-  // not from the previous step's destination. Navigating only when the
-  // step's marker is absent keeps the full run's path untouched.
+  // A step picked on its own starts from wherever login landed (#/commands
+  // falls back to Slots), not from the previous step's destination. Navigating
+  // only when the step's marker is absent keeps the full run's path untouched.
   const ensureOnDestination = async (
     destination: string,
     presentSelector: string,
@@ -1082,9 +1075,9 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   async function stepLogin(): Promise<void> {
   // A named session keeps this run out of every other browser on the machine;
   // the name is unique per run, so there is no stale session to close first.
-  // Open on the Commands deep link (ticket 10): after login the cockpit must
-  // land there, and the signed-out screen is measured first at phone width
-  // (tickets 15/06).
+  // Open on the retired #/commands deep link: after login the cockpit must
+  // fall back to Slots, and the signed-out screen is measured first at phone
+  // width (tickets 15/06).
   await ab(["open", `${base}/#/commands`]);
   await ab(["set", "viewport", "390", "844"]);
   browserOpened = true;
@@ -1199,28 +1192,37 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     "typing did not clear the login error banner",
   );
   await ab(["find", "testid", "login-submit", "click"]);
-  // Ticket 10: the #/commands deep link the run opened on lands on Commands
-  // after login, and the hash is still the deep link.
+  // The retired #/commands deep link lands on Slots instead of a Commands screen.
   await browserWait(
-    '[data-testid="command-status"], [data-testid="commands-empty"]',
-    "the #/commands deep link did not land on the Commands destination",
+    `[data-testid="slot-row-${SLOT}"]`,
+    "the #/commands deep link did not fall back to the Slots destination",
     30_000,
   );
   assert.equal(
     JSON.parse(await ab(["eval", "String(location.hash)"])) as string,
     "#/commands",
-    "landing on Commands via the deep link did not keep the #/commands hash",
+    "the unknown #/commands hash did not stay unknown while Slots rendered",
+  );
+  assert.equal(
+    (await ab(["get", "count", '[data-testid="destination-commands"]'])).trim(),
+    "0",
+    "the retired Commands destination still exists in navigation",
+  );
+  assert.equal(
+    (await ab(["get", "count", '[data-testid="commands-empty"]'])).trim(),
+    "0",
+    "the retired Commands screen rendered",
   );
   }
 
   async function stepHashNav(): Promise<void> {
-  // A reload with the hash retains the destination (the harness reloads the
-  // real page; the session cookie keeps the cockpit signed in).
+  // A reload with the unknown #/commands hash still falls back to Slots (the
+  // harness reloads the real page; the session cookie keeps it signed in).
   const hashStart = Date.now();
   await ab(["reload"]);
   await browserWait(
-    '[data-testid="command-status"], [data-testid="commands-empty"]',
-    "reloading with #/commands did not retain the Commands destination",
+    `[data-testid="slot-row-${SLOT}"]`,
+    "reloading with #/commands did not land on the Slots destination",
     30_000,
   );
   assert.equal(
@@ -1229,6 +1231,40 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     "reloading with the hash did not retain #/commands",
   );
   // Clicking a rail destination updates the hash...
+  await ab(["find", "testid", "destination-exits", "click"]);
+  await browserWait(
+    '[data-testid="exit-slot-filter"]',
+    "the Exits destination did not render from the rail",
+    30_000,
+  );
+  assert.equal(
+    JSON.parse(await ab(["eval", "String(location.hash)"])) as string,
+    "#/exits",
+    "clicking the Exits rail destination did not set the #/exits hash",
+  );
+  // ...and the harness's real Back/Forward moves between the destinations.
+  await ab(["back"]);
+  await browserWait(
+    `[data-testid="slot-row-${SLOT}"]`,
+    "browser Back did not return to the Slots fallback for #/commands",
+    30_000,
+  );
+  assert.equal(
+    JSON.parse(await ab(["eval", "String(location.hash)"])) as string,
+    "#/commands",
+    "browser Back did not restore the #/commands hash",
+  );
+  await ab(["forward"]);
+  await browserWait(
+    '[data-testid="exit-slot-filter"]',
+    "browser Forward did not return to the Exits destination",
+    30_000,
+  );
+  assert.equal(
+    JSON.parse(await ab(["eval", "String(location.hash)"])) as string,
+    "#/exits",
+    "browser Forward did not restore the #/exits hash",
+  );
   await ab(["find", "testid", "destination-slots", "click"]);
   await browserWait(
     `[data-testid="slot-row-${SLOT}"]`,
@@ -1239,29 +1275,6 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     JSON.parse(await ab(["eval", "String(location.hash)"])) as string,
     "#/slots",
     "clicking the Slots rail destination did not set the #/slots hash",
-  );
-  // ...and the harness's real Back/Forward move between the two destinations.
-  await ab(["back"]);
-  await browserWait(
-    '[data-testid="command-status"], [data-testid="commands-empty"]',
-    "browser Back did not return to the Commands destination",
-    30_000,
-  );
-  assert.equal(
-    JSON.parse(await ab(["eval", "String(location.hash)"])) as string,
-    "#/commands",
-    "browser Back did not restore the #/commands hash",
-  );
-  await ab(["forward"]);
-  await browserWait(
-    `[data-testid="slot-row-${SLOT}"]`,
-    `browser Forward did not return to the Slots destination`,
-    30_000,
-  );
-  assert.equal(
-    JSON.parse(await ab(["eval", "String(location.hash)"])) as string,
-    "#/slots",
-    "browser Forward did not restore the #/slots hash",
   );
   stamp("log in", loginStart);
   stamp("hash deep link, reload retention, and Back/Forward", hashStart);
@@ -1706,11 +1719,16 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   }
 
   async function stepDestinations(): Promise<void> {
-  // Every destination is one click from the rail.
-  await ab(["find", "testid", "destination-commands", "click"]);
+  // Only Slots, Exits and Config remain; every one is one click from the rail.
+  assert.equal(
+    (await ab(["get", "count", '[data-testid="destination-commands"]'])).trim(),
+    "0",
+    "the retired Commands destination is still in the navigation",
+  );
+  await ab(["find", "testid", "destination-exits", "click"]);
   await browserWait(
-    '[data-testid="command-status"], [data-testid="commands-empty"]',
-    "the Commands destination did not render",
+    '[data-testid="exit-slot-filter"]',
+    "the Exits destination did not render",
     20_000,
   );
   await ab(["find", "testid", "destination-config", "click"]);
@@ -1963,20 +1981,41 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     stamp("start trigger settles into Dispatch again", startStart);
   }
   const inspectorText = await browserText('[data-testid="slot-detail"]');
-  for (const expected of [
-    "Recent commands",
-    "stop",
-    "acked",
-    "stopped by scenario",
-    "start",
-    "workflow dispatched",
-  ]) {
+  assert.equal(
+    inspectorText.includes("Recent commands"),
+    false,
+    `the Slot Inspector still shows Recent commands: ${inspectorText.replace(/\s+/g, " ")}`,
+  );
+  if (!production) {
+    const commandLog = await api<{
+      commands: Array<{
+        action: string;
+        slot: string | null;
+        status: string;
+        result: string | null;
+      }>;
+    }>("/v1/snapshot");
     assert.ok(
-      inspectorText.includes(expected),
-      `the inspector's recent commands are missing ${JSON.stringify(expected)}: ${inspectorText.replace(/\s+/g, " ")}`,
+      commandLog.commands.some(
+        command =>
+          command.slot === SLOT &&
+          command.action === "stop" &&
+          command.status === "acked" &&
+          command.result === ACK_RESULT,
+      ),
+      "the server Command log is missing the acked stop",
+    );
+    assert.ok(
+      commandLog.commands.some(
+        command =>
+          command.slot === SLOT &&
+          command.action === "start" &&
+          command.result === "workflow dispatched",
+      ),
+      "the server Command log is missing the dispatched start",
     );
   }
-  stamp("start dispatched, desired running, commands listed", startStart);
+  stamp("start dispatched, desired running, server Command log recorded", startStart);
 
   // Ticket 30 mechanism: Enter in a Start field submits exactly once, with
   // the value typed into that field. The snapshot's command log is the count:
@@ -2040,19 +2079,6 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     );
     stamp("Enter in a Start field submits once with the entered value", enterProofStart);
   }
-
-  // The full command timeline appears in miniature inside the inspector. Scroll
-  // the inspector to its recent commands before capturing it for review.
-  await ab([
-    "eval",
-    "(() => { const panel = document.querySelector('[data-testid=\"slot-detail\"]'); if (panel) panel.scrollTop = panel.scrollHeight; return true; })()",
-  ]);
-  await ab(["screenshot", FIX_INSPECTOR_TIMELINE_SCREENSHOT]);
-  assertScreenshotHasPixels(FIX_INSPECTOR_TIMELINE_SCREENSHOT);
-  await ab([
-    "eval",
-    "(() => { const panel = document.querySelector('[data-testid=\"slot-detail\"]'); if (panel) panel.scrollTop = 0; return true; })()",
-  ]);
 
   // The start popover's fields belong to one slot. Editing slot-0 and then
   // opening slot-1 must show slot-1's prefill, not the previous edit.
@@ -2172,68 +2198,6 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   }
   }
 
-  async function stepCommands(): Promise<void> {
-  // Commands is the operator's audit trail: both commands issued above must be
-  // there with the server's status, the runner's result and who issued them.
-  const commandsStart = Date.now();
-  await ab(["find", "testid", "destination-commands", "click"]);
-  await browserWait(
-    '[data-testid="command-status"]',
-    "the Commands timeline rendered no command rows",
-    20_000,
-  );
-  const commandRows = JSON.parse(
-    JSON.parse(
-      await ab([
-        "eval",
-        `JSON.stringify(Array.from(document.querySelectorAll('[data-testid="command-row"]'), row => ({ text: row.textContent ?? "", datetime: row.querySelector("time")?.getAttribute("datetime") ?? null })))`,
-      ]),
-    ) as string,
-  ) as { text: string; datetime: string | null }[];
-
-  const timelineHas = (action: string, result: string): boolean =>
-    commandRows.some(
-      row =>
-        row.datetime !== null &&
-        !Number.isNaN(Date.parse(row.datetime)) &&
-        row.text.includes(SLOT) &&
-        row.text.includes(action) &&
-        row.text.includes(result) &&
-        row.text.includes("ui"),
-    );
-
-  assert.ok(
-    commandRows.some(
-      row =>
-        row.text.includes(SLOT) &&
-        row.text.includes("stop") &&
-        row.text.includes("acked") &&
-        row.text.includes(ACK_RESULT),
-    ),
-    `the Commands timeline is missing the acked stop and its result: ${JSON.stringify(commandRows)}`,
-  );
-  assert.ok(
-    timelineHas("stop", ACK_RESULT),
-    `the stop row does not show time, action, slot, issuer, status and result: ${JSON.stringify(commandRows)}`,
-  );
-  assert.ok(
-    commandRows.some(
-      row =>
-        row.text.includes(SLOT) &&
-        row.text.includes("start") &&
-        row.text.includes("workflow dispatched"),
-    ),
-    `the Commands timeline is missing the dispatched start: ${JSON.stringify(commandRows)}`,
-  );
-  assert.ok(
-    timelineHas("start", "workflow dispatched"),
-    `the start row does not show time, action, slot, issuer, status and result: ${JSON.stringify(commandRows)}`,
-  );
-  stamp("commands timeline shows the stop and start", commandsStart);
-  await ab(["screenshot", COMMANDS_DESKTOP_SCREENSHOT]);
-  assertScreenshotHasPixels(COMMANDS_DESKTOP_SCREENSHOT);
-  }
-
   async function stepConfig(): Promise<void> {
   // Config: change one default and save it from the row itself. In production
   // the panel is checked without touching the live configuration.
@@ -2244,6 +2208,29 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     "the Config destination did not render its inventory panel",
     20_000,
   );
+  await ab(["find", "role", "button", "click", "--name", "Proxy health"]);
+  await browserWait(
+    '[data-testid="config-proxy-health"]',
+    "the Proxy health section did not render",
+    20_000,
+  );
+  await browserWait(
+    '[data-testid="config-proxy-health-summary"]',
+    "the Proxy health summary did not render",
+    20_000,
+  );
+  const proxySummaryText = await browserText(
+    '[data-testid="config-proxy-health-summary"]',
+  );
+  for (const expected of ["Known-good:", "Cooling:", "Total:"]) {
+    assert.ok(
+      proxySummaryText.includes(expected),
+      `the Proxy health summary is missing ${JSON.stringify(expected)}: ${proxySummaryText}`,
+    );
+  }
+  assert.equal(proxySummaryText.includes("://"), false, "the summary leaked a full proxy URL");
+  await ab(["screenshot", CONFIG_PROXY_SCREENSHOT]);
+  assertScreenshotHasPixels(CONFIG_PROXY_SCREENSHOT);
   await ab(["find", "role", "button", "click", "--name", "Defaults"]);
   await browserWait(
     '[data-testid="config-default-hold-minutes-edit"]',
@@ -2505,6 +2492,87 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       10_000,
     );
     stamp("config typing survives inventory changes and row-scoped saves", configStart);
+
+    // Permanent removal: the dialog and toast describe Runner stop and workflow
+    // cancellation, the row disappears from Config and Slots, and add-slot can
+    // bring it back without a reload.
+    const removalStart = Date.now();
+    await ab(["find", "role", "button", "click", "--name", "Inventory"]);
+    await browserWait(
+      '[data-testid="config-remove-slot-9"]',
+      "the added slot-9 row did not render for the removal check",
+      20_000,
+    );
+    await ab(["find", "testid", "config-remove-slot-9", "click"]);
+    await browserWait(
+      '[data-testid="confirm-remove-slot"]',
+      "the removal confirmation dialog did not open",
+      10_000,
+    );
+    const dialogText = await browserText('[data-testid="confirm-remove-slot"]');
+    for (const expected of [
+      "permanently removes it from inventory",
+      "Snapshot row disappears",
+      "attached Runner is stopped",
+      "workflow run is cancelled",
+    ]) {
+      assert.ok(
+        dialogText.includes(expected),
+        `the removal dialog is missing ${JSON.stringify(expected)}: ${dialogText.replace(/\s+/g, " ")}`,
+      );
+    }
+    assert.equal(dialogText.includes("stays stopped"), false);
+    assert.equal(dialogText.includes("supervisor cycles"), false);
+    await ab(["screenshot", CONFIG_REMOVE_SCREENSHOT]);
+    assertScreenshotHasPixels(CONFIG_REMOVE_SCREENSHOT);
+    await ab(["find", "role", "button", "click", "--name", "Remove slot"]);
+    await browserWaitFn(
+      `document.querySelector('[data-testid="config-remove-slot-9"]') === null`,
+      15_000,
+      "the removed slot row stayed in the Config editor",
+    );
+    await browserWaitFn(
+      `document.body.innerText.includes("slot-9 removed permanently") && document.body.innerText.includes("workflow run is cancelled")`,
+      10_000,
+      "the permanent removal toast did not render",
+    );
+    await ab(["find", "testid", "destination-slots", "click"]);
+    await browserWait(
+      `[data-testid="slot-row-${SLOT}"]`,
+      "the Slots destination did not return after slot removal",
+      20_000,
+    );
+    assert.equal(
+      (await ab(["get", "count", '[data-testid="slot-row-slot-9"]'])).trim(),
+      "0",
+      "the removed slot row stayed in the Slots table",
+    );
+    await ab(["find", "testid", "destination-config", "click"]);
+    await browserWait(
+      '[data-testid="config-add-slot"]',
+      "the Config destination did not return after removal",
+      20_000,
+    );
+    await ab(["find", "role", "button", "click", "--name", "Inventory"]);
+    await browserWait(
+      '[data-testid="config-slot-input"]',
+      "the Inventory panel did not render for the add-back check",
+      20_000,
+    );
+    await fillInput('[data-testid="config-slot-input"]', "slot-9");
+    await ab(["find", "testid", "config-add-slot", "click"]);
+    await browserWait(
+      '[data-testid="config-remove-slot-9"]',
+      "adding slot-9 back did not restore its Config row",
+      20_000,
+    );
+    await ab(["find", "testid", "destination-slots", "click"]);
+    await browserWait(
+      '[data-testid="slot-row-slot-9"]',
+      "the re-added slot-9 row did not return to Slots",
+      20_000,
+    );
+    stamp("slot removal wording, disappearance and add back", removalStart);
   }
   }
 
@@ -2572,11 +2640,6 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       label: "Exits",
     },
     {
-      destination: "commands",
-      marker: '[data-testid="command-status"]',
-      label: "Commands",
-    },
-    {
       destination: "config",
       marker: '[data-testid="config-default-hold-minutes-edit"]',
       label: "Config",
@@ -2630,35 +2693,6 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       assert.ok(
         exitFit.ok,
         `the 390-wide exit table scrolls sideways: ${JSON.stringify(exitFit)}`,
-      );
-    }
-    if (entry.destination === "commands") {
-      // The command rows must not push the timeline past the phone's
-      // content width; the region and every ancestor up to the page must fit.
-      await ab(["screenshot", COMMANDS_NARROW_SCREENSHOT]);
-      assertScreenshotHasPixels(COMMANDS_NARROW_SCREENSHOT);
-      const commandsFit = JSON.parse(
-        JSON.parse(
-          await ab([
-            "eval",
-            `JSON.stringify((() => {
-              const row = document.querySelector('[data-testid="command-row"]');
-              if (!row) return {ok: false, why: 'command rows missing'};
-              const region = row.parentElement ?? row;
-              const offenders = [];
-              for (let node = row; node !== null; node = node.parentElement) {
-                if (node.scrollWidth > node.clientWidth + 1) {
-                  offenders.push(node.tagName.toLowerCase() + ' ' + node.scrollWidth + '>' + node.clientWidth);
-                }
-              }
-              return {ok: offenders.length === 0, scrollWidth: region.scrollWidth, clientWidth: region.clientWidth, offenders};
-            })())`,
-          ]),
-        ) as string,
-      ) as { ok: boolean; why?: string; offenders?: string[] };
-      assert.ok(
-        commandsFit.ok,
-        `the 390-wide commands timeline overflows horizontally: ${JSON.stringify(commandsFit)}`,
       );
     }
     if (entry.destination === "config") {
@@ -2811,7 +2845,6 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     "exits-fit": stepExitsFit,
     destinations: stepDestinations,
     "slot-commands": stepSlotCommands,
-    commands: stepCommands,
     config: stepConfig,
     drawer: stepDrawer,
     "lease-errors": stepLeaseErrors,

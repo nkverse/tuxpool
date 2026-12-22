@@ -14,6 +14,7 @@
  * `package.json` is 180 s to leave margin over that runtime.
  */
 import assert from "node:assert/strict";
+import net from "node:net";
 import test from "node:test";
 
 import type { BucketState } from "./bucket.ts";
@@ -3444,6 +3445,87 @@ test("a refill that spends the last Change rotates in the same tick and reports 
       heldFor(started, result.reports) < 300,
       "the decision ran in the same tick as the purchase",
     );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("runner reports the selected proxy key and outcome when the bucket read fails", async () => {
+  const reports: RunnerReport[] = [];
+  const proxy = {
+    protocol: "socks5" as const,
+    host: "192.0.2.200",
+    port: 1080,
+    username: "secret-user",
+    password: "secret-pass",
+  };
+  const result = await runSlot({
+    email: EMAIL,
+    password: PASSWORD,
+    roots: 1,
+    branch: 1,
+    country: "any",
+    holdMinutes: 0,
+    proxy,
+    bucketReader: async () => {
+      throw new Error("proxy refused the connection");
+    },
+    report: (report) => reports.push(report),
+    log: () => {},
+  });
+  assert.equal(result.reason, "bucket-unreadable");
+  const last = reports.at(-1);
+  assert.equal(last?.proxyKey, "socks5:192.0.2.200:1080");
+  assert.equal(last?.proxyOutcome, "bucket-unreadable");
+  const serialized = JSON.stringify(reports);
+  assert.equal(serialized.includes("secret-user"), false);
+  assert.equal(serialized.includes("secret-pass"), false);
+});
+
+test("an egress-ip-reused bucket reports its proxy outcome as hard-cooldown feedback", async () => {
+  const reports: RunnerReport[] = [];
+  const result = await runSlot({
+    email: EMAIL,
+    password: PASSWORD,
+    roots: 1,
+    branch: 1,
+    country: "any",
+    holdMinutes: 0,
+    proxy: { protocol: "http", host: "192.0.2.201", port: 3128 },
+    bucketReader: async () => ({ ...idleBucket(), changesUsed: 10, changesLimit: 10 }),
+    report: (report) => reports.push(report),
+    log: () => {},
+  });
+  assert.equal(result.reason, "egress-ip-reused");
+  const last = reports.at(-1);
+  assert.equal(last?.proxyKey, "http:192.0.2.201:3128");
+  assert.equal(last?.proxyOutcome, "egress-ip-reused");
+});
+
+
+test("repeated root login failures report the root-login-failed proxy outcome", async () => {
+  const relay = await FakeRelay.start({ changes: distinctChanges(2), tunnelHosts: TUNNELS });
+  const probeServer = net.createServer();
+  await new Promise<void>((resolve) => probeServer.listen(0, "127.0.0.1", () => resolve()));
+  const address = probeServer.address();
+  const closedPort =
+    address !== null && typeof address === "object" ? address.port : 1;
+  await new Promise<void>((resolve) => probeServer.close(() => resolve()));
+  try {
+    const reports: RunnerReport[] = [];
+    const result = await runSlot({
+      ...slotOptions(relay, {
+        roots: 2,
+        branch: 1,
+        proxy: { protocol: "socks5", host: "127.0.0.1", port: closedPort },
+      }),
+      report: (report) => reports.push(report),
+    });
+    assert.equal(result.reason, "build-failed");
+    assert.equal(result.changesSpent, 0);
+    const last = reports.at(-1);
+    assert.equal(last?.proxyKey, `socks5:127.0.0.1:${closedPort}`);
+    assert.equal(last?.proxyOutcome, "root-login-failed");
   } finally {
     await relay.close();
   }

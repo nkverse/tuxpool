@@ -20,9 +20,11 @@ import {
   buildDispatchInputs,
   defaultPoolConfig,
   migrateLegacyDefaultPoolConfig,
+  normalizeProxySettings,
   validateCountry,
   validatePoolConfig,
   validateStartParams,
+  withProxyDefaults,
   withSpawnDefaults,
   type PoolConfig,
 } from "../pool/config.ts";
@@ -106,6 +108,16 @@ import {
   type LeaseAssignment,
   type LeaseDemand,
 } from "./leases.ts";
+import {
+  applyProxyVerdict,
+  applyRunnerProxyOutcome,
+  parseProxyVerdictBatch,
+  proxyCandidatesForSweep,
+  proxyHealthSummary,
+  pruneProxyRecords,
+  readStoredProxyRecords,
+  type StoredProxyRecord,
+} from "./proxy-memory.ts";
 
 export interface PoolEnv {
   POOL: DurableObjectNamespace;
@@ -231,6 +243,10 @@ interface StoredState {
    * purposes until the window passes.
    */
   recentRootIps: Array<{ ip: string; at: number }>;
+  /** Credential-free proxy health memory; older documents have none. */
+  proxies: Record<string, StoredProxyRecord>;
+  /** Slots hard-deleted from inventory: late runners for these are refused. */
+  removedSlots: Record<string, number>;
 }
 
 interface SocketAttachment {
@@ -300,6 +316,8 @@ const emptyState = (): StoredState => ({
   spawnLedger: emptyRunnerMinutesLedger(Date.now()),
   rootYieldObservations: [],
   recentRootIps: [],
+  proxies: {},
+  removedSlots: {},
 });
 
 /** Hard bound on the recent-IP history; the window prunes by age first. */
@@ -374,6 +392,11 @@ export class PoolObject implements DurableObject {
       this.slotActors.clear();
       this.reconcileSockets();
       this.restoreDemands();
+      pruneProxyRecords(
+        this.state.proxies,
+        normalizeProxySettings(this.config().proxies),
+        Date.now(),
+      );
       this.loaded = true;
       await this.persist();
     });
@@ -412,6 +435,8 @@ export class PoolObject implements DurableObject {
       spawnLedger: readSpawnLedger(stored.spawnLedger, now),
       rootYieldObservations: readRootYieldObservations(stored.rootYieldObservations),
       recentRootIps: readRecentRootIps(stored.recentRootIps, now),
+      proxies: readStoredProxyRecords(stored.proxies),
+      removedSlots: readRemovedSlots(stored.removedSlots),
     };
   }
 
@@ -424,7 +449,11 @@ export class PoolObject implements DurableObject {
     for (const socket of this.ctx.getWebSockets()) {
       if (this.closingSockets.has(socket)) continue;
       const attachment = this.attachmentFor(socket);
-      if (attachment?.role === "runner" && attachment.slot !== null) {
+      if (
+        attachment?.role === "runner" &&
+        attachment.slot !== null &&
+        this.slotAvailable(attachment.slot)
+      ) {
         live.set(attachment.slot, attachment.socketId);
       }
     }
@@ -597,6 +626,13 @@ export class PoolObject implements DurableObject {
       if (request.method === "PUT") return this.handleConfig(request);
     }
 
+    if (
+      (path === "/proxy-candidates" || path === "/proxies/candidates") &&
+      request.method === "GET"
+    ) {
+      return this.handleProxyCandidates(url);
+    }
+
     if (request.method !== "POST") return fail("method not allowed", 405);
 
     let body: unknown;
@@ -617,6 +653,9 @@ export class PoolObject implements DurableObject {
         return this.handleUnregister(body);
       case "/command":
         return this.handleCommand(request, body);
+      case "/proxy-verdicts":
+      case "/proxies/verdicts":
+        return this.handleProxyVerdicts(body);
       default:
         return fail("not found", 404);
     }
@@ -627,6 +666,9 @@ export class PoolObject implements DurableObject {
   private async handleRegister(body: unknown): Promise<Response> {
     const record = parseRecord((body as { record?: unknown } | null)?.record);
     if (record instanceof Response) return record;
+    if (!this.slotAvailable(record.slot)) {
+      return fail("register refused: slot is not configured");
+    }
     // The boundary refuses before anything is stored: a country mismatch is a
     // fact about the slot's request, not a refresh of an existing exit.
     const refusal = countryRefusal(record, this.state.slots[record.slot]?.country ?? null);
@@ -748,6 +790,15 @@ export class PoolObject implements DurableObject {
         changed = true;
       }
     }
+    if (
+      pruneProxyRecords(
+        this.state.proxies,
+        normalizeProxySettings(this.config().proxies),
+        now,
+      ).length > 0
+    ) {
+      changed = true;
+    }
     const configured = new Set(this.config().slots);
     const retention = Math.max(ttl * 2, SLOT_TTL_MS);
     for (const [slot, view] of Object.entries(this.state.slots)) {
@@ -807,8 +858,31 @@ export class PoolObject implements DurableObject {
     return {
       slots: [...stored.slots],
       defaults: { ...stored.defaults },
+      proxies: normalizeProxySettings(stored.proxies),
       updatedAt: stored.updatedAt,
     };
+  }
+
+  /** Prioritized proxy records for the authenticated sweep, credentials included. */
+  private handleProxyCandidates(_url: URL): Response {
+    const now = Date.now();
+    const settings = normalizeProxySettings(this.config().proxies);
+    return json(proxyCandidatesForSweep(this.state.proxies, settings, now));
+  }
+
+  /** Apply sweep or runner verdict reports to credential-free proxy memory. */
+  private async handleProxyVerdicts(body: unknown): Promise<Response> {
+    const verdicts = parseProxyVerdictBatch(body);
+    if (verdicts === null) return fail("verdict required");
+    const now = Date.now();
+    const settings = normalizeProxySettings(this.config().proxies);
+    for (const verdict of verdicts) {
+      applyProxyVerdict(this.state.proxies, verdict, settings, now);
+    }
+    const pruned = pruneProxyRecords(this.state.proxies, settings, now).length;
+    await this.persist();
+    this.broadcast();
+    return json({ ok: true, updated: verdicts.length, pruned });
   }
 
   private async handleConfig(request: Request): Promise<Response> {
@@ -838,6 +912,7 @@ export class PoolObject implements DurableObject {
         runnerMinutesReserveMinutes: input.defaults.runnerMinutesReserveMinutes,
         refillBudget: input.defaults.refillBudget,
       }),
+      proxies: normalizeProxySettings(input.proxies),
       // The server owns the timestamp; a client cannot backdate a write.
       updatedAt: now,
     };
@@ -847,10 +922,10 @@ export class PoolObject implements DurableObject {
   }
 
   /**
-   * Inventory diff. Adding a slot is intent only, so configuring inventory never
-   * spends a change. Removing a slot is also intent, plus a stop for a runner
-   * that is still attached; the stopped record stays so a supervisor cycle
-   * cannot resurrect the slot.
+   * Inventory diff. Adding a slot is intent only; removing one is a hard
+   * delete of its config entry, intent, runtime view, exits, leases, spawn
+   * ledger reservation and slot actor. An attached Runner still receives the
+   * existing stop Command so Command history records the removal.
    */
   private async applyConfig(
     current: PoolConfig,
@@ -864,6 +939,7 @@ export class PoolObject implements DurableObject {
 
     for (const slot of next.slots) {
       if (before.has(slot)) continue;
+      delete this.state.removedSlots[slot];
       // Adding a slot is intent only, and the runtime waits without a deadline
       // because nothing was dispatched.
       const accepted = this.applySlotTransition(slot, { type: "CONFIG_ADDED", at: now }, now);
@@ -880,34 +956,91 @@ export class PoolObject implements DurableObject {
 
     for (const slot of current.slots) {
       if (after.has(slot)) continue;
-      const sockets = this.runnerSockets(slot);
-      // A removal is intent, plus a stop for a runner that is still attached;
-      // an idle slot issues no command. The stopped record stays so a supervisor
-      // cycle cannot resurrect the slot.
-      const accepted = this.applySlotTransition(slot, { type: "CONFIG_REMOVED", at: now }, now);
-      if (!accepted) {
-        this.setDesired(slot, "stopped", now);
-        // An intent-only slot needs no view; one that exists is brought to rest.
-        const existing = this.state.slots[slot];
-        if (existing !== undefined) {
-          existing.runtime = "stopped";
-          existing.runtimeSince = now;
-          existing.deadlineAt = null;
-          existing.connected = false;
-          existing.lastSeen = now;
-          // This refusal path writes the view directly, so any live actor must
-          // be discarded rather than keeping a context the view no longer has.
-          this.slotActors.delete(slot);
-        }
-      }
-      if (sockets.length === 0) continue;
-      const command = this.newCommand("stop", slot, null, null, issuedBy, now);
-      this.deliver(command, now);
-      this.recordCommand(command);
+      await this.removeSlotEverywhere(slot, issuedBy, now);
     }
+    await this.cleanupStaleSlots(issuedBy, now);
 
     await this.persist();
     this.broadcast();
+  }
+
+  /** Every Slot name still referenced by Pool state outside the configured inventory. */
+  private staleSlotNames(configured: ReadonlySet<string>): string[] {
+    const names = new Set<string>();
+    for (const slot of Object.keys(this.state.slots)) names.add(slot);
+    for (const slot of Object.keys(this.state.desired)) names.add(slot);
+    for (const record of Object.values(this.state.exits)) names.add(record.slot);
+    for (const lease of this.state.leases) names.add(lease.slot);
+    for (const reservation of this.state.spawnLedger.reservations) {
+      names.add(reservation.slot);
+    }
+    for (const slot of this.slotActors.keys()) names.add(slot);
+    return [...names].filter(
+      (slot) => !configured.has(slot) && this.state.removedSlots[slot] === undefined,
+    );
+  }
+
+  /**
+   * Auto-clean stale Slot state whose name is absent from config.slots, using
+   * the same hard-delete path as an operator removal. Configured stopped Slots
+   * stay; Command history is never pruned.
+   */
+  private async cleanupStaleSlots(issuedBy: string, now: number): Promise<boolean> {
+    // A pool with no stored config yet has only synthetic defaults and may hold
+    // pre-config runtime slots; cleanup starts once a config is stored.
+    if (this.state.config === null) return false;
+    const configured = new Set(this.config().slots);
+    const stale = this.staleSlotNames(configured).filter(
+      (slot) => issuedBy !== "alarm" || /^slot-[a-z0-9-]{1,24}$/.test(slot),
+    );
+    for (const slot of stale) {
+      await this.removeSlotEverywhere(slot, issuedBy, now);
+    }
+    return stale.length > 0;
+  }
+
+  /**
+   * Hard-delete one Slot's entire Pool state. When a Runner socket is attached
+   * the existing stop Command is delivered and recorded first; every Lease on
+   * the Slot ends as `slot-gone`, and the Slot joins the removed-slot tombstone
+   * set so a late Runner cannot recreate it.
+   */
+  private async removeSlotEverywhere(
+    slot: string,
+    issuedBy: string,
+    now: number,
+  ): Promise<StoredCommand | null> {
+    const view = this.state.slots[slot];
+    const runId = view?.runId ?? null;
+    let stopCommand: StoredCommand | null = null;
+    if (this.runnerSockets(slot).length > 0) {
+      const command = this.newCommand("stop", slot, null, null, issuedBy, now);
+      this.deliver(command, now);
+      this.recordCommand(command);
+      stopCommand = command;
+    }
+    // Tombstone before awaiting the GitHub cancel so a late Runner cannot slip
+    // in during the network wait and recreate the Slot.
+    this.state.removedSlots[slot] = now;
+    await this.cancelSlotWorkflowRun(slot, runId);
+    this.loseSlotLeases(slot, "slot-gone");
+    for (const [key, record] of Object.entries(this.state.exits)) {
+      if (record.slot === slot) delete this.state.exits[key];
+    }
+    delete this.state.slots[slot];
+    delete this.state.desired[slot];
+    this.slotActors.delete(slot);
+    this.state.spawnLedger = releaseRunnerMinutes(this.state.spawnLedger, slot, now);
+    return stopCommand;
+  }
+
+  /**
+   * Whether a Slot may attach, report or accept a command. A hard-deleted Slot
+   * leaves a tombstone, so a late Runner cannot resurrect it; a Slot never
+   * removed from inventory keeps the permissive pre-existing shape.
+   */
+  private slotAvailable(slot: string): boolean {
+    return this.state.removedSlots[slot] === undefined;
   }
 
   private async handleUnregister(body: unknown): Promise<Response> {
@@ -969,6 +1102,13 @@ export class PoolObject implements DurableObject {
       issuedBy,
       now,
     );
+    if (command.slot !== null && !this.slotAvailable(command.slot)) {
+      this.failCommand(command, "slot is not configured");
+      this.recordCommand(command);
+      await this.persist();
+      this.broadcast();
+      return toWireCommand(command);
+    }
 
     switch (request.action) {
       case "start": {
@@ -1482,6 +1622,95 @@ export class PoolObject implements DurableObject {
     }
   }
 
+  /**
+   * Cancel the queued or in-progress workflow run correlated to a removed Slot.
+   * A stored run id is cancelled directly; otherwise the workflow's live runs
+   * are matched by their display title for this Slot only. Every failure is
+   * logged without credentials and never blocks removal.
+   */
+  private async cancelSlotWorkflowRun(slot: string, runId: string | null): Promise<void> {
+    const token = this.env.GITHUB_DISPATCH_TOKEN;
+    const repo = this.env.GITHUB_REPO;
+    if (token === undefined || token === "" || repo === undefined || repo === "") return;
+    const workflow = this.env.SLOT_WORKFLOW ?? "slot.yml";
+    const apiBase = (this.env.GITHUB_API_BASE ?? "https://api.github.com").replace(/\/+$/, "");
+    const headers = {
+      authorization: `Bearer ${token}`,
+      accept: "application/vnd.github+json",
+      "x-github-api-version": "2022-11-28",
+      "user-agent": "tuxpool-edge",
+    };
+    const cancel = async (id: string): Promise<void> => {
+      try {
+        const response = await this.githubFetch(
+          `${apiBase}/repos/${repo}/actions/runs/${encodeURIComponent(id)}/cancel`,
+          { method: "POST", headers },
+        );
+        if (!response.ok) {
+          console.error(`slot-cancel-failed slot=${slot} run=${id}: HTTP ${response.status}`);
+        }
+      } catch (error) {
+        console.error(
+          `slot-cancel-failed slot=${slot} run=${id}: ${
+            isAbortError(error) ? "timed out" : "network error"
+          }`,
+        );
+      }
+    };
+
+    const storedRunId = runId === null ? "" : runId.trim();
+    if (storedRunId !== "") {
+      await cancel(storedRunId);
+      return;
+    }
+
+    try {
+      const response = await this.githubFetch(
+        `${apiBase}/repos/${repo}/actions/workflows/${workflow}/runs?per_page=100`,
+        { method: "GET", headers },
+      );
+      if (!response.ok) {
+        console.error(`slot-cancel-failed slot=${slot}: run lookup HTTP ${response.status}`);
+        return;
+      }
+      const parsed = (await response.json()) as { workflow_runs?: unknown };
+      if (!Array.isArray(parsed.workflow_runs)) {
+        console.error(`slot-cancel-failed slot=${slot}: invalid run lookup body`);
+        return;
+      }
+      const workflowSlot = slot.replace(/^slot-/, "");
+      const matching: string[] = [];
+      for (const raw of parsed.workflow_runs) {
+        if (raw === null || typeof raw !== "object") continue;
+        const entry = raw as Record<string, unknown>;
+        const id =
+          typeof entry.id === "number"
+            ? String(entry.id)
+            : typeof entry.id === "string"
+              ? entry.id
+              : null;
+        const displayTitle =
+          typeof entry.display_title === "string"
+            ? entry.display_title
+            : typeof entry.name === "string"
+              ? entry.name
+              : "";
+        const status = typeof entry.status === "string" ? entry.status : "";
+        if (
+          id !== null &&
+          isSlotRunAlive({ displayTitle, status }, workflowSlot)
+        ) {
+          matching.push(id);
+        }
+      }
+      for (const id of matching) await cancel(id);
+    } catch (error) {
+      console.error(
+        `slot-cancel-failed slot=${slot}: ${isAbortError(error) ? "timed out" : "network error"}`,
+      );
+    }
+  }
+
   // --- sockets ------------------------------------------------------------
 
   private openSocket(request: Request): Response {
@@ -1505,6 +1734,10 @@ export class PoolObject implements DurableObject {
       demand: null,
     };
 
+    // A removed or unconfigured slot cannot resurrect through a late Runner.
+    if (role === "runner" && slot !== null && !this.slotAvailable(slot)) {
+      return fail("slot is not configured", 409);
+    }
     // A slot holds one runner. Refuse the second before accepting the upgrade so
     // the existing socket keeps ownership and the caller sees a clear 409.
     if (role === "runner" && slot !== null && this.runnerSocketEntries(slot).length > 0) {
@@ -1652,6 +1885,13 @@ export class PoolObject implements DurableObject {
           });
           return;
         }
+        if (!this.slotAvailable(parsed.report.slot)) {
+          this.send(ws, {
+            type: "error",
+            message: "slot is not configured",
+          });
+          return;
+        }
         const skipSlots = this.applyReport(parsed.report);
         await this.fulfillDemands(skipSlots);
         await this.persist();
@@ -1696,9 +1936,9 @@ export class PoolObject implements DurableObject {
         if (parsed.ok) {
           const now = Date.now();
           const slot = command.slot;
-          if (slot !== null && command.action === "stop") {
+          if (slot !== null && this.slotAvailable(slot) && command.action === "stop") {
             this.applySlotTransition(slot, { type: "COMMAND_ACKED", at: now }, now);
-          } else if (slot !== null && command.action === "drain") {
+          } else if (slot !== null && this.slotAvailable(slot) && command.action === "drain") {
             this.applySlotTransition(slot, { type: "DRAIN_ACKED", at: now }, now);
           }
           // Rotate leaves the runtime to the runner's own report.
@@ -2186,6 +2426,23 @@ export class PoolObject implements DurableObject {
         : 0;
     view.spawnDecision = readSpawnDecision(report.spawnDecision);
     view.runnerMinutes = readRunnerMinutes(report.runnerMinutes);
+    // A Runner's selected-proxy outcome is additive: older reports omit it and
+    // malformed keys or unknown outcomes are ignored without failing the report.
+    if (typeof report.proxyKey === "string" && typeof report.proxyOutcome === "string") {
+      const settings = normalizeProxySettings(this.config().proxies);
+      if (
+        applyRunnerProxyOutcome(
+          this.state.proxies,
+          report.proxyKey,
+          report.proxyOutcome,
+          report.changesSpent,
+          settings,
+          now,
+        )
+      ) {
+        pruneProxyRecords(this.state.proxies, settings, now);
+      }
+    }
     view.connected = true;
     view.connectedAt = view.connectedAt ?? now;
     view.lastSeen = now;
@@ -2294,6 +2551,11 @@ export class PoolObject implements DurableObject {
       },
       commands: this.state.commands.map(toWireCommand),
       config: this.config(),
+      proxyHealth: proxyHealthSummary(
+        this.state.proxies,
+        normalizeProxySettings(this.config().proxies),
+        now,
+      ),
       repo: this.env.GITHUB_REPO ?? "",
     };
   }
@@ -2552,7 +2814,8 @@ export class PoolObject implements DurableObject {
   async alarm(): Promise<void> {
     await this.prune(DEFAULT_EXIT_TTL_MS);
     const now = Date.now();
-    let changed = this.expireLeases(now);
+    let changed = await this.cleanupStaleSlots("alarm", now);
+    if (this.expireLeases(now)) changed = true;
     const justLost = new Set<string>();
 
     // One evidence read serves every awaiting slot that needs it in this pass.
@@ -2796,6 +3059,16 @@ function readAttachmentDemand(
   return { parallel: clampParallel(record.parallel, maxParallel), country };
 }
 
+/** Stored removed-slot tombstones; older documents have none. */
+function readRemovedSlots(value: unknown): Record<string, number> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return {};
+  const out: Record<string, number> = {};
+  for (const [slot, at] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof at === "number" && Number.isFinite(at)) out[slot] = at;
+  }
+  return out;
+}
+
 /**
  * A v1 slot has `phase` and no runtime. The operator's intent decides whether it
  * is lost (running) or stopped (stopped); every runner fact is preserved.
@@ -2939,7 +3212,11 @@ function readStoredConfig(value: unknown): PoolConfig | null {
   // constructor's persist then stores it, so the raise happens once.
   const migrated = migrateLegacyDefaultPoolConfig(config);
   // A document written before the spawn caps existed loads with them filled.
-  return { ...migrated, slots: [...migrated.slots], defaults: withSpawnDefaults(migrated.defaults) };
+  return withProxyDefaults({
+    ...migrated,
+    slots: [...migrated.slots],
+    defaults: withSpawnDefaults(migrated.defaults),
+  });
 }
 
 /** Validate a record at the boundary; storage must never hold a malformed exit. */

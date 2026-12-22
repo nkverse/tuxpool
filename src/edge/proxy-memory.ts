@@ -1,0 +1,518 @@
+/**
+ * Credential-free proxy identity and health memory for the Pool.
+ *
+ * Records are keyed by `protocol:host:port`. Credentials, when present, live
+ * only inside the Durable Object's stored record and are returned only to the
+ * authenticated sweep endpoint; snapshots, summaries and logs never see them.
+ */
+import type {
+  ProxyCandidateRecord,
+  ProxyHealthSummary,
+  ProxyRecordView,
+  ProxySettings,
+  ProxyStatus,
+  ProxyVerdict,
+} from "@tuxpool/protocol";
+
+const PROXY_VERDICTS: readonly ProxyVerdict[] = [
+  "unbanned",
+  "banned",
+  "spent",
+  "excluded",
+  "mismatch",
+  "slow",
+  "no-verdict",
+  "error",
+];
+
+export interface StoredProxyRecord {
+  key: string;
+  source: string | null;
+  protocol: "socks5" | "http";
+  host: string;
+  port: number;
+  username?: string;
+  password?: string;
+  country: string | null;
+  asnOrg: string | null;
+  asnClass: "consumer" | "hosting" | "unclassifiable" | null;
+  uptimePct: number | null;
+  rttMs: number | null;
+  lastSuccessAt: number | null;
+  lastFailureReason: string | null;
+  lastVerdict: string | null;
+  lastSeen: number;
+  cooldownUntil: number | null;
+}
+
+export interface ProxyVerdictInput {
+  key: string;
+  protocol: "socks5" | "http";
+  host: string;
+  port: number;
+  verdict: ProxyVerdict;
+  username?: string;
+  password?: string;
+  source?: string | null;
+  country?: string | null;
+  asnOrg?: string | null;
+  asnClass?: "consumer" | "hosting" | "unclassifiable" | null;
+  uptimePct?: number | null;
+  rttMs?: number | null;
+}
+
+function boundedString(value: unknown, max = 160): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed === "" ? null : trimmed.slice(0, max);
+}
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function validHost(host: string): boolean {
+  return host !== "" && !/[\s/@]/.test(host) && /^[A-Za-z0-9.:-]+$/.test(host);
+}
+
+function parseProtocol(value: unknown): "socks5" | "http" | null {
+  if (typeof value !== "string") return null;
+  const lower = value.trim().toLowerCase();
+  if (lower === "socks5" || lower === "socks5h") return "socks5";
+  if (lower === "http" || lower === "https") return "http";
+  return null;
+}
+
+/** Build the credential-free key `protocol:host:port`. */
+function makeProxyKey(
+  protocol: "socks5" | "http",
+  host: string,
+  port: number,
+): string {
+  return `${protocol}:${host}:${port}`;
+}
+
+/** Parse a credential-free key, rejecting any credential-looking text. */
+export function parseProxyKey(
+  key: string,
+): { protocol: "socks5" | "http"; host: string; port: number } | null {
+  const trimmed = key.trim();
+  if (trimmed === "" || trimmed.includes("@") || trimmed.includes("/")) return null;
+  const first = trimmed.indexOf(":");
+  const last = trimmed.lastIndexOf(":");
+  if (first === -1 || last <= first) return null;
+  const protocol = parseProtocol(trimmed.slice(0, first));
+  const host = trimmed.slice(first + 1, last);
+  const portText = trimmed.slice(last + 1);
+  if (protocol === null || !validHost(host)) return null;
+  if (!/^\d+$/.test(portText)) return null;
+  const port = Number(portText);
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) return null;
+  return { protocol, host, port };
+}
+
+function readVerdict(value: unknown): ProxyVerdict | null {
+  return typeof value === "string" && (PROXY_VERDICTS as readonly string[]).includes(value)
+    ? (value as ProxyVerdict)
+    : null;
+}
+
+function readAsnClass(value: unknown): ProxyVerdictInput["asnClass"] {
+  return value === "consumer" || value === "hosting" || value === "unclassifiable"
+    ? value
+    : null;
+}
+
+/** Normalize one verdict report; malformed keys or unknown verdicts are skipped. */
+export function parseProxyVerdict(value: unknown): ProxyVerdictInput | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const verdict = readVerdict(raw.verdict);
+  if (verdict === null) return null;
+
+  let parts = typeof raw.key === "string" ? parseProxyKey(raw.key) : null;
+  if (parts === null) {
+    const protocol = parseProtocol(raw.protocol);
+    const host = boundedString(raw.host);
+    const port = typeof raw.port === "number" ? raw.port : Number(raw.port);
+    if (
+      protocol !== null &&
+      host !== null &&
+      validHost(host) &&
+      Number.isInteger(port) &&
+      port >= 1 &&
+      port <= 65_535
+    ) {
+      parts = { protocol, host, port };
+    }
+  }
+  if (parts === null) return null;
+  const username = boundedString(raw.username);
+  const password = boundedString(raw.password);
+  return {
+    ...parts,
+    key: makeProxyKey(parts.protocol, parts.host, parts.port),
+    verdict,
+    ...(username === null ? {} : { username }),
+    ...(password === null ? {} : { password }),
+    source: boundedString(raw.source),
+    country: boundedString(raw.country, 64),
+    asnOrg: boundedString(raw.asnOrg),
+    asnClass: readAsnClass(raw.asnClass),
+    uptimePct: finiteNumber(raw.uptimePct),
+    rttMs: finiteNumber(raw.rttMs),
+  };
+}
+
+/** Read a single verdict report or a `{verdicts: [...]}` batch. */
+export function parseProxyVerdictBatch(value: unknown): ProxyVerdictInput[] | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  if (Array.isArray(raw.verdicts)) {
+    return raw.verdicts.flatMap((entry) => {
+      const parsed = parseProxyVerdict(entry);
+      return parsed === null ? [] : [parsed];
+    });
+  }
+  if (raw.verdict === undefined) return null;
+  const parsed = parseProxyVerdict(value);
+  return parsed === null ? [] : [parsed];
+}
+
+/** The effective status at `now` from the stored timestamps and settings. */
+export function proxyStatus(
+  record: StoredProxyRecord,
+  settings: ProxySettings,
+  now: number,
+): ProxyStatus {
+  if (record.cooldownUntil !== null && record.cooldownUntil > now) return "cooling";
+  if (
+    record.lastSuccessAt !== null &&
+    record.lastSuccessAt <= now &&
+    now - record.lastSuccessAt <= settings.knownGoodTtlMs
+  ) {
+    return "known-good";
+  }
+  return "untested";
+}
+
+/** Apply one verdict report to the map in place; returns the record key. */
+export function applyProxyVerdict(
+  records: Record<string, StoredProxyRecord>,
+  input: ProxyVerdictInput,
+  settings: ProxySettings,
+  now: number,
+): void {
+  const existing = records[input.key];
+  const record: StoredProxyRecord = existing ?? {
+    key: input.key,
+    source: null,
+    protocol: input.protocol,
+    host: input.host,
+    port: input.port,
+    country: null,
+    asnOrg: null,
+    asnClass: null,
+    uptimePct: null,
+    rttMs: null,
+    lastSuccessAt: null,
+    lastFailureReason: null,
+    lastVerdict: null,
+    lastSeen: now,
+    cooldownUntil: null,
+  };
+  if (input.username !== undefined) record.username = input.username;
+  if (input.password !== undefined) record.password = input.password;
+  if (input.source !== undefined && input.source !== null) record.source = input.source;
+  if (input.country !== undefined) record.country = input.country;
+  if (input.asnOrg !== undefined) record.asnOrg = input.asnOrg;
+  if (input.asnClass !== undefined) record.asnClass = input.asnClass;
+  if (input.uptimePct !== undefined) record.uptimePct = input.uptimePct;
+  if (input.rttMs !== undefined) record.rttMs = input.rttMs;
+  record.lastSeen = now;
+  record.lastVerdict = input.verdict;
+
+  switch (input.verdict) {
+    case "unbanned":
+      record.lastSuccessAt = now;
+      record.lastFailureReason = null;
+      record.cooldownUntil = null;
+      break;
+    case "banned":
+    case "spent":
+      record.cooldownUntil = now + settings.hardCooldownMs;
+      record.lastFailureReason = input.verdict;
+      break;
+    case "error":
+    case "slow":
+    case "no-verdict":
+    case "mismatch":
+      record.cooldownUntil = now + settings.softCooldownMs;
+      record.lastFailureReason = input.verdict;
+      break;
+    case "excluded":
+      // An observation caused by a Slot's previous Bucket, not a proxy fault.
+      break;
+  }
+  records[input.key] = record;
+}
+
+/** Remove idle and surplus records in place; returns the removed keys. */
+export function pruneProxyRecords(
+  records: Record<string, StoredProxyRecord>,
+  settings: ProxySettings,
+  now: number,
+): string[] {
+  const removed: string[] = [];
+  for (const [key, record] of Object.entries(records)) {
+    if (now - record.lastSeen > settings.retentionMs) {
+      delete records[key];
+      removed.push(key);
+    }
+  }
+  const remaining = Object.values(records);
+  if (remaining.length <= settings.maxRecords) return removed;
+  const usefulness: Record<ProxyStatus, number> = {
+    cooling: 0,
+    untested: 1,
+    "known-good": 2,
+  };
+  remaining.sort((left, right) => {
+    const rank =
+      usefulness[proxyStatus(left, settings, now)] - usefulness[proxyStatus(right, settings, now)];
+    if (rank !== 0) return rank;
+    return left.lastSeen - right.lastSeen || left.key.localeCompare(right.key);
+  });
+  for (const record of remaining.slice(0, remaining.length - settings.maxRecords)) {
+    delete records[record.key];
+    removed.push(record.key);
+  }
+  return removed;
+}
+
+function toView(
+  record: StoredProxyRecord,
+  settings: ProxySettings,
+  now: number,
+): ProxyRecordView {
+  return {
+    key: record.key,
+    source: record.source,
+    protocol: record.protocol,
+    host: record.host,
+    port: record.port,
+    country: record.country,
+    asnOrg: record.asnOrg,
+    asnClass: record.asnClass,
+    uptimePct: record.uptimePct,
+    rttMs: record.rttMs,
+    lastSuccessAt: record.lastSuccessAt,
+    lastFailureReason: record.lastFailureReason,
+    lastVerdict: record.lastVerdict,
+    lastSeen: record.lastSeen,
+    cooldownUntil: record.cooldownUntil,
+    status: proxyStatus(record, settings, now),
+  };
+}
+
+/** Credential-free summary for snapshots and the cockpit. */
+export function proxyHealthSummary(
+  records: Record<string, StoredProxyRecord>,
+  settings: ProxySettings,
+  now: number,
+): ProxyHealthSummary {
+  const views = Object.values(records)
+    .filter((record) => now - record.lastSeen <= settings.retentionMs)
+    .map((record) => toView(record, settings, now))
+    .sort((left, right) => left.key.localeCompare(right.key));
+  const counts = { knownGood: 0, cooling: 0, untested: 0 };
+  for (const view of views) {
+    if (view.status === "known-good") counts.knownGood += 1;
+    else if (view.status === "cooling") counts.cooling += 1;
+    else counts.untested += 1;
+  }
+  return { counts, total: views.length, records: views };
+}
+
+/**
+ * Proxy records for the authenticated sweep, sorted known-good first. Cooling
+ * records are excluded from `records` but still named in `cooling` so the sweep
+ * can skip matching feed candidates before probing them.
+ */
+export function proxyCandidatesForSweep(
+  records: Record<string, StoredProxyRecord>,
+  settings: ProxySettings,
+  now: number,
+): { records: ProxyCandidateRecord[]; cooling: Array<{ key: string; cooldownUntil: number }> } {
+  const candidates: ProxyCandidateRecord[] = [];
+  const cooling: Array<{ key: string; cooldownUntil: number }> = [];
+  for (const record of Object.values(records)) {
+    if (now - record.lastSeen > settings.retentionMs) continue;
+    const view = toView(record, settings, now);
+    if (view.status === "cooling") {
+      if (view.cooldownUntil !== null) cooling.push({ key: view.key, cooldownUntil: view.cooldownUntil });
+      continue;
+    }
+    candidates.push({
+      ...view,
+      ...(record.username === undefined ? {} : { username: record.username }),
+      ...(record.password === undefined ? {} : { password: record.password }),
+    });
+  }
+  candidates.sort((left, right) => {
+    const leftGood = left.status === "known-good" ? 0 : 1;
+    const rightGood = right.status === "known-good" ? 0 : 1;
+    if (leftGood !== rightGood) return leftGood - rightGood;
+    const leftSeen = left.lastSuccessAt ?? left.lastSeen;
+    const rightSeen = right.lastSuccessAt ?? right.lastSeen;
+    return rightSeen - leftSeen || left.key.localeCompare(right.key);
+  });
+  cooling.sort((left, right) => left.key.localeCompare(right.key));
+  return { records: candidates, cooling };
+}
+
+
+const PROXY_FAILURE_OUTCOMES = new Set([
+  "hosting-banned",
+  "login-rejected",
+  "bucket-unreadable",
+  "root-login-failed",
+  "root-login-failure",
+  "repeated-root-login-failure",
+  "repeated-root-login-failures",
+  "login-failed",
+]);
+
+const PROXY_NEUTRAL_OUTCOMES = new Set([
+  "hold-complete",
+  "budget-exhausted",
+  "rotation",
+  "rotated",
+  "exhausted",
+  "exhaustion",
+  "saturated",
+  "saturation",
+  "draining",
+  "drained",
+  "stop-requested",
+  "cancelled",
+  "cancelled-removal",
+  "removal-cancelled",
+  "slot-gone",
+]);
+
+/**
+ * Apply a Runner's named proxy outcome. Success records known-good health,
+ * proxy/connectivity failures apply the runner failure cooldown, egress IP
+ * reuse applies the hard cooldown, and neutral Cycle endings do nothing.
+ */
+export function applyRunnerProxyOutcome(
+  records: Record<string, StoredProxyRecord>,
+  key: string,
+  outcome: string,
+  changesSpent: number,
+  settings: ProxySettings,
+  now: number,
+): boolean {
+  const parts = parseProxyKey(key);
+  if (parts === null) return false;
+  const lower = outcome.trim().toLowerCase();
+  if (lower === "success") {
+    applyProxyVerdict(
+      records,
+      {
+        ...parts,
+        key: makeProxyKey(parts.protocol, parts.host, parts.port),
+        verdict: "unbanned",
+        source: "runner",
+      },
+      settings,
+      now,
+    );
+    return true;
+  }
+  if (PROXY_NEUTRAL_OUTCOMES.has(lower)) return false;
+
+  let cooldownMs: number;
+  if (lower === "egress-ip-reused") {
+    cooldownMs = settings.hardCooldownMs;
+  } else if (lower === "build-failed") {
+    if (changesSpent !== 0) return false;
+    cooldownMs = settings.runnerFailureCooldownMs;
+  } else if (PROXY_FAILURE_OUTCOMES.has(lower)) {
+    cooldownMs = settings.runnerFailureCooldownMs;
+  } else {
+    return false;
+  }
+
+  const existing = records[makeProxyKey(parts.protocol, parts.host, parts.port)];
+  const record: StoredProxyRecord = existing ?? {
+    key: makeProxyKey(parts.protocol, parts.host, parts.port),
+    source: "runner",
+    protocol: parts.protocol,
+    host: parts.host,
+    port: parts.port,
+    country: null,
+    asnOrg: null,
+    asnClass: null,
+    uptimePct: null,
+    rttMs: null,
+    lastSuccessAt: null,
+    lastFailureReason: null,
+    lastVerdict: null,
+    lastSeen: now,
+    cooldownUntil: null,
+  };
+  record.lastSeen = now;
+  record.lastVerdict = lower;
+  record.lastFailureReason = lower;
+  record.cooldownUntil = now + cooldownMs;
+  records[record.key] = record;
+  return true;
+}
+
+function readStoredRecord(value: unknown): StoredProxyRecord | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const key = boundedString(raw.key, 300);
+  const parts = key === null ? null : parseProxyKey(key);
+  if (parts === null) return null;
+  const username = boundedString(raw.username);
+  const password = boundedString(raw.password);
+  const timestamp = (field: unknown): number | null =>
+    typeof field === "number" && Number.isFinite(field) ? field : null;
+  const numberOrNull = finiteNumber;
+  const record: StoredProxyRecord = {
+    key: key!,
+    source: boundedString(raw.source),
+    protocol: parts.protocol,
+    host: parts.host,
+    port: parts.port,
+    ...(username === null ? {} : { username }),
+    ...(password === null ? {} : { password }),
+    country: boundedString(raw.country, 64),
+    asnOrg: boundedString(raw.asnOrg),
+    asnClass: readAsnClass(raw.asnClass) ?? null,
+    uptimePct: numberOrNull(raw.uptimePct),
+    rttMs: numberOrNull(raw.rttMs),
+    lastSuccessAt: timestamp(raw.lastSuccessAt),
+    lastFailureReason: boundedString(raw.lastFailureReason),
+    lastVerdict: boundedString(raw.lastVerdict, 40),
+    lastSeen: timestamp(raw.lastSeen) ?? 0,
+    cooldownUntil: timestamp(raw.cooldownUntil),
+  };
+  return record;
+}
+
+/** Load only well-formed stored proxy records; older documents have none. */
+export function readStoredProxyRecords(
+  value: unknown,
+): Record<string, StoredProxyRecord> {
+  const records: Record<string, StoredProxyRecord> = {};
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return records;
+  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+    const record = readStoredRecord(raw);
+    if (record !== null && record.key === key) records[key] = record;
+  }
+  return records;
+}

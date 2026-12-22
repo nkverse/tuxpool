@@ -32,6 +32,7 @@ function snapshot(exits: unknown[]): unknown {
     counts: { exits: exits.length, uniqueIps: 0, leasable: 0, slots: 0, connectedSlots: 0, leaseErrors: 0, duplicatesRemoved: 0 },
     commands: [],
     config: { slots: [], defaults: { country: "any", roots: 1, branch: 1, holdMinutes: 1, maxCycles: 1 }, updatedAt: 0 },
+    proxyHealth: { counts: { knownGood: 0, cooling: 0, untested: 0 }, total: 0, records: [] },
     repo: "",
   };
 }
