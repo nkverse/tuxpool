@@ -70,6 +70,10 @@ const PROXY_ROUTES: Record<string, string> = {
   "/v1/list": "/list",
   "/v1/snapshot": "/snapshot",
   "/v1/config": "/config",
+  "/v1/proxy-candidates": "/proxy-candidates",
+  "/v1/proxy-verdicts": "/proxy-verdicts",
+  "/v1/proxies/candidates": "/proxies/candidates",
+  "/v1/proxies/verdicts": "/proxies/verdicts",
 };
 
 export default {

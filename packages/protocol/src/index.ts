@@ -26,7 +26,7 @@ export const PROTOCOL_VERSION = 1;
  * release can prove the live object is running the code just deployed, instead
  * of an old instance kept alive by its sockets.
  */
-export const SNAPSHOT_SCHEMA = 6;
+export const SNAPSHOT_SCHEMA = 7;
 
 export type { RuntimeState, SlotIntent } from "./deadlines.ts";
 export {
@@ -267,6 +267,80 @@ export const RUNNER_MINUTES_CEILING_MAX = 10_080;
 export const RUNNER_MINUTES_RESERVE_MAX = 1_440;
 export const REFILL_BUDGET_MAX = 50;
 
+/** Defaults for the credential-free proxy health memory in the Pool. */
+export const DEFAULT_PROXY_SETTINGS: ProxySettings = {
+  knownGoodTtlMs: 86_400_000,
+  hardCooldownMs: 86_400_000,
+  softCooldownMs: 3_600_000,
+  runnerFailureCooldownMs: 86_400_000,
+  retentionMs: 604_800_000,
+  maxRecords: 500,
+};
+
+export const PROXY_TIME_MS_MIN = 1_000;
+export const PROXY_KNOWN_GOOD_TTL_MS_MAX = 2_592_000_000;
+export const PROXY_COOLDOWN_MS_MAX = 2_592_000_000;
+export const PROXY_RETENTION_MS_MAX = 7_776_000_000;
+export const PROXY_MAX_RECORDS_MIN = 1;
+export const PROXY_MAX_RECORDS_MAX = 10_000;
+
+export interface ProxySettings {
+  knownGoodTtlMs: number;
+  hardCooldownMs: number;
+  softCooldownMs: number;
+  runnerFailureCooldownMs: number;
+  retentionMs: number;
+  maxRecords: number;
+}
+
+export type ProxyStatus = "known-good" | "cooling" | "untested";
+
+export type ProxyVerdict =
+  | "unbanned"
+  | "banned"
+  | "spent"
+  | "excluded"
+  | "mismatch"
+  | "slow"
+  | "no-verdict"
+  | "error";
+
+export interface ProxyRecordView {
+  /** Credential-free identity: `protocol:host:port`. */
+  key: string;
+  source: string | null;
+  protocol: "socks5" | "http";
+  host: string;
+  port: number;
+  country: string | null;
+  asnOrg: string | null;
+  asnClass: "consumer" | "hosting" | "unclassifiable" | null;
+  uptimePct: number | null;
+  rttMs: number | null;
+  lastSuccessAt: number | null;
+  lastFailureReason: string | null;
+  lastVerdict: string | null;
+  lastSeen: number;
+  cooldownUntil: number | null;
+  status: ProxyStatus;
+}
+
+/** A candidate returned only to the authenticated sweep; credentials never reach snapshots. */
+export interface ProxyCandidateRecord extends ProxyRecordView {
+  username?: string;
+  password?: string;
+}
+
+export interface ProxyHealthSummary {
+  counts: {
+    knownGood: number;
+    cooling: number;
+    untested: number;
+  };
+  total: number;
+  records: ProxyRecordView[];
+}
+
 export interface PoolDefaults {
   /** ISO-2 country code, or `any`. */
   country: string;
@@ -297,6 +371,12 @@ export interface PoolConfig {
   /** Ordered inventory; the supervisor fills exactly these slots. */
   slots: string[];
   defaults: PoolDefaults;
+  /**
+   * Proxy health memory settings. Optional on the wire so an old stored
+   * document without it still loads; the server normalizes missing fields to
+   * `DEFAULT_PROXY_SETTINGS` before publishing.
+   */
+  proxies?: ProxySettings;
   /** Server-set when the document is written; `0` means the defaults were never stored. */
   updatedAt: number;
 }
@@ -315,6 +395,8 @@ export interface PoolSnapshot {
   commands: CommandRecord[];
   /** Effective pool config: defaults until the operator stores one. */
   config: PoolConfig;
+  /** Credential-free proxy health counts and records. */
+  proxyHealth: ProxyHealthSummary;
   /** `owner/repo` the slot workflow runs in; empty when the worker is unconfigured. */
   repo: string;
 }

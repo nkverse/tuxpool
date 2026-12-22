@@ -2588,10 +2588,10 @@ test("an old record with no probe fields loads unverified", async () => {
   assert.equal((await pool.list())[0]?.live, false);
 });
 
-test("the snapshot reports schema 6", () => {
+test("the snapshot reports schema 7", () => {
   const fake = fakeContext(undefined);
   const pool = new PoolObject(fake.ctx, env as never);
-  assert.equal(pool.snapshot().schema, 6);
+  assert.equal(pool.snapshot().schema, 7);
 });
 
 test("register refuses a record without a relay host and stores nothing", async () => {
@@ -3009,7 +3009,7 @@ test("a consumer demand receives one signed Lease per live Exit and the snapshot
     "two Leases from one Slot are unique under (host, port, username)",
   );
 
-  assert.equal(snapshot.schema, 6);
+  assert.equal(snapshot.schema, 7);
   assert.equal(snapshot.leases.length, 2);
   assert.equal(snapshot.counts.leased, 2);
   assert.deepEqual(
@@ -5226,4 +5226,170 @@ test("a malformed channel view in a report is ignored, not stored or crashed on"
   assert.equal(slot?.channel ?? null, null);
   assert.equal(slot?.gatewayReason, null);
   assert.deepEqual(slot?.gateway, { host: "gw.tuxpool.test", port: 1080 });
+});
+
+// ---------------------------------------------------------------------------
+// Proxy health memory (ticket 02).
+// ---------------------------------------------------------------------------
+
+function proxyVerdictRequest(body: unknown): Request {
+  return new Request("https://pool/proxy-verdicts", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+test("proxy verdict endpoint updates a record and the snapshot exposes only credential-free health", async () => {
+  const fake = fakeContext(undefined);
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const response = await pool.fetch(
+    proxyVerdictRequest({
+      key: "socks5:192.0.2.10:1080",
+      verdict: "unbanned",
+      username: "secret-user",
+      password: "secret-pass",
+      source: "stormsia",
+      country: "US",
+      asnOrg: "Comcast",
+      asnClass: "consumer",
+    }),
+  );
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { ok: true, updated: 1, pruned: 0 });
+
+  const snapshot = pool.snapshot();
+  assert.deepEqual(snapshot.proxyHealth.counts, { knownGood: 1, cooling: 0, untested: 0 });
+  assert.equal(snapshot.proxyHealth.total, 1);
+  const record = snapshot.proxyHealth.records[0]!;
+  assert.equal(record.key, "socks5:192.0.2.10:1080");
+  assert.equal(record.status, "known-good");
+  assert.equal(record.lastSeen, record.lastSeen);
+  const serialized = JSON.stringify(snapshot);
+  assert.equal(serialized.includes("secret-user"), false);
+  assert.equal(serialized.includes("secret-pass"), false);
+  assert.equal(serialized.includes("://"), false);
+
+  const candidates = await pool.fetch(new Request("https://pool/proxy-candidates"));
+  assert.equal(candidates.status, 200);
+  const candidateBody = (await candidates.json()) as {
+    records: Array<{ key: string; username?: string; password?: string }>;
+    cooling: unknown[];
+  };
+  assert.equal(candidateBody.records[0]?.username, "secret-user");
+  assert.equal(candidateBody.records[0]?.password, "secret-pass");
+  assert.deepEqual(candidateBody.cooling, []);
+});
+
+test("proxy verdict endpoint maps hard, soft and neutral verdicts and rejects malformed bodies", async () => {
+  const fake = fakeContext(undefined);
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const bad = await pool.fetch(
+    new Request("https://pool/proxy-verdicts", { method: "POST", body: "{}" }),
+  );
+  assert.equal(bad.status, 400);
+
+  await pool.fetch(
+    proxyVerdictRequest({
+      verdicts: [
+        { key: "socks5:192.0.2.1:1080", verdict: "banned" },
+        { key: "socks5:192.0.2.2:1080", verdict: "spent" },
+        { key: "socks5:192.0.2.3:1080", verdict: "error" },
+        { key: "socks5:192.0.2.4:1080", verdict: "slow" },
+        { key: "socks5:192.0.2.5:1080", verdict: "no-verdict" },
+        { key: "socks5:192.0.2.6:1080", verdict: "mismatch" },
+        { key: "socks5:192.0.2.7:1080", verdict: "excluded" },
+        { key: "socks5:192.0.2.8:1080", verdict: "unbanned" },
+      ],
+    }),
+  );
+  const snapshot = pool.snapshot();
+  assert.deepEqual(snapshot.proxyHealth.counts, { knownGood: 1, cooling: 6, untested: 1 });
+  const byKey = new Map(snapshot.proxyHealth.records.map((record) => [record.key, record]));
+  assert.equal(byKey.get("socks5:192.0.2.7:1080")?.cooldownUntil, null);
+  assert.equal(byKey.get("socks5:192.0.2.7:1080")?.lastFailureReason, null);
+  const hardCooldown = byKey.get("socks5:192.0.2.1:1080")?.cooldownUntil ?? 0;
+  assert.ok(hardCooldown > Date.now() + 86_400_000 - 2_000);
+  assert.ok(hardCooldown <= Date.now() + 86_400_000 + 2_000);
+  const cooling = await pool.fetch(new Request("https://pool/proxy-candidates"));
+  const coolingBody = (await cooling.json()) as {
+    records: Array<{ key: string }>;
+    cooling: Array<{ key: string }>;
+  };
+  assert.deepEqual(
+    coolingBody.records.map((record) => record.key),
+    ["socks5:192.0.2.8:1080", "socks5:192.0.2.7:1080"],
+  );
+  assert.equal(coolingBody.cooling.length, 6);
+});
+
+test("old stored proxy records are pruned past retention and surplus records evict oldest", async () => {
+  const config: PoolConfig = {
+    ...defaultPoolConfig(0),
+    proxies: { ...defaultPoolConfig(0).proxies!, maxRecords: 2 },
+    updatedAt: 1,
+  };
+  const old = NOW - 8 * 24 * 60 * 60_000;
+  const stored = storedState({
+    config,
+    proxies: {
+      "socks5:192.0.2.30:1080": {
+        key: "socks5:192.0.2.30:1080",
+        source: null,
+        protocol: "socks5",
+        host: "192.0.2.30",
+        port: 1080,
+        country: null,
+        asnOrg: null,
+        asnClass: null,
+        uptimePct: null,
+        rttMs: null,
+        lastSuccessAt: old,
+        lastFailureReason: null,
+        lastVerdict: "unbanned",
+        lastSeen: old,
+        cooldownUntil: null,
+      },
+    },
+  });
+  const fake = fakeContext(stored);
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  assert.equal(pool.snapshot().proxyHealth.total, 0, "an idle past-retention record is pruned on load");
+
+  await pool.fetch(
+    proxyVerdictRequest({
+      verdicts: [
+        { key: "socks5:192.0.2.1:1080", verdict: "unbanned" },
+        { key: "socks5:192.0.2.2:1080", verdict: "banned" },
+        { key: "socks5:192.0.2.3:1080", verdict: "unbanned" },
+      ],
+    }),
+  );
+  const summary = pool.snapshot().proxyHealth;
+  assert.equal(summary.total, 2);
+  assert.equal(summary.records.some((record) => record.key === "socks5:192.0.2.2:1080"), false);
+  assert.equal(summary.counts.knownGood, 2);
+});
+
+test("an old config without a proxies block loads with defaults in the snapshot", async () => {
+  const oldConfig = {
+    slots: ["slot-a"],
+    defaults: defaultPoolConfig(0).defaults,
+    updatedAt: 1,
+  };
+  const fake = fakeContext(storedState({ config: oldConfig }));
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  assert.deepEqual(pool.config().proxies, defaultPoolConfig(0).proxies);
+  assert.deepEqual(pool.snapshot().config.proxies, defaultPoolConfig(0).proxies);
+  assert.deepEqual(pool.snapshot().proxyHealth, {
+    counts: { knownGood: 0, cooling: 0, untested: 0 },
+    total: 0,
+    records: [],
+  });
 });
