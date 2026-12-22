@@ -135,7 +135,7 @@ if (poolReady) registry = new RemoteRegistry({ url: poolUrl, token: poolToken })
 // The command channel: the cockpit's stop/rotate/drain reach the runner here and
 // are applied by the slot loop, which is the only thing that may touch the tree.
 const inbox = new CommandInbox();
-const poolState = { demand: 0, leasable: 0 };
+const poolState = { demand: 0, leasable: 0, leased: 0 };
 let channel: SlotChannel | undefined;
 if (poolReady) {
   channel = new SlotChannel({
@@ -149,6 +149,7 @@ if (poolReady) {
     onSnapshot: (snapshot) => {
       poolState.demand = snapshot.counts.demand;
       poolState.leasable = snapshot.counts.leasable;
+      poolState.leased = snapshot.counts.leased;
     },
     log,
   });
@@ -200,11 +201,7 @@ const refillBudget = envNumber("TUXPOOL_REFILL_BUDGET");
 const allowPartiallySpentBucket = envFlag("TUXPOOL_ALLOW_PARTIALLY_SPENT_BUCKET");
 // Demand-driven acquisition: minimal floor and demand-gated growth, off by
 // default. The floor branch is clamped to 0..1 by the runner.
-const demandDrivenGrowthRaw = (process.env.TUXPOOL_DEMAND_DRIVEN_GROWTH ?? "")
-  .trim()
-  .toLowerCase();
-const demandDrivenGrowth =
-  demandDrivenGrowthRaw === "1" || demandDrivenGrowthRaw === "true";
+const demandDrivenGrowth = envFlag("TUXPOOL_DEMAND_DRIVEN_GROWTH");
 const branchFloor = envNumber("TUXPOOL_BRANCH_FLOOR");
 
 const roots = Number(arg("--roots", "10"));

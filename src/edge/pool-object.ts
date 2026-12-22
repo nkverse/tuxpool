@@ -220,9 +220,18 @@ interface StoredDemand extends LeaseDemand {
   socketId: string;
 }
 
-/** Monotonic Lease lifecycle counters, persisted with the pool document. */
+/**
+ * Lease lifecycle counters, persisted with the pool document. Terminal counters
+ * are monotonic; `issued` rolls back when a Lease is never sent (failed persist,
+ * eviction, or send failure), so it counts Leases actually handed out.
+ */
 interface LeaseCounters {
   issued: number;
+  /**
+   * Ticket-06 approximation of expired-unused: every Lease ended by its expiry
+   * while held, whether or not a consumer used it. Completion-side usage is
+   * measured separately by the pump's allocation marker.
+   */
   expiredWhileHeld: number;
   demandReduced: number;
   loss: number;
@@ -2123,6 +2132,11 @@ export class PoolObject implements DurableObject {
     return null;
   }
 
+  /** Roll back an issued counter for a Lease that was never sent. */
+  private unissueLeases(count: number): void {
+    this.state.leaseCounters.issued = Math.max(0, this.state.leaseCounters.issued - count);
+  }
+
   /**
    * End one Lease and tell the one socket that owns it. A lost Lease is removed
    * and never revived; its Exit may be offered again as a new Lease.
@@ -2346,10 +2360,7 @@ export class PoolObject implements DurableObject {
         // Lease and the Pool must not keep a credential it cannot remember.
         const ids = new Set(ready.map((entry) => entry.lease.id));
         this.state.leases = this.state.leases.filter((entry) => !ids.has(entry.id));
-        this.state.leaseCounters.issued = Math.max(
-          0,
-          this.state.leaseCounters.issued - ids.size,
-        );
+        this.unissueLeases(ids.size);
         const detail = error instanceof Error ? error.message : String(error);
         console.error(`lease-persist-failed count=${ids.size}: ${detail}`);
         return changed;
@@ -2359,10 +2370,7 @@ export class PoolObject implements DurableObject {
         // An eviction during the storage write may already have ended it. Never
         // send a credential the Pool has forgotten.
         if (!this.state.leases.some((entry) => entry.id === lease.id)) {
-          this.state.leaseCounters.issued = Math.max(
-            0,
-            this.state.leaseCounters.issued - 1,
-          );
+          this.unissueLeases(1);
           continue;
         }
         if (this.trySend(socket, { type: "lease", lease })) {
@@ -2371,10 +2379,7 @@ export class PoolObject implements DurableObject {
         }
         // The consumer never saw it, so release it and persist the release.
         this.state.leases = this.state.leases.filter((entry) => entry.id !== lease.id);
-        this.state.leaseCounters.issued = Math.max(
-          0,
-          this.state.leaseCounters.issued - 1,
-        );
+        this.unissueLeases(1);
         try {
           await this.persist();
         } catch (error) {

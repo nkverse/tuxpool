@@ -3638,7 +3638,7 @@ test("flag on builds only the minimal floor at startup", async () => {
           branchFloor: floorBranch,
           demandDrivenGrowth: true,
           holdMinutes: 0,
-          poolState: { demand: 0, leasable: 0 },
+          poolState: { demand: 0, leasable: 0, leased: 0 },
         }),
       );
 
@@ -3683,7 +3683,7 @@ test("flag off builds the previous proactive shape at startup", async () => {
         branchFloor: 0,
         demandDrivenGrowth: false,
         holdMinutes: 0,
-        poolState: { demand: 0, leasable: 0 },
+        poolState: { demand: 0, leasable: 0, leased: 0 },
       }),
     );
 
@@ -3712,7 +3712,7 @@ test("demand met at the minimal floor buys nothing", async () => {
         holdMinutes: 0.02,
         tickMs: 2,
         probeIntervalMs: 0,
-        poolState: { demand: 1, leasable: 1 },
+        poolState: { demand: 1, leasable: 1, leased: 0 },
       }),
     );
 
@@ -3731,7 +3731,7 @@ test("demand-gated growth rechecks demand after each purchase settles", async ()
     changesLimit: 10,
     tunnelHosts: TUNNELS,
   });
-  const poolState: PoolState = { demand: 2, leasable: 0 };
+  const poolState: PoolState = { demand: 2, leasable: 0, leased: 0 };
   try {
     const result = await runSlot({
       ...refillOptions(relay, {
@@ -3780,7 +3780,7 @@ test("unmet demand grows children and roots alternately on their own buckets", a
         branchFloor: 0,
         demandDrivenGrowth: true,
         holdMinutes: 0,
-        poolState: { demand: 100, leasable: 0 },
+        poolState: { demand: 100, leasable: 0, leased: 0 },
         bucketReader: async () => ({ ...idleBucket(), changesLimit: 3 }),
       }),
       registry,
@@ -3793,24 +3793,23 @@ test("unmet demand grows children and roots alternately on their own buckets", a
     const byBucket = new Map(result.bucketDays.map((counter) => [counter.bucket, counter]));
     assert.equal(byBucket.get("203.0.113.9")?.changesSpent, 3, "home paid for the three roots");
     assert.equal(byBucket.get("203.0.113.9")?.exitsAcquired, 3, "home acquired only roots");
-    for (const bucket of ["198.51.100.10", "198.51.100.12", "198.51.100.16"]) {
+    const rootIps = result.reports.map(
+      (report) => report.exits.find((exit) => exit.depth === 0)?.ip ?? "",
+    );
+    assert.equal(rootIps.length, 3, "three live roots");
+    for (const bucket of rootIps) {
       assert.equal(byBucket.get(bucket)?.changesSpent, 2, `${bucket} paid for its children`);
       assert.equal(byBucket.get(bucket)?.exitsAcquired, 2, `${bucket} acquired only children`);
     }
-    const firstRegister = (ip: string): number =>
-      registry.calls.findIndex((call) => call.kind === "register" && call.ip === ip);
-    assert.ok(
-      firstRegister("198.51.100.11") < firstRegister("198.51.100.12"),
-      "a child under the floor root was bought before the first grown root",
+    const registeredDepths = registry.calls
+      .filter((call) => call.kind === "register")
+      .map((call) => call.depth);
+    assert.deepEqual(
+      registeredDepths.slice(0, 5),
+      [0, 1, 0, 1, 0],
+      "growth alternates child then grown root, child first, with root-only root purchases",
     );
-    assert.ok(
-      firstRegister("198.51.100.12") < firstRegister("198.51.100.15"),
-      "the first grown root tree was bought before the next floor child",
-    );
-    assert.ok(
-      firstRegister("198.51.100.15") < firstRegister("198.51.100.16"),
-      "the next floor child was bought before the second grown root",
-    );
+    assert.equal(registeredDepths.length, 9);
   } finally {
     await relay.close();
   }
@@ -3833,7 +3832,7 @@ test("demand-gated growth preserves per-bucket pacing and charging", async () =>
         demandDrivenGrowth: true,
         pacingMs: 120,
         holdMinutes: 0,
-        poolState: { demand: 100, leasable: 0 },
+        poolState: { demand: 100, leasable: 0, leased: 0 },
         bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
       }),
     );
@@ -3865,8 +3864,8 @@ test("a death in surplus buys no replacement; a death leaving demand unmet does"
     const registry = new RefillRegistry();
     const state = { holding: false };
     const poolState: PoolState = deadLeavesDemandUnmet
-      ? { demand: 3, leasable: 1 }
-      : { demand: 0, leasable: 2 };
+      ? { demand: 3, leasable: 1, leased: 0 }
+      : { demand: 0, leasable: 2, leased: 0 };
     try {
       const result = await runSlot({
         ...refillOptions(relay, {
@@ -3938,8 +3937,8 @@ test("a demand-met minimal slot holds when its home bucket is dry; unmet demand 
           tickMs: 5,
           probeIntervalMs: 60_000,
           poolState: demandUnmet
-            ? { demand: 2, leasable: 0 }
-            : { demand: 0, leasable: 1 },
+            ? { demand: 2, leasable: 0, leased: 0 }
+            : { demand: 0, leasable: 1, leased: 0 },
           bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
           log: (line) => lines.push(line),
         }),
@@ -3966,6 +3965,86 @@ test("a demand-met minimal slot holds when its home bucket is dry; unmet demand 
     } finally {
       await relay.close();
     }
+  }
+});
+
+test("snapshot-realistic leased exits count as supply: demand 2, leased 2, leasable 0 buys nothing and does not rotate", async () => {
+  const relay = await FakeRelay.start({
+    changes: distinctChanges(4),
+    changesUsed: 0,
+    changesLimit: 10,
+    viaExitChangesUsed: 10,
+    tunnelHosts: TUNNELS,
+  });
+  const lines: string[] = [];
+  const started = Date.now();
+  try {
+    const result = await runSlot(
+      refillOptions(relay, {
+        roots: 3,
+        branch: 1,
+        branchFloor: 0,
+        demandDrivenGrowth: true,
+        rotateBelow: 3,
+        holdMinutes: 0.01,
+        tickMs: 5,
+        probeIntervalMs: 60_000,
+        poolState: { demand: 2, leased: 2, leasable: 0 },
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+        log: (line) => lines.push(line),
+      }),
+    );
+
+    assert.equal(relay.stats().changeRequests, 1, "only the floor root was bought");
+    assert.equal(result.reason, "hold-complete", "demand 2 met by 2 leased exits holds");
+    assert.equal(result.recycle, true);
+    assert.ok(heldFor(started, result.reports) >= 400, "the slot held its whole hold");
+    assert.equal(result.leasable, 1, "the floor root remains held");
+    assert.equal(
+      lines.some((line) => line.startsWith("rotate:")),
+      false,
+      `leased supply must count toward demand; got ${JSON.stringify(lines)}`,
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("unmet demand of 1 with branch 2 buys a root-only change and stops once met", async () => {
+  const relay = await FakeRelay.start({
+    changes: distinctChanges(10),
+    changesUsed: 0,
+    changesLimit: 10,
+    viaExitChangesUsed: 10,
+    tunnelHosts: TUNNELS,
+  });
+  const poolState: PoolState = { demand: 2, leasable: 0, leased: 1 };
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay, {
+        roots: 5,
+        branch: 2,
+        branchFloor: 0,
+        demandDrivenGrowth: true,
+        holdMinutes: 0,
+        poolState,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 10 }),
+      }),
+      report: (report) => {
+        if (report.leasable >= 2) poolState.leased = 2;
+      },
+    });
+
+    assert.equal(relay.stats().changeRequests, 2, "floor root plus one root-only growth change");
+    assert.equal(result.reports.length, 2, "two root trees, no extra children");
+    assert.equal(
+      result.reports.every((report) => report.exits.filter((exit) => exit.depth === 1).length === 0),
+      true,
+      "the grown root adds only its root exit, not its branch-2 children",
+    );
+    assert.equal(result.leasable, 2);
+  } finally {
+    await relay.close();
   }
 });
 
@@ -4029,7 +4108,7 @@ test("a demand change updates the runner's pool state without changing buying be
     changesLimit: 10,
     tunnelHosts: TUNNELS,
   });
-  const poolState: PoolState = { demand: 0, leasable: 3 };
+  const poolState: PoolState = { demand: 0, leasable: 3, leased: 0 };
   const reports: RunnerReport[] = [];
   try {
     const result = await runSlot({

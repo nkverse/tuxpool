@@ -36,6 +36,18 @@ on:
         description: End the Cycle when the own Bucket is dry and leasable is below N
         required: false
         default: "250"
+      allowPartiallySpentBucket:
+        description: Allow a start on a partially spent bucket with known positive remaining allowance
+        required: false
+        default: "false"
+      demandDrivenGrowth:
+        description: Minimal floor and demand-gated one-at-a-time growth
+        required: false
+        default: "false"
+      branchFloor:
+        description: Children built with the minimal startup root (0 or 1)
+        required: false
+        default: "0"
       cycle:
         description: Cycle number in this chain (the recycle step increments it)
         required: false
@@ -82,6 +94,9 @@ jobs:
           TUXLER_PASSWD: ${{ secrets.TUXLER_PASSWD }}
           EXIT_PROBE_INTERVAL_MS: ${{ inputs.probeIntervalMs }}
           TUXPOOL_ROTATE_BELOW: ${{ inputs.rotateBelow }}
+          TUXPOOL_ALLOW_PARTIALLY_SPENT_BUCKET: ${{ inputs.allowPartiallySpentBucket }}
+          TUXPOOL_DEMAND_DRIVEN_GROWTH: ${{ inputs.demandDrivenGrowth }}
+          TUXPOOL_BRANCH_FLOOR: ${{ inputs.branchFloor }}
         run: |
           node --import tsx scripts/runner.mts \
             --roots "${{ inputs.roots }}" \
@@ -118,6 +133,9 @@ jobs:
             -f holdMinutes="${{ inputs.holdMinutes }}" \
             -f probeIntervalMs="${{ inputs.probeIntervalMs }}" \
             -f rotateBelow="${{ inputs.rotateBelow }}" \
+            -f allowPartiallySpentBucket="${{ inputs.allowPartiallySpentBucket }}" \
+            -f demandDrivenGrowth="${{ inputs.demandDrivenGrowth }}" \
+            -f branchFloor="${{ inputs.branchFloor }}" \
             -f cycle="$(( ${{ inputs.cycle }} + 1 ))" \
             -f maxCycles="${{ inputs.maxCycles }}"
           echo "re-dispatched live slot check as cycle $(( ${{ inputs.cycle }} + 1 ))"

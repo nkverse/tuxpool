@@ -191,6 +191,23 @@ export function limitIsThrottle(remaining: number | null): boolean {
   return remaining === null || remaining > 0;
 }
 
+/** The home bucket's attribution: its egress IP and relay reset instant. */
+export interface ChangeLedgerHome {
+  /** The runner's own egress IP. */
+  bucket?: string | null;
+  /** The relay reset instant, used to label the current day window. */
+  resetAt?: string | null;
+}
+
+type BucketAttribution = Required<ChangeLedgerHome>;
+
+/** The day window a purchase belongs to: the relay reset date, or the UTC date. */
+function bucketDayWindow(resetAt: string | null, at: number): string {
+  const parsed = resetAt === null ? Number.NaN : Date.parse(resetAt);
+  const time = Number.isFinite(parsed) ? parsed : at;
+  return new Date(time).toISOString().slice(0, 10);
+}
+
 /**
  * Changes the runner may still spend, split the way the relay meters them.
  *
@@ -201,25 +218,6 @@ export function limitIsThrottle(remaining: number | null): boolean {
  * `null` until a session through the exit reports a meter — and forever on an
  * unmetered account — because the relay's own `LIMITS` reply is then the only gate.
  */
-export interface ChangeLedgerHome {
-  /** The runner's own egress IP. */
-  bucket?: string | null;
-  /** The relay reset instant, used to label the current day window. */
-  resetAt?: string | null;
-}
-
-interface BucketAttribution {
-  bucket: string | null;
-  resetAt: string | null;
-}
-
-/** The day window a purchase belongs to: the relay reset date, or the UTC date. */
-function bucketDayWindow(resetAt: string | null, at: number): string {
-  const parsed = resetAt === null ? Number.NaN : Date.parse(resetAt);
-  const time = Number.isFinite(parsed) ? parsed : at;
-  return new Date(time).toISOString().slice(0, 10);
-}
-
 export class ChangeLedger {
   /** The runner's own egress bucket: the only one that buys roots. */
   private home: number | null;

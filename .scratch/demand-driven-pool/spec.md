@@ -66,6 +66,8 @@ Make acquisition follow demand instead of anticipating it. CPAA declares dynamic
 - CPAA dispatch behaviour is tested through the existing dispatch suite with real queues: enqueue raises demand for stagger-delayed jobs, jobs remain unpinned with allocation at pickup, and pool-empty dispatch still leaves items pending.
 - Worker concurrency behaviour is tested through the existing heartbeat capacity readback seam: the computed sum, clamped to the hard cap, is what the worker reports and enforces as its live concurrency, with limiters scaled to match.
 - The live slot run on a pre-spent egress is an acceptance experiment recorded in Further Notes, not an automated test: it must show a full slot forest yielding probe-healthy leasable exits on a bucket whose reset instant did not move.
+- Tuxpool checks run `npm run check:issues`, `npm run lint`, targeted `node --import tsx --test src/runner.test.ts src/edge/pool-object.test.ts src/bucket.test.ts src/rotation.test.ts`, and full `npm test` (including the FakeRelay runner, PoolObject edge, bucket and rotation suites).
+- CPAA checks run `pnpm build`, `bash scripts/check-mechanical.sh`, and package suites: `pnpm --filter @syntheflow/queue-contract test`, `pnpm --filter @syntheflow/proxy-providers test`, `scripts/run-db-tests.sh pnpm --filter @syntheflow/api test`, `scripts/run-db-tests.sh pnpm --filter @syntheflow/worker exec vitest run src/lifecycle`, and `pnpm --filter @syntheflow/worker exec vitest run src/heartbeat.test.ts` (plus the real-BullMQ concurrency test).
 
 ## Out of Scope
 

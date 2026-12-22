@@ -234,6 +234,15 @@ interface PoolDefaults {
   runnerMinutesReserveMinutes?: number;
   /** Trees one refill pass may buy; absent means ten. */
   refillBudget?: number;
+  /**
+   * Allow a slot to start on a partially spent metered bucket when its remaining
+   * allowance is known positive. Absent means false (untouched bucket required).
+   */
+  allowPartiallySpentBucket?: boolean;
+  /** Demand-driven minimal floor and growth; absent means false (proactive shape). */
+  demandDrivenGrowth?: boolean;
+  /** Children built with the minimal startup root; clamped to 0..1. Absent means 0. */
+  branchFloor?: number;
 }
 
 interface ProxySettings {
@@ -470,8 +479,9 @@ interface RunnerReport {
   runnerMinutes?: RunnerMinutesQuotaView;
   /**
    * Current consumer demand and pool-wide leasable exits from the latest pool
-   * snapshot the runner received, plus whether demand exceeds leasable.
-   * Optional so a report from a runner without the pool feed still loads.
+   * snapshot the runner received, plus whether demand exceeds the pool's
+   * usable supply (leasable plus leased exits). Optional so a report from a
+   * runner without the pool feed still loads.
    */
   demand?: number;
   poolLeasable?: number;

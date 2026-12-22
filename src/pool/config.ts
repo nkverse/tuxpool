@@ -56,6 +56,9 @@ export function defaultPoolConfig(updatedAt = 0): PoolConfig {
       runnerMinutesCeilingMinutes: DEFAULT_RUNNER_MINUTES_CEILING,
       runnerMinutesReserveMinutes: DEFAULT_RUNNER_MINUTES_RESERVE,
       refillBudget: DEFAULT_REFILL_BUDGET,
+      allowPartiallySpentBucket: false,
+      demandDrivenGrowth: false,
+      branchFloor: 0,
     },
     proxies: { ...DEFAULT_PROXY_SETTINGS },
     updatedAt,
@@ -121,6 +124,9 @@ export function withSpawnDefaults(defaults: PoolDefaults): PoolDefaults {
     runnerMinutesReserveMinutes:
       defaults.runnerMinutesReserveMinutes ?? DEFAULT_RUNNER_MINUTES_RESERVE,
     refillBudget: defaults.refillBudget ?? DEFAULT_REFILL_BUDGET,
+    allowPartiallySpentBucket: defaults.allowPartiallySpentBucket ?? false,
+    demandDrivenGrowth: defaults.demandDrivenGrowth ?? false,
+    branchFloor: defaults.branchFloor ?? 0,
   };
 }
 
@@ -156,6 +162,9 @@ export function migrateLegacyDefaultPoolConfig(config: PoolConfig): PoolConfig {
     defaults.runnerMinutesCeilingMinutes === undefined &&
     defaults.runnerMinutesReserveMinutes === undefined &&
     defaults.refillBudget === undefined &&
+    defaults.allowPartiallySpentBucket === undefined &&
+    defaults.demandDrivenGrowth === undefined &&
+    defaults.branchFloor === undefined &&
     config.proxies === undefined;
   if (!isLegacyDefault) return config;
   return {
@@ -216,6 +225,9 @@ export function validatePoolConfig(value: unknown): string | null {
       true,
     ) ??
     rangeError("defaults.refillBudget", fields.refillBudget, 1, REFILL_BUDGET_MAX, true) ??
+    booleanError("defaults.allowPartiallySpentBucket", fields.allowPartiallySpentBucket) ??
+    booleanError("defaults.demandDrivenGrowth", fields.demandDrivenGrowth) ??
+    rangeError("defaults.branchFloor", fields.branchFloor, 0, 1, true) ??
     validateProxySettings(config.proxies)
   );
 }
@@ -278,6 +290,9 @@ export function buildDispatchInputs(
     holdMinutes: String(params?.holdMinutes ?? defaults.holdMinutes),
     maxCycles: String(params?.maxCycles ?? defaults.maxCycles),
     refillBudget: String(defaults.refillBudget ?? DEFAULT_REFILL_BUDGET),
+    allowPartiallySpentBucket: String(defaults.allowPartiallySpentBucket ?? false),
+    demandDrivenGrowth: String(defaults.demandDrivenGrowth ?? false),
+    branchFloor: String(defaults.branchFloor ?? 0),
   };
 }
 
@@ -297,6 +312,12 @@ function rootsAllowanceError(
     return `${label} must not exceed the ${DAILY_ROOT_CHANGES} changes a bucket has per day`;
   }
   return null;
+}
+
+/** One message for an optional boolean field, or `null` when absent/valid. */
+function booleanError(label: string, value: unknown): string | null {
+  if (value === undefined) return null;
+  return typeof value === "boolean" ? null : `${label} must be a boolean`;
 }
 
 /** The single range message both the config and start-parameter validators use. */

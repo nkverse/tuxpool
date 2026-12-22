@@ -53,12 +53,17 @@ type RecycleReason =
   /** The cockpit drained it: stop buying, finish the hold, then recycle. */
   | "drained";
 
-/** Current pool demand and leasable supply, read from the latest pool snapshot. */
+/** Current pool demand and supply, read from the latest pool snapshot. */
 export interface PoolState {
   /** Total consumer demand currently declared at the pool edge. */
   demand: number;
   /** Pool-wide leasable exits, from the edge allocator's snapshot. */
   leasable: number;
+  /**
+   * Exits currently held under active Leases. Snapshot `leasable` excludes
+   * these, so together `leasable + leased` is the pool's total usable supply.
+   */
+  leased: number;
 }
 
 interface PoolDemandView extends PoolState {
@@ -71,7 +76,10 @@ const countOrZero = (value: number | undefined): number =>
 function poolDemandView(state: PoolState | undefined): PoolDemandView {
   const demand = countOrZero(state?.demand);
   const leasable = countOrZero(state?.leasable);
-  return { demand, leasable, demandExceedsLeasable: demand > leasable };
+  const leased = countOrZero(state?.leased);
+  // A leased exit is already supply for a waiting consumer; only demand beyond
+  // both leasable and leased exits is unmet. Equivalently max(0, demand - leased) > leasable.
+  return { demand, leasable, leased, demandExceedsLeasable: demand > leasable + leased };
 }
 
 export interface SlotOptions {
@@ -140,9 +148,9 @@ export interface SlotOptions {
   /** Publish the slot's state for the cockpit; best-effort. */
   report?: (report: RunnerReport) => void;
   /**
-   * Current consumer demand and pool-wide leasable exits from the latest pool
-   * snapshot. The slot channel updates this object on every broadcast; tests
-   * inject a change by mutating it. Absent means demand 0 and leasable 0.
+   * Current consumer demand and pool supply (leasable plus leased exits) from
+   * the latest pool snapshot. The slot channel updates this object on every
+   * broadcast; tests inject a change by mutating it. Absent means zeros.
    */
   poolState?: PoolState;
   /** GitHub Actions run id, so the cockpit can cancel a stuck slot. */
@@ -640,7 +648,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
         holdUntil,
         demand: poolDemand.demand,
         poolLeasable: poolDemand.leasable,
-        demandExceedsLeasable: demandExceedsLeasable(),
+        demandExceedsLeasable: poolDemand.demandExceedsLeasable,
       });
     } catch (error) {
       log(`report failed (${(error as Error).message})`);
@@ -1128,15 +1136,17 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   };
 
   /**
-   * Buy one new Root tree from the home bucket.
+   * Buy one new Root exit from the home bucket.
    *
-   * A dead Root cannot be revived: every Child was dialled through its tunnel, so
-   * the replacement is the Root and its Children together. A build that yields no
-   * ready exit returns null so the pass stops instead of buying against the same
-   * refusal; the attempt's Changes still show in the totals.
+   * With demand-driven growth the purchase is root-only: one exit per change,
+   * and Children arrive one at a time through `growOneChild` while demand stays
+   * unmet. With the flag off it keeps the previous proactive full-shape tree
+   * (Root plus its configured Children). A build that yields no ready exit
+   * returns null so the pass stops instead of buying against the same refusal;
+   * the attempt's Changes still show in the totals.
    */
   const buyRootTree = async (): Promise<TreeBuilder | null> => {
-    const builder = createBuilder();
+    const builder = createBuilder(demandDrivenGrowth ? 0 : branch);
     builders.push(builder);
     buildingBuilders.add(builder);
     try {
@@ -1220,24 +1230,23 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   };
 
   /**
-   * Build the configured shape, then keep buying while Allowance and supply last.
+   * Restore and grow the forest while Allowance and supply last.
    *
-   * `roots` is a floor, not a ceiling: with Allowance and supply left, a pass
-   * grows the forest past it until `MAX_ROOTS` or the paying Bucket's Allowance
-   * runs out. `branch` is the Child refill target, not a floor: a pass grows a
-   * Root only up to `branch` — replacements after a Child retires included, since
-   * the count then sits below it — never past it toward `MAX_BRANCH`, which stays
-   * the tree builder's hard backstop. A dead Root cannot be revived (every Child was
-   * dialled through its tunnel), so either way the purchase is a new depth-1 tree
-   * from the home Bucket.
+   * With demand-driven growth the pass runs only while demand exceeds leasable
+   * plus leased exits and buys one exit at a time: a Child under a live Root
+   * with capacity alternating with one root-only Root from the home Bucket.
+   * With the flag off it keeps the previous proactive behaviour and a new Root
+   * brings its full configured branch tree. `branch` remains the Child target,
+   * never past `MAX_BRANCH`; a dead Root cannot be revived (every Child was
+   * dialled through its tunnel), so its purchase is a new Root from home.
    *
-   * One Child purchase and one new Root tree alternate inside the pass, Child
-   * first: a productive home Bucket opens new Root Buckets and a productive Root
-   * Bucket fills its Children in the same pass, so per-Root Allowance is spent
-   * alongside home rather than after it. Every purchase settles, publishes and
-   * applies commands, bounded by the configured pass budget. A pass with
-   * nothing to buy returns at once: the next attempt is the next probe sweep or
-   * command, never a spin.
+   * One Child purchase and one new Root purchase alternate inside the pass,
+   * Child first: a productive home Bucket opens new Root Buckets and a
+   * productive Root Bucket fills its Children in the same pass, so per-Root
+   * Allowance is spent alongside home rather than after it. Every purchase
+   * settles, publishes and applies commands, bounded by the configured pass
+   * budget. A pass with nothing to buy returns at once: the next attempt is the
+   * next probe sweep or command, never a spin.
    */
   const refill = async (): Promise<void> => {
     // This pass is the refill decision the pending request asked for; events

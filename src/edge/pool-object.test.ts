@@ -1334,6 +1334,51 @@ test("a failed run-evidence read is no evidence, so the slot is lost at its dead
   );
 });
 
+test("a dispatch forwards configured demand-driven rollout flags; defaults keep them off", async () => {
+  const dispatchEnv = {
+    ...env,
+    GITHUB_DISPATCH_TOKEN: "dispatch-token",
+    GITHUB_API_BASE: "https://github.test",
+  };
+  const configuredDefaults = {
+    ...defaultPoolConfig(0).defaults,
+    allowPartiallySpentBucket: true,
+    demandDrivenGrowth: true,
+    branchFloor: 1,
+  };
+  for (const [defaults, expected] of [
+    [defaultPoolConfig(0).defaults, { allowPartiallySpentBucket: "false", demandDrivenGrowth: "false", branchFloor: "0" }],
+    [configuredDefaults, { allowPartiallySpentBucket: "true", demandDrivenGrowth: "true", branchFloor: "1" }],
+  ] as const) {
+    const fake = fakeContext(
+      storedState({
+        config: { slots: ["slot-a"], defaults, updatedAt: 1 },
+        slots: {
+          "slot-a": storedView("slot-a", { runtime: "lost", connected: false, deadlineAt: null }),
+        },
+        desired: { "slot-a": { state: "running", updatedAt: NOW } },
+      }),
+    );
+    const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+    await settle();
+    let inputs: Record<string, string> | undefined;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { inputs?: Record<string, string> };
+      inputs = body.inputs;
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    try {
+      await pool.alarm();
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.equal(inputs?.allowPartiallySpentBucket, expected.allowPartiallySpentBucket);
+    assert.equal(inputs?.demandDrivenGrowth, expected.demandDrivenGrowth);
+    assert.equal(inputs?.branchFloor, expected.branchFloor);
+  }
+});
+
 test("a hung dispatch times out and the same pass still dispatches the next slot", async (t) => {
   const dispatchEnv = {
     ...env,
