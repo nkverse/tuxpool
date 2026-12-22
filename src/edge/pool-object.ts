@@ -245,6 +245,8 @@ interface StoredState {
   recentRootIps: Array<{ ip: string; at: number }>;
   /** Credential-free proxy health memory; older documents have none. */
   proxies: Record<string, StoredProxyRecord>;
+  /** Slots hard-deleted from inventory: late runners for these are refused. */
+  removedSlots: Record<string, number>;
 }
 
 interface SocketAttachment {
@@ -315,6 +317,7 @@ const emptyState = (): StoredState => ({
   rootYieldObservations: [],
   recentRootIps: [],
   proxies: {},
+  removedSlots: {},
 });
 
 /** Hard bound on the recent-IP history; the window prunes by age first. */
@@ -433,6 +436,7 @@ export class PoolObject implements DurableObject {
       rootYieldObservations: readRootYieldObservations(stored.rootYieldObservations),
       recentRootIps: readRecentRootIps(stored.recentRootIps, now),
       proxies: readStoredProxyRecords(stored.proxies),
+      removedSlots: readRemovedSlots(stored.removedSlots),
     };
   }
 
@@ -445,7 +449,11 @@ export class PoolObject implements DurableObject {
     for (const socket of this.ctx.getWebSockets()) {
       if (this.closingSockets.has(socket)) continue;
       const attachment = this.attachmentFor(socket);
-      if (attachment?.role === "runner" && attachment.slot !== null) {
+      if (
+        attachment?.role === "runner" &&
+        attachment.slot !== null &&
+        this.slotAvailable(attachment.slot)
+      ) {
         live.set(attachment.slot, attachment.socketId);
       }
     }
@@ -911,10 +919,10 @@ export class PoolObject implements DurableObject {
   }
 
   /**
-   * Inventory diff. Adding a slot is intent only, so configuring inventory never
-   * spends a change. Removing a slot is also intent, plus a stop for a runner
-   * that is still attached; the stopped record stays so a supervisor cycle
-   * cannot resurrect the slot.
+   * Inventory diff. Adding a slot is intent only; removing one is a hard
+   * delete of its config entry, intent, runtime view, exits, leases, spawn
+   * ledger reservation and slot actor. An attached Runner still receives the
+   * existing stop Command so Command history records the removal.
    */
   private async applyConfig(
     current: PoolConfig,
@@ -928,6 +936,7 @@ export class PoolObject implements DurableObject {
 
     for (const slot of next.slots) {
       if (before.has(slot)) continue;
+      delete this.state.removedSlots[slot];
       // Adding a slot is intent only, and the runtime waits without a deadline
       // because nothing was dispatched.
       const accepted = this.applySlotTransition(slot, { type: "CONFIG_ADDED", at: now }, now);
@@ -944,34 +953,50 @@ export class PoolObject implements DurableObject {
 
     for (const slot of current.slots) {
       if (after.has(slot)) continue;
-      const sockets = this.runnerSockets(slot);
-      // A removal is intent, plus a stop for a runner that is still attached;
-      // an idle slot issues no command. The stopped record stays so a supervisor
-      // cycle cannot resurrect the slot.
-      const accepted = this.applySlotTransition(slot, { type: "CONFIG_REMOVED", at: now }, now);
-      if (!accepted) {
-        this.setDesired(slot, "stopped", now);
-        // An intent-only slot needs no view; one that exists is brought to rest.
-        const existing = this.state.slots[slot];
-        if (existing !== undefined) {
-          existing.runtime = "stopped";
-          existing.runtimeSince = now;
-          existing.deadlineAt = null;
-          existing.connected = false;
-          existing.lastSeen = now;
-          // This refusal path writes the view directly, so any live actor must
-          // be discarded rather than keeping a context the view no longer has.
-          this.slotActors.delete(slot);
-        }
-      }
-      if (sockets.length === 0) continue;
-      const command = this.newCommand("stop", slot, null, null, issuedBy, now);
-      this.deliver(command, now);
-      this.recordCommand(command);
+      this.removeSlotEverywhere(slot, issuedBy, now);
     }
 
     await this.persist();
     this.broadcast();
+  }
+
+  /**
+   * Hard-delete one Slot's entire Pool state. When a Runner socket is attached
+   * the existing stop Command is delivered and recorded first; every Lease on
+   * the Slot ends as `slot-gone`, and the Slot joins the removed-slot tombstone
+   * set so a late Runner cannot recreate it.
+   */
+  private removeSlotEverywhere(
+    slot: string,
+    issuedBy: string,
+    now: number,
+  ): StoredCommand | null {
+    let stopCommand: StoredCommand | null = null;
+    if (this.runnerSockets(slot).length > 0) {
+      const command = this.newCommand("stop", slot, null, null, issuedBy, now);
+      this.deliver(command, now);
+      this.recordCommand(command);
+      stopCommand = command;
+    }
+    this.loseSlotLeases(slot, "slot-gone");
+    for (const [key, record] of Object.entries(this.state.exits)) {
+      if (record.slot === slot) delete this.state.exits[key];
+    }
+    delete this.state.slots[slot];
+    delete this.state.desired[slot];
+    this.slotActors.delete(slot);
+    this.state.spawnLedger = releaseRunnerMinutes(this.state.spawnLedger, slot, now);
+    this.state.removedSlots[slot] = now;
+    return stopCommand;
+  }
+
+  /**
+   * Whether a Slot may attach, report or accept a command. A hard-deleted Slot
+   * leaves a tombstone, so a late Runner cannot resurrect it; a Slot never
+   * removed from inventory keeps the permissive pre-existing shape.
+   */
+  private slotAvailable(slot: string): boolean {
+    return this.state.removedSlots[slot] === undefined;
   }
 
   private async handleUnregister(body: unknown): Promise<Response> {
@@ -1033,6 +1058,13 @@ export class PoolObject implements DurableObject {
       issuedBy,
       now,
     );
+    if (command.slot !== null && !this.slotAvailable(command.slot)) {
+      this.failCommand(command, "slot is not configured");
+      this.recordCommand(command);
+      await this.persist();
+      this.broadcast();
+      return toWireCommand(command);
+    }
 
     switch (request.action) {
       case "start": {
@@ -1569,6 +1601,10 @@ export class PoolObject implements DurableObject {
       demand: null,
     };
 
+    // A removed or unconfigured slot cannot resurrect through a late Runner.
+    if (role === "runner" && slot !== null && !this.slotAvailable(slot)) {
+      return fail("slot is not configured", 409);
+    }
     // A slot holds one runner. Refuse the second before accepting the upgrade so
     // the existing socket keeps ownership and the caller sees a clear 409.
     if (role === "runner" && slot !== null && this.runnerSocketEntries(slot).length > 0) {
@@ -1716,6 +1752,13 @@ export class PoolObject implements DurableObject {
           });
           return;
         }
+        if (!this.slotAvailable(parsed.report.slot)) {
+          this.send(ws, {
+            type: "error",
+            message: "slot is not configured",
+          });
+          return;
+        }
         const skipSlots = this.applyReport(parsed.report);
         await this.fulfillDemands(skipSlots);
         await this.persist();
@@ -1760,9 +1803,9 @@ export class PoolObject implements DurableObject {
         if (parsed.ok) {
           const now = Date.now();
           const slot = command.slot;
-          if (slot !== null && command.action === "stop") {
+          if (slot !== null && this.slotAvailable(slot) && command.action === "stop") {
             this.applySlotTransition(slot, { type: "COMMAND_ACKED", at: now }, now);
-          } else if (slot !== null && command.action === "drain") {
+          } else if (slot !== null && this.slotAvailable(slot) && command.action === "drain") {
             this.applySlotTransition(slot, { type: "DRAIN_ACKED", at: now }, now);
           }
           // Rotate leaves the runtime to the runner's own report.
@@ -2880,6 +2923,16 @@ function readAttachmentDemand(
   if (typeof record.parallel !== "number" || !Number.isFinite(record.parallel)) return null;
   const country = typeof record.country === "string" ? record.country : null;
   return { parallel: clampParallel(record.parallel, maxParallel), country };
+}
+
+/** Stored removed-slot tombstones; older documents have none. */
+function readRemovedSlots(value: unknown): Record<string, number> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return {};
+  const out: Record<string, number> = {};
+  for (const [slot, at] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof at === "number" && Number.isFinite(at)) out[slot] = at;
+  }
+  return out;
 }
 
 /**
