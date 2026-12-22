@@ -4,7 +4,7 @@
 
 **Blocked by:** 08
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] Saving Config through `PUT /v1/config` removes stale Slot state whose name is absent from `config.slots`, including seeded `slot-1` and `slot-3` records.
 - [ ] Alarm reconcile removes stale Slot state absent from `config.slots` without waiting for another config save.
