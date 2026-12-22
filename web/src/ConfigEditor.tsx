@@ -26,6 +26,7 @@ import {
   ArrowLeftIcon,
   ChevronRightIcon,
   ServerStackIcon,
+  ShieldCheckIcon,
 } from "@heroicons/react/24/outline";
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 
@@ -33,19 +34,26 @@ import { saveConfig } from "./config-api.ts";
 import type {
   ConfigWrite,
   DefaultsDraft,
+  ProxyField,
+  ProxySettingsDraft,
   SpawnCapField,
 } from "./config-editor-model.ts";
 import {
   MAX_SLOTS,
+  PROXY_FIELD_BOUNDS,
   addSlot,
   configWrite,
   defaultsDraft,
   defaultsError,
+  proxyBoundsText,
+  proxyFieldError,
+  proxySettingsDraft,
+  proxySettingsError,
   removeSlot,
   spawnCapBoundsText,
   spawnCapFieldError,
 } from "./config-editor-model.ts";
-import type { PoolConfig } from "@tuxpool/protocol";
+import type { PoolConfig, ProxyHealthSummary } from "@tuxpool/protocol";
 import { REQUEST_TIMED_OUT_REASON, requestErrorText } from "./request-model.ts";
 import { CONFIG_NARROW_QUERY } from "./table-view.ts";
 import { useRequest, type RequestController } from "./use-request.ts";
@@ -55,11 +63,14 @@ import { FIELD_BOUNDS, boundsError, boundsText } from "./validation-bounds.ts";
 interface ConfigEditorProps {
   /** The authoritative document from the snapshot; `updatedAt` 0 is the default. */
   config: PoolConfig;
+  /** Credential-free proxy health summary from the same snapshot. */
+  proxyHealth: ProxyHealthSummary;
 }
 
 const SECTIONS = [
   { label: "Inventory", icon: ServerStackIcon },
   { label: "Defaults", icon: AdjustmentsHorizontalIcon },
+  { label: "Proxy health", icon: ShieldCheckIcon },
 ] as const;
 
 type SectionLabel = (typeof SECTIONS)[number]["label"];
@@ -83,6 +94,45 @@ const DEFAULT_BOUND_FIELDS: ReadonlyArray<{
 ];
 
 /** The spawn-policy caps rendered below the start defaults. */
+const PROXY_HEALTH_ROWS: ReadonlyArray<{
+  field: ProxyField;
+  label: string;
+  testId: string;
+  units?: string;
+}> = [
+  {
+    field: "knownGoodTtlMs",
+    label: "Known-good TTL",
+    testId: "config-proxy-known-good-ttl-ms",
+    units: "ms",
+  },
+  {
+    field: "hardCooldownMs",
+    label: "Hard cooldown",
+    testId: "config-proxy-hard-cooldown-ms",
+    units: "ms",
+  },
+  {
+    field: "softCooldownMs",
+    label: "Soft cooldown",
+    testId: "config-proxy-soft-cooldown-ms",
+    units: "ms",
+  },
+  {
+    field: "runnerFailureCooldownMs",
+    label: "Runner failure cooldown",
+    testId: "config-proxy-runner-failure-cooldown-ms",
+    units: "ms",
+  },
+  {
+    field: "retentionMs",
+    label: "Retention",
+    testId: "config-proxy-retention-ms",
+    units: "ms",
+  },
+  { field: "maxRecords", label: "Max records", testId: "config-proxy-max-records" },
+];
+
 const SPAWN_CAP_ROWS: ReadonlyArray<{
   field: SpawnCapField;
   label: string;
@@ -126,7 +176,7 @@ function isSpawnCapField(
  * the next broadcast. That is also what makes a second open cockpit follow
  * edits made in this one.
  */
-export function ConfigEditor({ config }: ConfigEditorProps) {
+export function ConfigEditor({ config, proxyHealth }: ConfigEditorProps) {
   const showToast = useToast();
   const announce = useAnnounce();
   const isNarrow = useMediaQuery(CONFIG_NARROW_QUERY);
@@ -135,6 +185,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
   const [activeSection, setActiveSection] = useState<SectionLabel>("Inventory");
   const [expandedRow, setExpandedRow] = useState<string | null>(null);
   const [draft, setDraft] = useState<DefaultsDraft>(() => defaultsDraft(config));
+  const [proxyDraft, setProxyDraft] = useState<ProxySettingsDraft>(() => proxySettingsDraft(config));
   const [slotName, setSlotName] = useState("");
   const [slotError, setSlotError] = useState<string | null>(null);
   const [removeTarget, setRemoveTarget] = useState<string | null>(null);
@@ -151,10 +202,11 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
   // into it. An unchanged snapshot leaves unsaved typing alone.
   const configKey = `${config.updatedAt}|${JSON.stringify(config.slots)}|${JSON.stringify(
     config.defaults,
-  )}`;
+  )}|${JSON.stringify(config.proxies ?? null)}`;
   useEffect(() => {
     if (dirty.current) return;
     setDraft(defaultsDraft(config));
+    setProxyDraft(proxySettingsDraft(config));
     setValidationError(null);
   }, [configKey]);
 
@@ -188,6 +240,16 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
   function updateCap(field: SpawnCapField, value: number | null) {
     dirty.current = true;
     setDraft(current => ({ ...current, [field]: value }));
+  }
+
+  function proxyFieldStatus(field: ProxyField) {
+    const message = proxyFieldError(field, proxyDraft[field]);
+    return message === null ? undefined : { type: "error" as const, message };
+  }
+
+  function updateProxyField(field: ProxyField, value: number | null) {
+    dirty.current = true;
+    setProxyDraft(current => ({ ...current, [field]: value }));
   }
 
   async function persist(
@@ -249,9 +311,33 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
     });
   }
 
+  async function handleSaveProxy(field: ProxyField) {
+    const invalid = proxyFieldError(field, proxyDraft[field]);
+    if (invalid !== null) {
+      setValidationError({ section: "Proxy health", message: invalid });
+      announce(invalid, "assertive");
+      return;
+    }
+    const written = { ...proxySettingsDraft(config), [field]: proxyDraft[field] };
+    if (proxySettingsError(written) !== null) return;
+    const result = await persist(
+      saveRequest,
+      configWrite(config, defaultsDraft(config), written),
+    );
+    if (!result.saved) return;
+
+    dirty.current = JSON.stringify(proxyDraft) !== JSON.stringify(written);
+    setExpandedRow(null);
+    showToast({
+      body: <Text data-testid="config-saved">Configuration saved</Text>,
+      uniqueID: "config-row-save",
+    });
+  }
+
   function handleCancel() {
     dirty.current = false;
     setDraft(defaultsDraft(config));
+    setProxyDraft(proxySettingsDraft(config));
     setExpandedRow(null);
     setValidationError(null);
   }
@@ -559,6 +645,64 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
     </VStack>
   );
 
+  const proxyHealthPanel = (
+    <VStack gap={6} data-testid="config-proxy-health">
+      {!isNarrow && <Heading level={2}>Proxy health</Heading>}
+      <VStack gap={4}>
+        <Text type="supporting" color="secondary">
+          The Pool remembers credential-free proxy health, prioritizes known-good
+          proxies, and cools down failing ones. Times are in milliseconds.
+        </Text>
+        {errorBanner(
+          (validationError?.section === "Proxy health" ? validationError.message : null) ??
+            requestErrorText(saveRequest.state),
+        )}
+        <VStack gap={0}>
+          {PROXY_HEALTH_ROWS.map(({ field, label, testId, units }) => (
+            <SettingsRow
+              key={field}
+              label={label}
+              editTestId={testId}
+              value={proxyDraft[field] === null ? "—" : String(proxyDraft[field])}
+              isExpanded={expandedRow === field}
+              onEdit={() => setExpandedRow(field)}
+              onSave={() => void handleSaveProxy(field)}
+              onCancel={handleCancel}
+              isSaving={saveRequest.isPending}>
+              <NumberInput
+                label={label}
+                value={proxyDraft[field]}
+                onChange={value => updateProxyField(field, value)}
+                description={proxyBoundsText(field)}
+                status={proxyFieldStatus(field)}
+                min={PROXY_FIELD_BOUNDS[field].min}
+                max={PROXY_FIELD_BOUNDS[field].max}
+                units={units}
+                isIntegerOnly
+                isRequired
+                data-testid={testId}
+              />
+            </SettingsRow>
+          ))}
+        </VStack>
+        <VStack gap={2} data-testid="config-proxy-health-summary">
+          <Heading level={3}>Proxy health summary</Heading>
+          <Text>
+            {`Known-good: ${proxyHealth.counts.knownGood} · Cooling: ${proxyHealth.counts.cooling} · Total: ${proxyHealth.total}`}
+          </Text>
+          {proxyHealth.records.map(record => (
+            <Text key={record.key} type="supporting" color="secondary">
+              {`${record.key} · ${record.status}` +
+                (record.cooldownUntil === null
+                  ? ""
+                  : ` · cooldown until ${new Date(record.cooldownUntil).toLocaleTimeString()}`)}
+            </Text>
+          ))}
+        </VStack>
+      </VStack>
+    </VStack>
+  );
+
   function renderRemoveDialog() {
     return removeTarget === null ? null : (
       <AlertDialog
@@ -643,6 +787,7 @@ export function ConfigEditor({ config }: ConfigEditorProps) {
               )}
               {activeSection === "Inventory" && inventoryPanel}
               {activeSection === "Defaults" && defaultsPanel}
+              {activeSection === "Proxy health" && proxyHealthPanel}
             </VStack>
           </LayoutContent>
         }
