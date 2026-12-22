@@ -4,7 +4,7 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] A Runner report carrying a credential-free proxy key and a successful connected build with exits records success and known-good health for that proxy.
 - [ ] A proxy or connectivity failure outcome (`hosting-banned`, `login-rejected`, `bucket-unreadable`, zero-spend `build-failed`, or repeated root login failure) applies the runner failure cooldown.
