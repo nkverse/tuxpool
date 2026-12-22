@@ -313,8 +313,13 @@ test("removing an idle slot records no stop command", async () => {
   assert.equal(response.status, 200);
   assert.deepEqual(fake.state().commands, []);
   const desired = fake.state().desired as Record<string, { state: string; updatedAt: number }>;
-  assert.equal(desired["slot-a"]?.state, "stopped");
-  assert.equal(typeof desired["slot-a"]?.updatedAt, "number");
+  assert.equal(desired["slot-a"], undefined);
+  assert.equal(
+    "slot-a" in (fake.state().slots as Record<string, unknown>),
+    false,
+    "a removed slot's stored view is gone",
+  );
+  assert.equal(pool.snapshot().slots.some((entry) => entry.slot === "slot-a"), false);
   assert.ok(fake.puts() > 0);
 });
 
@@ -343,6 +348,12 @@ test("removing a connected slot still delivers one stop command", async () => {
   assert.equal(commands[0]?.action, "stop");
   assert.equal(commands[0]?.status, "delivered");
   assert.equal(runner.sent.length, 1);
+  assert.equal(
+    "slot-a" in (fake.state().slots as Record<string, unknown>),
+    false,
+    "the removed slot's view is hard-deleted after the stop is delivered",
+  );
+  assert.equal(pool.snapshot().slots.some((entry) => entry.slot === "slot-a"), false);
 });
 
 test("snapshot derives connected from live sockets, not the stored flag", async () => {
@@ -5557,4 +5568,222 @@ test("older runner reports and malformed proxy fields are still accepted without
     }),
   );
   assert.equal(pool.snapshot().proxyHealth.total, 0);
+});
+
+
+// ---------------------------------------------------------------------------
+// Hard Slot deletion and late-runner refusal (ticket 08).
+// ---------------------------------------------------------------------------
+
+test("removing a configured slot hard-deletes its exits, leases and spawn reservation", async () => {
+  const consumer = consumerSocket("consumer-1");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(
+    consumer,
+    runner,
+    {
+      "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
+    },
+    { runId: "run-1" },
+  );
+  const stored = fake.state() as Record<string, unknown>;
+  stored.config = {
+    slots: ["slot-a"],
+    defaults: defaultPoolConfig(0).defaults,
+    updatedAt: 1,
+  };
+  stored.spawnLedger = {
+    day: new Date().toISOString().slice(0, 10),
+    consumedMinutes: 0,
+    reservations: [{ slot: "slot-a", reservedMinutes: 55, dispatchedAt: Date.now() }],
+  };
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  await settle();
+  const before = pool.snapshot();
+  assert.equal(before.leases.length, 1);
+  assert.equal(before.exits.length, 1);
+
+  const config = { ...pool.config(), slots: [] };
+  const response = await pool.fetch(
+    new Request("https://pool/config", {
+      method: "PUT",
+      headers: { "content-type": "application/json", "x-pool-role": "ui" },
+      body: JSON.stringify(config),
+    }),
+  );
+  assert.equal(response.status, 200);
+  const after = pool.snapshot();
+  assert.equal(after.slots.some((entry) => entry.slot === "slot-a"), false);
+  assert.deepEqual(after.exits, []);
+  assert.deepEqual(after.leases, []);
+  assert.equal(after.config.slots.includes("slot-a"), false);
+  assert.equal(
+    Object.keys(fake.state().exits as Record<string, unknown>).length,
+    0,
+  );
+  assert.equal(
+    (fake.state().slots as Record<string, unknown>)["slot-a"],
+    undefined,
+  );
+  assert.equal(
+    (fake.state().desired as Record<string, unknown>)["slot-a"],
+    undefined,
+  );
+  const ledger = fake.state().spawnLedger as { reservations: unknown[] };
+  assert.deepEqual(ledger.reservations, []);
+  const losses = sentLosses(consumer);
+  assert.equal(losses.length, 1);
+  assert.equal(losses[0]?.reason, "slot-gone");
+  // The attached Runner got the existing stop Command, recorded in history.
+  assert.equal(
+    after.commands.some((command) => command.action === "stop" && command.slot === "slot-a"),
+    true,
+  );
+  assert.equal(runner.closed, undefined);
+});
+
+test("a late runner socket or report for a removed slot is refused and does not recreate it", async () => {
+  const config: PoolConfig = {
+    slots: ["slot-a"],
+    defaults: defaultPoolConfig(0).defaults,
+    updatedAt: 1,
+  };
+  const runner = fakeSocket({
+    role: "runner",
+    slot: "slot-a",
+    runId: "run-1",
+    socketId: "socket-slot-a",
+  });
+  const fake = fakeContext(
+    storedState({
+      config,
+      slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-slot-a" }) },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  await pool.fetch(
+    new Request("https://pool/config", {
+      method: "PUT",
+      headers: { "content-type": "application/json", "x-pool-role": "ui" },
+      body: JSON.stringify({ ...config, slots: [] }),
+    }),
+  );
+
+  // An already-open late socket's report is refused.
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({ type: "report", report: report("slot-a") }),
+  );
+  const error = runner.sent
+    .map((raw) => JSON.parse(raw) as { type: string; message?: string })
+    .find((message) => message.type === "error");
+  assert.equal(error?.message, "slot is not configured");
+  assert.equal(pool.snapshot().slots.some((entry) => entry.slot === "slot-a"), false);
+
+  // A new late runner socket is refused before upgrade.
+  const refused = await pool.fetch(
+    new Request("https://pool/socket", {
+      headers: {
+        upgrade: "websocket",
+        "x-pool-role": "runner",
+        "x-pool-slot": "slot-a",
+      },
+    }),
+  );
+  assert.equal(refused.status, 409);
+  assert.deepEqual(await refused.json(), { error: "slot is not configured" });
+  assert.equal(pool.snapshot().slots.some((entry) => entry.slot === "slot-a"), false);
+  assert.equal(pool.snapshot().config.slots.includes("slot-a"), false);
+});
+
+test("a configured stopped slot stays in Config and Snapshot after a config save", async () => {
+  const config: PoolConfig = {
+    slots: ["slot-a", "slot-b"],
+    defaults: defaultPoolConfig(0).defaults,
+    updatedAt: 1,
+  };
+  const fake = fakeContext(
+    storedState({
+      config,
+      slots: { "slot-b": storedView("slot-b", { connected: false, runtime: "stopped" }) },
+      desired: {
+        "slot-a": { state: "running", updatedAt: NOW },
+        "slot-b": { state: "stopped", updatedAt: NOW },
+      },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const response = await pool.fetch(
+    new Request("https://pool/config", {
+      method: "PUT",
+      headers: { "content-type": "application/json", "x-pool-role": "ui" },
+      body: JSON.stringify({ ...config, updatedAt: 0 }),
+    }),
+  );
+  assert.equal(response.status, 200);
+  const saved = pool.snapshot();
+  assert.deepEqual(saved.config.slots, ["slot-a", "slot-b"]);
+  const stopped = saved.slots.find((slot) => slot.slot === "slot-b");
+  assert.equal(stopped?.desired, "stopped");
+  assert.equal(stopped?.runtime, "stopped");
+});
+
+test("command history mentioning a removed slot stays in the server log and Snapshot", async () => {
+  const oldCommand: CommandRecord = {
+    id: "cmd-old",
+    action: "start",
+    slot: "slot-a",
+    arg: "US",
+    params: null,
+    issuedAt: NOW - MINUTE,
+    issuedBy: "ui",
+    status: "delivered",
+    result: "workflow dispatched",
+  };
+  const config: PoolConfig = {
+    slots: ["slot-a"],
+    defaults: defaultPoolConfig(0).defaults,
+    updatedAt: 1,
+  };
+  const fake = fakeContext(
+    storedState({
+      config,
+      commands: [
+        {
+          ...oldCommand,
+          ackDeadlineAt: null,
+          landedRuntime: "awaiting-supervisor",
+          deliveredTo: null,
+        },
+      ],
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  await pool.fetch(
+    new Request("https://pool/config", {
+      method: "PUT",
+      headers: { "content-type": "application/json", "x-pool-role": "ui" },
+      body: JSON.stringify({ ...config, slots: [] }),
+    }),
+  );
+  const saved = pool.snapshot();
+  assert.equal(saved.slots.some((slot) => slot.slot === "slot-a"), false);
+  assert.equal(
+    saved.commands.some((command) => command.id === "cmd-old" && command.slot === "slot-a"),
+    true,
+  );
+  assert.equal(
+    (fake.state().commands as CommandRecord[]).some((command) => command.id === "cmd-old"),
+    true,
+  );
 });

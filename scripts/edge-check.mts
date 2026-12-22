@@ -1546,8 +1546,19 @@ async function main(): Promise<void> {
 
     const afterRemove = await api<PoolSnapshot>("/v1/snapshot");
     assert.deepEqual(afterRemove.config, removedConfig);
-    assert.equal(afterRemove.slots.find((slot) => slot.slot === "slot-extra")?.desired, "stopped");
-    ok("removal records stopped intent");
+    assert.equal(
+      afterRemove.slots.some((slot) => slot.slot === "slot-extra"),
+      false,
+      "the removed slot leaves the Snapshot",
+    );
+    assert.equal(
+      afterRemove.commands.some(
+        (command) => command.action === "stop" && command.slot === "slot-extra",
+      ),
+      true,
+      "the removal stop stays in Command history",
+    );
+    ok("removal hard-deletes the Slot and keeps the stop in Command history");
 
     // Removing an idle slot is intent only: no runner means no stop command to
     // record, so a first save cannot flood the command log.
@@ -1568,15 +1579,16 @@ async function main(): Promise<void> {
     );
     const afterIdleRemoval = await api<PoolSnapshot>("/v1/snapshot");
     assert.equal(
-      afterIdleRemoval.slots.find((slot) => slot.slot === idleRemovalSlot)?.desired,
-      "stopped",
+      afterIdleRemoval.slots.some((slot) => slot.slot === idleRemovalSlot),
+      false,
+      "the removed idle slot leaves the Snapshot",
     );
     assert.equal(
       afterIdleRemoval.commands.length,
       beforeIdleRemoval.commands.length,
       "removing an idle slot records no stop command",
     );
-    ok("removing an idle slot records stopped intent with no stop command");
+    ok("removing an idle slot hard-deletes it with no stop command");
 
     extraRunner.ws.send(
       JSON.stringify({ type: "ack", id: stopCommand.command.id, ok: true, result: "stopped" }),
@@ -1589,8 +1601,8 @@ async function main(): Promise<void> {
     assert.deepEqual(await readConfig(), beforePrune);
     const afterPrune = await api<PoolSnapshot>("/v1/snapshot");
     assert.equal(afterPrune.config.slots.includes("slot-extra"), false);
-    assert.equal(afterPrune.slots.find((slot) => slot.slot === "slot-extra")?.desired, "stopped");
-    ok("prune leaves the config and the stopped intent untouched");
+    assert.equal(afterPrune.slots.some((slot) => slot.slot === "slot-extra"), false);
+    ok("prune leaves the config and the removed slot absent");
     configUi.ws.close();
   }
   // --- end pool config ------------------------------------------------------
