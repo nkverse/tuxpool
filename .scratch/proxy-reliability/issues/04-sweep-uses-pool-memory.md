@@ -4,7 +4,7 @@
 
 **Blocked by:** 01, 02, 03
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] The authenticated Pool candidate endpoint returns prioritized proxy records with credentials for the sweep, and an unauthenticated request is refused.
 - [ ] A known-good proxy not in cooldown is ordered before an unknown feed candidate, and a known-good key replaces its duplicate from the feed list.
