@@ -4,12 +4,16 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** claimed
+**Status:** resolved
 
-- [ ] `PoolConfig` accepts a valid `proxies` block, rejects or normalizes invalid fields, and loads an old config with no `proxies` block using the documented defaults.
-- [ ] An authenticated verdict report through the Pool HTTP seam updates the matching proxy record, and an unauthenticated report is refused.
-- [ ] Verdict mapping sets known-good for `unbanned`, hard cooldown for `banned` and `spent`, soft cooldown for `error`, `slow`, `no-verdict`, and `mismatch`, and leaves health unpenalized for `excluded`.
-- [ ] Records idle past `retentionMs` are pruned and records beyond `maxRecords` evict least-useful or oldest records first.
-- [ ] The Snapshot exposes proxy health counts by status and credential-free records with status, last seen, and cooldown, and contains no proxy credentials or full proxy URLs.
-- [ ] `npm test`, `npm run verify:worker`, and `npm run lint` pass.
+- [x] `PoolConfig` accepts a valid `proxies` block, rejects or normalizes invalid fields, and loads an old config with no `proxies` block using the documented defaults.
+- [x] An authenticated verdict report through the Pool HTTP seam updates the matching proxy record, and an unauthenticated report is refused.
+- [x] Verdict mapping sets known-good for `unbanned`, hard cooldown for `banned` and `spent`, soft cooldown for `error`, `slow`, `no-verdict`, and `mismatch`, and leaves health unpenalized for `excluded`.
+- [x] Records idle past `retentionMs` are pruned and records beyond `maxRecords` evict least-useful or oldest records first.
+- [x] The Snapshot exposes proxy health counts by status and credential-free records with status, last seen, and cooldown, and contains no proxy credentials or full proxy URLs.
+- [x] `npm test`, `npm run verify:worker`, and `npm run lint` pass.
 
+
+## Comments
+
+- 2026-12-22: Implemented on branch `proxy-reliability/02-pool-proxy-health-memory` at `457d70b0`, merged into `proxy-reliability-integration`. Added PoolConfig proxies defaults and validation, Durable Object proxy memory keyed by protocol:host:port, authenticated verdict and candidate endpoints, verdict cooldown mapping, retention and maxRecords pruning, and credential-free Snapshot proxy health summary. Checks: `npm test` (1046 pass), `npm run verify:worker` (103 checks) and `npm run lint` passed.
