@@ -1,6 +1,6 @@
 # Reliable proxy sourcing, proxy memory, slot deletion, and cockpit cleanup
 
-**Status:** ready-for-agent
+**Status:** implemented
 
 ## Problem Statement
 
