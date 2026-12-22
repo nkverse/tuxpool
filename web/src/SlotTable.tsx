@@ -59,8 +59,6 @@ import type {
   PoolDefaults,
   SlotView,
 } from "@tuxpool/protocol";
-import { CommandTimeline } from "./CommandTimeline.tsx";
-import { commandRowModels } from "./command-log-model.ts";
 import { SlotControls } from "./SlotControls.tsx";
 import {
   ALLOWANCE_HELP,
@@ -524,15 +522,6 @@ export function SlotTable({
       ? null
       : (rows.find(row => row.slot === activeSlot) ?? null);
 
-  const recentCommands = useMemo(
-    () =>
-      activeSlot === null
-        ? []
-        : commandRowModels(
-            commands.filter(command => command.slot === activeSlot),
-          ).slice(-8),
-    [activeSlot, commands],
-  );
 
   function closeInspector() {
     const previousRow = lastRowRef.current;
@@ -696,20 +685,6 @@ export function SlotTable({
           </MetadataList>
         </Section>
 
-        <Divider />
-
-        <Section variant="transparent" padding={4}>
-          <VStack gap={3}>
-            <Heading level={3}>Recent commands</Heading>
-            {recentCommands.length === 0 ? (
-              <Text type="supporting" color="secondary">
-                No commands for this slot yet.
-              </Text>
-            ) : (
-              <CommandTimeline rows={recentCommands} isCompact />
-            )}
-          </VStack>
-        </Section>
       </VStack>
     );
 
