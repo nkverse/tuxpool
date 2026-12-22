@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] The Slot table Allowance column and the Inspector Allowance field keep the existing value computation while their label and tooltip state that the figure is total live remaining across the home Bucket and Root Buckets.
 - [ ] The Allowance number shown for a Slot is unchanged from before this ticket for the same Snapshot.
