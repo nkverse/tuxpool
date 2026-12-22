@@ -123,6 +123,11 @@ export function formatProxyLabel(proxy: ProxyConfig): string {
   return `${proxy.protocol}://${host}:${proxy.port}`;
 }
 
+/** Credential-free identity used by Pool memory and deduplication: `protocol:host:port`. */
+export function formatProxyKey(proxy: Pick<ProxyConfig, "protocol" | "host" | "port">): string {
+  return `${proxy.protocol}:${proxy.host}:${proxy.port}`;
+}
+
 /** Full URL including credentials, for passing to a child process or env. */
 export function formatProxyUrl(proxy: ProxyConfig): string {
   if (proxy.username === undefined && proxy.password === undefined) {

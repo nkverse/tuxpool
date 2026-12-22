@@ -1,15 +1,16 @@
 /**
- * Stage 1 + workflow proxy picker: sweep the free stormsia proxy list with
- * login-only Tuxler sessions (zero changes) and stop at the first proxy Tuxler
- * does not mark BANNED_IP_HOSTING.
+ * Stage 1 + workflow proxy picker: sweep the built-in open-source proxy feeds
+ * best-effort with login-only Tuxler sessions (zero changes) and stop at the
+ * first proxy Tuxler does not mark BANNED_IP_HOSTING.
  *
  *   npm run probe:sweep
  *   npm run probe:sweep -- --limit 20
  *   npm run probe:sweep -- --concurrency 6
+ *   npm run probe:sweep -- --feeds url1,url2 --extra-feeds extra
  *   npm run probe:sweep -- --write-env   # export TUXLER_PROXY to $GITHUB_ENV
  *
- * Candidates are probed by a concurrent worker pool so a 60-candidate sweep does
- * not spend ten minutes waiting on dead proxies one at a time. Pass condition:
+ * Candidates are probed by a concurrent worker pool inside a hard time-box so
+ * one dead feed or dead proxy does not spend the whole build window. Pass condition:
  * login and account frames arrived, no BANNED_IP_HOSTING arrived
  * through the settle window, YOUR_IP is not this runner's own direct egress IP
  * (the proxy actually carried the session), the bucket on that egress IP is
@@ -24,7 +25,6 @@
 import { appendFileSync } from "node:fs";
 import { isIP } from "node:net";
 import {
-  STORMSIA_FEED_URL,
   SWEEP_DEFAULT_CONCURRENCY,
   SWEEP_DEFAULT_CONFIRM_CONNECTIONS,
   SWEEP_DEFAULT_CONFIRM_TIMEOUT_MS,
@@ -36,8 +36,10 @@ import {
   SWEEP_DEFAULT_TIME_BOX_MS,
   SWEEP_DEFAULT_VERDICT_TIMEOUT_MS,
   fetchOwnEgressIp,
+  fetchSweepFeeds,
   probeCandidateViaTuxler,
-  selectSweepCandidates,
+  rankSweepCandidates,
+  resolveSweepFeeds,
   sweepCandidates,
 } from "../src/tuxler/sweep.ts";
 
@@ -90,6 +92,13 @@ function arg(name: string, fallback: string): string {
   return index === -1 ? fallback : (process.argv[index + 1] ?? fallback);
 }
 
+function argOptional(name: string): string | undefined {
+  const index = process.argv.indexOf(name);
+  if (index === -1) return undefined;
+  const value = process.argv[index + 1];
+  return value === undefined || value.startsWith("--") ? "" : value;
+}
+
 function positiveInt(name: string, fallback: number): number {
   const raw = arg(name, String(fallback));
   const value = Number(raw);
@@ -129,7 +138,12 @@ const connectTimeoutMs = positiveInt(
   SWEEP_DEFAULT_CONNECT_TIMEOUT_MS,
 );
 const timeBoxMs = positiveInt("--time-box-ms", SWEEP_DEFAULT_TIME_BOX_MS);
-const feedUrl = arg("--feed", process.env.TUXLER_SWEEP_FEED ?? STORMSIA_FEED_URL);
+const feeds = resolveSweepFeeds({
+  ...(argOptional("--feed") === undefined ? {} : { feed: argOptional("--feed") }),
+  ...(argOptional("--feeds") === undefined ? {} : { feeds: argOptional("--feeds") }),
+  ...(argOptional("--extra-feeds") === undefined ? {} : { extraFeeds: argOptional("--extra-feeds") }),
+  env: process.env,
+});
 const writeEnv = process.argv.includes("--write-env");
 
 if (writeEnv && (process.env.GITHUB_ENV ?? "") === "") {
@@ -147,39 +161,19 @@ try {
 console.log(`sweep: direct egress ip=${ownIp}`);
 const excludedIps = await fetchExcludedBucketIps();
 
-let response: Response;
-try {
-  response = await fetch(feedUrl, {
-    headers: { accept: "application/json" },
-    signal: AbortSignal.timeout(30_000),
-  });
-} catch (error) {
-  console.error(`feed fetch failed: ${error instanceof Error ? error.message : String(error)}`);
-  process.exit(1);
-}
-if (!response.ok) {
-  console.error(`feed fetch failed: HTTP ${response.status}`);
-  process.exit(1);
-}
-let feed: unknown;
-try {
-  feed = await response.json();
-} catch {
-  console.error("feed body was not JSON");
-  process.exit(1);
-}
-
-const rawCandidates = selectSweepCandidates(feed, limit + excludedIps.size);
+const fetched = await fetchSweepFeeds(feeds, { log: (line) => console.log(line) });
+const rawCandidates = rankSweepCandidates(fetched.candidates, limit + excludedIps.size);
 const candidates = rawCandidates
   .filter((candidate) => !excludedIps.has(candidate.proxy.host))
   .slice(0, limit);
 console.log(
-  `sweep: feed=${feedUrl} rows=${Array.isArray(feed) ? feed.length : "?"} ` +
-    `selected=${candidates.length} limit=${limit} concurrency=${concurrency} timeBoxMs=${timeBoxMs}` +
+  `sweep: feeds=${feeds.map((feed) => feed.name).join(",")} ` +
+    `normalized=${fetched.candidates.length} selected=${candidates.length} limit=${limit} ` +
+    `concurrency=${concurrency} timeBoxMs=${timeBoxMs}` +
     ` excluded=${excludedIps.size > 0 ? [...excludedIps].sort().join(",") : "none"}`,
 );
 if (candidates.length === 0) {
-  console.error("sweep: no usable SOCKS5/HTTP proxy candidate in the feed");
+  console.error("sweep: no usable SOCKS5/HTTP proxy candidate in the active feeds");
   process.exit(1);
 }
 
