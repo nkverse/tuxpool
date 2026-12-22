@@ -818,7 +818,15 @@ test("fetchSweepFeeds fetches all five built-in feeds and normalizes their forma
     [SWEEP_FEED_REGISTRY[0]!.url]: JSON.stringify([
       { state: "alive", protocol: "socks5", ip: "192.0.2.10", port: 1080, asn: 7922, asn_org: "Comcast", uptime_pct: 90 },
     ]),
-    [SWEEP_FEED_REGISTRY[1]!.url]: "192.0.2.11:8080\n",
+    [SWEEP_FEED_REGISTRY[1]!.url]: JSON.stringify([
+      {
+        protocol: "http",
+        host: "192.0.2.11",
+        port: 8080,
+        asn: { autonomous_system_number: 7922, autonomous_system_organization: "Comcast" },
+        geolocation: { country: { iso_code: "US", names: { en: "United States" } } },
+      },
+    ]),
     [SWEEP_FEED_REGISTRY[2]!.url]: JSON.stringify({
       proxies: [{ ip: "192.0.2.12", port: 3128, protocol: "http", uptime: 80 }],
     }),
@@ -843,6 +851,11 @@ test("fetchSweepFeeds fetches all five built-in feeds and normalizes their forma
     ["192.0.2.10", "192.0.2.11", "192.0.2.12", "192.0.2.13", "192.0.2.14"],
   );
   assert.equal(candidates.some((candidate) => candidate.source === "proxy-monster"), true);
+  const monosans = candidates.find((candidate) => candidate.proxy.host === "192.0.2.11")!;
+  assert.equal(monosans.source, "monosans");
+  assert.equal(monosans.asnOrg, "Comcast");
+  assert.equal(monosans.country, "US");
+  assert.equal(monosans.asnClass, "consumer");
   const credentialed = candidates.find((candidate) => candidate.proxy.host === "192.0.2.14")!;
   assert.deepEqual(credentialed.proxy, {
     protocol: "socks5",
@@ -895,10 +908,11 @@ test("JSON field variants and plain-text formats normalize into usable candidate
       { ip: "192.0.2.20", port: "8080", protocol: "HTTP", username: "u1", password: "p1", country_code: "US", org: "Comcast", latency_ms: 20, uptime: 70.5, outIp: "198.51.100.20" },
       { address: "192.0.2.21", port: 1081, scheme: "socks5h", user: "u2", pass: "p2", asn_name: "AT&T", asn_number: 7018 },
       { url: "socks5://192.0.2.22:1082", country: "DE" },
+      { ip: "192.0.2.23", port: 1083, protocol: "socks5", asn: "AS24940", isp: "Hetzner", uptime_percent: 55, latency_ms: 12 },
     ],
     "variants",
   );
-  assert.equal(json.length, 3);
+  assert.equal(json.length, 4);
   assert.deepEqual(json[0]?.proxy, {
     protocol: "http",
     host: "192.0.2.20",
@@ -921,6 +935,9 @@ test("JSON field variants and plain-text formats normalize into usable candidate
   });
   assert.equal(json[1]?.asnClass, "consumer");
   assert.equal(json[2]?.proxy.host, "192.0.2.22");
+  assert.equal(json[3]?.asnOrg, "Hetzner");
+  assert.equal(json[3]?.uptimePct, 55);
+  assert.equal(json[3]?.rttMs, 12);
 
   const wrapped = normalizeFeedJson(
     { proxies: [{ host: "192.0.2.30", port: 3128, type: "http" }] },

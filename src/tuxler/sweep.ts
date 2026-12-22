@@ -50,12 +50,13 @@ import { classifyAsn, type AsnClass } from "./validate";
 const STORMSIA_FEED_URL =
   "https://raw.githubusercontent.com/stormsia/proxy-list/main/data/proxies.json";
 const MONOSANS_FEED_URL =
-  "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/all.txt";
+  "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies.json";
 const PROXYSCRAPE_FEED_URL =
-  "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http,socks5&proxy_format=protocolipport&format=json";
-const PROXY_MONSTER_FEED_URL = "https://proxy-monster.com/api/free-proxy-list.json";
+  "https://raw.githubusercontent.com/ProxyScrape/free-proxy-list/main/proxies/all/data.json";
+const PROXY_MONSTER_FEED_URL =
+  "https://raw.githubusercontent.com/proxy-monster/free-proxy-list/main/all.json";
 const IPLOCATE_FEED_URL =
-  "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/proxies/all/data.txt";
+  "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/all-proxies.txt";
 
 export interface SweepFeed {
   /** Stable, credential-free name used in logs and source attribution. */
@@ -201,31 +202,65 @@ function jsonCandidate(
   }
   if (proxy === null || net.isIP(proxy.host) === 0) return null;
 
-  const asnOrg = rowString(row, [
-    "asn_org",
-    "asnOrg",
-    "asn_name",
-    "asnName",
-    "org",
-    "isp",
-    "organization",
-  ]);
-  const asnInteger = rowNumber(row, ["asn", "asn_number", "asnNumber"]);
+  const nestedAsn =
+    row.asn !== null && typeof row.asn === "object" && !Array.isArray(row.asn)
+      ? (row.asn as Record<string, unknown>)
+      : null;
+  const asnOrg =
+    rowString(row, [
+      "asn_org",
+      "asnOrg",
+      "asn_name",
+      "asnName",
+      "org",
+      "isp",
+      "organization",
+    ]) ??
+    (nestedAsn === null
+      ? null
+      : rowString(nestedAsn, ["autonomous_system_organization", "organization", "name"]));
+  const asnInteger =
+    rowNumber(row, ["asn", "asn_number", "asnNumber"]) ??
+    (nestedAsn === null
+      ? null
+      : rowNumber(nestedAsn, ["autonomous_system_number", "number"]));
   const asnText = rowString(row, ["asn"]);
   const asn =
     asnInteger ??
     (asnText !== null && /^as\d+$/i.test(asnText) ? Number(asnText.slice(2)) : 0);
   const asnClass = classifyAsn({ asn, prefix: "", country: null, name: asnOrg });
+  const geolocation =
+    row.geolocation !== null &&
+    typeof row.geolocation === "object" &&
+    !Array.isArray(row.geolocation)
+      ? (row.geolocation as Record<string, unknown>)
+      : null;
+  const geoCountry = geolocation?.country;
+  const country =
+    rowString(row, ["country", "country_code", "countryCode"]) ??
+    (typeof geoCountry === "string"
+      ? geoCountry.trim() || null
+      : geoCountry !== null &&
+          typeof geoCountry === "object" &&
+          !Array.isArray(geoCountry)
+        ? rowString(geoCountry as Record<string, unknown>, ["iso_code", "code"])
+        : null);
   return {
     proxy,
     url: formatProxyLabel(proxy),
     proxyUrl: formatProxyUrl(proxy),
     protocol: proxy.protocol,
-    country: rowString(row, ["country", "country_code", "countryCode", "geolocation"]),
+    country,
     asnOrg,
     outIp: rowString(row, ["out_ip", "outIp", "external_ip"]),
     rttMs: rowNumber(row, ["rtt_total_ms", "rttMs", "latency", "latency_ms", "latencyMs"]),
-    uptimePct: rowNumber(row, ["uptime_pct", "uptimePct", "uptime", "reliability"]),
+    uptimePct: rowNumber(row, [
+      "uptime_pct",
+      "uptimePct",
+      "uptime_percent",
+      "uptime",
+      "reliability",
+    ]),
     asnClass,
     ...(source === undefined ? {} : { source }),
   };
