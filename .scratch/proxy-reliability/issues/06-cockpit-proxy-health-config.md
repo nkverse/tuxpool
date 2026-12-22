@@ -4,7 +4,7 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] The Config editor shows a Proxy health section identified by `config-proxy-health` with editable fields for every `proxies` setting and their current values.
 - [ ] Saving valid proxy health values persists them through the config save path and shows the existing saved feedback.
