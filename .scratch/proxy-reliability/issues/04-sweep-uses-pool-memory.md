@@ -4,12 +4,16 @@
 
 **Blocked by:** 01, 02, 03
 
-**Status:** claimed
+**Status:** resolved
 
-- [ ] The authenticated Pool candidate endpoint returns prioritized proxy records with credentials for the sweep, and an unauthenticated request is refused.
-- [ ] A known-good proxy not in cooldown is ordered before an unknown feed candidate, and a known-good key replaces its duplicate from the feed list.
-- [ ] A candidate in cooldown is skipped, and a known-good candidate that is a running Slot's previous Bucket egress IP is excluded as before.
-- [ ] Each probed candidate's verdict is reported to the Pool verdict endpoint, and an unavailable or failing verdict endpoint does not fail the sweep.
-- [ ] Sweep output, logs, labels, and reported verdicts never contain proxy credentials or full proxy URLs.
-- [ ] `npm test`, `npm run verify:worker`, and `npm run lint` pass, covering known-good ordering, cooldown skipping, feed deduplication, credential safety, and best-effort reporting through injected feeds, probes, and Pool client.
+- [x] The authenticated Pool candidate endpoint returns prioritized proxy records with credentials for the sweep, and an unauthenticated request is refused.
+- [x] A known-good proxy not in cooldown is ordered before an unknown feed candidate, and a known-good key replaces its duplicate from the feed list.
+- [x] A candidate in cooldown is skipped, and a known-good candidate that is a running Slot's previous Bucket egress IP is excluded as before.
+- [x] Each probed candidate's verdict is reported to the Pool verdict endpoint, and an unavailable or failing verdict endpoint does not fail the sweep.
+- [x] Sweep output, logs, labels, and reported verdicts never contain proxy credentials or full proxy URLs.
+- [x] `npm test`, `npm run verify:worker`, and `npm run lint` pass, covering known-good ordering, cooldown skipping, feed deduplication, credential safety, and best-effort reporting through injected feeds, probes, and Pool client.
 
+
+## Comments
+
+- 2026-12-22: Implemented on branch `proxy-reliability/04-sweep-uses-pool-memory` at `ffb69e2d`, merged into `proxy-reliability-integration`. Added the authenticated Pool proxy client, known-good-first candidate ordering with cooling and excluded-IP skipping and feed deduplication, best-effort credential-free verdict reporting and the sweep-with-pool orchestration. Checks: `npm test` (1052 pass), `npm run verify:worker` (103 checks) and `npm run lint` passed.
