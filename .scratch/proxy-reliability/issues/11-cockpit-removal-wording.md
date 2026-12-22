@@ -4,7 +4,7 @@
 
 **Blocked by:** 08, 09
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] The Remove dialog opened from `config-remove-<slot>` and confirmed through `confirm-remove-slot` states that removal is permanent, that a connected Runner is stopped, and that the Slot's workflow run is cancelled.
 - [ ] The success toast after removal uses the same permanent-removal wording and no longer says the Slot stays stopped across supervisor cycles.
