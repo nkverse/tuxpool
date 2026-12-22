@@ -4,7 +4,7 @@
 
 **Blocked by:** 11, 12
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] `npm run e2e:browser` passes against the reduced cockpit, exercising Slots, Exits, Config, Slot controls, and the updated Slot removal dialog and toast.
 - [ ] Browser screenshot outputs for the reduced cockpit are refreshed and contain no Commands Destination, no Commands screen, and no Recent commands section.
