@@ -4,13 +4,17 @@
 
 **Blocked by:** 02
 
-**Status:** claimed
+**Status:** resolved
 
-- [ ] A Runner report carrying a credential-free proxy key and a successful connected build with exits records success and known-good health for that proxy.
-- [ ] A proxy or connectivity failure outcome (`hosting-banned`, `login-rejected`, `bucket-unreadable`, zero-spend `build-failed`, or repeated root login failure) applies the runner failure cooldown.
-- [ ] An `egress-ip-reused` outcome applies the hard cooldown.
-- [ ] Normal rotation, Bucket exhaustion, saturation, draining, stop-requested, and cancelled removal outcomes leave proxy health unchanged.
-- [ ] An older report without proxy fields is still accepted, and a report with a malformed key or unknown outcome does not fail the report or corrupt proxy records.
-- [ ] Proxy credentials never appear in the Runner report, Pool state, or logs.
-- [ ] `npm test`, `npm run verify:worker`, and `npm run lint` pass.
+- [x] A Runner report carrying a credential-free proxy key and a successful connected build with exits records success and known-good health for that proxy.
+- [x] A proxy or connectivity failure outcome (`hosting-banned`, `login-rejected`, `bucket-unreadable`, zero-spend `build-failed`, or repeated root login failure) applies the runner failure cooldown.
+- [x] An `egress-ip-reused` outcome applies the hard cooldown.
+- [x] Normal rotation, Bucket exhaustion, saturation, draining, stop-requested, and cancelled removal outcomes leave proxy health unchanged.
+- [x] An older report without proxy fields is still accepted, and a report with a malformed key or unknown outcome does not fail the report or corrupt proxy records.
+- [x] Proxy credentials never appear in the Runner report, Pool state, or logs.
+- [x] `npm test`, `npm run verify:worker`, and `npm run lint` pass.
 
+
+## Comments
+
+- 2026-12-22: Implemented on branch `proxy-reliability/05-runner-reports-proxy-outcome` at `b48c06bc`, merged into `proxy-reliability-integration`. Added credential-free proxyKey/proxyOutcome Runner report fields, final Cycle outcome reporting, Pool runner outcome cooldown mapping with neutral outcomes ignored and malformed or older reports accepted. Checks: `npm test` (1058 pass), `npm run verify:worker` (103 checks) and `npm run lint` passed.
