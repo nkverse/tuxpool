@@ -33,6 +33,7 @@ import {
   SWEEP_DEFAULT_MAX_CONNECT_ATTEMPTS,
   SWEEP_DEFAULT_MAX_PROBE_MS,
   SWEEP_DEFAULT_STAGE_TIMEOUT_MS,
+  SWEEP_DEFAULT_TIME_BOX_MS,
   SWEEP_DEFAULT_VERDICT_TIMEOUT_MS,
   fetchOwnEgressIp,
   probeCandidateViaTuxler,
@@ -127,6 +128,7 @@ const connectTimeoutMs = positiveInt(
   "--connect-timeout-ms",
   SWEEP_DEFAULT_CONNECT_TIMEOUT_MS,
 );
+const timeBoxMs = positiveInt("--time-box-ms", SWEEP_DEFAULT_TIME_BOX_MS);
 const feedUrl = arg("--feed", process.env.TUXLER_SWEEP_FEED ?? STORMSIA_FEED_URL);
 const writeEnv = process.argv.includes("--write-env");
 
@@ -173,7 +175,7 @@ const candidates = rawCandidates
   .slice(0, limit);
 console.log(
   `sweep: feed=${feedUrl} rows=${Array.isArray(feed) ? feed.length : "?"} ` +
-    `selected=${candidates.length} limit=${limit} concurrency=${concurrency}` +
+    `selected=${candidates.length} limit=${limit} concurrency=${concurrency} timeBoxMs=${timeBoxMs}` +
     ` excluded=${excludedIps.size > 0 ? [...excludedIps].sort().join(",") : "none"}`,
 );
 if (candidates.length === 0) {
@@ -198,6 +200,7 @@ const { winner, results } = await sweepCandidates(candidates, {
     }),
   log: (line) => console.log(line),
   concurrency,
+  timeBoxMs,
 });
 
 if (winner === null) {
