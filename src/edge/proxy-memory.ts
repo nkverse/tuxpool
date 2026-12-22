@@ -371,6 +371,106 @@ export function proxyCandidatesForSweep(
   return { records: candidates, cooling };
 }
 
+
+const PROXY_FAILURE_OUTCOMES = new Set([
+  "hosting-banned",
+  "login-rejected",
+  "bucket-unreadable",
+  "root-login-failed",
+  "root-login-failure",
+  "repeated-root-login-failure",
+  "repeated-root-login-failures",
+  "login-failed",
+]);
+
+const PROXY_NEUTRAL_OUTCOMES = new Set([
+  "hold-complete",
+  "budget-exhausted",
+  "rotation",
+  "rotated",
+  "exhausted",
+  "exhaustion",
+  "saturated",
+  "saturation",
+  "draining",
+  "drained",
+  "stop-requested",
+  "cancelled",
+  "cancelled-removal",
+  "removal-cancelled",
+  "slot-gone",
+]);
+
+/**
+ * Apply a Runner's named proxy outcome. Success records known-good health,
+ * proxy/connectivity failures apply the runner failure cooldown, egress IP
+ * reuse applies the hard cooldown, and neutral Cycle endings do nothing.
+ */
+export function applyRunnerProxyOutcome(
+  records: Record<string, StoredProxyRecord>,
+  key: string,
+  outcome: string,
+  changesSpent: number,
+  settings: ProxySettings,
+  now: number,
+): boolean {
+  const parts = parseProxyKey(key);
+  if (parts === null) return false;
+  const lower = outcome.trim().toLowerCase();
+  if (lower === "success") {
+    applyProxyVerdict(
+      records,
+      {
+        ...parts,
+        key: makeProxyKey(parts.protocol, parts.host, parts.port),
+        verdict: "unbanned",
+        source: "runner",
+      },
+      settings,
+      now,
+    );
+    return true;
+  }
+  if (PROXY_NEUTRAL_OUTCOMES.has(lower)) return false;
+
+  let cooldownMs: number;
+  if (lower === "egress-ip-reused") {
+    cooldownMs = settings.hardCooldownMs;
+  } else if (lower === "build-failed") {
+    if (changesSpent !== 0) return false;
+    cooldownMs = settings.runnerFailureCooldownMs;
+  } else if (PROXY_FAILURE_OUTCOMES.has(lower)) {
+    cooldownMs = settings.runnerFailureCooldownMs;
+  } else {
+    return false;
+  }
+
+  const existing = records[makeProxyKey(parts.protocol, parts.host, parts.port)];
+  const record: StoredProxyRecord = existing ?? {
+    key: makeProxyKey(parts.protocol, parts.host, parts.port),
+    source: "runner",
+    protocol: parts.protocol,
+    host: parts.host,
+    port: parts.port,
+    country: null,
+    asnOrg: null,
+    asnClass: null,
+    uptimePct: null,
+    rttMs: null,
+    lastSuccessAt: null,
+    lastFailureReason: null,
+    lastVerdict: null,
+    lastSeen: now,
+    cooldownUntil: null,
+  };
+  record.lastSeen = now;
+  record.lastVerdict = lower;
+  record.lastFailureReason = lower;
+  record.cooldownUntil = now + cooldownMs;
+  records[record.key] = record;
+  return true;
+}
+
 function readStoredRecord(value: unknown): StoredProxyRecord | null {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
   const raw = value as Record<string, unknown>;
