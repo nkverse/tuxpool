@@ -70,6 +70,13 @@ export type SlotRowModel = {
 
 const NONE = "—";
 
+/** Clarified Slot allowance wording shared by the table header and Inspector. */
+export const ALLOWANCE_LABEL = "Allowance (home + roots)";
+
+/** Operator-facing explanation of the Pool-wide total shown as Allowance. */
+export const ALLOWANCE_HELP =
+  "Total live remaining Changes across the home Bucket and every Root Bucket. Tuxler allows 10 Changes per Bucket, so this total can exceed 10.";
+
 /** Distinct cockpit wording for every gateway-null reason. */
 const GATEWAY_REASON_LABELS: Record<GatewayNullReason, string> = {
   "channel-disconnected": "channel disconnected",
