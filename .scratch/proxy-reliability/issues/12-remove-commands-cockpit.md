@@ -16,4 +16,4 @@
 
 ## Comments
 
-- 2026-12-22: Implemented on branch `proxy-reliability/12-remove-commands-cockpit` at the branch tip, merged into `proxy-reliability-integration`. Removed the Commands Destination, hash mapping, view union member, screen, timeline and model files, and the Slot Inspector Recent commands section while keeping Slot controls, the server Command log, Snapshot commands and `/v1/command`. Unknown `#/commands` falls back to Slots with tests. Checks: `npm test` (1068 pass), `npm run lint`, `npm run web:build` and `astryx doctor --built dist` passed.
+- 2026-12-22: Implemented on branch `proxy-reliability/12-remove-commands-cockpit` at `3392a6e0`, merged into `proxy-reliability-integration`. Removed the Commands Destination, hash mapping, view union member, screen, timeline and model files, and the Slot Inspector Recent commands section while keeping Slot controls, the server Command log, Snapshot commands and `/v1/command`. Unknown `#/commands` falls back to Slots with tests. Checks: `npm test` (1068 pass), `npm run lint`, `npm run web:build` and `astryx doctor --built dist` passed.
