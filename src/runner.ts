@@ -167,6 +167,20 @@ export interface SlotOptions {
   /** Read this slot's bucket; injected so tests never log in to the real relay. */
   bucketReader?: (options: BucketOptions) => Promise<BucketState>;
   /**
+   * Demand-driven acquisition: startup builds one Root with `branchFloor`
+   * Children, and growth buys one exit at a time only while demand exceeds
+   * leasable exits. Defaults off, which builds the previous proactive full shape
+   * and grows without a demand check. `TUXPOOL_DEMAND_DRIVEN_GROWTH` overrides it
+   * in the script.
+   */
+  demandDrivenGrowth?: boolean;
+  /**
+   * Children built with the minimal startup Root when `demandDrivenGrowth` is on.
+   * Clamped to `0..1`; the configured `branch` remains the growth target and
+   * ceiling behavior. Defaults to 0. `TUXPOOL_BRANCH_FLOOR` overrides it.
+   */
+  branchFloor?: number;
+  /**
    * The leasable pool size below which a dry own Bucket ends the Cycle. Defaults
    * to seven Roots, capped by the configured `roots` when the operator asked for
    * fewer than seven; an explicit value is clamped to `0..1000`. `0` disables
@@ -295,12 +309,22 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   const log = options.log ?? ((line: string) => console.log(line));
   const currentPoolDemand = (): PoolDemandView => poolDemandView(options.poolState);
   const demandExceedsLeasable = (): boolean => currentPoolDemand().demandExceedsLeasable;
+  const demandDrivenGrowth = options.demandDrivenGrowth === true;
+  const demandAllowsGrowth = (): boolean =>
+    !demandDrivenGrowth || demandExceedsLeasable();
+  const rawBranchFloor = options.branchFloor;
+  const branchFloor =
+    typeof rawBranchFloor === "number" && Number.isFinite(rawBranchFloor)
+      ? Math.max(0, Math.min(1, Math.trunc(rawBranchFloor)))
+      : 0;
   // `roots` is the starting floor and initial shape. Clamping it to the same
   // maximum growth enforces means an oversized config cannot outgrow the cap.
   const roots = Math.max(1, Math.min(options.roots ?? 10, MAX_ROOTS));
   // `branch` is the starting floor and initial fan-out. Clamping it to the same
   // maximum growth enforces means an oversized config cannot outgrow the cap.
   const branch = Math.max(1, Math.min(options.branch ?? 10, MAX_BRANCH));
+  // Minimal-floor startup ignores the proactive root count and builds one root.
+  const startingRoots = demandDrivenGrowth ? 1 : roots;
   const probeInterval = options.probeIntervalMs ?? EXIT_PROBE_INTERVAL_MS;
   // Early rotation ends the Cycle when the runner's own Bucket can no longer buy
   // a Root and the pool is under the shape the operator asked for.
@@ -811,14 +835,14 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
    * slot shares the duplicate-IP ledger and the change ledger, so a refilled tree
    * cannot re-hand an address or spend a bucket another tree already spent.
    */
-  const createBuilder = (): TreeBuilder => {
+  const createBuilder = (treeBranch = branch): TreeBuilder => {
     let builderRef!: TreeBuilder;
     const builder = new TreeBuilder({
       email: options.email,
       password: options.password,
       ...(options.relayHost === undefined ? {} : { relayHost: options.relayHost }),
       depth: 1,
-      branch,
+      branch: treeBranch,
       country: options.country ?? "US",
       pacingMs: options.pacingMs ?? 5_000,
       concurrency: 3,
@@ -829,6 +853,9 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       // below confirms a kept exit as productive. A shadowed one must not reset
       // the streak it just earned.
       supplyConfirmedBySettlement: options.registry !== undefined,
+      // Demand-driven growth decides replacement in the demand-gated refill pass,
+      // not inside a probe sweep.
+      ...(demandDrivenGrowth ? { autoReplaceRetired: false } : {}),
       ...(options.resolveEndpoint === undefined
         ? {}
         : { resolveEndpoint: options.resolveEndpoint }),
@@ -1211,9 +1238,16 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     // during the pass itself may request a further one.
     pendingRefill = false;
     await applyCommands();
+    if (!demandAllowsGrowth()) return;
     const skip = new Set<TreeBuilder>();
     let purchases = 0;
-    while (purchases < passBudget && !stopRequested && !draining && !hostingBanned) {
+    while (
+      purchases < passBudget &&
+      !stopRequested &&
+      !draining &&
+      !hostingBanned &&
+      demandAllowsGrowth()
+    ) {
       let bought = false;
       // A productive Root Bucket's Allowance is spent before home's, so a death is
       // restored even when home is saturated.
@@ -1221,7 +1255,14 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
         purchases += 1;
         bought = true;
       }
-      if (stopRequested || draining || purchases >= passBudget) break;
+      if (
+        stopRequested ||
+        draining ||
+        purchases >= passBudget ||
+        !demandAllowsGrowth()
+      ) {
+        break;
+      }
 
       if (
         liveRootCount() < MAX_ROOTS &&
@@ -1249,11 +1290,11 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   const settledInBuild = new Set<TreeBuilder>();
   let droppedInBuild = 0;
   let flushedDroppedInBuild = 0;
-  for (let root = 0; root < roots; root += 1) {
+  for (let root = 0; root < startingRoots; root += 1) {
     await applyCommands();
     if (stopRequested || draining || hostingBanned) break;
 
-    const builder = createBuilder();
+    const builder = createBuilder(demandDrivenGrowth ? branchFloor : branch);
     builders.push(builder);
     buildingBuilders.add(builder);
 
@@ -1262,7 +1303,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       report = await builder.build();
     } catch (error) {
       buildingBuilders.delete(builder);
-      log(`root ${root + 1}/${roots} failed: ${(error as Error).message}`);
+      log(`root ${root + 1}/${startingRoots} failed: ${(error as Error).message}`);
       builder.stop();
       break;
     }
@@ -1270,7 +1311,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     reports.push(report);
 
     log(
-      `root ${root + 1}/${roots}: ${report.ready} ready, ${report.leasable} leasable, ` +
+      `root ${root + 1}/${startingRoots}: ${report.ready} ready, ${report.leasable} leasable, ` +
         `${report.changesSpent} changes`,
     );
 
@@ -1425,7 +1466,9 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   // the snapshots above, so its drop is visible only as a pending request.
   // Drops the between-Roots pass already flushed do not buy a second time.
   await flushReactions();
-  if (droppedBeforeHold > flushedDroppedInBuild || pendingRefill) await refill();
+  if (demandDrivenGrowth || droppedBeforeHold > flushedDroppedInBuild || pendingRefill) {
+    await refill();
+  }
   if (hostingBanned) return endHostingBanned();
 
   const snapshots = builders.map((builder) => builder.snapshot());
@@ -1552,6 +1595,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       holdEndsAt: until,
       now,
       draining,
+      ...(demandDrivenGrowth ? { demandExceedsLeasable: demandExceedsLeasable() } : {}),
     });
     if (decision.rotate) {
       log(`rotate: ${decision.detail}, recycling for a fresh egress IP`);
@@ -1598,7 +1642,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
         ? "hosting-banned"
         : draining
           ? "drained"
-          : rotated || budgetHit || builtRoots < roots
+          : rotated || budgetHit || builtRoots < startingRoots
             ? "budget-exhausted"
             : "hold-complete",
     bucket,

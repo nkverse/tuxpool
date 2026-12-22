@@ -200,6 +200,27 @@ test("draining never rotates, even when the Bucket is dry and the pool is below 
   }
 });
 
+test("demand met keeps a dry minimal slot; unmet demand rotates it", () => {
+  const met = decide({
+    supply: "exhausted",
+    leasable: 1,
+    rotateBelow: 3,
+    demandExceedsLeasable: false,
+  });
+  assert.equal(met.rotate, false, "low root count alone does not recycle a demand-met slot");
+
+  const unmet = decide({
+    supply: "exhausted",
+    leasable: 1,
+    rotateBelow: 3,
+    demandExceedsLeasable: true,
+  });
+  assert.equal(unmet.rotate, true, "a dry home with unmet demand still rotates");
+
+  const legacy = decide({ supply: "exhausted", leasable: 1, rotateBelow: 3 });
+  assert.equal(legacy.rotate, true, "omitting the demand gate keeps the previous policy");
+});
+
 test("the detail names the Bucket condition, the leasable count and the threshold", () => {
   assert.equal(
     decide({ supply: "exhausted", cooldownsUsed: 0, cooldownEndsAt: 0, leasable: 1 }).detail,

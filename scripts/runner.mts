@@ -190,6 +190,14 @@ const saturationCooldownMs = envNumber("TUXPOOL_SATURATION_COOLDOWN_MS");
 const rotateBelow = envNumber("TUXPOOL_ROTATE_BELOW");
 // Refill pass budget: trees one refill pass may buy, from the pool config.
 const refillBudget = envNumber("TUXPOOL_REFILL_BUDGET");
+// Demand-driven acquisition: minimal floor and demand-gated growth, off by
+// default. The floor branch is clamped to 0..1 by the runner.
+const demandDrivenGrowthRaw = (process.env.TUXPOOL_DEMAND_DRIVEN_GROWTH ?? "")
+  .trim()
+  .toLowerCase();
+const demandDrivenGrowth =
+  demandDrivenGrowthRaw === "1" || demandDrivenGrowthRaw === "true";
+const branchFloor = envNumber("TUXPOOL_BRANCH_FLOOR");
 
 const roots = Number(arg("--roots", "10"));
 const branch = Number(arg("--branch", "10"));
@@ -206,6 +214,8 @@ log(
     `refillBudget=${Number.isFinite(refillBudget) && refillBudget > 0 ? refillBudget : "unset"} ` +
     `rotateBelow=${Number.isFinite(rotateBelow) ? rotateBelow : "unset"} ` +
     `probeIntervalMs=${Number.isFinite(probeIntervalMs) && probeIntervalMs > 0 ? probeIntervalMs : "unset"} ` +
+    `branchFloor=${Number.isFinite(branchFloor) ? branchFloor : "unset"} ` +
+    `demandDrivenGrowth=${demandDrivenGrowth ? "on" : "off"} ` +
     `proxy=${proxy === undefined ? "direct" : formatProxyLabel(proxy)}`,
 );
 
@@ -226,6 +236,8 @@ const result = await runSlot({
     : {}),
   ...(Number.isFinite(rotateBelow) ? { rotateBelow } : {}),
   ...(Number.isFinite(refillBudget) && refillBudget > 0 ? { refillBudget } : {}),
+  ...(demandDrivenGrowth ? { demandDrivenGrowth } : {}),
+  ...(Number.isFinite(branchFloor) ? { branchFloor } : {}),
   ...(registry === undefined ? {} : { registry }),
   ...(proxy === undefined ? {} : { proxy }),
   ...(channel === undefined ? {} : { report: (report) => channel.report(report) }),

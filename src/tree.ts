@@ -174,6 +174,12 @@ export interface TreeOptions {
    * as an empty purchase instead of resetting the streak.
    */
   supplyConfirmedBySettlement?: boolean;
+  /**
+   * Whether a definitively dead leaf Child is replaced from its Root's Bucket
+   * inside `probeHeld`. Defaults to true. The demand-driven runner turns this off
+   * so its demand-gated refill decides whether the death warrants a purchase.
+   */
+  autoReplaceRetired?: boolean;
   onEvent?: (event: TreeEvent) => void;
 }
 
@@ -452,6 +458,7 @@ const DEFAULTS = {
   retries: 2,
   concurrency: 4,
   holdMinutes: 0,
+  autoReplaceRetired: true,
 };
 
 const noop = () => {};
@@ -1618,7 +1625,11 @@ export class TreeBuilder {
     // listener can capture the exit it must unregister in the same turn.
     if (old !== null) this.emit(node.id, "dead", node.probeFailure ?? "probe:retired");
 
-    if (node.children.length === 0 && node.parent !== null) {
+    if (
+      this.options.autoReplaceRetired &&
+      node.children.length === 0 &&
+      node.parent !== null
+    ) {
       const allowance = this.options.changes?.remainingFor(this.payingBucket(node)) ?? null;
       // `null` is unmetered or unknown; only a reported zero forbids a replacement.
       if (allowance === null || allowance > 0) {
