@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] The sweep defaults to a 6-minute overall time-box, a 150 candidate cap, concurrency 8, and three consecutive fresh connection confirmations.
 - [ ] CLI flags override each sweep budget, and the existing `--limit` and `--concurrency` flags still select the candidate cap and worker pool size.
