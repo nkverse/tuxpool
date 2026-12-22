@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] A sweep run with no feed flags fetches all five built-in feeds and produces candidates usable by the existing probe path.
 - [ ] A dead, slow, or malformed feed does not fail the sweep while another feed returns usable candidates.
