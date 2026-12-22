@@ -1741,7 +1741,7 @@ async function main(): Promise<void> {
       "consumer hello",
     )) as Extract<ServerMessage, { type: "hello" }>;
     assert.equal(consumerHello.role, "consumer");
-    assert.equal(consumerHello.snapshot.schema, 6);
+    assert.equal(consumerHello.snapshot.schema, 7);
     assert.deepEqual(consumerHello.snapshot.exits, [], "a consumer never sees a relay port");
     assert.deepEqual(consumerHello.snapshot.leases, []);
     assert.equal(consumerHello.snapshot.counts.leased, 0);
@@ -1831,7 +1831,7 @@ async function main(): Promise<void> {
     ok("two consumers never hold the same Exit at once");
 
     const withLeases = await api<PoolSnapshot>("/v1/snapshot");
-    assert.equal(withLeases.schema, 6);
+    assert.equal(withLeases.schema, 7);
     assert.equal(withLeases.counts.leased, withLeases.leases.length);
     assert.ok(withLeases.leases.length >= 4);
     assert.ok(
@@ -1844,7 +1844,7 @@ async function main(): Promise<void> {
       ),
       "the snapshot carries Leases with their usernames and without their tokens",
     );
-    ok("the snapshot carries the Lease list, each username and a leased count at schema 6");
+    ok("the snapshot carries the Lease list, each username and a leased count at schema 7");
 
     await api<RegisterResult>("/v1/register", { record: leaseExit(5) });
     const fullTwo = await waitForLeases(consumerTwo.state, 2, "consumer two's second Lease");
@@ -2672,6 +2672,60 @@ async function main(): Promise<void> {
     ok("a start at the allowance passes validation and records running intent");
   }
   // --- end start parameter validation --------------------------------------
+
+  // --- proxy health memory ------------------------------------------------
+  const proxyReport = (body: unknown) =>
+    fetch(`${url}/v1/proxy-verdicts`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+  const proxyUnauthorized = await proxyReport({
+    key: "socks5:203.0.113.220:1080",
+    verdict: "unbanned",
+  });
+  assert.equal(proxyUnauthorized.status, 401);
+  ok("an unauthenticated proxy verdict report is refused");
+
+  if (!isLoopbackPool) {
+    console.log("  --  proxy health mutation skipped: it needs a loopback pool");
+  } else {
+    const proxyKey = "socks5:203.0.113.220:1080";
+    const verdict = await api<{ ok: boolean; updated: number }>("/v1/proxy-verdicts", {
+      key: proxyKey,
+      verdict: "unbanned",
+      username: "edge-secret-user",
+      password: "edge-secret-pass",
+      source: "edge-check",
+      country: "US",
+      asnOrg: "Comcast",
+      asnClass: "consumer",
+    });
+    assert.equal(verdict.ok, true);
+    assert.equal(verdict.updated, 1);
+
+    const proxySnapshot = await api<PoolSnapshot>("/v1/snapshot");
+    const proxyRecord = proxySnapshot.proxyHealth.records.find(
+      (record) => record.key === proxyKey,
+    );
+    assert.equal(proxyRecord?.status, "known-good");
+    assert.equal(proxySnapshot.proxyHealth.counts.knownGood >= 1, true);
+    assert.equal(proxySnapshot.config.proxies?.maxRecords, 500);
+    const snapshotText = JSON.stringify(proxySnapshot);
+    assert.equal(snapshotText.includes("edge-secret-user"), false);
+    assert.equal(snapshotText.includes("edge-secret-pass"), false);
+    ok("an authenticated proxy verdict updates the credential-free Snapshot summary");
+
+    const candidates = await api<{
+      records: Array<{ key: string; username?: string; password?: string }>;
+      cooling: unknown[];
+    }>("/v1/proxy-candidates");
+    const candidate = candidates.records.find((record) => record.key === proxyKey);
+    assert.equal(candidate?.username, "edge-secret-user");
+    assert.equal(candidate?.password, "edge-secret-pass");
+    ok("the authenticated candidate endpoint returns pool records with server-side credentials");
+  }
 
   console.log(`\n${passed} checks passed`);
 }

@@ -20,9 +20,11 @@ import {
   buildDispatchInputs,
   defaultPoolConfig,
   migrateLegacyDefaultPoolConfig,
+  normalizeProxySettings,
   validateCountry,
   validatePoolConfig,
   validateStartParams,
+  withProxyDefaults,
   withSpawnDefaults,
   type PoolConfig,
 } from "../pool/config.ts";
@@ -106,6 +108,15 @@ import {
   type LeaseAssignment,
   type LeaseDemand,
 } from "./leases.ts";
+import {
+  applyProxyVerdict,
+  parseProxyVerdictBatch,
+  proxyCandidatesForSweep,
+  proxyHealthSummary,
+  pruneProxyRecords,
+  readStoredProxyRecords,
+  type StoredProxyRecord,
+} from "./proxy-memory.ts";
 
 export interface PoolEnv {
   POOL: DurableObjectNamespace;
@@ -231,6 +242,8 @@ interface StoredState {
    * purposes until the window passes.
    */
   recentRootIps: Array<{ ip: string; at: number }>;
+  /** Credential-free proxy health memory; older documents have none. */
+  proxies: Record<string, StoredProxyRecord>;
 }
 
 interface SocketAttachment {
@@ -300,6 +313,7 @@ const emptyState = (): StoredState => ({
   spawnLedger: emptyRunnerMinutesLedger(Date.now()),
   rootYieldObservations: [],
   recentRootIps: [],
+  proxies: {},
 });
 
 /** Hard bound on the recent-IP history; the window prunes by age first. */
@@ -374,6 +388,11 @@ export class PoolObject implements DurableObject {
       this.slotActors.clear();
       this.reconcileSockets();
       this.restoreDemands();
+      pruneProxyRecords(
+        this.state.proxies,
+        normalizeProxySettings(this.config().proxies),
+        Date.now(),
+      );
       this.loaded = true;
       await this.persist();
     });
@@ -412,6 +431,7 @@ export class PoolObject implements DurableObject {
       spawnLedger: readSpawnLedger(stored.spawnLedger, now),
       rootYieldObservations: readRootYieldObservations(stored.rootYieldObservations),
       recentRootIps: readRecentRootIps(stored.recentRootIps, now),
+      proxies: readStoredProxyRecords(stored.proxies),
     };
   }
 
@@ -597,6 +617,13 @@ export class PoolObject implements DurableObject {
       if (request.method === "PUT") return this.handleConfig(request);
     }
 
+    if (
+      (path === "/proxy-candidates" || path === "/proxies/candidates") &&
+      request.method === "GET"
+    ) {
+      return this.handleProxyCandidates(url);
+    }
+
     if (request.method !== "POST") return fail("method not allowed", 405);
 
     let body: unknown;
@@ -617,6 +644,9 @@ export class PoolObject implements DurableObject {
         return this.handleUnregister(body);
       case "/command":
         return this.handleCommand(request, body);
+      case "/proxy-verdicts":
+      case "/proxies/verdicts":
+        return this.handleProxyVerdicts(body);
       default:
         return fail("not found", 404);
     }
@@ -748,6 +778,15 @@ export class PoolObject implements DurableObject {
         changed = true;
       }
     }
+    if (
+      pruneProxyRecords(
+        this.state.proxies,
+        normalizeProxySettings(this.config().proxies),
+        now,
+      ).length > 0
+    ) {
+      changed = true;
+    }
     const configured = new Set(this.config().slots);
     const retention = Math.max(ttl * 2, SLOT_TTL_MS);
     for (const [slot, view] of Object.entries(this.state.slots)) {
@@ -807,8 +846,31 @@ export class PoolObject implements DurableObject {
     return {
       slots: [...stored.slots],
       defaults: { ...stored.defaults },
+      proxies: normalizeProxySettings(stored.proxies),
       updatedAt: stored.updatedAt,
     };
+  }
+
+  /** Prioritized proxy records for the authenticated sweep, credentials included. */
+  private handleProxyCandidates(_url: URL): Response {
+    const now = Date.now();
+    const settings = normalizeProxySettings(this.config().proxies);
+    return json(proxyCandidatesForSweep(this.state.proxies, settings, now));
+  }
+
+  /** Apply sweep or runner verdict reports to credential-free proxy memory. */
+  private async handleProxyVerdicts(body: unknown): Promise<Response> {
+    const verdicts = parseProxyVerdictBatch(body);
+    if (verdicts === null) return fail("verdict required");
+    const now = Date.now();
+    const settings = normalizeProxySettings(this.config().proxies);
+    for (const verdict of verdicts) {
+      applyProxyVerdict(this.state.proxies, verdict, settings, now);
+    }
+    const pruned = pruneProxyRecords(this.state.proxies, settings, now).length;
+    await this.persist();
+    this.broadcast();
+    return json({ ok: true, updated: verdicts.length, pruned });
   }
 
   private async handleConfig(request: Request): Promise<Response> {
@@ -838,6 +900,7 @@ export class PoolObject implements DurableObject {
         runnerMinutesReserveMinutes: input.defaults.runnerMinutesReserveMinutes,
         refillBudget: input.defaults.refillBudget,
       }),
+      proxies: normalizeProxySettings(input.proxies),
       // The server owns the timestamp; a client cannot backdate a write.
       updatedAt: now,
     };
@@ -2294,6 +2357,11 @@ export class PoolObject implements DurableObject {
       },
       commands: this.state.commands.map(toWireCommand),
       config: this.config(),
+      proxyHealth: proxyHealthSummary(
+        this.state.proxies,
+        normalizeProxySettings(this.config().proxies),
+        now,
+      ),
       repo: this.env.GITHUB_REPO ?? "",
     };
   }
@@ -2939,7 +3007,11 @@ function readStoredConfig(value: unknown): PoolConfig | null {
   // constructor's persist then stores it, so the raise happens once.
   const migrated = migrateLegacyDefaultPoolConfig(config);
   // A document written before the spawn caps existed loads with them filled.
-  return { ...migrated, slots: [...migrated.slots], defaults: withSpawnDefaults(migrated.defaults) };
+  return withProxyDefaults({
+    ...migrated,
+    slots: [...migrated.slots],
+    defaults: withSpawnDefaults(migrated.defaults),
+  });
 }
 
 /** Validate a record at the boundary; storage must never hold a malformed exit. */

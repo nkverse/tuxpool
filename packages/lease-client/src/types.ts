@@ -224,10 +224,51 @@ interface PoolDefaults {
   refillBudget?: number;
 }
 
+interface ProxySettings {
+  knownGoodTtlMs: number;
+  hardCooldownMs: number;
+  softCooldownMs: number;
+  runnerFailureCooldownMs: number;
+  retentionMs: number;
+  maxRecords: number;
+}
+
+type ProxyStatus = "known-good" | "cooling" | "untested";
+
+interface ProxyRecordView {
+  key: string;
+  source: string | null;
+  protocol: "socks5" | "http";
+  host: string;
+  port: number;
+  country: string | null;
+  asnOrg: string | null;
+  asnClass: "consumer" | "hosting" | "unclassifiable" | null;
+  uptimePct: number | null;
+  rttMs: number | null;
+  lastSuccessAt: number | null;
+  lastFailureReason: string | null;
+  lastVerdict: string | null;
+  lastSeen: number;
+  cooldownUntil: number | null;
+  status: ProxyStatus;
+}
+
+interface ProxyHealthSummary {
+  counts: {
+    knownGood: number;
+    cooling: number;
+    untested: number;
+  };
+  total: number;
+  records: ProxyRecordView[];
+}
+
 interface PoolConfig {
   /** Ordered inventory; the supervisor fills exactly these slots. */
   slots: string[];
   defaults: PoolDefaults;
+  proxies?: ProxySettings;
   /** Server-set when the document is written; `0` means the defaults were never stored. */
   updatedAt: number;
 }
@@ -235,7 +276,7 @@ interface PoolConfig {
 interface PoolSnapshot {
   version: 1;
   /** The Durable Object's snapshot contract; see `SNAPSHOT_SCHEMA` in the protocol. */
-  schema: 6;
+  schema: 7;
   now: number;
   exits: ExitRecord[];
   slots: SlotView[];
@@ -246,6 +287,8 @@ interface PoolSnapshot {
   commands: CommandRecord[];
   /** Effective pool config: defaults until the operator stores one. */
   config: PoolConfig;
+  /** Credential-free proxy health counts and records. */
+  proxyHealth: ProxyHealthSummary;
   /** `owner/repo` the slot workflow runs in; empty when the worker is unconfigured. */
   repo: string;
 }
