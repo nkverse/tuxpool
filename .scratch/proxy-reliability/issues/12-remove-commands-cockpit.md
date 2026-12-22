@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] Cockpit navigation shows Slots, Exits, and Config Destinations and has no entry identified by `destination-commands`.
 - [ ] Opening `#/commands` falls back to the Slots Destination instead of rendering a Commands screen.
