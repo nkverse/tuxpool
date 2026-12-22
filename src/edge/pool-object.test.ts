@@ -2604,10 +2604,10 @@ test("an old record with no probe fields loads unverified", async () => {
   assert.equal((await pool.list())[0]?.live, false);
 });
 
-test("the snapshot reports schema 7", () => {
+test("the snapshot reports schema 8", () => {
   const fake = fakeContext(undefined);
   const pool = new PoolObject(fake.ctx, env as never);
-  assert.equal(pool.snapshot().schema, 7);
+  assert.equal(pool.snapshot().schema, 8);
 });
 
 test("register refuses a record without a relay host and stores nothing", async () => {
@@ -3030,7 +3030,7 @@ test("a consumer demand receives one signed Lease per live Exit and the snapshot
     "two Leases from one Slot are unique under (host, port, username)",
   );
 
-  assert.equal(snapshot.schema, 7);
+  assert.equal(snapshot.schema, 8);
   assert.equal(snapshot.leases.length, 2);
   assert.equal(snapshot.counts.leased, 2);
   assert.deepEqual(
@@ -4168,6 +4168,10 @@ test("a runner disconnect loses every Lease on its Slot as slot-gone", async () 
     ["slot-gone", "slot-gone"],
   );
   assert.deepEqual(pool.snapshot().leases, []);
+  assert.equal(pool.snapshot().counts.leasesIssued, 2);
+  assert.equal(pool.snapshot().counts.leasesEndedByLoss, 2);
+  assert.equal(pool.snapshot().counts.leasesExpiredWhileHeld, 0);
+  assert.equal(pool.snapshot().counts.leasesEndedByDemandReduction, 0);
 });
 
 test("a Slot disconnect hands the consumer a Lease from another Slot", async () => {
@@ -4322,6 +4326,11 @@ test("the alarm expires a Lease at the injected ceiling and offers its Exit agai
     false,
     "the expired Lease leaves the snapshot",
   );
+  const counts = pool.snapshot().counts;
+  assert.equal(counts.leasesIssued, 2, "the expired Lease and its replacement were issued");
+  assert.equal(counts.leasesExpiredWhileHeld, 1);
+  assert.equal(counts.leasesEndedByDemandReduction, 0);
+  assert.equal(counts.leasesEndedByLoss, 0);
 });
 
 test("a Lease ends at the Slot's hold deadline when it comes before the ceiling", async () => {
@@ -4758,6 +4767,56 @@ test("a lower demand ends the newest surplus as demand-reduced and leaves the ol
     [oldest.id],
     "the oldest identity survives a lower demand",
   );
+  const counts = pool.snapshot().counts;
+  assert.equal(counts.leasesIssued, 2);
+  assert.equal(counts.leasesEndedByDemandReduction, 1);
+  assert.equal(counts.leasesExpiredWhileHeld, 0);
+  assert.equal(counts.leasesEndedByLoss, 0);
+  assert.equal(counts.leasesReleased, 0);
+});
+
+test("lease counters distinguish issued, lost and released leases and persist", async () => {
+  const consumer = consumerSocket("consumer-counters");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {
+    "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
+  });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  assert.equal(pool.snapshot().counts.leasesIssued, 1);
+
+  const [first] = sentLeases(consumer);
+  assert.ok(first !== undefined);
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "release", id: first.id }),
+  );
+  const second = sentLeases(consumer).find((lease) => lease.id !== first.id);
+  assert.ok(second !== undefined, "the released Exit is offered as a new Lease");
+  let counts = pool.snapshot().counts;
+  assert.equal(counts.leasesIssued, 2);
+  assert.equal(counts.leasesReleased, 1);
+  assert.equal(counts.leasesEndedByLoss, 0);
+
+  await pool.webSocketClose(runner as unknown as WebSocket);
+  counts = pool.snapshot().counts;
+  assert.equal(counts.leasesIssued, 2);
+  assert.equal(counts.leasesReleased, 1);
+  assert.equal(counts.leasesEndedByLoss, 1);
+  assert.equal(counts.leasesExpiredWhileHeld, 0);
+  assert.equal(counts.leasesEndedByDemandReduction, 0);
+
+  const recreated = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const persisted = recreated.snapshot().counts;
+  assert.equal(persisted.leasesIssued, 2);
+  assert.equal(persisted.leasesReleased, 1);
+  assert.equal(persisted.leasesEndedByLoss, 1);
 });
 
 test("a demand-reduced Exit is offered to another consumer in the same pass", async () => {

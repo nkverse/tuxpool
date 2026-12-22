@@ -205,6 +205,16 @@ interface PoolCounts {
   leaseErrors: number;
   /** Duplicates evicted since this pool document was created. */
   duplicatesRemoved: number;
+  /** Leases issued to consumers since this pool document was created. */
+  leasesIssued: number;
+  /** Leases that reached their expiry deadline while still held. */
+  leasesExpiredWhileHeld: number;
+  /** Leases ended because declared consumer demand fell below the leases held. */
+  leasesEndedByDemandReduction: number;
+  /** Leases ended by loss: dead, unregistered, slot-gone, gateway-changed or a vanished consumer. */
+  leasesEndedByLoss: number;
+  /** Leases returned by their consumer before expiry. */
+  leasesReleased: number;
 }
 
 interface PoolDefaults {
@@ -276,7 +286,7 @@ interface PoolConfig {
 interface PoolSnapshot {
   version: 1;
   /** The Durable Object's snapshot contract; see `SNAPSHOT_SCHEMA` in the protocol. */
-  schema: 7;
+  schema: 8;
   now: number;
   exits: ExitRecord[];
   slots: SlotView[];
@@ -403,6 +413,16 @@ interface RunnerMinutesQuotaView {
   headroomMinutes: number;
 }
 
+/** Changes spent and exits acquired for one bucket in one day window. */
+interface BucketDayCounter {
+  /** The bucket's egress IP, or `null` when the runner could not attribute one. */
+  bucket: string | null;
+  /** The relay reset date when known, otherwise the event's UTC date. */
+  day: string;
+  changesSpent: number;
+  exitsAcquired: number;
+}
+
 /** A runner's periodic self-report; the cockpit shows it without guessing. */
 interface RunnerReport {
   slot: string;
@@ -426,6 +446,8 @@ interface RunnerReport {
   emptyChanges?: number;
   /** When supply last produced an accepted exit; `null` when none did. */
   lastProductiveAt?: number | null;
+  /** Per bucket-day changes spent and exits acquired in this Cycle. */
+  bucketDays?: BucketDayCounter[];
   /**
    * Named supply/cooldown reason (ticket 01, additive). Optional so a report
    * from a runner predating it still loads; `allowance` and `changesSpent`

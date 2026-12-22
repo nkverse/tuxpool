@@ -20,7 +20,7 @@ import {
 import { TuxlerSessionError } from "./tuxler/control.ts";
 import { IpLedger } from "./ip-ledger.ts";
 import type { CommandInbox } from "./pool/command-inbox.ts";
-import type { GatewayNullReason, RunnerReport } from "./pool/protocol.ts";
+import type { BucketDayCounter, GatewayNullReason, RunnerReport } from "./pool/protocol.ts";
 import { startPublisher, type Publisher, type RelayPublishOptions } from "./tunnel-publish.ts";
 import type { TunnelConfig } from "./tunnel.ts";
 import type { PoolRegistry } from "./pool/registry.ts";
@@ -164,6 +164,8 @@ export interface SlotResult {
   uniqueIps: number;
   leasable: number;
   changesSpent: number;
+  /** Changes spent and exits acquired per bucket-day in this Cycle. */
+  bucketDays: BucketDayCounter[];
 }
 
 /** Default cadence for the hold-time live probe. */
@@ -233,6 +235,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
       leasable: result.leasable,
       uniqueIps: result.uniqueIps,
       changesSpent: result.changesSpent,
+      bucketDays: result.bucketDays,
       allowance: null,
       runId: options.runId ?? null,
     };
@@ -242,6 +245,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         leasable: result.leasable,
         uniqueIps: result.uniqueIps,
         changesSpent: result.changesSpent,
+        bucketDays: result.bucketDays,
         gateway: null,
         holdUntil: null,
         proxyKey,
@@ -366,6 +370,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       uniqueIps: 0,
       leasable: 0,
       changesSpent: 0,
+      bucketDays: [],
     };
   }
 
@@ -385,6 +390,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       uniqueIps: 0,
       leasable: 0,
       changesSpent: 0,
+      bucketDays: [],
     };
   }
 
@@ -422,8 +428,16 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     bucket.changesLimit !== null && bucket.changesLimit >= 0
       ? Math.max(0, bucket.changesLimit - (bucket.changesUsed ?? 0))
       : null;
-  const changes = new ChangeLedger(remaining);
+  const changes = new ChangeLedger(remaining, {
+    bucket: bucket.clientIp,
+    resetAt: bucket.resetAt,
+  });
   log(`bucket allowance: ${remaining === null ? "unmetered" : `${remaining} change(s)`}`);
+  const emitBucketDays = (): void => {
+    for (const counter of changes.counters()) {
+      log(`bucket-day: ${JSON.stringify(counter)}`);
+    }
+  };
 
   // One supply tracker for the whole slot: every builder and every refill shares
   // it, so two Children under one Root share one streak and one quiet clock.
@@ -532,6 +546,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
         country: options.country ?? "US",
         phase: stopRequested ? "stopped" : draining ? "draining" : holding ? "holding" : "building",
         ...currentTotals,
+        bucketDays: changes.counters(),
         ...(options.proxy === undefined ? {} : { proxyKey: formatProxyKey(options.proxy) }),
         ...(proxyOutcome === undefined ? {} : { proxyOutcome }),
         // The live remainder across home and every exit bucket, not the home
@@ -1297,6 +1312,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     log(
       "hosting-banned: the relay blocks exit traffic from this egress IP — stopping without recycling",
     );
+    emitBucketDays();
     return {
       recycle: false,
       reason: "hosting-banned",
@@ -1305,6 +1321,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       uniqueIps: summary.uniqueIps,
       leasable: summary.leasable,
       changesSpent: summary.changesSpent,
+      bucketDays: changes.counters(),
     };
   };
 
@@ -1389,6 +1406,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     options.inbox?.failAll("slot ended before the command was applied");
     for (const builder of builders) builder.stop();
     await releaseRegistry();
+    emitBucketDays();
     return {
       recycle: true,
       reason: "build-failed",
@@ -1397,6 +1415,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       uniqueIps,
       leasable,
       changesSpent,
+      bucketDays: changes.counters(),
     };
   }
 
@@ -1516,6 +1535,8 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   ).size;
   const finalLeasable = finalSnapshots.reduce((total, snap) => total + snap.leasable, 0);
   const finalChangesSpent = finalSnapshots.reduce((total, snap) => total + snap.changesSpent, 0);
+  const finalBucketDays = changes.counters();
+  emitBucketDays();
   // The cockpit's last word: every path out of the loop above (hold-complete,
   // rotation, drain, stop) ends without another heartbeat, so publish the forest
   // the Slot actually held before the builders are stopped. Without this the
@@ -1548,5 +1569,6 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     uniqueIps: finalUniqueIps,
     leasable: finalLeasable,
     changesSpent: finalChangesSpent,
+    bucketDays: finalBucketDays,
   };
 }

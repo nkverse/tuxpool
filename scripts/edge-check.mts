@@ -1776,7 +1776,7 @@ async function main(): Promise<void> {
       "consumer hello",
     )) as Extract<ServerMessage, { type: "hello" }>;
     assert.equal(consumerHello.role, "consumer");
-    assert.equal(consumerHello.snapshot.schema, 7);
+    assert.equal(consumerHello.snapshot.schema, 8);
     assert.deepEqual(consumerHello.snapshot.exits, [], "a consumer never sees a relay port");
     assert.deepEqual(consumerHello.snapshot.leases, []);
     assert.equal(consumerHello.snapshot.counts.leased, 0);
@@ -1866,7 +1866,7 @@ async function main(): Promise<void> {
     ok("two consumers never hold the same Exit at once");
 
     const withLeases = await api<PoolSnapshot>("/v1/snapshot");
-    assert.equal(withLeases.schema, 7);
+    assert.equal(withLeases.schema, 8);
     assert.equal(withLeases.counts.leased, withLeases.leases.length);
     assert.ok(withLeases.leases.length >= 4);
     assert.ok(
@@ -1879,7 +1879,7 @@ async function main(): Promise<void> {
       ),
       "the snapshot carries Leases with their usernames and without their tokens",
     );
-    ok("the snapshot carries the Lease list, each username and a leased count at schema 7");
+    ok("the snapshot carries the Lease list, each username and a leased count at schema 8");
 
     await api<RegisterResult>("/v1/register", { record: leaseExit(5) });
     const fullTwo = await waitForLeases(consumerTwo.state, 2, "consumer two's second Lease");
