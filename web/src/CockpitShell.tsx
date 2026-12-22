@@ -21,43 +21,20 @@ import { useAnnounce } from "@astryxdesign/core/hooks";
 import {
   ArrowRightStartOnRectangleIcon,
   Cog6ToothIcon,
-  CommandLineIcon,
   GlobeAltIcon,
   ServerStackIcon,
 } from "@heroicons/react/24/outline";
 
-import { CommandsDestination } from "./CommandsDestination.tsx";
 import { ConfigDestination } from "./ConfigDestination.tsx";
 import { ExitsDestination } from "./ExitsDestination.tsx";
 import { LoginScreen } from "./LoginScreen.tsx";
 import { SlotsDestination } from "./SlotsDestination.tsx";
+import { DESTINATIONS, viewFromHash, type View } from "./destinations.ts";
 import type { FeedStatus } from "./feed.ts";
 import { deriveSlotRows } from "./slot-table-model.ts";
 import { useLiveFeed } from "./use-live-feed.ts";
 
 export type Phase = "checking" | "signedOut" | "signedIn";
-
-/** Hash-addressed destinations; no router library. */
-type View = "slots" | "exits" | "commands" | "config";
-
-/**
- * The one destination-to-hash map. Rail hrefs read their hash from here and
- * `goToView` writes the same hash; neither sets view state directly, so the
- * hashchange handler (plus the initial hash read) is the only view source.
- */
-const DESTINATIONS = {
-  slots: "#/slots",
-  exits: "#/exits",
-  commands: "#/commands",
-  config: "#/config",
-} as const satisfies Record<View, string>;
-
-function viewFromHash(): View {
-  const view = (
-    Object.entries(DESTINATIONS) as Array<[View, string]>
-  ).find(([, href]) => window.location.hash === href)?.[0];
-  return view ?? "slots";
-}
 
 const FEED_LABEL: Record<FeedStatus, string> = {
   connecting: "Connecting…",
@@ -177,7 +154,7 @@ function SignedInCockpit({
     lastSnapshotAt === null
       ? "No snapshot yet"
       : `Last snapshot ${formatTime(lastSnapshotAt)}`;
-  const [view, setView] = useState<View>(viewFromHash);
+  const [view, setView] = useState<View>(() => viewFromHash(window.location.hash));
   const [isRailCollapsed, setIsRailCollapsed] = useState(false);
   // Rotate is exit-scoped, so the slot inspector hands this slot to Exits.
   const [exitFocus, setExitFocus] = useState<string | null>(null);
@@ -185,7 +162,7 @@ function SignedInCockpit({
   const hasAnnouncedWaiting = useRef(false);
 
   useEffect(() => {
-    const syncView = () => setView(viewFromHash());
+    const syncView = () => setView(viewFromHash(window.location.hash));
     window.addEventListener("hashchange", syncView);
     return () => window.removeEventListener("hashchange", syncView);
   }, []);
@@ -280,13 +257,6 @@ function SignedInCockpit({
               data-testid="destination-exits"
             />
             <SideNavItem
-              label="Commands"
-              icon={CommandLineIcon}
-              href={DESTINATIONS.commands}
-              isSelected={view === "commands"}
-              data-testid="destination-commands"
-            />
-            <SideNavItem
               label="Config"
               icon={Cog6ToothIcon}
               href={DESTINATIONS.config}
@@ -313,11 +283,6 @@ function SignedInCockpit({
         <ExitsDestination
           snapshot={snapshot}
           initialSlotFilter={exitFocus ?? undefined}
-        />
-      ) : view === "commands" ? (
-        <CommandsDestination
-          snapshot={snapshot}
-          onOpenSlots={() => goToView("slots")}
         />
       ) : (
         <ConfigDestination snapshot={snapshot} />
