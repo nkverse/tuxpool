@@ -48,7 +48,7 @@ rewritten whole on every persist (`:146-148`). One instance named `pool`
 | Phase | `slots[slot].phase` | socket open `:653`, report `:782`, stop `:511`, ack `:716-717`, close `:740`, re-derived on read `:863` | Replaced by the machine's runtime state. `offline` disappears. |
 | Connected | `slots[slot].connected` | `:654, :248, :783, :739` | Stored, but never trusted: the live socket set wins (`:855-858`). Keep as a projection, not state. |
 | Leasable / unique IPs | `slots[slot]` | `:655-656, :784-785`, zeroed on close `:743-744` | A capability report; zeroed when the socket goes. |
-| Changes spent / allowance | `slots[slot]` | `:657-658, :786-787` | `allowance: null` means unmetered (`src/pool/protocol.ts:36`). Gates rotate (`:539`). |
+| Changes spent / allowance | `slots[slot]` | `:657-658, :786-787` | `allowance: null` means unmetered (`src/pool/protocol.ts:36`). The Snapshot allowance is the live total remaining across the home Bucket and every Root Bucket, so it can exceed the 10-per-Bucket limit. Gates rotate (`:539`). |
 | Bucket / country / run id / connectedAt | `slots[slot]` | `:651-652, :659-660`, report `:780-789` | Identity of the runner; from headers at connect, from the report after. |
 | Gateway | `slots[slot].gateway` | report `:1621` | The address the Slot's tunnel published. A Lease is issued only while it is set; a report without one loses the Slot's Leases. |
 | Hold deadline | `slots[slot].holdUntil` | report `:1622` | Epoch ms the Slot's hold ends. Bounds every Lease on the Slot from above; `null` before the hold and after it. |

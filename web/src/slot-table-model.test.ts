@@ -3,7 +3,12 @@ import { test } from "node:test";
 
 import { formatAge } from "./format.ts";
 import type { RuntimeState, SlotTone, SlotView } from "@tuxpool/protocol";
-import { deriveSlotRows, slotRowModel } from "./slot-table-model.ts";
+import {
+  ALLOWANCE_HELP,
+  ALLOWANCE_LABEL,
+  deriveSlotRows,
+  slotRowModel,
+} from "./slot-table-model.ts";
 
 const NOW = 1_700_000_000_000;
 
@@ -461,4 +466,20 @@ test("formatAge is compact and never negative", () => {
   assert.equal(formatAge(3 * 3_600_000), "3h");
   assert.equal(formatAge(50 * 3_600_000), "2d");
   assert.equal(formatAge(-1), "—");
+});
+
+
+test("the allowance label and help describe the Pool-wide home plus Root Bucket total", () => {
+  assert.equal(ALLOWANCE_LABEL, "Allowance (home + roots)");
+  assert.match(ALLOWANCE_HELP, /home Bucket/);
+  assert.match(ALLOWANCE_HELP, /Root Bucket/);
+  assert.match(ALLOWANCE_HELP, /10 Changes per Bucket/);
+  assert.equal(
+    slotRowModel(
+      slot({ connected: true, runtime: "holding", allowance: 49 }),
+      NOW,
+    ).allowanceLabel,
+    "49",
+    "the clarified label does not change the value computation",
+  );
 });

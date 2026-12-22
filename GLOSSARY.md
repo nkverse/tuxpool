@@ -84,6 +84,8 @@ _Avoid_: server, endpoint
 
 **Allowance**:
 How many changes a **bucket** may still spend. An unmetered **bucket** has no allowance.
+The **Snapshot**'s per-**slot** allowance is the live total remaining across the home
+**bucket** and every **root** **bucket**, so it can exceed the 10-per-**bucket** limit.
 _Avoid_: budget, quota, credits
 
 **Change**:
