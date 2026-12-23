@@ -4,12 +4,18 @@
 
 **Blocked by:** 06 (VPN Gate US exits: qualify, register, dial, and lease)
 
-**Status:** claimed
+**Status:** resolved
 
 **Checks:** `npm test`, `npm run verify:worker`, `npm run e2e:browser`
 
-- [ ] A dead VPN Gate tunnel unregisters its Exit, records its lifetime death and cooldown, loses the Lease with `lease-lost`, and refills from the next eligible US node in the same Slot.
-- [ ] During a hold a refresh picks up a newly listed US node and retires a vanished one at roughly five minute cadence, and an exit death triggers a refresh and refill before the next periodic tick.
-- [ ] Snapshot slot views expose online US count, last successful refresh, active US exit tunnel count and egress node or fallback status; a legacy stored slot view loads with defaults, and a report older than 5 minutes reads as stale.
-- [ ] Slot Inspector shows `slot-detail-egress-node`, `slot-detail-exit-tunnels`, `slot-detail-last-refresh` and `slot-detail-online-us` from seeded snapshot data.
-- [ ] The named checks pass: `npm test`, `npm run verify:worker`, `npm run e2e:browser`.
+- [x] A dead VPN Gate tunnel unregisters its Exit, records its lifetime death and cooldown, loses the Lease with `lease-lost`, and refills from the next eligible US node in the same Slot.
+- [x] During a hold a refresh picks up a newly listed US node and retires a vanished one at roughly five minute cadence, and an exit death triggers a refresh and refill before the next periodic tick.
+- [x] Snapshot slot views expose online US count, last successful refresh, active US exit tunnel count and egress node or fallback status; a legacy stored slot view loads with defaults, and a report older than 5 minutes reads as stale.
+- [x] Slot Inspector shows `slot-detail-egress-node`, `slot-detail-exit-tunnels`, `slot-detail-last-refresh` and `slot-detail-online-us` from seeded snapshot data.
+- [x] The named checks pass: `npm test`, `npm run verify:worker`, `npm run e2e:browser`.
+
+## Comments
+
+- Branch: `vpngate/07-vpngate-exit-liveness-refresh-inventory`
+- Commit: `6317e259` (VPN Gate held-exit liveness and tunnel-down retirement, local cooldown and verdict reporting, refresh and refill cadence, inventory report/heartbeat fields, Pool tunnel health defaults and 5 minute staleness, Slot Inspector fields, tests and seeded fixtures)
+- Checks: `npm test` passed (1302 tests), `npm run lint` passed, `npm run check:issues` passed, `npm run verify:worker` passed (125 checks), `npm run e2e:browser` passed (30.7s), `npm run web:build` passed, Astryx `doctor` and `doctor --built dist` passed.
