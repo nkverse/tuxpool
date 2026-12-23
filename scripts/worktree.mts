@@ -1,12 +1,13 @@
 /**
  * Create an isolated agent worktree.
  *
- *   npm run worktree:new -- --ticket <name> [--base <ref>]
+ *   npm run worktree:new -- --ticket <name> [--branch <name>] [--base <ref>]
  *
- * Worktrees always live under `<repo>/.worktrees/` (never `/tmp`). Dependencies
- * are symlinked from the primary checkout, so no install runs. The script picks
- * a free loopback port, derives a persist directory, prints the next commands
- * and starts nothing.
+ * Worktrees always live under `<repo>/.worktrees/<ticket>` (never `/tmp`).
+ * The branch defaults to `ticket/<ticket>`; `--branch` lets spec work use the
+ * `<slug>/NN-<ticket>` branch convention. Dependencies are symlinked from the
+ * primary checkout, so no install runs. The script picks a free loopback port,
+ * derives a persist directory, prints the next commands and starts nothing.
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, unlinkSync } from "node:fs";
@@ -18,7 +19,9 @@ const PORT_MAX = 65_535;
 
 const USAGE = `usage: npm run worktree:new -- --ticket <name> [options]
 
-  --ticket <name>  lowercase letters, digits and dashes; branch ticket/<name>
+  --ticket <name>  lowercase letters, digits and dashes; worktree directory name
+  --branch <name>  branch to create (default: ticket/<name>); spec tickets use
+                   <slug>/NN-<ticket>
   --base <ref>     commit or branch to start from (default: HEAD)
   --help, -h       show this message
 
@@ -109,6 +112,51 @@ function branchExists(root: string, branch: string): boolean {
   if (result.status === 1) return false;
   const detail = result.stderr.trim() || `git exited ${result.status}`;
   fail(`checking branch ${branch} failed.\n${detail}`);
+}
+
+/** Explain why a new branch would collide with an existing ref, or null. */
+function branchConflict(root: string, branch: string): string | null {
+  if (branchExists(root, branch)) {
+    return (
+      `branch ${branch} already exists.\n` +
+      `Delete it with \`git branch -D ${branch}\`, or choose another --branch or --ticket.`
+    );
+  }
+  const tag = git(["show-ref", "--verify", "--quiet", `refs/tags/${branch}`], root);
+  if (tag.status === 0) {
+    return `tag ${branch} already exists; choose another --branch or --ticket.`;
+  }
+  if (tag.status !== 1) {
+    const detail = tag.stderr.trim() || `git exited ${tag.status}`;
+    fail(`checking tag ${branch} failed.\n${detail}`);
+  }
+  const refs = gitOrFail(
+    ["for-each-ref", "--format=%(refname)", "refs/heads/"],
+    "listing branches",
+    root,
+  );
+  const prefix = `refs/heads/${branch}`;
+  for (const ref of refs.stdout.split("\n")) {
+    if (ref === "") continue;
+    if (ref.startsWith(`${prefix}/`) || prefix.startsWith(`${ref}/`)) {
+      const existing = ref.slice("refs/heads/".length);
+      return `branch ${existing} already exists, which conflicts with ${branch}; choose another --branch.`;
+    }
+  }
+  return null;
+}
+
+/** Validate a branch name before it reaches git. Returns a message on failure. */
+function validateBranchName(branch: string): string | null {
+  if (branch === "") return "branch name is empty";
+  if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(branch)) {
+    return `invalid branch "${branch}": use letters, digits, dots, underscores, slashes and dashes, starting with a letter or digit.`;
+  }
+  const result = spawnSync("git", ["check-ref-format", "--branch", branch], { encoding: "utf8" });
+  if (result.status !== 0) {
+    return `invalid branch "${branch}": git rejected it as a branch name.`;
+  }
+  return null;
 }
 
 /** Strip JSONC comments and trailing commas so the wrangler config can be read. */
@@ -333,7 +381,7 @@ function rollback(directory: string, branch: string, links: LinkReport[], messag
 // --- arguments -------------------------------------------------------------
 
 const argv = process.argv.slice(2);
-const options: { ticket?: string; base?: string } = {};
+const options: { ticket?: string; branch?: string; base?: string } = {};
 
 for (let index = 0; index < argv.length; index += 1) {
   const raw = argv[index] ?? "";
@@ -358,6 +406,9 @@ for (let index = 0; index < argv.length; index += 1) {
     case "--ticket":
       options.ticket = takeValue();
       break;
+    case "--branch":
+      options.branch = takeValue();
+      break;
     case "--base":
       options.base = takeValue();
       break;
@@ -380,11 +431,16 @@ if (!/^[a-z0-9][a-z0-9-]*$/.test(ticket)) {
   );
 }
 
+const branch = options.branch ?? `ticket/${ticket}`;
+const branchError = validateBranchName(branch);
+if (branchError !== null) {
+  fail(branchError);
+}
+
 const base = options.base ?? "HEAD";
 const root = repoRoot();
 const worktreesDir = path.resolve(root, ".worktrees");
 const directory = path.resolve(worktreesDir, ticket);
-const branch = `ticket/${ticket}`;
 
 // --- path confinement ------------------------------------------------------
 
@@ -436,7 +492,7 @@ if (pathExists && registered !== undefined) {
     const actual = registered.branch?.replace(/^refs\/heads\//, "") ?? "a detached HEAD";
     fail(
       `${directory} is already a worktree on ${actual}, not ${branch}.\n` +
-        `Choose another --ticket, or remove it with \`git worktree remove --force ${directory}\`.`,
+        `Choose another --ticket or --branch, or remove it with \`git worktree remove --force ${directory}\`.`,
     );
   }
   const port = await findFreePort();
@@ -475,11 +531,9 @@ if (registered !== undefined) {
   );
 }
 
-if (branchExists(root, branch)) {
-  fail(
-    `branch ${branch} already exists.\n` +
-      `Delete it with \`git branch -D ${branch}\`, or choose another --ticket.`,
-  );
+const conflict = branchConflict(root, branch);
+if (conflict !== null) {
+  fail(conflict);
 }
 
 // --- base ref --------------------------------------------------------------

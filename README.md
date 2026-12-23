@@ -50,7 +50,7 @@ npm run check:issues                         # validate .scratch ticket status l
 npm run e2e:browser                          # real browser cockpit scenario
 npm run deploy                               # preflight, build, Astryx doctor, immediate wrangler update
 npm run prod:check                           # read-only post-deploy schema and shape check
-npm run worktree:new -- --ticket <name>      # isolated worktree under .worktrees/
+npm run worktree:new -- --ticket <name> [--branch <name>]  # isolated worktree under .worktrees/
 ```
 
 `npm run deploy` forces `--durable-objects-code-update-mode immediate`, so a
