@@ -46,6 +46,15 @@ import {
   type AsnClass,
   type AsnLookup,
 } from "./validate.ts";
+import type { VpnGateListClient } from "../vpngate/egress-selection.ts";
+import type { VpnGateNode } from "../vpngate/provider.ts";
+import type { VpnTunnel } from "../vpngate/tunnel-supervisor.ts";
+import {
+  runVpnGateUsExitPass,
+  type VpnGateExitQualifyResult,
+  type VpnGateExitSupervisor,
+  type VpnGateExitVerdictReport,
+} from "../vpngate/us-exits.ts";
 
 /** Environment override for the per-pass time box, in milliseconds. */
 export const EXIT_FILL_TIME_BOX_MS_ENV = "TUXPOOL_EXIT_FILL_TIME_BOX_MS";
@@ -91,6 +100,19 @@ export interface ExitFillQualified {
   registryCountry: string;
   asnOrg: string | null;
   asnClass: AsnClass;
+  /** Present only for a VPN Gate US exit candidate reached through a tunnel. */
+  vpnGate?: {
+    node: VpnGateNode;
+    tunnel: VpnTunnel;
+    identity: string;
+  };
+}
+
+interface ExitFillVpnGateOptions {
+  provider: VpnGateListClient;
+  supervisor: VpnGateExitSupervisor;
+  /** The Slot's fixed egress identity, excluded from exit registration. */
+  activeEgressIdentity?: string | null;
 }
 
 type ExitFillPassStatus = "completed" | "time-box" | "aborted" | "unavailable";
@@ -110,7 +132,11 @@ export interface ExitFillPassOptions {
   lookup: AsnLookup;
   ownIps: ReadonlySet<string>;
   heldTuxlerIps: () => ReadonlySet<string>;
+  /** IPs already held by P2P or VPN Gate Exits in this Slot. */
+  heldExitIps?: () => ReadonlySet<string>;
   heldProxyKeys: () => ReadonlySet<string>;
+  /** VPN Gate US exit source tried ahead of memory and sweep feeds. */
+  vpnGate?: ExitFillVpnGateOptions;
   /**
    * Feed list for the lazy feed fallback. Absent resolves the sweep's
    * operator overrides and built-in feeds; an empty list disables fallback.
@@ -429,6 +455,134 @@ async function qualifyCandidate(
   };
 }
 
+function vpnGateReject(
+  verdict: Extract<VpnGateExitQualifyResult, { ok: false }>["verdict"],
+  proxyVerdict: SweepVerdict,
+  detail: string,
+  extra: { asnOrg?: string | null; asnClass?: AsnClass | null } = {},
+): Extract<VpnGateExitQualifyResult, { ok: false }> {
+  return { ok: false, verdict, proxyVerdict, detail, ...extra };
+}
+
+async function qualifyVpnGateCandidate(
+  node: VpnGateNode,
+  tunnel: VpnTunnel,
+  candidate: SweepCandidate,
+  options: ExitFillPassOptions,
+): Promise<VpnGateExitQualifyResult> {
+  const proxy = candidate.proxy;
+  let echoResult: ProbeResult;
+  try {
+    echoResult = await options.echo({
+      candidate,
+      proxy,
+      endpoint: options.endpoint,
+      timeoutMs: options.timeoutMs,
+      signal: options.signal,
+    });
+  } catch (error) {
+    if (options.signal.aborted) return { aborted: true };
+    return vpnGateReject("echo-failed", "error", `echo failed: ${errorDetail(error, proxy)}`);
+  }
+  if (options.signal.aborted) return { aborted: true };
+  const decoded = decodeEchoResult(echoResult, proxy);
+  if (decoded.status === "not-ok") {
+    const detail = `reachability echo ${decoded.kind}: ${decoded.detail ?? "no detail"}`;
+    if (
+      decoded.kind === "mismatch" &&
+      decoded.country !== null &&
+      decoded.country.toUpperCase() !== EXIT_FILL_COUNTRY
+    ) {
+      return vpnGateReject("non-us-echo", "mismatch", detail);
+    }
+    return vpnGateReject("echo-failed", "error", detail);
+  }
+  if (decoded.status === "invalid-ip") {
+    return vpnGateReject("echo-failed", "error", "the echo named no valid exit IP");
+  }
+  if (decoded.status === "non-us") {
+    return vpnGateReject(
+      "non-us-echo",
+      "mismatch",
+      `echoed country ${decoded.country ?? "missing"} is not US`,
+    );
+  }
+  const echoedIp = decoded.ip;
+  const echoedCountry = decoded.country;
+  if (options.ownIps.has(echoedIp)) {
+    return vpnGateReject(
+      "own-egress-ip",
+      "mismatch",
+      `echoed exit IP ${echoedIp} equals the runner's own egress IP`,
+    );
+  }
+  if (options.heldTuxlerIps().has(echoedIp)) {
+    return vpnGateReject(
+      "duplicate-ip",
+      "mismatch",
+      `echoed exit IP ${echoedIp} duplicates a Tuxler Exit held by the slot`,
+    );
+  }
+  if (options.heldExitIps?.().has(echoedIp) === true) {
+    return vpnGateReject(
+      "duplicate-ip",
+      "mismatch",
+      `echoed exit IP ${echoedIp} duplicates a P2P or VPN Gate Exit held by the slot`,
+    );
+  }
+  let verdict;
+  try {
+    verdict = await validateExit({
+      ip: echoedIp,
+      countryIso: echoedCountry,
+      lookup: options.lookup,
+      requiredCountry: EXIT_FILL_COUNTRY,
+    });
+  } catch (error) {
+    return vpnGateReject(
+      "registry-error",
+      "error",
+      `registry lookup failed: ${redactSecrets(String(error), proxy)}`,
+    );
+  }
+  if (!verdict.accepted) {
+    const detail = redactSecrets(verdict.detail, proxy);
+    if (verdict.reason === "hosting") {
+      return vpnGateReject("hosting-asn", "banned", detail, {
+        asnOrg: verdict.detail,
+        asnClass: "hosting",
+      });
+    }
+    if (verdict.reason === "not-us") {
+      return vpnGateReject("non-us-registry", "mismatch", detail);
+    }
+    return vpnGateReject("unclassifiable-asn", "error", detail, {
+      asnClass: "unclassifiable",
+    });
+  }
+  const asnClass = classifyAsn(verdict.asn);
+  if (asnClass !== "consumer") {
+    return vpnGateReject(
+      asnClass === "hosting" ? "hosting-asn" : "unclassifiable-asn",
+      asnClass === "hosting" ? "banned" : "error",
+      `AS${verdict.asn.asn} is ${asnClass}, not consumer residential`,
+      { asnOrg: verdict.asn.name, asnClass },
+    );
+  }
+  const registryCountry = verdict.asn.country?.trim().toUpperCase() ?? "";
+  return {
+    ok: true,
+    qualified: {
+      candidate,
+      echoedIp,
+      registryCountry,
+      asnOrg: verdict.asn.name,
+      asnClass,
+      vpnGate: { node, tunnel, identity: `vpngate:${node.hostname}` },
+    },
+  };
+}
+
 function exitFillVerdictReport(
   candidate: SweepCandidate,
   verdict: SweepVerdict,
@@ -521,6 +675,74 @@ export async function runExitFillPass(
     });
 
   try {
+    if (options.vpnGate !== undefined) {
+      const reportVpnGateVerdict = async (
+        report: VpnGateExitVerdictReport,
+      ): Promise<void> => {
+        await reportVerdict({
+          key: report.identity,
+          verdict: report.proxyVerdict,
+          protocol: "socks5",
+          host: report.node.hostname,
+          port: report.tunnel?.proxy.port ?? 0,
+          source: "vpngate",
+          country:
+            report.proxyVerdict === "unbanned"
+              ? EXIT_FILL_COUNTRY
+              : (report.country ?? report.node.country),
+          asnOrg:
+            report.asnOrg === undefined
+              ? report.node.operator === ""
+                ? null
+                : report.node.operator
+              : report.asnOrg,
+          asnClass: report.asnClass ?? null,
+          uptimePct: null,
+          rttMs: report.node.ping,
+          exitSource: "vpngate",
+        });
+      };
+      try {
+        const vpnGate = await runVpnGateUsExitPass({
+          provider: options.vpnGate.provider,
+          supervisor: options.vpnGate.supervisor,
+          activeEgressIdentity: options.vpnGate.activeEgressIdentity ?? null,
+          qualify: (input) =>
+            qualifyVpnGateCandidate(input.node, input.tunnel, input.candidate, passOptions),
+          onQualified: options.onQualified,
+          onVerdict: reportVpnGateVerdict,
+          signal: passSignal,
+          ...(log === undefined ? {} : { log }),
+        });
+        outcome.candidates += vpnGate.candidates;
+        outcome.probed += vpnGate.probed;
+        outcome.qualified += vpnGate.qualified;
+        outcome.rejected += vpnGate.rejected;
+        if (parentAborted()) {
+          outcome.status = "aborted";
+          return outcome;
+        }
+        if (deadlineFired || passSignal.aborted) {
+          outcome.status = "time-box";
+          return outcome;
+        }
+      } catch (error) {
+        if (parentAborted()) {
+          outcome.status = "aborted";
+          return outcome;
+        }
+        if (deadlineFired) {
+          outcome.status = "time-box";
+          return outcome;
+        }
+        log?.(
+          `exit-fill: vpngate phase failed (${
+            error instanceof Error ? error.message : String(error)
+          })`,
+        );
+      }
+    }
+
     let response: PoolProxyResponse;
     try {
       response = await raceAbort(
@@ -586,7 +808,7 @@ export async function runExitFillPass(
       if (excludedProxyKey(key)) continue;
       memoryCandidates.push(poolRecordCandidate(record));
     }
-    outcome.candidates = memoryCandidates.length;
+    outcome.candidates += memoryCandidates.length;
     log?.(
       `exit-fill: candidates=${memoryCandidates.length} concurrency=${concurrency} ` +
         `timeBoxMs=${timeBoxMs} egress=${options.egressProxyKey ?? "direct"}`,
@@ -744,6 +966,48 @@ export async function runExitFillPass(
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Build the VPN Gate ExitRecord a qualifying US node registers. */
+export function buildVpnGateExitRecord(input: {
+  qualified: ExitFillQualified;
+  slot: string;
+  bucket: string | null;
+  probeExpiresAt: number;
+  now: number;
+}): ExitRecord {
+  const vpnGate = input.qualified.vpnGate;
+  if (vpnGate === undefined) {
+    throw new Error("buildVpnGateExitRecord requires a VPN Gate qualified candidate");
+  }
+  const proxy = input.qualified.candidate.proxy;
+  return {
+    ip: input.qualified.echoedIp,
+    relayHost: null,
+    port: proxy.port,
+    depth: 0,
+    via: [],
+    country: "United States",
+    city: null,
+    slot: input.slot,
+    source: "vpngate",
+    feed: null,
+    protocol: "socks5",
+    host: vpnGate.node.hostname,
+    bucket: input.bucket,
+    live: true,
+    requestedCountry: EXIT_FILL_COUNTRY,
+    relayCountryIso: EXIT_FILL_COUNTRY,
+    registryCountry: input.qualified.registryCountry || EXIT_FILL_COUNTRY,
+    probedCountry: EXIT_FILL_COUNTRY,
+    probedIp: input.qualified.echoedIp,
+    probeOk: true,
+    lastProbeAt: input.now,
+    probeExpiresAt: input.probeExpiresAt,
+    probeFailure: null,
+    firstSeen: input.now,
+    lastSeen: input.now,
+  };
 }
 
 /** Build the P2P ExitRecord a qualifying candidate registers. Credentials omitted. */

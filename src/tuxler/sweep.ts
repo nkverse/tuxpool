@@ -1138,8 +1138,8 @@ export interface ProxyVerdictReport {
   asnClass: AsnClass | null;
   uptimePct: number | null;
   rttMs: number | null;
-  /** Set when the verdict is about a proxy observed as a P2P Exit candidate. */
-  exitSource?: "p2p-residential" | null;
+  /** Set when the verdict is about a proxy observed as a P2P or VPN Gate Exit. */
+  exitSource?: "p2p-residential" | "vpngate" | null;
 }
 
 /** Client seam for the Pool's authenticated proxy memory endpoints. */

@@ -155,7 +155,7 @@ export function orderVpnGateEgressNodes(nodes: readonly VpnGateNode[]): VpnGateN
   return [...nonUs, ...us];
 }
 
-function vpnGateSweepCandidate(node: VpnGateNode, tunnel: VpnTunnel): SweepCandidate {
+export function vpnGateSweepCandidate(node: VpnGateNode, tunnel: VpnTunnel): SweepCandidate {
   const proxy: ProxyConfig = {
     protocol: "socks5",
     host: tunnel.proxy.host,

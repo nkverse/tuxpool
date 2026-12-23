@@ -43,6 +43,12 @@ import type {
   ProxyVerdictReport,
 } from "./tuxler/sweep.ts";
 import type { AsnLookup } from "./tuxler/validate.ts";
+import type { VpnGateListResult, VpnGateNode } from "./vpngate/provider.ts";
+import type {
+  VpnTunnel,
+  VpnTunnelHealth,
+} from "./vpngate/tunnel-supervisor.ts";
+import type { VpnGateExitSupervisor } from "./vpngate/us-exits.ts";
 
 const EMAIL = "operator@example.test";
 const PASSWORD = "correct-horse-battery";
@@ -1817,6 +1823,344 @@ test("a P2P refill pass has its own time box, concurrency 8, no fixed cap and ch
     await stopPromise;
     await running;
     await new Promise<void>((resolve) => feedServer.close(() => resolve()));
+    await relay.close();
+  }
+});
+
+function vpnGateUsNode(overrides: Partial<VpnGateNode> = {}): VpnGateNode {
+  return {
+    hostname: "us1.vpngate.net",
+    address: "192.0.2.10",
+    score: 100,
+    ping: 20,
+    speed: 10_000_000,
+    country: "United States",
+    countryCode: "US",
+    sessions: 1,
+    uptime: 100,
+    users: 1,
+    traffic: 100,
+    logType: "2weeks",
+    operator: "academic",
+    message: "ok",
+    openVpnConfig:
+      "client\ndev tun\nproto udp\nremote 192.0.2.10 1194\nnobind\npersist-key\npersist-tun\n",
+    ...overrides,
+  };
+}
+
+function vpnGateSupervisor(
+  proxyPort: number,
+): {
+  supervisor: VpnGateExitSupervisor;
+  acquired: string[];
+  released: string[];
+  cleanupCalls: () => number;
+} {
+  const acquired: string[] = [];
+  const released: string[] = [];
+  let cleanupCalls = 0;
+  const supervisor: VpnGateExitSupervisor = {
+    async acquireUsExit(node): Promise<{ status: "ready"; tunnel: VpnTunnel; reused: boolean }> {
+      acquired.push(node.hostname);
+      const identity = `vpngate:${node.hostname}`;
+      const endpoint = {
+        protocol: "socks5" as const,
+        host: "127.0.0.1",
+        port: proxyPort,
+        url: `socks5://127.0.0.1:${proxyPort}`,
+      };
+      const health = (): VpnTunnelHealth => ({
+        identity,
+        hostname: node.hostname,
+        role: "us-exit",
+        state: "ready",
+        endpoint,
+        detail: null,
+      });
+      const tunnel: VpnTunnel = {
+        identity,
+        hostname: node.hostname,
+        role: "us-exit",
+        endpoint,
+        proxy: { protocol: "socks5", host: "127.0.0.1", port: proxyPort },
+        namespace: `ns-${node.hostname}`,
+        health,
+      };
+      return { status: "ready", tunnel, reused: false };
+    },
+    async release(target) {
+      released.push(typeof target === "string" ? target : target.identity);
+      return true;
+    },
+    async cleanup() {
+      cleanupCalls += 1;
+    },
+  };
+  return { supervisor, acquired, released, cleanupCalls: () => cleanupCalls };
+}
+
+test("a VPN Gate US Exit registers with source vpngate, leases through the Gateway dial and cleans up", async () => {
+  const relay = await refillRelay();
+  const registry = new RecordingRegistry();
+  const inbox = new CommandInbox();
+  const echoServer = await startTcpEcho();
+  const localProxy = await startFakeProxy({
+    protocol: "socks5",
+    forwardTo: { host: "127.0.0.1", port: echoServer.port },
+  });
+  const usNode = vpnGateUsNode();
+  const foreignNode = vpnGateUsNode({
+    hostname: "de1.vpngate.net",
+    address: "192.0.2.11",
+    country: "Germany",
+    countryCode: "DE",
+    score: 999,
+  });
+  const harness = vpnGateSupervisor(localProxy.port);
+  const verdicts: ProxyVerdictReport[] = [];
+  const client: ExitFillCandidateClient = {
+    async fetchExitFillCandidates(): Promise<PoolProxyResponse> {
+      return { records: [], cooling: [] };
+    },
+    async reportVerdicts(reports) {
+      verdicts.push(...reports);
+    },
+  };
+  const provider = {
+    async fetchList(): Promise<VpnGateListResult> {
+      return {
+        nodes: [foreignNode, usNode],
+        outcome: "fresh",
+        error: null,
+        lastGoodAt: 1_700_000_000_000,
+      };
+    },
+  };
+  const reports: RunnerReport[] = [];
+  const logs: string[] = [];
+  let holdingAddress: GatewayAddress | null = null;
+  let stopPromise: Promise<string> | null = null;
+  let running: ReturnType<typeof runSlot> | null = null;
+  try {
+    running = runSlot({
+      ...options(relay, {
+        holdMinutes: 0.1,
+        tickMs: 5,
+        exitFillPool: client,
+        exitFillFeeds: [],
+        exitFillEcho: async () => ({
+          kind: "ok",
+          ip: "198.51.100.200",
+          country: "US",
+        }),
+        exitFillLookup: lookupUsConsumer,
+        vpnGateExits: { provider, supervisor: harness.supervisor },
+        inbox,
+        registry,
+        log: (line) => logs.push(line),
+        report: (report) => {
+          reports.push(report);
+          if (
+            report.gateway !== null &&
+            report.gateway !== undefined &&
+            holdingAddress === null
+          ) {
+            holdingAddress = report.gateway;
+          }
+        },
+      }),
+      slot: "local",
+      leaseSecret: LEASE_SECRET,
+    });
+
+    const held = await waitUntil(() => holdingAddress !== null, 4_000);
+    assert.equal(held, true, "the holding report published the Gateway");
+    const registered = await waitUntil(
+      () => registry.registered.some((record) => record.source === "vpngate"),
+      3_000,
+    );
+    assert.equal(registered, true, "the passing VPN Gate node registered as an Exit");
+    assert.deepEqual(harness.acquired, ["us1.vpngate.net"], "only the US node was tunneled");
+    const record = registry.registered.find((entry) => entry.source === "vpngate");
+    assert.ok(record !== undefined);
+    const identity = "vpngate:us1.vpngate.net";
+    assert.equal(record.ip, "198.51.100.200");
+    assert.equal(record.host, "us1.vpngate.net");
+    assert.equal(record.port, localProxy.port);
+    assert.equal(record.protocol, "socks5");
+    assert.equal(record.source, "vpngate");
+    assert.equal(record.country, "United States");
+    assert.equal(record.requestedCountry, "US");
+    assert.equal(record.registryCountry, "US");
+    assert.equal(record.probedIp, "198.51.100.200");
+    assert.equal(record.probeOk, true);
+    assert.equal(
+      verdicts.some(
+        (verdict) =>
+          verdict.key === identity &&
+          verdict.exitSource === "vpngate" &&
+          verdict.verdict === "unbanned",
+      ),
+      true,
+      "the passing node reported an unbanned vpngate memory verdict",
+    );
+
+    const address = holdingAddress;
+    assert.ok(address !== null);
+    const reply = await leaseEcho(address, identity, "chatty.example.test");
+    assert.equal(reply, "hello-through-the-child");
+    assert.equal(localProxy.requests.length, 1, "the leased dial used the local VPN tunnel");
+    assert.deepEqual(localProxy.requests[0], { host: "chatty.example.test", port: 80 });
+
+    stopPromise = inbox.push(stopCommandRecord());
+    await running;
+    assert.equal(await stopPromise, "stopped");
+    assert.equal(harness.released.includes(identity), true, "the tunnel was released at teardown");
+    assert.equal(harness.cleanupCalls(), 1, "the supervisor cleaned up at cycle end");
+    assert.equal(
+      registry.unregistered.some((entry) => entry.identity === identity),
+      true,
+      "stopping the Slot unregisters the vpngate identity",
+    );
+    assert.equal(
+      (await registry.list()).some((entry) => entry.source === "vpngate"),
+      false,
+    );
+    assert.equal(
+      reports.some((report) => report.phase === "holding" && report.leasable >= 2),
+      true,
+      "held VPN Gate Exits count in Runner leasable supply",
+    );
+    assert.equal(logs.length > 0, true);
+  } finally {
+    if (stopPromise === null) stopPromise = inbox.push(stopCommandRecord());
+    await stopPromise;
+    if (running !== null) await running;
+    await localProxy.close();
+    await echoServer.close();
+    await relay.close();
+  }
+});
+
+test("a VPN Gate candidate whose echoed IP is already held by a P2P Exit is rejected as a duplicate", async () => {
+  const relay = await refillRelay();
+  const registry = new RecordingRegistry();
+  const inbox = new CommandInbox();
+  const echoServer = await startTcpEcho();
+  const localProxy = await startFakeProxy({
+    protocol: "socks5",
+    forwardTo: { host: "127.0.0.1", port: echoServer.port },
+  });
+  const existingIp = "198.51.100.210";
+  const now = Date.now();
+  await registry.register({
+    ip: existingIp,
+    relayHost: null,
+    port: 23_001,
+    depth: 0,
+    via: [],
+    country: "United States",
+    city: null,
+    slot: "other-slot",
+    source: "p2p-residential",
+    feed: "feed",
+    protocol: "socks5",
+    host: "dup-p2p.example.test",
+    bucket: "203.0.113.8",
+    live: true,
+    requestedCountry: "US",
+    relayCountryIso: "US",
+    registryCountry: "US",
+    probedCountry: "US",
+    probedIp: existingIp,
+    probeOk: true,
+    lastProbeAt: now,
+    probeExpiresAt: now + 60_000,
+    firstSeen: now - 1_000,
+    lastSeen: now,
+  });
+  const harness = vpnGateSupervisor(localProxy.port);
+  const verdicts: ProxyVerdictReport[] = [];
+  const client: ExitFillCandidateClient = {
+    async fetchExitFillCandidates(): Promise<PoolProxyResponse> {
+      return { records: [], cooling: [] };
+    },
+    async reportVerdicts(reports) {
+      verdicts.push(...reports);
+    },
+  };
+  const provider = {
+    async fetchList(): Promise<VpnGateListResult> {
+      return {
+        nodes: [vpnGateUsNode({ hostname: "us-dup.vpngate.net" })],
+        outcome: "fresh",
+        error: null,
+        lastGoodAt: now,
+      };
+    },
+  };
+  const logs: string[] = [];
+  let stopPromise: Promise<string> | null = null;
+  let running: ReturnType<typeof runSlot> | null = null;
+  try {
+    running = runSlot({
+      ...options(relay, {
+        holdMinutes: 0.1,
+        tickMs: 5,
+        exitFillPool: client,
+        exitFillFeeds: [],
+        exitFillEcho: async () => ({
+          kind: "ok",
+          ip: existingIp,
+          country: "US",
+        }),
+        exitFillLookup: lookupUsConsumer,
+        vpnGateExits: { provider, supervisor: harness.supervisor },
+        inbox,
+        registry,
+        log: (line) => logs.push(line),
+      }),
+      slot: "local",
+      leaseSecret: LEASE_SECRET,
+    });
+    const reported = await waitUntil(
+      () =>
+        logs.some((line) =>
+          line.includes("exit-fill vpngate vpngate:us-dup.vpngate.net verdict=duplicate-ip"),
+        ),
+      3_000,
+    );
+    assert.equal(reported, true, "the duplicate rejection carries its named verdict");
+    stopPromise = inbox.push(stopCommandRecord());
+    await running;
+    assert.equal(await stopPromise, "stopped");
+    const matches = (await registry.list()).filter((record) => record.ip === existingIp);
+    assert.equal(matches.length, 1, "only the existing P2P Exit keeps the IP");
+    assert.equal(matches[0]?.source, "p2p-residential");
+    assert.equal(
+      (await registry.list()).some((record) => record.source === "vpngate"),
+      false,
+      "no VPN Gate Exit with the duplicate IP was kept",
+    );
+    assert.equal(
+      harness.released.includes("vpngate:us-dup.vpngate.net"),
+      true,
+      "the rejected tunnel was released",
+    );
+    assert.equal(
+      verdicts.some(
+        (verdict) =>
+          verdict.key === "vpngate:us-dup.vpngate.net" && verdict.verdict === "excluded",
+      ),
+      true,
+    );
+  } finally {
+    if (stopPromise === null) stopPromise = inbox.push(stopCommandRecord());
+    await stopPromise;
+    if (running !== null) await running;
+    await localProxy.close();
+    await echoServer.close();
     await relay.close();
   }
 });
