@@ -47,7 +47,7 @@ import {
   type AsnLookup,
 } from "./validate.ts";
 import type { VpnGateListClient } from "../vpngate/egress-selection.ts";
-import type { VpnGateNode } from "../vpngate/provider.ts";
+import type { VpnGateListResult, VpnGateNode } from "../vpngate/provider.ts";
 import type { VpnTunnel } from "../vpngate/tunnel-supervisor.ts";
 import {
   runVpnGateUsExitPass,
@@ -113,6 +113,10 @@ interface ExitFillVpnGateOptions {
   supervisor: VpnGateExitSupervisor;
   /** The Slot's fixed egress identity, excluded from exit registration. */
   activeEgressIdentity?: string | null;
+  /** Already-held or cooled node identities skipped by refresh/refill. */
+  excludedIdentities?: () => ReadonlySet<string>;
+  /** Observes each provider fetch with the ranked US nodes for inventory. */
+  onList?: (list: VpnGateListResult, rankedUs: VpnGateNode[]) => Promise<void> | void;
 }
 
 type ExitFillPassStatus = "completed" | "time-box" | "aborted" | "unavailable";
@@ -707,6 +711,10 @@ export async function runExitFillPass(
           provider: options.vpnGate.provider,
           supervisor: options.vpnGate.supervisor,
           activeEgressIdentity: options.vpnGate.activeEgressIdentity ?? null,
+          ...(options.vpnGate.excludedIdentities === undefined
+            ? {}
+            : { excludedIdentities: options.vpnGate.excludedIdentities }),
+          ...(options.vpnGate.onList === undefined ? {} : { onList: options.vpnGate.onList }),
           qualify: (input) =>
             qualifyVpnGateCandidate(input.node, input.tunnel, input.candidate, passOptions),
           onQualified: options.onQualified,

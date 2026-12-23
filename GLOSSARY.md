@@ -64,6 +64,12 @@ The connection a **slot** opens to one **VPN Gate node** so traffic can leave fr
 node's address. It is not the **Tunnel** to the **Gateway relay**.
 _Avoid_: tunnel (unqualified), forward
 
+**Tunnel health**:
+The per-**slot** VPN Gate inventory summary in the snapshot: egress **VPN Gate node** or
+fallback identity, active US exit tunnels, last successful list refresh, online US node
+count and a stale flag when the report or refresh is older than five minutes.
+_Avoid_: tunnel status, inventory
+
 **Exit-fill**:
 The background **runner** step that tries **VPN Gate nodes** first, then Pool proxy memory and
 the sweep feeds, proves **US** consumer-ASN candidates through the IP echo and

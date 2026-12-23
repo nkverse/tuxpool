@@ -14,8 +14,12 @@ import type { SweepVerdict } from "../tuxler/sweep.ts";
 import type { AsnClass } from "../tuxler/validate.ts";
 import { vpnGateSweepCandidate, type VpnGateListClient } from "./egress-selection.ts";
 import { rankUsVpnGateNodes } from "./provider.ts";
-import type { VpnGateNode } from "./provider.ts";
-import type { VpnTunnel, VpnTunnelAcquireResult } from "./tunnel-supervisor.ts";
+import type { VpnGateListResult, VpnGateNode } from "./provider.ts";
+import type {
+  VpnTunnel,
+  VpnTunnelAcquireResult,
+  VpnTunnelHealth,
+} from "./tunnel-supervisor.ts";
 
 /** Named outcomes of one VPN Gate US exit attempt. */
 type VpnGateExitVerdict =
@@ -65,6 +69,9 @@ export interface VpnGateExitSupervisor {
   acquireUsExit(node: VpnGateNode): Promise<VpnTunnelAcquireResult>;
   release(target: string | VpnTunnel): Promise<boolean>;
   cleanup?(): Promise<void>;
+  addTunnelDownListener?(
+    listener: (health: VpnTunnelHealth, detail: string) => void,
+  ): () => void;
 }
 
 export interface VpnGateExitSource {
@@ -89,6 +96,16 @@ export interface VpnGateUsExitPassOptions {
   supervisor: VpnGateExitSupervisor;
   /** Credential-free identity of the Slot's fixed egress node, when any. */
   activeEgressIdentity?: string | null;
+  /**
+   * Credential-free identities already held by the Slot or cooled after death;
+   * these nodes are not re-acquired during a refresh or refill.
+   */
+  excludedIdentities?: () => ReadonlySet<string>;
+  /**
+   * Observes every provider fetch result with the ranked US nodes, so the
+   * runner can publish its inventory and reconcile vanished nodes.
+   */
+  onList?: (list: VpnGateListResult, rankedUs: VpnGateNode[]) => Promise<void> | void;
   /** Checks a ready tunnel through echo, own/duplicate IP and ASN proof. */
   qualify: (input: VpnGateExitQualifyInput) => Promise<VpnGateExitQualifyResult>;
   onQualified: (qualified: ExitFillQualified) => Promise<boolean> | boolean;
@@ -154,20 +171,21 @@ export async function runVpnGateUsExitPass(
   };
 
   let nodes: VpnGateNode[];
+  let listResult: VpnGateListResult;
   try {
-    const list = await options.provider.fetchList();
+    listResult = await options.provider.fetchList();
     if (signal?.aborted) {
       outcome.status = "aborted";
       return outcome;
     }
-    if (list.nodes.length === 0) {
+    if (listResult.nodes.length === 0) {
       log(
-        `vpngate: US exit list unavailable (${list.error === null ? list.outcome : oneLine(list.error)})`,
+        `vpngate: US exit list unavailable (${listResult.error === null ? listResult.outcome : oneLine(listResult.error)})`,
       );
       outcome.status = "list-unavailable";
       return outcome;
     }
-    nodes = list.nodes;
+    nodes = listResult.nodes;
   } catch (error) {
     log(
       `vpngate: US exit list fetch failed (${oneLine(
@@ -179,17 +197,39 @@ export async function runVpnGateUsExitPass(
   }
 
   const ranked = rankUsVpnGateNodes(nodes);
+  if (options.onList !== undefined) {
+    try {
+      await options.onList(listResult, ranked);
+    } catch (error) {
+      log(
+        `vpngate: list observer failed (${oneLine(
+          error instanceof Error ? error.message : String(error),
+        )})`,
+      );
+    }
+  }
   const egress = options.activeEgressIdentity?.trim().toLowerCase() ?? null;
+  const excluded = new Set(
+    [...(options.excludedIdentities?.() ?? [])].flatMap((raw) => {
+      const key = raw.trim().toLowerCase();
+      if (key === "") return [];
+      return key.startsWith("vpngate:") ? [key.slice("vpngate:".length)] : [key];
+    }),
+  );
   const isEgressNode = (node: VpnGateNode): boolean => {
     if (egress === null) return false;
     const host = node.hostname.trim().toLowerCase();
     return egress === `vpngate:${host}` || egress === host;
   };
-  const eligible = ranked.filter((node) => !isEgressNode(node));
+  const eligible = ranked.filter((node) => {
+    const host = node.hostname.trim().toLowerCase();
+    return !isEgressNode(node) && !excluded.has(host);
+  });
   outcome.candidates = eligible.length;
+  const excludedCount = ranked.length - eligible.length;
   log(
     `vpngate: US exits listed=${nodes.length} us=${ranked.length} eligible=${eligible.length}` +
-      (ranked.length > eligible.length ? ` egress-excluded=${ranked.length - eligible.length}` : ""),
+      (excludedCount > 0 ? ` excluded=${excludedCount}` : ""),
   );
   if (eligible.length === 0) return outcome;
 

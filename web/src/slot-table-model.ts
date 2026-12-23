@@ -59,6 +59,14 @@ export type SlotRowModel = {
   freshYieldLabel: string | null;
   /** Runner-minutes backstop wording (consumed, reserved, ceiling, headroom). */
   runnerMinutesLabel: string | null;
+  /** Egress VPN Gate node or fallback identity, or `—` when none reported. */
+  egressNodeLabel: string;
+  /** Active US VPN Gate exit tunnels, or `—` when no tunnel health was reported. */
+  exitTunnelsLabel: string;
+  /** How long ago the VPN Gate list last refreshed, or `—`. */
+  lastRefreshLabel: string;
+  /** Online US VPN Gate nodes from the latest refresh, or `—`. */
+  onlineUsLabel: string;
   /** How long the slot has been in this runtime state. */
   waitedLabel: string;
   /** Time remaining on the published runtime window, or `null` when it has none. */
@@ -142,6 +150,16 @@ export function slotRowModel(
     runnerMinutes === null
       ? null
       : `${runnerMinutes.consumedMinutes} consumed · ${runnerMinutes.reservedMinutes} reserved · ceiling ${runnerMinutes.ceilingMinutes} · headroom ${runnerMinutes.headroomMinutes} min`;
+  const tunnelHealth = slot.tunnelHealth ?? null;
+  const egressNodeLabel = tunnelHealth?.egressNode ?? NONE;
+  const exitTunnelsLabel =
+    tunnelHealth === null ? NONE : String(tunnelHealth.activeUsExitTunnels);
+  const lastRefreshLabel =
+    tunnelHealth === null || tunnelHealth.lastRefreshAt === null
+      ? NONE
+      : `${formatAge(Math.max(0, now - tunnelHealth.lastRefreshAt))} ago`;
+  const onlineUsLabel =
+    tunnelHealth === null ? NONE : String(tunnelHealth.onlineUsNodes);
 
   return {
     slot: slot.slot,
@@ -175,6 +193,10 @@ export function slotRowModel(
     spawnDecisionLabel,
     freshYieldLabel,
     runnerMinutesLabel,
+    egressNodeLabel,
+    exitTunnelsLabel,
+    lastRefreshLabel,
+    onlineUsLabel,
     waitedLabel: formatAge(now - slot.runtimeSince),
     deadlineLabel:
       slot.runtimeDeadlineAt === null

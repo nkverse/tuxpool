@@ -90,6 +90,8 @@ import type {
   RuntimeState,
   ServerMessage,
   SlotActionView,
+  SlotTunnelHealth,
+  SlotTunnelHealthView,
   SlotView,
   SpawnDecisionView,
   StartParams,
@@ -99,6 +101,7 @@ import {
   LEASE_TOKEN_VERSION,
   PROTOCOL_VERSION,
   SNAPSHOT_SCHEMA,
+  VPN_GATE_INVENTORY_STALE_MS,
   exitIdentity,
   exitProxyKey,
   isExitSource,
@@ -225,6 +228,8 @@ interface RuntimeSlotView {
   spawnDecision: SpawnDecisionView | null;
   /** Runner-minutes quota state a runner reported; null when none was carried. */
   runnerMinutes: RunnerMinutesQuotaView | null;
+  /** VPN Gate inventory and tunnel health from the latest report; null when none. */
+  tunnelHealth: SlotTunnelHealth | null;
   /** The latest spawn decision the pool itself made for this slot; wins over a reported one. */
   poolSpawnDecision: SpawnDecisionView | null;
   connectedAt: number | null;
@@ -1596,6 +1601,7 @@ export class PoolObject implements DurableObject {
       cooldownsUsed: 0,
       spawnDecision: null,
       runnerMinutes: null,
+      tunnelHealth: null,
       poolSpawnDecision: null,
       connectedAt: null,
       lastSeen: now,
@@ -2786,6 +2792,9 @@ export class PoolObject implements DurableObject {
         : 0;
     view.spawnDecision = readSpawnDecision(report.spawnDecision);
     view.runnerMinutes = readRunnerMinutes(report.runnerMinutes);
+    // Tunnel health supersedes on every report; an older runner omitting it
+    // clears any previous inventory so it cannot be mistaken for fresh.
+    view.tunnelHealth = readTunnelHealth(report.tunnelHealth);
     // A Runner's selected-proxy outcome is additive: older reports omit it and
     // malformed keys or unknown outcomes are ignored without failing the report.
     if (typeof report.proxyKey === "string" && typeof report.proxyOutcome === "string") {
@@ -2995,6 +3004,7 @@ export class PoolObject implements DurableObject {
         cooldownsUsed: 0,
         spawnDecision: null,
         runnerMinutes: this.poolRunnerMinutesView(now),
+        tunnelHealth: tunnelHealthView(null, 0, now),
         connectedAt: null,
         lastSeen: intent?.updatedAt ?? now,
         runtime,
@@ -3048,6 +3058,7 @@ export class PoolObject implements DurableObject {
       cooldownsUsed: view.cooldownsUsed,
       spawnDecision: view.poolSpawnDecision ?? view.spawnDecision,
       runnerMinutes: this.poolRunnerMinutesView(now, view.runnerMinutes),
+      tunnelHealth: tunnelHealthView(view.tunnelHealth, view.lastSeen, now),
       connectedAt: view.connectedAt,
       lastSeen: view.lastSeen,
       runtime: view.runtime,
@@ -3510,6 +3521,7 @@ function migrateSlot(
         : 0,
     spawnDecision: readSpawnDecision(record.spawnDecision),
     runnerMinutes: readRunnerMinutes(record.runnerMinutes),
+    tunnelHealth: readTunnelHealth(record.tunnelHealth),
     poolSpawnDecision: readSpawnDecision(record.poolSpawnDecision),
     connectedAt: typeof record.connectedAt === "number" ? record.connectedAt : null,
     lastSeen: typeof record.lastSeen === "number" ? record.lastSeen : now,
@@ -3918,6 +3930,51 @@ function readSpawnDecision(value: unknown): SpawnDecisionView | null {
     demand: readCount(decision.demand) ?? 0,
     ...(freshYield === undefined ? {} : { freshYield }),
   };
+}
+
+/** VPN Gate tunnel health and inventory from a report; malformed input is ignored. */
+function readTunnelHealth(value: unknown): SlotTunnelHealth | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const activeUsExitTunnels = readCount(record.activeUsExitTunnels);
+  const onlineUsNodes = readCount(record.onlineUsNodes);
+  if (activeUsExitTunnels === null || onlineUsNodes === null) return null;
+  const egressNode =
+    typeof record.egressNode === "string" && record.egressNode.trim() !== ""
+      ? record.egressNode.trim()
+      : null;
+  const lastRefreshAt =
+    typeof record.lastRefreshAt === "number" && Number.isFinite(record.lastRefreshAt)
+      ? record.lastRefreshAt
+      : null;
+  return {
+    egressNode,
+    activeUsExitTunnels,
+    lastRefreshAt,
+    onlineUsNodes,
+  };
+}
+
+/** Publish tunnel health with defaults for legacy views and server staleness. */
+function tunnelHealthView(
+  health: SlotTunnelHealth | null,
+  lastSeen: number,
+  now: number,
+): SlotTunnelHealthView {
+  const base: SlotTunnelHealth =
+    health ?? {
+      egressNode: null,
+      activeUsExitTunnels: 0,
+      lastRefreshAt: null,
+      onlineUsNodes: 0,
+    };
+  const lastRefreshAt = health?.lastRefreshAt ?? null;
+  const stale =
+    health === null ||
+    lastRefreshAt === null ||
+    now - lastSeen > VPN_GATE_INVENTORY_STALE_MS ||
+    now - lastRefreshAt > VPN_GATE_INVENTORY_STALE_MS;
+  return { ...base, stale };
 }
 
 /** Runner-minutes quota state from a report, kept only when all figures are. */

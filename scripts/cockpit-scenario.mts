@@ -730,7 +730,13 @@ async function stopWrangler(): Promise<void> {
 }
 
 interface SeedSnapshot {
-  slots: { slot: string; runtime: string; connected: boolean; desired: string }[];
+  slots: {
+    slot: string;
+    runtime: string;
+    connected: boolean;
+    desired: string;
+    tunnelHealth?: { onlineUsNodes: number; egressNode: string | null };
+  }[];
   exits: { ip: string; port: number; source?: string; feed?: string | null }[];
 }
 
@@ -787,6 +793,7 @@ async function seedPool(): Promise<void> {
     }, ACK_DELAY_MS);
   });
 
+  const seededAt = Date.now();
   socket.send(
     JSON.stringify({
       type: "report",
@@ -802,13 +809,18 @@ async function seedPool(): Promise<void> {
         runId: RUN_ID,
         // The allocator issues a Lease only for a Slot that published a Gateway.
         gateway: { host: "127.0.0.1", port: await freePort() },
+        tunnelHealth: {
+          egressNode: "vpngate:egress-vpngate-1.opengw.net",
+          activeUsExitTunnels: 1,
+          lastRefreshAt: seededAt,
+          onlineUsNodes: 7,
+        },
       },
     }),
   );
 
   // The fixture's probe stamps are taken at import, before the cockpit build;
   // stamp fresh evidence at register time so the exit starts live and verified.
-  const seededAt = Date.now();
   await api("/v1/register", {
     record: {
       ...EXIT,
@@ -874,6 +886,7 @@ async function seedPool(): Promise<void> {
     if (
       slot?.connected === true &&
       slot.runtime === "holding" &&
+      slot.tunnelHealth?.onlineUsNodes === 7 &&
       exit !== undefined &&
       child !== undefined &&
       p2p !== undefined &&
@@ -2127,6 +2140,37 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       vpnHeld,
       "vpngate",
       `the slot inspector VPN Gate exit source is incomplete: ${JSON.stringify(vpnHeld)}`,
+    );
+    const egressNode = (
+      await browserText('[data-testid="slot-detail-egress-node"]')
+    ).trim();
+    assert.equal(
+      egressNode,
+      "vpngate:egress-vpngate-1.opengw.net",
+      `the slot inspector egress node is incomplete: ${JSON.stringify(egressNode)}`,
+    );
+    const exitTunnels = (
+      await browserText('[data-testid="slot-detail-exit-tunnels"]')
+    ).trim();
+    assert.equal(
+      exitTunnels,
+      "1",
+      `the slot inspector exit tunnel count is incomplete: ${JSON.stringify(exitTunnels)}`,
+    );
+    const lastRefresh = (
+      await browserText('[data-testid="slot-detail-last-refresh"]')
+    ).trim();
+    assert.ok(
+      lastRefresh !== "" && lastRefresh !== "—",
+      `the slot inspector last refresh is missing: ${JSON.stringify(lastRefresh)}`,
+    );
+    const onlineUs = (
+      await browserText('[data-testid="slot-detail-online-us"]')
+    ).trim();
+    assert.equal(
+      onlineUs,
+      "7",
+      `the slot inspector online US count is incomplete: ${JSON.stringify(onlineUs)}`,
     );
   }
   stamp("open slot inspector", inspectorStart);

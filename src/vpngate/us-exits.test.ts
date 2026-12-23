@@ -726,6 +726,67 @@ test("a VPN Gate list fetch failure falls back to P2P memory without failing the
   );
 });
 
+test("a refresh reports the fetched US inventory and skips already-held nodes", async () => {
+  const held = node({
+    hostname: "us-held.vpngate.net",
+    address: "192.0.2.91",
+    score: 300,
+  });
+  const fresh = node({
+    hostname: "us-new.vpngate.net",
+    address: "192.0.2.92",
+    score: 100,
+  });
+  const supervisor = fakeSupervisor({ capacity: 4 });
+  const qualified: ExitFillQualified[] = [];
+  let seen: { lastGoodAt: number | null; us: string[] } | null = null;
+  const outcome = await runExitFillPass({
+    client: poolClient().client,
+    egressProxyKey: null,
+    echo: async ({ candidate }) => ({
+      kind: "ok",
+      ip: candidate?.url === "vpngate:us-new.vpngate.net" ? "198.51.100.92" : "198.51.100.91",
+      country: "US",
+    }),
+    lookup: lookupUsConsumer,
+    ownIps: new Set([OWN_IP]),
+    heldTuxlerIps: () => new Set(),
+    heldExitIps: () => new Set(),
+    heldProxyKeys: () => new Set(),
+    feeds: [],
+    endpoint: parseProbeEndpoint("http://127.0.0.1/"),
+    timeoutMs: 1_000,
+    signal: new AbortController().signal,
+    log: () => {},
+    onQualified: (result) => {
+      qualified.push(result);
+      return true;
+    },
+    vpnGate: {
+      provider: providerFor(
+        listResult([held, fresh], { lastGoodAt: 1_700_000_123_000 }),
+      ),
+      supervisor: supervisor.supervisor,
+      activeEgressIdentity: null,
+      excludedIdentities: () => new Set(["vpngate:us-held.vpngate.net"]),
+      onList: (list, rankedUs) => {
+        seen = {
+          lastGoodAt: list.lastGoodAt,
+          us: rankedUs.map((entry) => entry.hostname),
+        };
+      },
+    },
+  });
+
+  assert.equal(outcome.qualified, 1);
+  assert.deepEqual(supervisor.acquired, ["us-new.vpngate.net"], "an already-held node is not re-acquired");
+  assert.equal(qualified[0]?.vpnGate?.identity, "vpngate:us-new.vpngate.net");
+  assert.deepEqual(seen, {
+    lastGoodAt: 1_700_000_123_000,
+    us: ["us-held.vpngate.net", "us-new.vpngate.net"],
+  });
+});
+
 test("a candidate that is not kept releases its tunnel and reports excluded", async () => {
   const supervisor = fakeSupervisor({ capacity: 4 });
   const memory = poolClient();
