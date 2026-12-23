@@ -97,6 +97,10 @@ jobs:
           cache: npm
       - run: npm ci
 
+      - name: Check VPN Gate tunnel egress
+        if: inputs.egressMode == 'vpngate'
+        run: node --import tsx scripts/probe-vpngate-tunnel.mts --nodes 5
+
       - name: Select egress proxy
         if: inputs.egressMode != 'vpngate'
         env:
