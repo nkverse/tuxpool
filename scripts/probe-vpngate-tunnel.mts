@@ -7,6 +7,7 @@
  *
  *   node --import tsx scripts/probe-vpngate-tunnel.mts [--nodes 5]
  */
+import dns from "node:dns/promises";
 import net from "node:net";
 
 import { connectViaProxy } from "../src/tuxler/proxy.ts";
@@ -24,7 +25,8 @@ function arg(name: string, fallback: string): string {
 }
 
 async function fetchIpThroughTunnel(tunnel: VpnTunnel, timeoutMs = 15_000): Promise<string> {
-  const socket = await connectViaProxy(tunnel.proxy, { host: "1.1.1.1", port: 80 }, timeoutMs);
+  const { address } = await dns.lookup("api.ipify.org", { family: 4 });
+  const socket = await connectViaProxy(tunnel.proxy, { host: address, port: 80 }, timeoutMs);
   try {
     return await new Promise<string>((resolve, reject) => {
       let body = "";
@@ -40,13 +42,12 @@ async function fetchIpThroughTunnel(tunnel: VpnTunnel, timeoutMs = 15_000): Prom
         }
         const split = body.indexOf("\r\n\r\n");
         const payload = split === -1 ? body : body.slice(split + 4);
-        const trace = /(?:^|\n)ip=([^\s]+)/.exec(payload);
-        const ip = trace !== null ? trace[1]!.trim() : payload.trim();
-        if (net.isIP(ip) === 0) {
+        const trimmed = payload.trim();
+        if (net.isIP(trimmed) === 0) {
           reject(new Error(`echo returned no IP: ${payload.slice(0, 120)}`));
           return;
         }
-        resolve(ip);
+        resolve(trimmed);
       };
       const timer = setTimeout(() => finish(new Error("echo request timed out")), timeoutMs);
       socket.on("data", (chunk: Buffer) => {
@@ -56,7 +57,7 @@ async function fetchIpThroughTunnel(tunnel: VpnTunnel, timeoutMs = 15_000): Prom
       socket.once("end", () => finish(null));
       socket.once("close", () => finish(null));
       socket.write(
-        "GET /cdn-cgi/trace HTTP/1.0\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n",
+        "GET / HTTP/1.0\r\nHost: api.ipify.org\r\nConnection: close\r\n\r\n",
       );
     });
   } catch (error) {

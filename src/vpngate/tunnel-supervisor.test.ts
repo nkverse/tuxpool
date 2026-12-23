@@ -236,7 +236,7 @@ async function setupHarness(options: HarnessOptions = {}): Promise<Harness> {
       tempRoot,
       lifecycle: null,
       startForwarder,
-      readinessTarget: { host: "ready.example.test", port: 80 },
+      readinessTarget: { host: "192.0.2.10", port: 80 },
       readinessTimeoutMs: 800,
       readinessRetryMs: 10,
       readinessAttemptTimeoutMs: 150,
@@ -373,7 +373,7 @@ test("a configured node starts OpenVPN and microsocks and is ready only after SO
     assert.equal(h.proxies.length, 1);
     const proxy = h.proxies[0]!;
     assert.ok(proxy.requests.length >= 1, "the local SOCKS endpoint carried a CONNECT");
-    assert.deepEqual(proxy.requests[0], { host: "ready.example.test", port: 80 });
+    assert.deepEqual(proxy.requests[0], { host: "192.0.2.10", port: 80 });
     assert.ok(
       h.targetRequests.some((request) => request.startsWith("GET ")),
       "the readiness request reached the target through the fake node",

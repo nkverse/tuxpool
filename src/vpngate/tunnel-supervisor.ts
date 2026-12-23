@@ -22,6 +22,7 @@ import {
   type ChildProcess,
   type SpawnOptions,
 } from "node:child_process";
+import dns from "node:dns/promises";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import net from "node:net";
@@ -286,9 +287,9 @@ const SIGNAL_NUMBERS: Record<VpnTunnelSignal, number> = {
   SIGINT: 2,
   SIGTERM: 15,
 };
-const DEFAULT_READINESS_HOST = "1.1.1.1";
+const DEFAULT_READINESS_HOST = "api.ipify.org";
 const DEFAULT_READINESS_PORT = 80;
-const DEFAULT_READINESS_PATH = "/cdn-cgi/trace";
+const DEFAULT_READINESS_PATH = "/";
 const DEFAULT_READINESS_TIMEOUT_MS = 20_000;
 const DEFAULT_READINESS_RETRY_MS = 250;
 const DEFAULT_READINESS_ATTEMPT_TIMEOUT_MS = 3_000;
@@ -1518,9 +1519,17 @@ export class VpnTunnelSupervisor {
     timeoutMs: number,
     expectedIp: string,
   ): Promise<void> {
+    // Resolve the echo hostname on the host before handing an IP to microsocks:
+    // the namespace resolver is new and may still be waiting for the tunnel,
+    // while the readiness check only needs to prove the tunnel's egress IP.
+    let targetHost = this.readinessTarget.host;
+    if (net.isIP(targetHost) === 0) {
+      const resolved = await dns.lookup(targetHost, { family: 4 });
+      targetHost = resolved.address;
+    }
     const socket = await connectViaProxy(
       { protocol: "socks5", host: endpoint.host, port: endpoint.port },
-      this.readinessTarget,
+      { host: targetHost, port: this.readinessTarget.port },
       timeoutMs,
     );
     await new Promise<void>((resolve, reject) => {
