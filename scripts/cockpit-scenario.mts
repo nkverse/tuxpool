@@ -5,6 +5,7 @@
  *
  *   npm run e2e:browser -- --list-steps                # step names only
  *   npm run e2e:browser -- --only login,exits-picker   # named-step subset
+ *   npm run e2e:browser -- --help                      # usage
  *   TUXPOOL_SCENARIO_ONLY=login,config npm run e2e:browser
  *
  * With no selection every step runs in the order below. login always
@@ -24,6 +25,15 @@
  *
  * Production starts no worker, seeds nothing and stubs nothing. It mutates the
  * chosen slot (stop, then start), so the operator picks a real slot to exercise.
+ *
+ * Read-only production verification (operator-run after a deploy, no mutation):
+ *
+ *   TUXPOOL_URL=https://pool.example TUXPOOL_POOL_TOKEN=... npm run e2e:browser -- --read-only
+ *
+ * Read-only mode requires production, starts no worker, seeds nothing and
+ * issues no Pool commands. It signs in, checks the Slots per-source summary and
+ * the Exits source tags with no source filter, and may open a slot inspector
+ * without clicking any Slot control.
  *
  * Assertions are made only through what the browser can see: the login form,
  * the slot and exit tables, the per-slot command status, and the desired-state
@@ -97,11 +107,49 @@ function requestedStepNames(argv: string[]): string[] {
     .filter(name => name !== "");
 }
 
+function printHelp(): void {
+  console.log(`Cockpit browser scenario.
+
+Usage:
+  npm run e2e:browser
+  npm run e2e:browser -- --list-steps
+  npm run e2e:browser -- --only login,exits-picker
+  TUXPOOL_URL=https://pool.example TUXPOOL_POOL_TOKEN=... npm run e2e:browser
+  TUXPOOL_URL=https://pool.example TUXPOOL_POOL_TOKEN=... npm run e2e:browser -- --read-only
+
+Modes:
+  Local (default) builds the cockpit, starts a throwaway wrangler dev, seeds one
+  slot and exits, drives the browser scenario, and tears everything down.
+  Production mutates the chosen slot (stop, then start); pick a real slot.
+  --read-only is production-only and issues no Pool commands or Slot mutations:
+  it signs in and checks the Slots per-source summary and Exits source tags.
+
+Options:
+  --list-steps   Print the step names, one per line, and exit.
+  --only <list>  Run a comma-separated subset of steps and their prerequisites.
+  --read-only    Non-mutating production verification. Requires TUXPOOL_URL and
+                 TUXPOOL_POOL_TOKEN; refuses local or unset configuration.
+  --help, -h     Show this help.
+
+Environment:
+  TUXPOOL_URL             Production base URL; unset or empty selects local mode.
+  TUXPOOL_POOL_TOKEN      Production operator bearer; required with TUXPOOL_URL.
+  TUXPOOL_SCENARIO_SLOT   Slot the ordinary production run exercises (default slot-0).
+  TUXPOOL_SCENARIO_ONLY   Step selection when --only is absent.
+`);
+}
+
+if (process.argv.includes("--help") || process.argv.includes("-h")) {
+  printHelp();
+  process.exit(0);
+}
+
 if (process.argv.includes("--list-steps")) {
   console.log(STEP_NAMES.join("\n"));
   process.exit(0);
 }
 
+const READ_ONLY = process.argv.includes("--read-only");
 const requestedSteps = requestedStepNames(process.argv.slice(2));
 const unknownSteps = requestedSteps.filter(
   name => !(STEP_NAMES as readonly string[]).includes(name),
@@ -1012,6 +1060,110 @@ async function assertConsoleClean(): Promise<void> {
   );
 }
 
+interface SourceTagText {
+  testId: string;
+  text: string;
+}
+
+async function sourceTagTexts(prefix: string): Promise<SourceTagText[]> {
+  const selector = `[data-testid^="${prefix}"]`;
+  const script = `JSON.stringify(Array.from(document.querySelectorAll(${JSON.stringify(selector)}), node => ({ testId: node.getAttribute("data-testid") ?? "", text: (node.innerText ?? node.textContent ?? "").replace(/\\s+/g, " ").trim() })))`;
+  const raw = await ab(["eval", script]);
+  return JSON.parse(JSON.parse(raw) as string) as SourceTagText[];
+}
+
+function assertValidSourceTag(tag: SourceTagText, context: string): void {
+  const text = tag.text.trim();
+  assert.ok(
+    text.startsWith("tuxler") || text.startsWith("p2p-residential"),
+    `${context} ${tag.testId} is not a tuxler or p2p-residential source tag: ${JSON.stringify(text)}`,
+  );
+  if (text.startsWith("p2p-residential")) {
+    const feed = text.slice("p2p-residential".length).trim();
+    assert.ok(
+      feed !== "",
+      `${context} ${tag.testId} is a P2P source tag without feed attribution: ${JSON.stringify(text)}`,
+    );
+  }
+}
+
+async function assertSourceSummaryRows(): Promise<void> {
+  await browserWait(
+    '[data-testid="pool-summary"]',
+    "the Pool summary did not render",
+    20_000,
+  );
+  for (const [source, label] of [
+    ["tuxler", "Tuxler"],
+    ["p2p-residential", "P2P residential"],
+  ] as const) {
+    await browserWait(
+      `[data-testid="totals-source-${source}"]`,
+      `the Pool summary did not render the ${source} row`,
+      20_000,
+    );
+    const sourceRow = (
+      await browserText(`[data-testid="totals-source-${source}"]`)
+    ).replace(/\s+/g, " ");
+    assert.ok(
+      sourceRow.includes(label),
+      `the ${source} summary row does not show its label ${JSON.stringify(label)}: ${sourceRow}`,
+    );
+    assert.ok(
+      /\blive \d+\b/.test(sourceRow),
+      `the ${source} summary row does not show a live count: ${sourceRow}`,
+    );
+    assert.ok(
+      sourceRow.includes("avg lifetime"),
+      `the ${source} summary row does not show an average lifetime: ${sourceRow}`,
+    );
+    assert.ok(
+      /\bno samples\b|\b\d+ samples\b/.test(sourceRow),
+      `the ${source} summary row does not show lifetime samples: ${sourceRow}`,
+    );
+  }
+}
+
+async function assertExitSourceTags(): Promise<void> {
+  const tags = await sourceTagTexts("exit-source-");
+  assert.ok(tags.length > 0, "the Exits table rendered no source tags");
+  for (const tag of tags) assertValidSourceTag(tag, "the Exits table");
+}
+
+async function assertNoSourceFilter(): Promise<void> {
+  const sourceFilterCount = JSON.parse(
+    JSON.parse(
+      await ab([
+        "eval",
+        `JSON.stringify(document.querySelectorAll('[data-testid*="source-filter"], [data-testid*="sourceFilter"]').length)`,
+      ]),
+    ) as string,
+  ) as number;
+  assert.equal(sourceFilterCount, 0, "a source filter control appeared on Exits");
+}
+
+async function assertProductionExitRowsAndSourceTags(): Promise<void> {
+  // Production inventory is whatever the pool holds; require at least one row
+  // and a valid read-only source tag on every rendered row.
+  await browserWait(
+    '[data-testid^="exit-row-"]',
+    "exit table rendered no rows",
+    20_000,
+  );
+  const count = Number((await ab(["get", "count", '[data-testid^="exit-row-"]'])).trim());
+  assert.ok(count > 0, "the exit table rendered no rows");
+  await assertExitSourceTags();
+  await assertNoSourceFilter();
+}
+
+async function assertHeldExitSourceTags(): Promise<void> {
+  const heldCount = (await ab(["get", "count", '[data-testid="slot-exits"]'])).trim();
+  if (heldCount === "0") return;
+  const tags = await sourceTagTexts("slot-exit-source-");
+  assert.ok(tags.length > 0, "the slot inspector listed held exits with no source tags");
+  for (const tag of tags) assertValidSourceTag(tag, "the slot inspector");
+}
+
 interface BrowserOutcome {
   delivered: string;
   acked: string;
@@ -1359,6 +1511,8 @@ async function driveBrowser(): Promise<BrowserOutcome> {
         );
       }
     }
+  } else {
+    await assertSourceSummaryRows();
   }
 
   }
@@ -1366,14 +1520,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   async function stepExitsTable(): Promise<void> {
   await ab(["find", "testid", "destination-exits", "click"]);
   if (production) {
-    // Production inventory is whatever the pool holds; require at least one.
-    await browserWait(
-      '[data-testid^="exit-row-"]',
-      "exit table rendered no rows",
-      20_000,
-    );
-    const count = Number((await ab(["get", "count", '[data-testid^="exit-row-"]'])).trim());
-    assert.ok(count > 0, "the exit table rendered no rows");
+    await assertProductionExitRowsAndSourceTags();
   } else {
     await browserWait(
       `[data-testid="exit-row-${EXIT.ip}:${EXIT.port}"]`,
@@ -3007,6 +3154,87 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   return { delivered, acked, dispatched, desired: desiredRunning };
 }
 
+/**
+ * Read-only production verification. Signs in through the real login form,
+ * checks the Slots per-source summary and Exits source tags, optionally opens
+ * a slot inspector to read held-exit labels, and never issues Pool commands or
+ * clicks a Slot control button.
+ */
+async function driveReadOnlyBrowser(): Promise<void> {
+  const loginStart = Date.now();
+  await ab(["open", `${base}/`]);
+  await ab(["set", "viewport", "1280", "900"]);
+  browserOpened = true;
+  await browserWait(
+    '[data-testid="login-submit"]',
+    "login screen did not render",
+    60_000,
+  );
+  await typeToken(token);
+  await ab(["find", "testid", "login-submit", "click"]);
+  await browserWait(
+    '[data-testid="pool-summary"]',
+    "login did not reach the Slots destination",
+    30_000,
+  );
+  assert.equal(
+    (await ab(["get", "count", '[data-testid="login-submit"]'])).trim(),
+    "0",
+    "the login form stayed on screen after a successful sign-in",
+  );
+  stamp("signed in read-only", loginStart);
+
+  const summaryStart = Date.now();
+  await assertSourceSummaryRows();
+  stamp("per-source summary rows render live counts and lifetime samples", summaryStart);
+
+  const exitsStart = Date.now();
+  await ab(["find", "testid", "destination-exits", "click"]);
+  await browserWait(
+    '[data-testid="exit-slot-filter"]',
+    "the Exits destination did not render",
+    20_000,
+  );
+  await assertProductionExitRowsAndSourceTags();
+  stamp("exit source tags are valid and no source filter exists", exitsStart);
+
+  // Open a slot row read-only only to inspect its held-exit labels; never click
+  // a Slot control button.
+  const inspectorStart = Date.now();
+  await ab(["find", "testid", "destination-slots", "click"]);
+  await browserWait(
+    '[data-testid="pool-summary"]',
+    "the Slots destination did not render",
+    20_000,
+  );
+  const firstSlotRow = JSON.parse(
+    JSON.parse(
+      await ab([
+        "eval",
+        `JSON.stringify(document.querySelector('[data-testid^="slot-row-"]')?.getAttribute("data-testid") ?? null)`,
+      ]),
+    ) as string,
+  ) as string | null;
+  if (firstSlotRow !== null) {
+    await ab(["find", "testid", firstSlotRow, "click"]);
+    await browserWait(
+      '[data-testid="slot-detail"]',
+      "the slot inspector did not open read-only",
+      20_000,
+    );
+    await browserWaitFn(
+      `document.querySelector('[data-testid="slot-exits"], [data-testid="slot-exits-empty"]') !== null`,
+      20_000,
+      "the slot inspector did not render its held-exits section",
+    );
+    await assertHeldExitSourceTags();
+    stamp("slot inspector held-exit source tags are valid", inspectorStart);
+  }
+
+  await assertConsoleClean();
+  await cleanupBrowser();
+}
+
 /* --- cleanup ------------------------------------------------------------- */
 
 async function cleanupBrowser(): Promise<void> {
@@ -3066,14 +3294,39 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
 }
 
 async function main(): Promise<void> {
+  if (READ_ONLY && !production) {
+    throw new Error(
+      "--read-only requires production: set TUXPOOL_URL and TUXPOOL_POOL_TOKEN",
+    );
+  }
+  if (READ_ONLY && token === "") {
+    throw new Error("--read-only requires TUXPOOL_POOL_TOKEN");
+  }
   const startedAt = Date.now();
+  const mode = production
+    ? READ_ONLY
+      ? "production read-only"
+      : "production"
+    : "local";
   console.log(
-    `cockpit scenario: ${production ? "production" : "local"} ${
-      base || "(worker not started yet)"
-    }`,
+    `cockpit scenario: ${mode} ${base || "(worker not started yet)"}`,
   );
   console.log(`slot: ${SLOT}`);
-  console.log(`steps: ${ACTIVE_STEPS.join(", ")}`);
+  console.log(`steps: ${READ_ONLY ? "read-only verification" : ACTIVE_STEPS.join(", ")}`);
+
+  if (READ_ONLY) {
+    await driveReadOnlyBrowser();
+    const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+    console.log(
+      `\ncockpit scenario passed (production read-only, ${elapsed}s)`,
+    );
+    console.log(`  base        ${base}`);
+    const problems = await cleanupAll();
+    if (problems.length > 0) {
+      throw new Error(`cleanup did not finish:\n  ${problems.join("\n  ")}`);
+    }
+    return;
+  }
 
   if (production) {
     assert.ok(base !== "", "TUXPOOL_URL is empty");

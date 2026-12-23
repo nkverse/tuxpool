@@ -211,6 +211,17 @@ TUXPOOL_SCENARIO_SLOT=slot-0 \
 npm run e2e:browser
 ```
 
+For a production verification that issues no Pool commands and never mutates a
+Slot, add `--read-only`. It requires `TUXPOOL_URL` and `TUXPOOL_POOL_TOKEN`,
+signs in, checks the Slots per-source summary and the Exits source tags with no
+source filter, and leaves the pool unchanged.
+
+```bash
+TUXPOOL_URL=https://pool.example.com \
+TUXPOOL_POOL_TOKEN=... \
+npm run e2e:browser -- --read-only
+```
+
 A screenshot of the passing local run is written to
 `/tmp/opencode/cockpit-run/t15-scenario.png` (production:
 `t15-scenario-production.png`).
