@@ -4,11 +4,17 @@
 
 **Blocked by:** 02 (Configurable auto-spawn, total slot ceiling, and tunnel cap)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Checks:** `npm test`
 
-- [ ] A configured node starts OpenVPN and microsocks through the injected child-process seam and becomes ready only after the fake SOCKS5 endpoint accepts and carries a request through the node.
-- [ ] A second request for the same node does not open a second tunnel, and requests beyond the effective cap, after reserving the egress tunnel, are refused with a named reason.
-- [ ] Missing binaries trigger an install attempt; unavailable install, sudo or tun returns a named skip outcome without failing the cycle, while tunnel readiness failures remain observable.
-- [ ] Exit, signal, timeout and cycle-end paths stop OpenVPN and microsocks, delete each created namespace, and remove temporary config files.
+- [x] A configured node starts OpenVPN and microsocks through the injected child-process seam and becomes ready only after the fake SOCKS5 endpoint accepts and carries a request through the node.
+- [x] A second request for the same node does not open a second tunnel, and requests beyond the effective cap, after reserving the egress tunnel, are refused with a named reason.
+- [x] Missing binaries trigger an install attempt; unavailable install, sudo or tun returns a named skip outcome without failing the cycle, while tunnel readiness failures remain observable.
+- [x] Exit, signal, timeout and cycle-end paths stop OpenVPN and microsocks, delete each created namespace, and remove temporary config files.
+
+## Comments
+
+- Branch: `vpngate/04-vpn-tunnel-supervisor-runtime`
+- Commit: `2b557785` (VPN tunnel supervisor runtime, fake root-command fixture and tests; merged current `vpngate-integration` tip `1373bf4f`)
+- Checks: targeted `src/vpngate/tunnel-supervisor.test.ts` 11/11 passed, `npm test` 1266/1266 passed, `npm run lint` passed, `npm run check:issues` passed.
