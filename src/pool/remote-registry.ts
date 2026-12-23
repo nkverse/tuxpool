@@ -12,7 +12,12 @@
  * the request itself is wrong (bad token, bad body), so retrying would only add
  * load to a problem the caller has to fix.
  */
-import type { ExitRecord, PoolRegistry, RegisterResult } from "./registry.ts";
+import type {
+  ExitRecord,
+  PoolRegistry,
+  RegisterResult,
+  UnregisterProbeState,
+} from "./registry.ts";
 
 export interface RemoteRegistryOptions {
   /** Base URL, e.g. https://tuxpool-edge.vonii.workers.dev (no trailing slash needed). */
@@ -105,14 +110,29 @@ export class RemoteRegistry implements PoolRegistry {
     slot: string,
     now?: number,
     identity?: string,
+    probe?: UnregisterProbeState,
   ): Promise<boolean> {
-    const body: { ip: string; port: number; slot: string; now?: number; identity?: string } = {
+    const body: {
+      ip: string;
+      port: number;
+      slot: string;
+      now?: number;
+      identity?: string;
+      probeFailure?: string | null;
+      probeOk?: boolean;
+      lastProbeAt?: number | null;
+      probeExpiresAt?: number | null;
+    } = {
       ip,
       port,
       slot,
     };
     if (now !== undefined) body.now = now;
     if (identity !== undefined) body.identity = identity;
+    if (probe?.probeFailure !== undefined) body.probeFailure = probe.probeFailure;
+    if (probe?.probeOk !== undefined) body.probeOk = probe.probeOk;
+    if (probe?.lastProbeAt !== undefined) body.lastProbeAt = probe.lastProbeAt;
+    if (probe?.probeExpiresAt !== undefined) body.probeExpiresAt = probe.probeExpiresAt;
 
     return this.request("POST", "/v1/unregister", body, (text) => {
       const parsed = text === "" ? null : (JSON.parse(text) as { removed?: unknown });

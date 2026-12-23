@@ -26,6 +26,18 @@ export interface RegisterResult {
   evicted: ExitRecord[];
 }
 
+/**
+ * Liveness evidence attached to an unregister call. A definitive probe failure
+ * that retires an Exit is recorded here so the Pool ends its Leases as `dead`
+ * instead of `unregistered`.
+ */
+export interface UnregisterProbeState {
+  probeFailure?: string | null;
+  probeOk?: boolean;
+  lastProbeAt?: number | null;
+  probeExpiresAt?: number | null;
+}
+
 export interface PoolRegistry {
   /** Add or refresh one exit and settle any duplicate of its IP. */
   register(record: ExitRecord, now?: number): Promise<RegisterResult>;
@@ -43,6 +55,7 @@ export interface PoolRegistry {
     slot: string,
     now?: number,
     identity?: string,
+    probe?: UnregisterProbeState,
   ): Promise<boolean>;
   list(): Promise<ExitRecord[]>;
 }
@@ -145,10 +158,17 @@ export class MemoryRegistry implements PoolRegistry {
     slot: string,
     _now?: number,
     identity?: string,
+    probe?: UnregisterProbeState,
   ): Promise<boolean> {
     const key = identity ?? `${ip}:${port}`;
     const record = this.records.get(key);
     if (record === undefined || record.slot !== slot) return false;
+    if (probe !== undefined) {
+      if (probe.probeFailure !== undefined) record.probeFailure = probe.probeFailure;
+      if (probe.probeOk !== undefined) record.probeOk = probe.probeOk;
+      if (probe.lastProbeAt !== undefined) record.lastProbeAt = probe.lastProbeAt;
+      if (probe.probeExpiresAt !== undefined) record.probeExpiresAt = probe.probeExpiresAt;
+    }
     this.records.delete(key);
     return true;
   }

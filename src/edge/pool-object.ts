@@ -45,7 +45,12 @@ import {
   type RunnerMinutesLedger,
 } from "../pool/spawn-policy.ts";
 import type { RelayHop } from "@tuxpool/protocol";
-import { reconcile, type ExitRecord, type RegisterResult } from "../pool/registry.ts";
+import {
+  reconcile,
+  type ExitRecord,
+  type RegisterResult,
+  type UnregisterProbeState,
+} from "../pool/registry.ts";
 import {
   aliveRun,
   isSlotRunAlive,
@@ -736,6 +741,20 @@ export class PoolObject implements DurableObject {
 
   // --- registry -----------------------------------------------------------
 
+  /** A refresh of the same held P2P Exit by its owning slot may pass role checks. */
+  private isP2pRefresh(record: ExitRecord): boolean {
+    const existing = this.state.exits[recordKey(record)];
+    return (
+      existing !== undefined &&
+      existing.source === "p2p-residential" &&
+      existing.slot === record.slot &&
+      existing.ip === record.ip &&
+      existing.port === record.port &&
+      existing.host === record.host &&
+      existing.protocol === record.protocol
+    );
+  }
+
   private async handleRegister(body: unknown): Promise<Response> {
     const record = parseRecord((body as { record?: unknown } | null)?.record);
     if (record instanceof Response) return record;
@@ -746,7 +765,7 @@ export class PoolObject implements DurableObject {
     // fact about the slot's request, not a refresh of an existing exit.
     const refusal = countryRefusal(record, this.state.slots[record.slot]?.country ?? null);
     if (refusal !== null) return fail(`register refused: ${refusal}`);
-    if (record.source === "p2p-residential") {
+    if (record.source === "p2p-residential" && !this.isP2pRefresh(record)) {
       const proxyKey = exitProxyKey(record);
       if (proxyKey !== null) {
         if (this.runningEgressProxyKeys().has(proxyKey)) {
@@ -1200,6 +1219,10 @@ export class PoolObject implements DurableObject {
       port?: unknown;
       slot?: unknown;
       identity?: unknown;
+      probeFailure?: unknown;
+      probeOk?: unknown;
+      lastProbeAt?: unknown;
+      probeExpiresAt?: unknown;
     };
     if (typeof input.ip !== "string" || input.ip === "") return fail("ip required");
     if (typeof input.port !== "number" || !Number.isInteger(input.port)) {
@@ -1212,11 +1235,56 @@ export class PoolObject implements DurableObject {
     ) {
       return fail("identity must be a non-empty string");
     }
+    let probe: UnregisterProbeState | undefined;
+    if (
+      input.probeFailure !== undefined ||
+      input.probeOk !== undefined ||
+      input.lastProbeAt !== undefined ||
+      input.probeExpiresAt !== undefined
+    ) {
+      if (
+        input.probeFailure !== undefined &&
+        input.probeFailure !== null &&
+        typeof input.probeFailure !== "string"
+      ) {
+        return fail("probeFailure must be a string or null");
+      }
+      if (input.probeOk !== undefined && typeof input.probeOk !== "boolean") {
+        return fail("probeOk must be a boolean");
+      }
+      if (
+        input.lastProbeAt !== undefined &&
+        input.lastProbeAt !== null &&
+        typeof input.lastProbeAt !== "number"
+      ) {
+        return fail("lastProbeAt must be a number or null");
+      }
+      if (
+        input.probeExpiresAt !== undefined &&
+        input.probeExpiresAt !== null &&
+        typeof input.probeExpiresAt !== "number"
+      ) {
+        return fail("probeExpiresAt must be a number or null");
+      }
+      probe = {
+        ...(input.probeFailure === undefined
+          ? {}
+          : { probeFailure: input.probeFailure as string | null }),
+        ...(input.probeOk === undefined ? {} : { probeOk: input.probeOk as boolean }),
+        ...(input.lastProbeAt === undefined
+          ? {}
+          : { lastProbeAt: input.lastProbeAt as number | null }),
+        ...(input.probeExpiresAt === undefined
+          ? {}
+          : { probeExpiresAt: input.probeExpiresAt as number | null }),
+      };
+    }
     const removed = await this.unregister(
       input.ip,
       input.port,
       input.slot,
       input.identity as string | undefined,
+      probe,
     );
     return json({ removed });
   }
@@ -1227,10 +1295,18 @@ export class PoolObject implements DurableObject {
     port: number,
     slot: string,
     identity?: string,
+    probe?: UnregisterProbeState,
   ): Promise<boolean> {
     const key = identity ?? `${ip}:${port}`;
     const record = this.state.exits[key];
     if (record === undefined || record.slot !== slot) return false;
+    if (probe !== undefined) {
+      if (probe.probeFailure !== undefined) record.probeFailure = probe.probeFailure;
+      if (probe.probeOk !== undefined) record.probeOk = probe.probeOk;
+      if (probe.lastProbeAt !== undefined) record.lastProbeAt = probe.lastProbeAt;
+      if (probe.probeExpiresAt !== undefined) record.probeExpiresAt = probe.probeExpiresAt;
+      applyLiveness(record, Date.now());
+    }
     delete this.state.exits[key];
     this.noteExitDied(record, Date.now());
     this.loseExitLeases(key, removalReason(record));

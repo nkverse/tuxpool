@@ -5,7 +5,7 @@ import test from "node:test";
 
 import { defaultPoolConfig } from "./pool/config.ts";
 import { startFakeProxy } from "./fixtures/fake-proxy.ts";
-import { parseProbeEndpoint } from "./tree.ts";
+import { parseProbeEndpoint, type ProbeResult } from "./tree.ts";
 import {
   EXIT_FILL_CONCURRENCY_ENV,
   EXIT_FILL_DEFAULT_CONCURRENCY,
@@ -13,6 +13,7 @@ import {
   EXIT_FILL_TIME_BOX_MS_ENV,
   buildExitFillRecord,
   defaultExitFillEcho,
+  probeP2pExit,
   runExitFillPass,
   type ExitFillCandidateClient,
   type ExitFillEchoFn,
@@ -677,6 +678,82 @@ test("feed candidates share concurrency 8 and the no-fixed-cap pass budget", asy
   assert.equal(outcome.candidates, 20);
   assert.equal(outcome.qualified, 20, "feed candidates have no fixed cap");
   assert.equal(maxActive, 8);
+});
+
+test("a P2P liveness probe verifies the echoed IP and US country and redacts credentials", async () => {
+  const record = {
+    ip: "198.51.100.77",
+    source: "p2p-residential" as const,
+    feed: "stormsia",
+    protocol: "socks5" as const,
+    host: "192.0.2.77",
+    port: 1080,
+    country: "United States",
+  };
+  const proxy = {
+    protocol: "socks5" as const,
+    host: "192.0.2.77",
+    port: 1080,
+    username: "probe-user",
+    password: "probe-pass",
+  };
+  const echoResult = async (result: ProbeResult): Promise<ProbeResult> =>
+    probeP2pExit({
+      record,
+      proxy,
+      echo: async () => result,
+      endpoint: parseProbeEndpoint("http://127.0.0.1/"),
+    });
+  const same = await echoResult({ kind: "ok", ip: "198.51.100.77", country: "US" });
+  assert.deepEqual(same, { kind: "ok", ip: "198.51.100.77", country: "US" });
+  const wrongIp = await echoResult({ kind: "ok", ip: "198.51.100.78", country: "US" });
+  assert.equal(wrongIp.kind, "mismatch");
+  const wrongCountry = await echoResult({ kind: "ok", ip: "198.51.100.77", country: "DE" });
+  assert.equal(wrongCountry.kind, "mismatch");
+  const tunnel = await echoResult({
+    kind: "tunnel",
+    detail: "dial failed for probe-user and probe-pass",
+  });
+  assert.equal(tunnel.kind, "tunnel");
+  assert.equal(tunnel.detail?.includes("probe-user"), false);
+  assert.equal(tunnel.detail?.includes("probe-pass"), false);
+  const thrown = await probeP2pExit({
+    record,
+    proxy,
+    echo: async () => {
+      throw new Error("boom probe-pass");
+    },
+    endpoint: parseProbeEndpoint("http://127.0.0.1/"),
+  });
+  assert.equal(thrown.kind, "endpoint", "a throwing probe is inconclusive like Tuxler");
+  assert.equal(thrown.detail?.includes("probe-pass"), false);
+});
+
+test("qualified exit-fill verdicts report US country so proxy memory stays available", async () => {
+  const verdicts: ProxyVerdictReport[] = [];
+  const fake = candidateClient([candidateRecord("socks5", 81)]);
+  const outcome = await runExitFillPass(
+    passInput(
+      {
+        ...fake.client,
+        async reportVerdicts(reports) {
+          verdicts.push(...reports);
+        },
+      },
+      {
+        echo: async (input) => ({
+          kind: "ok",
+          ip: echoIpForCandidate(input.candidate),
+          country: "US",
+        }),
+      },
+    ),
+  );
+  assert.equal(outcome.qualified, 1);
+  const qualifiedVerdict = verdicts.find((verdict) => verdict.verdict === "unbanned");
+  assert.equal(qualifiedVerdict?.country, "US");
+  assert.equal(qualifiedVerdict?.exitSource, "p2p-residential");
+  assert.equal(qualifiedVerdict?.asnClass, "consumer");
 });
 
 test("feed candidates stop starting probes at the shared pass time box", async () => {

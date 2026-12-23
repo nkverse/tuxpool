@@ -48,8 +48,10 @@ import {
 } from "./tree.ts";
 import {
   EXIT_FILL_DEFAULT_ECHO_URL,
+  P2P_PROBE_TIMEOUT_MS,
   buildExitFillRecord,
   defaultExitFillEcho,
+  probeP2pExit,
   runExitFillPass,
   type ExitFillCandidateClient,
   type ExitFillEchoFn,
@@ -250,6 +252,8 @@ export interface SlotOptions {
   exitFillFeeds?: readonly SweepFeed[];
   /** The CONNECT echo through a candidate proxy; defaults to the IP echo endpoint. */
   exitFillEcho?: ExitFillEchoFn;
+  /** Optional liveness echo for held P2P Exits; defaults to exitFillEcho. */
+  exitFillProbe?: ExitFillEchoFn;
   /** The routing registry/ASN lookup; defaults to Team Cymru. */
   exitFillLookup?: AsnLookup;
   /**
@@ -270,6 +274,37 @@ interface HeldP2pExit {
   identity: string;
   record: ExitRecord;
   proxy: ProxyConfig;
+  probeOk: boolean;
+  probeFailure: string | null;
+  probeFailures: number;
+  lastProbeAt: number | null;
+  probedIp: string | null;
+  probedCountry: string | null;
+  settledProbeAt: number | null;
+}
+
+/** Run an async mapper with at most `limit` probes in flight. */
+async function mapLimit<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from(
+    { length: Math.min(Math.max(1, limit), items.length) },
+    async () => {
+      for (;;) {
+        const index = next;
+        next += 1;
+        if (index >= items.length) return;
+        results[index] = await fn(items[index]!);
+      }
+    },
+  );
+  await Promise.all(workers);
+  return results;
 }
 
 export interface SlotResult {
@@ -546,6 +581,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   let exitFillAbort: AbortController | null = null;
   let exitFillTask: Promise<void> | null = null;
   let exitFillStopped = false;
+  let exitFillWanted = false;
   /**
    * Exits the registry has already kept. A heartbeat re-settles every held exit,
    * and only the first keep may reset the Bucket's empty streak — otherwise the
@@ -1168,9 +1204,51 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     return dropped;
   };
 
+  const p2pProbeExpiryWindow = (): number =>
+    probeInterval > 0 ? probeInterval * 2 : 60_000;
+
+  /** Refresh one held P2P Exit's registry record from its current liveness state. */
+  const p2pRecordForRegistry = (held: HeldP2pExit, now: number): ExitRecord => {
+    const lastProbeAt = held.lastProbeAt ?? now;
+    const record: ExitRecord = {
+      ...held.record,
+      probeOk: held.probeOk,
+      probeFailure: held.probeFailure,
+      lastProbeAt,
+      probeExpiresAt: lastProbeAt + p2pProbeExpiryWindow(),
+      probedIp: held.probedIp,
+      probedCountry: held.probedCountry,
+      // A held P2P Exit stays a live local supply item until it retires, just
+      // like a ready Tuxler node; the Pool's own liveness derives from probeOk.
+      live: true,
+      lastSeen: now,
+    };
+    held.record = record;
+    return record;
+  };
+
+  const settleP2pExits = async (force = false): Promise<void> => {
+    if (options.registry === undefined) return;
+    const now = Date.now();
+    for (const held of heldP2pExits.values()) {
+      if (!force && held.settledProbeAt === held.lastProbeAt) continue;
+      const record = p2pRecordForRegistry(held, now);
+      try {
+        const result = await options.registry.register(record);
+        if (result.status === "shadowed") {
+          log(`registry: P2P ${held.identity} shadowed — keeping it held locally`);
+        }
+        held.settledProbeAt = held.lastProbeAt;
+      } catch (error) {
+        log(`registry: register ${held.identity} failed (${(error as Error).message})`);
+      }
+    }
+  };
+
   const settle = async (force = false): Promise<number> => {
     let dropped = 0;
     for (const builder of builders) dropped += await settleBuilder(builder, force);
+    await settleP2pExits(force);
     return dropped;
   };
 
@@ -1448,17 +1526,58 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       }
       return false;
     }
-    heldP2pExits.set(identity, { identity, record, proxy: qualified.candidate.proxy });
+    heldP2pExits.set(identity, {
+      identity,
+      record,
+      proxy: qualified.candidate.proxy,
+      probeOk: true,
+      probeFailure: null,
+      probeFailures: 0,
+      lastProbeAt: now,
+      probedIp: record.ip,
+      probedCountry: "US",
+      settledProbeAt: now,
+    });
     log(`exit-fill: holding ${identity} ip=${record.ip}`);
     await publish();
     return true;
   };
 
-  /** Start the memory-first exit-fill pass in the background after Holding. */
-  const startExitFill = (): void => {
-    if (exitFillTask !== null || exitFillStopped) return;
+  /** Resolve the Runner's own egress IPs used to reject duplicate P2P Exits. */
+  const resolveOwnIps = async (): Promise<Set<string>> => {
+    const ownIps = new Set<string>();
+    if (typeof bucket.clientIp === "string" && bucket.clientIp.trim() !== "") {
+      ownIps.add(bucket.clientIp.trim());
+    }
+    try {
+      if (typeof options.ownEgressIp === "string") {
+        if (options.ownEgressIp.trim() !== "") ownIps.add(options.ownEgressIp.trim());
+      } else if (typeof options.ownEgressIp === "function") {
+        const resolved = (await options.ownEgressIp()).trim();
+        if (resolved !== "") ownIps.add(resolved);
+      } else if (ownIps.size === 0) {
+        const resolved = (await fetchOwnEgressIp()).trim();
+        if (resolved !== "") ownIps.add(resolved);
+      }
+    } catch {
+      log("exit-fill: own egress IP unavailable");
+    }
+    return ownIps;
+  };
+
+  /** Launch one memory-first pass, or schedule a follow-up when one is running. */
+  const launchExitFillPass = (): void => {
+    if (exitFillStopped) return;
+    if (exitFillTask !== null) {
+      exitFillWanted = true;
+      return;
+    }
     const client = options.exitFillPool ?? null;
-    if (client === null) return;
+    if (client === null) {
+      exitFillWanted = false;
+      return;
+    }
+    exitFillWanted = false;
     const controller = new AbortController();
     exitFillAbort = controller;
     const echo = options.exitFillEcho ?? defaultExitFillEcho;
@@ -1466,64 +1585,80 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     const endpoint = parseProbeEndpoint(
       options.exitFillEchoUrl ?? process.env.EXIT_PROBE_URL ?? EXIT_FILL_DEFAULT_ECHO_URL,
     );
-    const task = (async () => {
-      const ownIps = new Set<string>();
-      if (typeof bucket.clientIp === "string" && bucket.clientIp.trim() !== "") {
-        ownIps.add(bucket.clientIp.trim());
-      }
+    exitFillTask = (async () => {
       try {
-        if (typeof options.ownEgressIp === "string") {
-          if (options.ownEgressIp.trim() !== "") ownIps.add(options.ownEgressIp.trim());
-        } else if (typeof options.ownEgressIp === "function") {
-          const resolved = (await options.ownEgressIp()).trim();
-          if (resolved !== "") ownIps.add(resolved);
-        } else if (ownIps.size === 0) {
-          const resolved = (await fetchOwnEgressIp()).trim();
-          if (resolved !== "") ownIps.add(resolved);
-        }
-      } catch {
-        log("exit-fill: own egress IP unavailable");
-      }
-      if (exitFillStopped || controller.signal.aborted) return;
-      const outcome = await runExitFillPass({
-        client,
-        egressProxyKey: options.proxy === undefined ? null : formatProxyKey(options.proxy),
-        echo,
-        lookup,
-        ownIps,
-        heldTuxlerIps,
-        heldProxyKeys: () =>
-          new Set([...heldP2pExits.values()].map((held) => formatProxyKey(held.proxy))),
-        ...(options.exitFillFeeds === undefined ? {} : { feeds: options.exitFillFeeds }),
-        endpoint,
-        timeoutMs: SWEEP_DEFAULT_MAX_PROBE_MS,
-        ...(options.exitFillTimeBoxMs === undefined
-          ? {}
-          : { timeBoxMs: options.exitFillTimeBoxMs }),
-        ...(options.exitFillConcurrency === undefined
-          ? {}
-          : { concurrency: options.exitFillConcurrency }),
-        signal: controller.signal,
-        onQualified: registerP2pExit,
-        onVerdict: async (report) => {
-          try {
-            await client.reportVerdicts([report]);
-          } catch {
-            log("exit-fill: verdict report failed");
+        const ownIps = await resolveOwnIps();
+        if (exitFillStopped || controller.signal.aborted) return;
+        do {
+          exitFillWanted = false;
+          if (exitFillStopped || controller.signal.aborted) return;
+          const outcome = await runExitFillPass({
+            client,
+            egressProxyKey: options.proxy === undefined ? null : formatProxyKey(options.proxy),
+            echo,
+            lookup,
+            ownIps,
+            heldTuxlerIps,
+            heldProxyKeys: () =>
+              new Set([...heldP2pExits.values()].map((held) => formatProxyKey(held.proxy))),
+            ...(options.exitFillFeeds === undefined ? {} : { feeds: options.exitFillFeeds }),
+            endpoint,
+            timeoutMs: SWEEP_DEFAULT_MAX_PROBE_MS,
+            ...(options.exitFillTimeBoxMs === undefined
+              ? {}
+              : { timeBoxMs: options.exitFillTimeBoxMs }),
+            ...(options.exitFillConcurrency === undefined
+              ? {}
+              : { concurrency: options.exitFillConcurrency }),
+            signal: controller.signal,
+            onQualified: registerP2pExit,
+            onVerdict: async (report) => {
+              try {
+                await client.reportVerdicts([report]);
+              } catch {
+                log("exit-fill: verdict report failed");
+              }
+            },
+            log,
+          });
+          if (outcome.status !== "aborted" && !exitFillStopped) {
+            log(
+              `exit-fill: ${outcome.status} probed=${outcome.probed} ` +
+                `qualified=${outcome.qualified} rejected=${outcome.rejected}`,
+            );
           }
-        },
-        log,
-      });
-      if (outcome.status !== "aborted" && !exitFillStopped) {
-        log(
-          `exit-fill: ${outcome.status} probed=${outcome.probed} ` +
-            `qualified=${outcome.qualified} rejected=${outcome.rejected}`,
+        } while (
+          exitFillWanted &&
+          !exitFillStopped &&
+          !controller.signal.aborted &&
+          holding &&
+          !stopRequested
         );
+      } catch {
+        log("exit-fill: pass failed");
+      } finally {
+        exitFillTask = null;
+        exitFillAbort = null;
+        if (exitFillWanted && !exitFillStopped && holding && !stopRequested) {
+          launchExitFillPass();
+        }
       }
     })();
-    exitFillTask = task.catch(() => {
-      log("exit-fill: pass failed");
-    });
+  };
+
+  /** Start the background memory-first pass after Holding. */
+  const startExitFill = (): void => {
+    if (exitFillStopped) return;
+    exitFillWanted = true;
+    launchExitFillPass();
+  };
+
+  /** Replace a dead P2P Exit with a fresh refill pass while the Slot holds. */
+  const requestP2pRefill = (): void => {
+    if (exitFillStopped || !holding || stopRequested) return;
+    if ((options.exitFillPool ?? null) === null) return;
+    exitFillWanted = true;
+    launchExitFillPass();
   };
 
   /** Abort an in-flight fill pass and wait for it to settle. */
@@ -1679,6 +1814,98 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
 
   if (hostingBanned) return endHostingBanned();
 
+  /** Mark one P2P Exit dead, remove its dialer, unregister it as dead and refill. */
+  const retireP2pExit = async (held: HeldP2pExit, failure: string): Promise<void> => {
+    heldP2pExits.delete(held.identity);
+    if (options.registry !== undefined) {
+      try {
+        await options.registry.unregister(
+          held.record.ip,
+          held.record.port,
+          slotName,
+          undefined,
+          held.identity,
+          {
+            probeFailure: failure,
+            probeOk: false,
+            lastProbeAt: held.lastProbeAt,
+            probeExpiresAt:
+              held.lastProbeAt === null
+                ? null
+                : held.lastProbeAt + p2pProbeExpiryWindow(),
+          },
+        );
+      } catch (error) {
+        log(`registry: unregister ${held.identity} failed (${(error as Error).message})`);
+      }
+    }
+    log(`p2p probe: ${held.identity} dead (${failure})`);
+    requestP2pRefill();
+  };
+
+  /**
+   * Probe every held P2P Exit through its upstream proxy with the same cadence
+   * and two-consecutive-definitive-failure rule as Tuxler Exits.
+   */
+  const probeHeldP2pExits = async (): Promise<number> => {
+    const heldList = [...heldP2pExits.values()];
+    if (heldList.length === 0) return 0;
+    const echo = options.exitFillProbe ?? options.exitFillEcho ?? defaultExitFillEcho;
+    const endpoint = parseProbeEndpoint(
+      options.exitFillEchoUrl ?? process.env.EXIT_PROBE_URL ?? EXIT_FILL_DEFAULT_ECHO_URL,
+    );
+    const results = await mapLimit(heldList, 4, (held) =>
+      probeP2pExit({
+        record: held.record,
+        proxy: held.proxy,
+        echo,
+        endpoint,
+        timeoutMs: P2P_PROBE_TIMEOUT_MS,
+      }),
+    );
+    const counts = { ok: 0, mismatch: 0, tunnel: 0, timeout: 0, endpoint: 0 };
+    for (const result of results) counts[result.kind] += 1;
+    const outage =
+      results.length > 0 &&
+      results.every((result) => result.kind === "endpoint" || result.kind === "timeout");
+    let removed = 0;
+    for (let index = 0; index < heldList.length; index += 1) {
+      const held = heldList[index]!;
+      const result = results[index]!;
+      held.lastProbeAt = Date.now();
+      if (result.kind === "ok") {
+        held.probeOk = true;
+        held.probedIp = result.ip ?? held.record.ip;
+        held.probedCountry = result.country ?? "US";
+        held.probeFailure = null;
+        held.probeFailures = 0;
+        continue;
+      }
+      held.probeOk = false;
+      held.probeFailure = result.detail ?? `probe ${result.kind}`;
+      if (result.kind === "mismatch" || result.kind === "tunnel") {
+        held.probedIp = result.ip ?? null;
+        held.probedCountry = result.country ?? null;
+      }
+      if (outage) continue;
+      const definitive =
+        result.kind === "mismatch" || result.kind === "tunnel" || result.kind === "timeout";
+      if (!definitive) continue;
+      held.probeFailures += 1;
+      if (held.probeFailures < 2) continue;
+      removed += 1;
+      await retireP2pExit(held, held.probeFailure ?? "probe retired");
+    }
+    const outageNote = outage ? " · endpoint outage, nothing retired" : "";
+    const removedNote = removed > 0 ? ` · ${removed} retired` : "";
+    log(
+      `p2p probe: ${heldList.length} probed, ${counts.ok} ok, ` +
+        `${counts.mismatch + counts.tunnel + (outage ? 0 : counts.timeout)} definitive, ` +
+        `${counts.timeout} timeout, ${counts.endpoint} endpoint${outageNote}${removedNote}`,
+    );
+    return removed;
+  };
+
   /**
    * Probe every held exit and settle the result. A retired exit must leave the
    * registry now: waiting for the heartbeat would leave a dead address listed.
@@ -1717,13 +1944,15 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
         }
       }
     }
-    if (probed === 0) return 0;
-    const outageNote = outage ? " · endpoint outage, nothing retired" : "";
-    const removedNote = removed > 0 ? ` · ${removed} retired` : "";
-    log(
-      `probe: ${probed} probed, ${ok} ok, ${definitive} definitive, ` +
-        `${timeout} timeout, ${endpoint} endpoint${outageNote}${removedNote}`,
-    );
+    removed += await probeHeldP2pExits();
+    if (probed > 0) {
+      const outageNote = outage ? " · endpoint outage, nothing retired" : "";
+      const removedNote = removed > 0 ? ` · ${removed} retired` : "";
+      log(
+        `probe: ${probed} probed, ${ok} ok, ${definitive} definitive, ` +
+          `${timeout} timeout, ${endpoint} endpoint${outageNote}${removedNote}`,
+      );
+    }
     return removed;
   };
 
