@@ -201,6 +201,14 @@ interface DesiredEntry {
   updatedAt: number;
 }
 
+/** Why auto-spawn is paused after an operator stopped or drained an auto slot. */
+interface AutoSpawnSuppression {
+  reason: "operator-stop" | "operator-drain";
+  /** The auto slot the operator acted on. */
+  slot: string;
+  at: number;
+}
+
 /** The runtime half of a slot; `desired` is derived from intent when read. */
 interface RuntimeSlotView {
   slot: string;
@@ -325,6 +333,8 @@ interface StoredState {
   exitLifetimeRecords: ExitLifetimeRecords;
   /** Slots hard-deleted from inventory: late runners for these are refused. */
   removedSlots: Record<string, number>;
+  /** Operator stop or drain of an auto slot pauses auto-spawn until cleared. */
+  autoSpawnSuppression: AutoSpawnSuppression | null;
 }
 
 interface SocketAttachment {
@@ -407,6 +417,7 @@ const emptyState = (): StoredState => ({
   exitLifetimes: emptyExitLifetimeEvidence(),
   exitLifetimeRecords: emptyExitLifetimeRecords(),
   removedSlots: {},
+  autoSpawnSuppression: null,
 });
 
 /** Hard bound on the recent-IP history; the window prunes by age first. */
@@ -529,6 +540,7 @@ export class PoolObject implements DurableObject {
       exitLifetimes: readExitLifetimeEvidence(stored.exitLifetimes),
       exitLifetimeRecords: readExitLifetimeRecords(stored.exitLifetimeRecords),
       removedSlots: readRemovedSlots(stored.removedSlots),
+      autoSpawnSuppression: readAutoSpawnSuppression(stored.autoSpawnSuppression),
     };
   }
 
@@ -1202,6 +1214,17 @@ export class PoolObject implements DurableObject {
         });
       }
     }
+    const previousEffective = this.effectiveDefaults();
+    const nextEffective = resolveEffectiveDefaults(next, this.env);
+    if (
+      this.state.autoSpawnSuppression !== null &&
+      (previousEffective.autoSpawnEnabled.value !== nextEffective.autoSpawnEnabled.value ||
+        previousEffective.maxTotalSlots.value !== nextEffective.maxTotalSlots.value)
+    ) {
+      // Toggling auto-spawn or changing the ceiling is the operator's explicit
+      // resume signal: clear the stop/drain suppression and reconcile again.
+      this.state.autoSpawnSuppression = null;
+    }
     this.state.config = next;
 
     for (const slot of current.slots) {
@@ -1272,6 +1295,19 @@ export class PoolObject implements DurableObject {
       this.recordCommand(command);
       stopCommand = command;
     }
+    await this.hardDeleteSlot(slot, runId, now);
+    return stopCommand;
+  }
+
+  /**
+   * Hard-delete one Slot's Pool state without creating a command. Callers that
+   * need a stop delivered to an attached Runner do so before calling this.
+   */
+  private async hardDeleteSlot(
+    slot: string,
+    runId: string | null,
+    now: number,
+  ): Promise<void> {
     // Tombstone before awaiting the GitHub cancel so a late Runner cannot slip
     // in during the network wait and recreate the Slot.
     this.state.removedSlots[slot] = now;
@@ -1286,7 +1322,6 @@ export class PoolObject implements DurableObject {
     delete this.state.desired[slot];
     this.slotActors.delete(slot);
     this.state.spawnLedger = releaseRunnerMinutes(this.state.spawnLedger, slot, now);
-    return stopCommand;
   }
 
   /**
@@ -1494,6 +1529,14 @@ export class PoolObject implements DurableObject {
           this.failCommand(command, decision.reason ?? "stop refused");
           break;
         }
+        const operatorAutoStop = isAutoSlotName(slot) && issuedBy !== "alarm";
+        if (operatorAutoStop) {
+          this.state.autoSpawnSuppression = {
+            reason: "operator-stop",
+            slot,
+            at: now,
+          };
+        }
         if (this.runnerSockets(slot).length === 0) {
           // Nothing to deliver: durable intent already is the ack.
           command.status = "acked";
@@ -1501,6 +1544,12 @@ export class PoolObject implements DurableObject {
           command.ackDeadlineAt = null;
         } else {
           this.deliver(command, now);
+        }
+        if (operatorAutoStop) {
+          // Stopping an ephemeral auto slot removes it, unlike a declared
+          // slot whose stopped intent must persist in inventory.
+          const runId = this.state.slots[slot]?.runId ?? null;
+          await this.hardDeleteSlot(slot, runId, now);
         }
         break;
       }
@@ -1517,6 +1566,24 @@ export class PoolObject implements DurableObject {
           break;
         }
         this.deliver(command, now);
+        if (
+          request.action === "drain" &&
+          command.status !== "failed" &&
+          isAutoSlotName(slot) &&
+          issuedBy !== "alarm"
+        ) {
+          // Operator drain of an auto slot retires it and pauses auto-spawn;
+          // other live auto slots are not touched by the suppression.
+          this.state.autoSpawnSuppression = {
+            reason: "operator-drain",
+            slot,
+            at: now,
+          };
+          const reason = this.autoSpawnSuppressionReason() ?? "auto-spawn-suppressed-operator-drain";
+          const view = this.ensureView(slot, now);
+          view.autoRetireReason = reason;
+          view.poolSpawnDecision = this.autoRetireDecision(reason, slot, now);
+        }
       }
     }
 
@@ -3227,6 +3294,14 @@ export class PoolObject implements DurableObject {
 
   // --- auto slots ---------------------------------------------------------
 
+  /** The named suppression reason in force, or null when auto-spawn is not paused. */
+  private autoSpawnSuppressionReason(): string | null {
+    const suppression = this.state.autoSpawnSuppression;
+    if (suppression === null) return null;
+    if (!this.effectiveDefaults().autoSpawnEnabled.value) return null;
+    return `auto-spawn-suppressed-${suppression.reason}`;
+  }
+
   /** Every auto slot name currently held in runtime or intent state. */
   private autoSlotNames(): string[] {
     const names = new Set<string>();
@@ -3302,7 +3377,7 @@ export class PoolObject implements DurableObject {
       maxTotalSlots: effective.maxTotalSlots.value,
     });
     return {
-      reason: demand.reason,
+      reason: this.autoSpawnSuppressionReason() ?? demand.reason,
       desiredAutoSlots: demand.desiredAutoSlots,
       liveAutoSlots: this.autoSlotNames().length,
       declaredSlots: config.slots.length,
@@ -3436,11 +3511,13 @@ export class PoolObject implements DurableObject {
       changed = true;
     }
 
+    const suppressed = this.autoSpawnSuppressionReason() !== null;
     const wantedNow = allNames.filter((slot) => {
       const view = this.state.slots[slot];
       return wanted.has(slot) && view?.autoRetireReason == null;
     });
     for (const slot of wantedNow) {
+      if (suppressed) continue;
       const intent = this.state.desired[slot]?.state ?? "running";
       if (intent !== "running") continue;
       if (this.autoSlotAlive(slot, now)) continue;
@@ -3449,7 +3526,7 @@ export class PoolObject implements DurableObject {
       await this.command({ action: "start", slot }, "alarm");
     }
 
-    if (this.canDispatch()) {
+    if (this.canDispatch() && !suppressed) {
       const totalAutoNow = this.autoSlotNames().length;
       const wantedCount = allNames.filter((slot) => wanted.has(slot)).length;
       const createCount = Math.min(
@@ -3759,6 +3836,16 @@ function readRemovedSlots(value: unknown): Record<string, number> {
     if (typeof at === "number" && Number.isFinite(at)) out[slot] = at;
   }
   return out;
+}
+
+/** Stored auto-spawn suppression; older documents have none. */
+function readAutoSpawnSuppression(value: unknown): AutoSpawnSuppression | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (record.reason !== "operator-stop" && record.reason !== "operator-drain") return null;
+  if (typeof record.slot !== "string" || record.slot === "") return null;
+  if (typeof record.at !== "number" || !Number.isFinite(record.at)) return null;
+  return { reason: record.reason, slot: record.slot, at: record.at };
 }
 
 /**

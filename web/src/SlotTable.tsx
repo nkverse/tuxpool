@@ -611,6 +611,7 @@ export function SlotTable({
             <Heading level={3}>Actions</Heading>
             <SlotControls
               slot={activeRow.slot}
+              auto={activeRow.auto}
               actions={activeView.actions}
               defaults={defaults}
               commands={commands}

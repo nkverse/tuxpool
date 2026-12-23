@@ -1651,6 +1651,20 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       "Auto slot",
       "the auto slot is not distinguishable in the inspector",
     );
+    for (const control of ["drain-auto-0", "stop-auto-0", "open-exits-rotate"]) {
+      await browserWait(
+        `[data-testid="${control}"]`,
+        `the auto slot inspector is missing its ${control} control`,
+        20_000,
+      );
+    }
+    for (const control of ["drain-auto-0", "stop-auto-0"]) {
+      await browserWaitFn(
+        `document.querySelector('[data-testid="${control}"]') !== null && document.querySelector('[data-testid="${control}"]')?.getAttribute('aria-disabled') !== 'true'`,
+        10_000,
+        `the auto slot ${control} control is not enabled`,
+      );
+    }
     await ab(["find", "testid", `slot-row-${SLOT}`, "click"]);
     await browserWait(
       `[data-testid="desired-${SLOT}"]`,
@@ -2683,6 +2697,91 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     );
     await ab(["find", "role", "button", "click", "--name", "Cancel"]);
     stamp("row opens the inspector", rowActionStart);
+
+    // Auto slots are controllable like any slot while alive: rotate opens the
+    // exit-scoped rotate flow, drain marks it retiring, and stop removes it
+    // and records the named auto-spawn suppression visible in the inspector.
+    const autoControlStart = Date.now();
+    await ab(["find", "testid", "slot-row-auto-0", "click"]);
+    await browserWait(
+      '[data-testid="slot-detail-kind"]',
+      "the auto slot inspector did not open for its controls",
+      20_000,
+    );
+    await ab(["find", "testid", "open-exits-rotate", "click"]);
+    await browserWait(
+      '[data-testid="exit-slot-filter"]',
+      "the auto slot rotate link did not open the Exits destination",
+      20_000,
+    );
+    const autoRotateFilter = await browserText('[data-testid="exit-slot-filter"]');
+    assert.ok(
+      autoRotateFilter.includes("auto-0"),
+      `the exit slot filter was not preset to auto-0: ${autoRotateFilter}`,
+    );
+    await ab(["find", "testid", "destination-slots", "click"]);
+    await browserWait(
+      '[data-testid="slot-row-auto-0"]',
+      "the Slots destination did not return after the auto rotate link",
+      20_000,
+    );
+    await ab(["find", "testid", "slot-row-auto-0", "click"]);
+    await browserWait(
+      '[data-testid="drain-auto-0"]',
+      "the auto slot inspector did not reopen for drain",
+      20_000,
+    );
+    await ab(["find", "testid", "drain-auto-0", "click"]);
+    await browserWaitFn(
+      `document.querySelector('[data-testid="command-status-auto-0"]')?.textContent?.includes('delivered') === true`,
+      15_000,
+      "the auto slot drain never showed delivered",
+    );
+    const retiringSnapshot = await api<{
+      slots: Array<{ slot: string; retiring?: boolean; spawnDecision?: { reason?: string } | null }>;
+    }>("/v1/snapshot");
+    const retiringAuto = retiringSnapshot.slots.find(entry => entry.slot === "auto-0");
+    assert.equal(retiringAuto?.retiring, true, "the auto slot did not enter the retiring state");
+    assert.equal(
+      retiringAuto?.spawnDecision?.reason,
+      "auto-spawn-suppressed-operator-drain",
+      "the auto slot drain did not record its suppression reason",
+    );
+    await ab(["find", "testid", "stop-auto-0", "click"]);
+    await browserWait(
+      '[data-testid="confirm-stop"]',
+      "the auto slot stop confirmation did not open",
+      20_000,
+    );
+    const autoStopDialog = await browserText('[data-testid="confirm-stop"]');
+    assert.ok(
+      autoStopDialog.includes("auto slot is removed"),
+      `the auto stop dialog does not explain removal: ${autoStopDialog.replace(/\s+/g, " ")}`,
+    );
+    await ab(["find", "role", "button", "click", "--name", "Stop slot"]);
+    await browserWaitFn(
+      `document.querySelector('[data-testid="slot-row-auto-0"]') === null`,
+      15_000,
+      "stopping the auto slot did not remove its row",
+    );
+    await ab(["find", "testid", `slot-row-${SLOT}`, "click"]);
+    await browserWait(
+      '[data-testid="slot-detail-auto-spawn"]',
+      "the declared slot inspector did not render after stopping the auto slot",
+      20_000,
+    );
+    const suppressedText = await browserText('[data-testid="slot-detail-auto-spawn"]');
+    assert.ok(
+      suppressedText.includes("auto-spawn-suppressed-operator-stop"),
+      `the cockpit does not show the auto-spawn suppression reason: ${suppressedText}`,
+    );
+    const afterAutoStop = await api<{
+      config: { slots: string[] };
+      slots: Array<{ slot: string; auto?: boolean }>;
+    }>("/v1/snapshot");
+    assert.equal(afterAutoStop.config.slots.includes("auto-0"), false);
+    assert.equal(afterAutoStop.config.slots.includes("auto-1"), false);
+    stamp("auto slot rotate, drain, stop and suppression are controllable", autoControlStart);
   }
   }
 

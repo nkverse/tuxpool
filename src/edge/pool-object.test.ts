@@ -9524,3 +9524,336 @@ test("surplus and disabled auto-spawn paths name their drain reason and stop aut
     "disabling auto-spawn drains a live auto slot",
   );
 });
+
+// ---------------------------------------------------------------------------
+// Auto-slot operator controls and auto-spawn suppression (vpngate 09).
+// ---------------------------------------------------------------------------
+
+interface AutoControlFixtureOptions {
+  onlineUsNodes?: number;
+  includeAuto?: boolean;
+  suppression?: unknown;
+}
+
+function autoControlFixture(options: AutoControlFixtureOptions = {}) {
+  const now = Date.now();
+  const seedRunner = runnerSocketFor("slot-0");
+  const auto0 = fakeSocket({
+    role: "runner",
+    slot: "auto-0",
+    runId: "auto-run-0",
+    socketId: "socket-auto-0",
+  });
+  const auto1 = fakeSocket({
+    role: "runner",
+    slot: "auto-1",
+    runId: "auto-run-1",
+    socketId: "socket-auto-1",
+  });
+  const includeAuto = options.includeAuto !== false;
+  const slots: Record<string, unknown> = {
+    "slot-0": storedView("slot-0", {
+      ownerSocketId: "socket-slot-0",
+      gateway: { host: "127.0.0.1", port: 41_000 },
+      tunnelHealth: {
+        egressNode: "vpngate:egress.opengw.net",
+        activeUsExitTunnels: 1,
+        lastRefreshAt: now,
+        onlineUsNodes: options.onlineUsNodes ?? 64,
+      },
+    }),
+  };
+  const desired: Record<string, unknown> = {
+    "slot-0": { state: "running", updatedAt: now },
+  };
+  if (includeAuto) {
+    slots["auto-0"] = storedView("auto-0", {
+      ownerSocketId: "socket-auto-0",
+      gateway: { host: "127.0.0.1", port: 41_001 },
+      runId: "auto-run-0",
+    });
+    slots["auto-1"] = storedView("auto-1", {
+      ownerSocketId: "socket-auto-1",
+      gateway: { host: "127.0.0.1", port: 41_002 },
+      runId: "auto-run-1",
+    });
+    desired["auto-0"] = { state: "running", updatedAt: now };
+    desired["auto-1"] = { state: "running", updatedAt: now };
+  }
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-0"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
+      slots,
+      desired,
+      ...(options.suppression === undefined
+        ? {}
+        : { autoSpawnSuppression: options.suppression }),
+    }),
+    includeAuto ? [seedRunner, auto0, auto1] : [seedRunner],
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  return { pool, fake, seedRunner, auto0, auto1 };
+}
+
+test("operator stop of an auto slot removes it, records suppression and leaves other live auto slots untouched", async () => {
+  const { pool, fake, auto0, auto1 } = autoControlFixture();
+  await settle();
+
+  const stop = await pool.command({ action: "stop", slot: "auto-0" }, "ui");
+  assert.equal(stop.status, "delivered");
+  const snapshot = pool.snapshot();
+  assert.equal(
+    snapshot.slots.some((entry) => entry.slot === "auto-0"),
+    false,
+    "stopping an auto slot removes it",
+  );
+  assert.equal(
+    snapshot.slots.some((entry) => entry.slot === "auto-1" && entry.retiring === false),
+    true,
+    "another live auto slot is not removed solely by the suppression",
+  );
+  assert.equal(
+    snapshot.slots.find((entry) => entry.slot === "auto-1")?.runtime,
+    "holding",
+  );
+  assert.equal(snapshot.config.slots.includes("auto-0"), false);
+  assert.equal(snapshot.config.slots.includes("auto-1"), false);
+  assert.equal(
+    snapshot.slots.find((entry) => entry.slot === "slot-0")?.autoSpawnDecision?.reason,
+    "auto-spawn-suppressed-operator-stop",
+    "the suppression and its named reason are visible in the snapshot",
+  );
+  assert.deepEqual(
+    (fake.state().autoSpawnSuppression as { reason?: string; slot?: string } | undefined)?.reason,
+    "operator-stop",
+  );
+  assert.equal(
+    auto0.sent.some((raw) => {
+      const message = JSON.parse(raw) as {
+        type?: string;
+        command?: { action?: string; slot?: string };
+      };
+      return (
+        message.type === "command" &&
+        message.command?.action === "stop" &&
+        message.command?.slot === "auto-0"
+      );
+    }),
+    true,
+    "the connected auto slot runner receives its stop",
+  );
+
+  const stub = captureDispatchFetch();
+  let reloadedReason: string | undefined;
+  try {
+    await pool.alarm();
+    const reloaded = new PoolObject(fake.ctx, dispatchEnv as never);
+    await settle();
+    reloadedReason = reloaded
+      .snapshot()
+      .slots.find((entry) => entry.slot === "slot-0")?.autoSpawnDecision?.reason;
+  } finally {
+    stub.restore();
+  }
+  assert.deepEqual(stub.calls, [], "no replacement auto slot is dispatched while suppressed");
+  assert.equal(
+    auto1.sent.some((raw) => {
+      const message = JSON.parse(raw) as { type?: string };
+      return message.type === "command";
+    }),
+    false,
+    "other live auto slots receive no drain from suppression alone",
+  );
+  assert.equal(
+    reloadedReason,
+    "auto-spawn-suppressed-operator-stop",
+    "suppression persists across a Durable Object reload",
+  );
+});
+
+test("operator drain of an auto slot drains it, records suppression and creates no replacement", async () => {
+  const { pool, auto0, auto1 } = autoControlFixture();
+  await settle();
+
+  const drain = await pool.command({ action: "drain", slot: "auto-0" }, "ui");
+  assert.equal(drain.status, "delivered");
+  const afterDrain = pool.snapshot();
+  const draining = afterDrain.slots.find((entry) => entry.slot === "auto-0");
+  assert.equal(draining?.retiring, true);
+  assert.equal(draining?.spawnDecision?.reason, "auto-spawn-suppressed-operator-drain");
+  assert.equal(
+    afterDrain.slots.find((entry) => entry.slot === "slot-0")?.autoSpawnDecision?.reason,
+    "auto-spawn-suppressed-operator-drain",
+  );
+  assert.equal(
+    afterDrain.slots.find((entry) => entry.slot === "auto-1")?.retiring,
+    false,
+    "the other live auto slot is untouched",
+  );
+  const auto0Commands = auto0.sent
+    .map((raw) => JSON.parse(raw) as { type?: string; command?: { action?: string; id?: string } })
+    .filter((message) => message.type === "command");
+  assert.equal(auto0Commands.length, 1);
+  assert.equal(auto0Commands[0]?.command?.action, "drain");
+  assert.equal(
+    auto1.sent.some((raw) => (JSON.parse(raw) as { type?: string }).type === "command"),
+    false,
+  );
+
+  const stub = captureDispatchFetch();
+  try {
+    await pool.alarm();
+  } finally {
+    stub.restore();
+  }
+  assert.deepEqual(stub.calls, [], "drain suppression blocks a replacement auto slot");
+
+  const drainId = auto0Commands[0]?.command?.id;
+  assert.ok(drainId !== undefined);
+  await pool.webSocketMessage(
+    auto0 as unknown as WebSocket,
+    JSON.stringify({ type: "ack", id: drainId, ok: true, result: "draining" }),
+  );
+  auto0.closed = true;
+  await pool.alarm();
+  const finalSnapshot = pool.snapshot();
+  assert.equal(
+    finalSnapshot.slots.some((entry) => entry.slot === "auto-0"),
+    false,
+    "the drained auto slot is removed after the runner leaves",
+  );
+  assert.equal(
+    finalSnapshot.slots.some((entry) => entry.slot === "auto-1" && entry.retiring === false),
+    true,
+  );
+  assert.equal(finalSnapshot.config.slots.includes("auto-0"), false);
+  assert.equal(finalSnapshot.config.slots.includes("auto-1"), false);
+});
+
+test("operator rotate is accepted for an auto slot without setting suppression", async () => {
+  const { pool, fake, auto0 } = autoControlFixture();
+  await settle();
+
+  const rotate = await pool.command(
+    { action: "rotate", slot: "auto-0", arg: "198.51.100.7" },
+    "ui",
+  );
+  assert.equal(rotate.status, "delivered");
+  assert.equal(
+    auto0.sent.some((raw) => {
+      const message = JSON.parse(raw) as {
+        type?: string;
+        command?: { action?: string; slot?: string; arg?: string };
+      };
+      return (
+        message.type === "command" &&
+        message.command?.action === "rotate" &&
+        message.command?.slot === "auto-0" &&
+        message.command?.arg === "198.51.100.7"
+      );
+    }),
+    true,
+  );
+  assert.equal(fake.state().autoSpawnSuppression ?? null, null);
+  const snapshot = pool.snapshot();
+  assert.equal(snapshot.slots.some((entry) => entry.slot === "auto-0" && entry.auto === true), true);
+  assert.equal(snapshot.config.slots.includes("auto-0"), false);
+  assert.equal(
+    snapshot.slots.find((entry) => entry.slot === "slot-0")?.autoSpawnDecision?.reason,
+    "auto-spawn-capacity",
+  );
+});
+
+test("toggling auto-spawn off and on or changing max total slots clears suppression and reconciles again", async () => {
+  const { pool } = autoControlFixture({
+    onlineUsNodes: 64,
+    includeAuto: false,
+    suppression: { reason: "operator-stop", slot: "auto-0", at: NOW },
+  });
+  await settle();
+
+  const stub = captureDispatchFetch();
+  try {
+    await pool.alarm();
+    assert.equal(stub.calls.length, 0, "suppressed auto-spawn creates nothing");
+
+    const current = pool.config();
+    const disable = await pool.fetch(
+      new Request("https://pool/config", {
+        method: "PUT",
+        headers: { "content-type": "application/json", "x-pool-role": "ui" },
+        body: JSON.stringify({
+          ...current,
+          defaults: { ...current.defaults, autoSpawnEnabled: false },
+        }),
+      }),
+    );
+    assert.equal(disable.status, 200);
+    await pool.alarm();
+    assert.equal(stub.calls.length, 0, "disabled auto-spawn creates nothing");
+
+    const enable = await pool.fetch(
+      new Request("https://pool/config", {
+        method: "PUT",
+        headers: { "content-type": "application/json", "x-pool-role": "ui" },
+        body: JSON.stringify({
+          ...current,
+          defaults: { ...current.defaults, autoSpawnEnabled: true },
+        }),
+      }),
+    );
+    assert.equal(enable.status, 200);
+    await pool.alarm();
+    assert.deepEqual(
+      stub.calls.map((call) => call.inputs?.slot),
+      ["auto-0", "auto-1"],
+      "toggling auto-spawn off and on clears suppression and reconciliation creates auto slots again",
+    );
+    assert.deepEqual(pool.snapshot().config.slots, ["slot-0"]);
+
+    const stop = await pool.command({ action: "stop", slot: "auto-0" }, "ui");
+    assert.equal(stop.status, "acked");
+    await pool.alarm();
+    assert.equal(
+      pool.snapshot().slots.find((entry) => entry.slot === "slot-0")?.autoSpawnDecision?.reason,
+      "auto-spawn-suppressed-operator-stop",
+    );
+    const callsBeforeCeiling = stub.calls.length;
+    await pool.alarm();
+    assert.equal(stub.calls.length, callsBeforeCeiling, "no replacement while suppressed");
+
+    const ceiling = await pool.fetch(
+      new Request("https://pool/config", {
+        method: "PUT",
+        headers: { "content-type": "application/json", "x-pool-role": "ui" },
+        body: JSON.stringify({
+          ...current,
+          defaults: {
+            ...current.defaults,
+            autoSpawnEnabled: true,
+            maxTotalSlots: 9,
+          },
+        }),
+      }),
+    );
+    assert.equal(ceiling.status, 200);
+    await pool.alarm();
+    assert.equal(stub.calls.length, callsBeforeCeiling + 1);
+    assert.equal(stub.calls[callsBeforeCeiling]?.inputs?.slot, "auto-0");
+    const snapshot = pool.snapshot();
+    assert.equal(
+      snapshot.slots.find((entry) => entry.slot === "slot-0")?.autoSpawnDecision?.reason ===
+        "auto-spawn-suppressed-operator-stop",
+      false,
+      "changing max total slots clears suppression",
+    );
+    assert.equal(snapshot.config.slots.includes("auto-0"), false);
+    assert.equal(snapshot.config.slots.includes("auto-1"), false);
+  } finally {
+    stub.restore();
+  }
+});

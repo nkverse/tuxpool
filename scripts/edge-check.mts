@@ -1648,6 +1648,141 @@ async function main(): Promise<void> {
       "the slot view carries the named auto-spawn reason",
     );
     ok("an auto slot appears marked in the snapshot and stays out of config inventory");
+
+    // An auto slot is controllable like any Slot: rotate, drain and stop are
+    // accepted for its auto-<n> name, operator drain/stop records suppression,
+    // other live auto slots stay untouched, and declared inventory stays clean.
+    autoRunner.ws.send(
+      JSON.stringify({
+        type: "report",
+        report: {
+          slot: "auto-0",
+          bucket: "198.51.100.40",
+          country: "US",
+          phase: "holding",
+          leasable: 0,
+          uniqueIps: 0,
+          changesSpent: 0,
+          allowance: 50,
+          runId: "run-auto",
+          gateway: { host: "127.0.0.1", port: 41_200 },
+        },
+      }),
+    );
+    const autoHolding = await waitForSnapshot(
+      (snapshot) =>
+        snapshot.slots.some(
+          (slot) => slot.slot === "auto-0" && slot.runtime === "holding",
+        ),
+      "the auto slot holding report",
+    );
+    const autoView = autoHolding.slots.find((slot) => slot.slot === "auto-0");
+    for (const action of ["rotate", "drain", "stop"] as const) {
+      assert.equal(
+        autoView?.actions.find((entry) => entry.action === action)?.enabled,
+        true,
+        `the auto slot exposes an enabled ${action} control`,
+      );
+    }
+    const autoSecond = await socket({ role: "runner", slot: "auto-1", runId: "run-auto-1" });
+    await waitFor(autoSecond.state, (m) => m.type === "hello", "second auto runner hello");
+    await waitForSnapshot(
+      (snapshot) => snapshot.slots.some((slot) => slot.slot === "auto-1" && slot.auto === true),
+      "the second auto slot in the snapshot",
+    );
+
+    const rotateAuto = await control({ action: "rotate", slot: "auto-0" });
+    assert.equal(rotateAuto.status, "delivered");
+    const rotateDelivery = (await waitFor(
+      autoRunner.state,
+      (m) => m.type === "command" && m.command.id === rotateAuto.id,
+      "auto rotate command delivery",
+    )) as Extract<ServerMessage, { type: "command" }>;
+    assert.equal(rotateDelivery.command.action, "rotate");
+    autoRunner.ws.send(
+      JSON.stringify({ type: "ack", id: rotateAuto.id, ok: true, result: "rotated" }),
+    );
+    await waitFor(
+      autoRunner.state,
+      (m) => m.type === "snapshot" || m.type === "pong",
+      "auto rotate acknowledgement",
+    );
+    const afterRotate = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(
+      afterRotate.slots.find((slot) => slot.slot === "slot-0")?.autoSpawnDecision?.reason,
+      "auto-spawn-seed-missing",
+      "a rotate does not set auto-spawn suppression",
+    );
+
+    const drainAuto = await control({ action: "drain", slot: "auto-0" });
+    assert.equal(drainAuto.status, "delivered");
+    await waitFor(
+      autoRunner.state,
+      (m) => m.type === "command" && m.command.id === drainAuto.id,
+      "auto drain command delivery",
+    );
+    const drainingSnapshot = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(
+      drainingSnapshot.slots.find((slot) => slot.slot === "auto-0")?.retiring,
+      true,
+      "operator drain retires the auto slot",
+    );
+    assert.equal(
+      drainingSnapshot.slots.find((slot) => slot.slot === "slot-0")?.autoSpawnDecision?.reason,
+      "auto-spawn-suppressed-operator-drain",
+      "operator drain records its suppression reason",
+    );
+    assert.equal(
+      drainingSnapshot.slots.find((slot) => slot.slot === "auto-1")?.retiring,
+      false,
+      "another live auto slot is not drained solely by suppression",
+    );
+
+    const stopAuto = await control({ action: "stop", slot: "auto-0" });
+    assert.equal(stopAuto.status, "delivered");
+    await waitFor(
+      autoRunner.state,
+      (m) => m.type === "command" && m.command.id === stopAuto.id,
+      "auto stop command delivery",
+    );
+    const stoppedSnapshot = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(
+      stoppedSnapshot.slots.some((slot) => slot.slot === "auto-0"),
+      false,
+      "operator stop removes the auto slot",
+    );
+    assert.equal(
+      stoppedSnapshot.slots.some(
+        (slot) => slot.slot === "auto-1" && slot.retiring === false,
+      ),
+      true,
+      "other live auto slots remain after stop suppression",
+    );
+    assert.equal(
+      stoppedSnapshot.slots.find((slot) => slot.slot === "slot-0")?.autoSpawnDecision?.reason,
+      "auto-spawn-suppressed-operator-stop",
+      "operator stop records its suppression reason",
+    );
+    assert.equal(stoppedSnapshot.config.slots.includes("auto-0"), false);
+    assert.equal(stoppedSnapshot.config.slots.includes("auto-1"), false);
+    ok("auto slot rotate, drain and stop work and record suppression without touching other auto slots");
+
+    const beforeClear = await readConfig();
+    const cleared = await putConfig({
+      ...beforeClear,
+      defaults: { ...beforeClear.defaults, maxTotalSlots: 9 },
+    });
+    assert.equal(cleared.status, 200);
+    const afterClear = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(
+      afterClear.slots.find((slot) => slot.slot === "slot-0")?.autoSpawnDecision?.reason,
+      "auto-spawn-seed-missing",
+      "changing Max total slots clears auto-spawn suppression",
+    );
+    const clearedStop = await putConfig(beforeClear);
+    assert.equal(clearedStop.status, 200);
+    ok("changing Max total slots clears auto-spawn suppression");
+    autoSecond.ws.close();
     autoRunner.ws.close();
 
     extraRunner.ws.send(

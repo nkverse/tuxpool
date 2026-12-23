@@ -19,6 +19,13 @@ The **pool** act of creating an **auto slot** when the eligible US **VPN Gate no
 by runners exceed operator-declared **slot** capacity, up to the ceiling.
 _Avoid_: autoscale, dynamic scaling
 
+**Auto-spawn suppression**:
+A persistent **pool** pause on creating or re-dispatching **auto slots**, recorded with a named
+reason when the operator stops or drains an **auto slot** and cleared when auto-spawn is toggled
+off and on or the maximum total slots setting changes. Other live **auto slots** stay while
+suppressed.
+_Avoid_: freeze, lockout
+
 **Pool**:
 The whole set of operator-declared **slots** and **auto slots**, together with the **exits**
 those slots hold.
