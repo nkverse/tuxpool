@@ -60,6 +60,10 @@ on:
         description: Minimum remaining changes the partially spent bucket must have
         required: false
         default: "1"
+      egressMode:
+        description: "Egress selection: sweep pins TUXLER_PROXY via probe:sweep; vpngate lets the runner select VPN Gate egress and its US exit leg"
+        required: false
+        default: "sweep"
       cycle:
         description: Cycle number in this chain (the recycle step increments it)
         required: false
@@ -94,6 +98,7 @@ jobs:
       - run: npm ci
 
       - name: Select egress proxy
+        if: inputs.egressMode != 'vpngate'
         env:
           TUXLER_USERNAME: ${{ secrets.TUXLER_USERNAME }}
           TUXLER_PASSWD: ${{ secrets.TUXLER_PASSWD }}
@@ -144,6 +149,26 @@ jobs:
           echo "changes_spent=${CHANGES_SPENT:-unknown}"
           echo "reset_at=${RESET_AT:-unknown}"
 
+      - name: Verify VPN Gate cleanup
+        if: always() && inputs.egressMode == 'vpngate'
+        run: |
+          openvpn_procs="$(pgrep -a -x openvpn || true)"
+          microsocks_procs="$(pgrep -a -x microsocks || true)"
+          namespaces="$(sudo -n ip netns list 2>/dev/null | awk '{print $1}' | grep '^tpx-' || true)"
+          temp_configs="$(
+            find /tmp "${RUNNER_TEMP:-/tmp}" -maxdepth 3 -name 'tpx-*' -print 2>/dev/null \
+              | sort -u || true
+          )"
+          echo "leak check openvpn: ${openvpn_procs:-none}"
+          echo "leak check microsocks: ${microsocks_procs:-none}"
+          echo "leak check vpngate namespaces: ${namespaces:-none}"
+          echo "leak check vpngate temp configs: ${temp_configs:-none}"
+          if [ -n "$openvpn_procs" ] || [ -n "$microsocks_procs" ] || [ -n "$namespaces" ] || [ -n "$temp_configs" ]; then
+            echo "leak check result: leaked VPN Gate resources found"
+            exit 1
+          fi
+          echo "leak check result: clean"
+
       - name: Recycle this slot
         if: always() && steps.run.outputs.recycle == 'yes' && inputs.cycle < inputs.maxCycles
         env:
@@ -162,6 +187,7 @@ jobs:
             -f forcedDemand="${{ inputs.forcedDemand }}" \
             -f requirePartiallySpentBucket="${{ inputs.requirePartiallySpentBucket }}" \
             -f partialMinRemainingChanges="${{ inputs.partialMinRemainingChanges }}" \
+            -f egressMode="${{ inputs.egressMode }}" \
             -f cycle="$(( ${{ inputs.cycle }} + 1 ))" \
             -f maxCycles="${{ inputs.maxCycles }}"
           echo "re-dispatched live slot check as cycle $(( ${{ inputs.cycle }} + 1 ))"

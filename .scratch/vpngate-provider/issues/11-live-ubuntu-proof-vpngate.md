@@ -4,7 +4,7 @@
 
 **Blocked by:** 05 (VPN Gate egress selection and fixed-cycle egress), 06 (VPN Gate US exits: qualify, register, dial, and lease)
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 **Checks:** named live `live-slot.yml` evidence run; `npm run check:issues`, `npm run lint`, `npm test`
 
