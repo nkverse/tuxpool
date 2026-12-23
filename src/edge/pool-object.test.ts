@@ -7252,6 +7252,75 @@ test("a VPN Gate node reported as running egress is not leasable or registered a
   assert.equal(exhaustion.status, 409, "a running egress node cannot register as another Exit");
 });
 
+test("a reported VPN Gate egress identity is refused as a Lease and exit-fill candidate while the Slot runs", async () => {
+  const consumer = consumerSocket("consumer-vpngate-egress-role");
+  const runner = runnerSocket("slot-a");
+  const gateway = { host: "127.0.0.1", port: 41_000 };
+  const fake = leaseFixture(consumer, runner, {}, { gateway, holdUntil: NOW + MINUTE });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const identity = "vpngate:egress-role-vpngate.opengw.net";
+  assert.equal(
+    (await pool.fetch(
+      registerRequest(vpngateRecord("egress-role-vpngate.opengw.net", "198.51.100.140", 41_008)),
+    )).status,
+    200,
+  );
+  assert.equal(pool.snapshot().counts.leasable, 1);
+
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", {
+        gateway,
+        holdUntil: NOW + MINUTE,
+        egressProxyKey: identity,
+      }),
+    }),
+  );
+  assert.equal(
+    pool.snapshot().slots.find((slot) => slot.slot === "slot-a")?.egressProxyKey,
+    identity,
+  );
+  assert.equal(pool.snapshot().counts.leasable, 0, "the running egress node is not leasable");
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  assert.deepEqual(sentLeases(consumer), [], "no Lease is issued for the running egress node");
+
+  const exitFill = await exitFillCandidates(pool);
+  assert.equal(
+    exitFill.records.some((record) => record.key === identity),
+    false,
+    "exit-fill never offers the running VPN Gate egress node",
+  );
+  assert.equal(
+    exitFill.excluded?.includes(identity),
+    true,
+    "the running VPN Gate egress identity is named in the exit-fill exclusions",
+  );
+  const refused = await pool.fetch(
+    registerRequest(vpngateRecord("egress-role-vpngate.opengw.net", "198.51.100.141", 41_009)),
+  );
+  assert.equal(refused.status, 409);
+
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", {
+        gateway,
+        holdUntil: NOW + MINUTE,
+        egressProxyKey: null,
+      }),
+    }),
+  );
+  assert.equal(sentLeases(consumer).length, 1, "clearing the egress restores lease supply");
+  assert.equal(sentLeases(consumer)[0]?.source, "vpngate");
+});
+
 test("per-source live counts and lifetime evidence update on birth and death, and survive a reload", async () => {
   const fake = fakeContext(storedState());
   const pool = new PoolObject(fake.ctx, env as never);

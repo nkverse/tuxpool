@@ -461,9 +461,9 @@ export class VpnTunnelSupervisor {
   ) => Promise<VpnTunnelHostForwarder>;
   private readonly syncCommand: VpnTunnelSyncCommand;
   private readonly onSignalExit: (signal: VpnTunnelSignal) => void;
-  private readonly onTunnelDown:
-    | ((health: VpnTunnelHealth, detail: string) => void)
-    | undefined;
+  private readonly tunnelDownListeners = new Set<
+    (health: VpnTunnelHealth, detail: string) => void
+  >();
   private readonly lifecycle: VpnTunnelLifecycle | null;
   private readonly signalHandlers = new Map<VpnTunnelSignal, () => void>();
   private exitHandler: (() => void) | null = null;
@@ -512,12 +512,28 @@ export class VpnTunnelSupervisor {
       ((signal) => {
         process.exit(128 + SIGNAL_NUMBERS[signal]);
       });
-    this.onTunnelDown = options.onTunnelDown;
+    if (options.onTunnelDown !== undefined) {
+      this.tunnelDownListeners.add(options.onTunnelDown);
+    }
     this.lifecycle =
       options.lifecycle === null
         ? null
         : options.lifecycle ?? processLifecycle();
     this.attachLifecycle();
+  }
+
+  /**
+   * Observe a formerly ready tunnel whose child died. Listeners may be added
+   * after construction (for example once the Runner selects an egress tunnel);
+   * the returned unsubscribe detaches only that listener.
+   */
+  addTunnelDownListener(
+    listener: (health: VpnTunnelHealth, detail: string) => void,
+  ): () => void {
+    this.tunnelDownListeners.add(listener);
+    return () => {
+      this.tunnelDownListeners.delete(listener);
+    };
   }
 
   /** Acquire tunneled access for VPN Gate egress. */
@@ -1371,11 +1387,13 @@ export class VpnTunnelSupervisor {
     this.log(`vpngate: tunnel ${record.identity} died (${reason}): ${detail}`);
     const tunnel = record.tunnel;
     void this.stopResources(record, "dead").then(() => {
-      if (this.onTunnelDown === undefined || tunnel === null) return;
-      try {
-        this.onTunnelDown(tunnel.health(), detail);
-      } catch (error) {
-        this.log(`vpngate: onTunnelDown failed (${clampDetail(messageOf(error))})`);
+      if (tunnel === null) return;
+      for (const listener of [...this.tunnelDownListeners]) {
+        try {
+          listener(tunnel.health(), detail);
+        } catch (error) {
+          this.log(`vpngate: onTunnelDown failed (${clampDetail(messageOf(error))})`);
+        }
       }
     });
   }

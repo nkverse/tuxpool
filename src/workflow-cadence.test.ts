@@ -49,26 +49,53 @@ test("the runner's recycle output matches the live-evidence workflow's guard", (
   );
 });
 
-test("both slot workflows sweep an egress proxy before the runner and do not shadow it", () => {
-  for (const name of ["slot.yml", "live-slot.yml"]) {
-    const text = readFileSync(join(here, "..", ".github", "workflows", name), "utf8");
-    const sweep = text.indexOf("- name: Select egress proxy");
-    const runner = text.indexOf("- id: run");
-    assert.ok(sweep !== -1, `${name} must have a Select egress proxy step`);
-    assert.ok(runner !== -1, `${name} must have a runner step`);
-    assert.ok(sweep < runner, `${name} must sweep the egress proxy before the runner`);
-    const step = text.slice(sweep, runner);
-    assert.match(step, /TUXLER_USERNAME:\s*\$\{\{\s*secrets\.TUXLER_USERNAME\s*\}\}/);
-    assert.match(step, /TUXLER_PASSWD:\s*\$\{\{\s*secrets\.TUXLER_PASSWD\s*\}\}/);
-    assert.match(step, /npm run probe:sweep -- --write-env/);
-  }
-  const slotRunStep = runStep(readFileSync(workflow, "utf8"));
+test("the production slot workflow lets the runner select egress without a pre-run sweep", () => {
+  const text = readFileSync(workflow, "utf8");
+  const runner = text.indexOf("- id: run");
+  assert.ok(runner !== -1, "slot.yml must have a runner step");
+  const sweep = text.indexOf("- name: Select egress proxy");
+  assert.equal(
+    sweep,
+    -1,
+    "slot.yml must not rely on a separate Select egress proxy step; the runner selects egress",
+  );
+  assert.doesNotMatch(
+    text.slice(0, runner),
+    /npm run probe:sweep/,
+    "slot.yml must not pre-run the manual probe:sweep selector",
+  );
+  const slotRunStep = runStep(text);
   assert.doesNotMatch(
     slotRunStep,
     /^\s*TUXLER_PROXY:/m,
-    "slot.yml's runner env must not define TUXLER_PROXY: it would override the " +
-      "proxy exported to GITHUB_ENV by the sweep step",
+    "slot.yml's runner env must not pin TUXLER_PROXY and bypass runner selection",
   );
+  const script = readFileSync(join(here, "..", "scripts", "runner.mts"), "utf8");
+  for (const needle of [
+    "VpnGateProviderClient",
+    "createVpnTunnelSupervisor",
+    "createSweepEgressSelector",
+    "fetchPoolSnapshotExclusions",
+    "{ egress }",
+  ]) {
+    assert.ok(
+      script.includes(needle),
+      `scripts/runner.mts must wire runner-owned egress selection (${needle})`,
+    );
+  }
+});
+
+test("the manual live-slot workflow keeps its Select egress proxy step and does not shadow it", () => {
+  const text = readFileSync(join(here, "..", ".github", "workflows", "live-slot.yml"), "utf8");
+  const sweep = text.indexOf("- name: Select egress proxy");
+  const runner = text.indexOf("- id: run");
+  assert.ok(sweep !== -1, "live-slot.yml must keep its Select egress proxy step");
+  assert.ok(runner !== -1, "live-slot.yml must have a runner step");
+  assert.ok(sweep < runner, "live-slot.yml must sweep the egress proxy before the runner");
+  const step = text.slice(sweep, runner);
+  assert.match(step, /TUXLER_USERNAME:\s*\$\{\{\s*secrets\.TUXLER_USERNAME\s*\}\}/);
+  assert.match(step, /TUXLER_PASSWD:\s*\$\{\{\s*secrets\.TUXLER_PASSWD\s*\}\}/);
+  assert.match(step, /npm run probe:sweep -- --write-env/);
 });
 
 test("the slot workflow never re-dispatches itself", () => {

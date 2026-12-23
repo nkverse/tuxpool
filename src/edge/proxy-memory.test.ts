@@ -569,6 +569,7 @@ test("runner proxy outcomes map success, failure, hard and neutral without touch
   for (const [index, outcome] of [
     "hosting-banned",
     "login-rejected",
+    "egress-tunnel-lost",
     "bucket-unreadable",
     "root-login-failed",
     "repeated-root-login-failure",

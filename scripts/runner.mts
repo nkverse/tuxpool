@@ -34,7 +34,18 @@ import {
   EXIT_FILL_CONCURRENCY_ENV,
   EXIT_FILL_TIME_BOX_MS_ENV,
 } from "../src/tuxler/exit-fill.ts";
-import { httpPoolProxyClient } from "../src/tuxler/sweep.ts";
+import {
+  fetchOwnEgressIp,
+  fetchPoolSnapshotExclusions,
+  httpPoolProxyClient,
+  resolveSweepFeeds,
+} from "../src/tuxler/sweep.ts";
+import {
+  createSweepEgressSelector,
+  type RunnerEgressOptions,
+} from "../src/vpngate/egress-selection.ts";
+import { VpnGateProviderClient } from "../src/vpngate/provider.ts";
+import { createVpnTunnelSupervisor } from "../src/vpngate/tunnel-supervisor.ts";
 import {
   GATEWAY_LEASE_SOCKET_CAP_ENV,
   GATEWAY_SWEEP_MS_ENV,
@@ -285,6 +296,36 @@ const vpnTunnelCapSource = settingSource(
   vpnTunnelCapOverride === undefined ? "default" : "environment",
 );
 
+// Runner-owned egress selection: when no explicit TUXLER_PROXY pin was given,
+// the runner tries VPN Gate (non-US, then US) and falls back to the sweep feeds
+// before Tuxler login, and cleans up the tunnel supervisor at cycle end.
+let egress: RunnerEgressOptions | undefined;
+if (proxy === undefined) {
+  const vpnSupervisor = createVpnTunnelSupervisor({
+    cap: vpnTunnelCap,
+    log,
+  });
+  const vpnProvider = new VpnGateProviderClient({ log });
+  const sweepEgress = createSweepEgressSelector({
+    feeds: resolveSweepFeeds({ env: process.env }),
+    ...(exitFillPool === undefined ? {} : { pool: exitFillPool }),
+  });
+  egress = {
+    vpnGate: {
+      provider: vpnProvider,
+      supervisor: vpnSupervisor,
+    },
+    sweep: sweepEgress,
+    directEgressIp: () => fetchOwnEgressIp(),
+    loadExclusions: () =>
+      fetchPoolSnapshotExclusions({
+        poolUrl,
+        poolToken,
+        log,
+      }),
+  };
+}
+
 const roots = Number(arg("--roots", "10"));
 const branch = Number(arg("--branch", "10"));
 const holdMinutes = Number(arg("--hold", "30"));
@@ -340,6 +381,7 @@ const result = await runSlot({
   ...(demandDrivenGrowth ? { demandDrivenGrowth } : {}),
   ...(Number.isFinite(branchFloor) ? { branchFloor } : {}),
   vpnTunnelCap,
+  ...(egress === undefined ? {} : { egress }),
   ...(registry === undefined ? {} : { registry }),
   ...(proxy === undefined ? {} : { proxy }),
   ...(channel === undefined ? {} : { report: (report) => channel.report(report) }),

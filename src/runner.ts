@@ -70,6 +70,12 @@ import {
 import { HOME_SUPPLY_KEY, SupplyTracker } from "./supply.ts";
 import { MAX_BRANCH, MAX_ROOTS } from "./limits.ts";
 import { decideRotation, rotateBelowFor } from "./rotation.ts";
+import {
+  resolveDirectEgressIp,
+  selectRunnerEgress,
+  type EgressSelection,
+  type RunnerEgressOptions,
+} from "./vpngate/egress-selection.ts";
 
 type RecycleReason =
   | "egress-ip-reused"
@@ -77,6 +83,9 @@ type RecycleReason =
   | "build-failed"
   | "budget-exhausted"
   | "bucket-unreadable"
+  | "egress-selection-failed"
+  /** The selected VPN Gate egress tunnel died; a fresh Slot takes over. */
+  | "egress-tunnel-lost"
   | "login-rejected"
   /** The relay blocks exit traffic from this hosting/datacenter egress. */
   | "hosting-banned"
@@ -191,6 +200,13 @@ export interface SlotOptions {
   resolveEndpoint?: EndpointResolver;
   /** Dial every direct Tuxler socket through this proxy. */
   proxy?: ProxyConfig;
+  /**
+   * Runner-owned egress selection before Tuxler login. When present and no
+   * explicit `proxy` pin is supplied, the runner tries non-US VPN Gate, then US
+   * VPN Gate, then the injected sweep selector, and cleans up the VPN tunnel
+   * supervisor when the cycle ends.
+   */
+  egress?: RunnerEgressOptions;
   /** The live exit probe, injected so tests never touch the network. */
   probe?: ProbeFn;
   /**
@@ -288,6 +304,12 @@ interface HeldP2pExit {
   settledProbeAt: number | null;
 }
 
+interface RunSlotState {
+  /** The credential-free identity selected for this cycle, once known. */
+  egressIdentity: string | null;
+  detachEgressListener?: () => void;
+}
+
 /** Run an async mapper with at most `limit` probes in flight. */
 async function mapLimit<T, R>(
   items: readonly T[],
@@ -343,6 +365,8 @@ function proxyOutcomeForResult(result: SlotResult): string {
     case "login-rejected":
     case "bucket-unreadable":
     case "egress-ip-reused":
+    case "egress-tunnel-lost":
+    case "egress-selection-failed":
       return result.reason;
     case "build-failed": {
       const repeatedLoginFailures = result.reports.reduce(
@@ -368,9 +392,10 @@ function proxyOutcomeForResult(result: SlotResult): string {
  * outcome in the existing report payload when the Cycle ends or its build fails.
  */
 export async function runSlot(options: SlotOptions): Promise<SlotResult> {
-  const proxyKey = options.proxy === undefined ? null : formatProxyKey(options.proxy);
   const reportSink = options.report;
+  const log = options.log ?? ((line: string) => console.log(line));
   let lastReport: RunnerReport | null = null;
+  const state: RunSlotState = { egressIdentity: null };
   const coreOptions: SlotOptions =
     reportSink === undefined
       ? options
@@ -381,47 +406,65 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
             reportSink(report);
           },
         };
-  const result = await runSlotCore(coreOptions);
-  if (reportSink !== undefined && proxyKey !== null) {
-    const poolDemand = poolDemandView(options.poolState);
-    const base: RunnerReport = lastReport ?? {
-      slot: options.slot ?? "local",
-      bucket: result.bucket.clientIp,
-      country: options.country ?? "US",
-      phase: "building",
-      leasable: result.leasable,
-      uniqueIps: result.uniqueIps,
-      changesSpent: result.changesSpent,
-      bucketDays: result.bucketDays,
-      allowance: null,
-      runId: options.runId ?? null,
-      demand: poolDemand.demand,
-      poolLeasable: poolDemand.leasable,
-      demandExceedsLeasable: poolDemand.demandExceedsLeasable,
-    };
-    try {
-      reportSink({
-        ...base,
+  try {
+    const result = await runSlotCore(coreOptions, state);
+    const proxyKey = state.egressIdentity;
+    if (reportSink !== undefined && proxyKey !== null) {
+      const poolDemand = poolDemandView(options.poolState);
+      const base: RunnerReport = lastReport ?? {
+        slot: options.slot ?? "local",
+        bucket: result.bucket.clientIp,
+        country: options.country ?? "US",
+        phase: "building",
         leasable: result.leasable,
         uniqueIps: result.uniqueIps,
         changesSpent: result.changesSpent,
         bucketDays: result.bucketDays,
-        gateway: null,
-        holdUntil: null,
-        proxyKey,
-        egressProxyKey: null,
-        proxyOutcome: proxyOutcomeForResult(result),
-      });
-    } catch (error) {
-      (options.log ?? ((line: string) => console.log(line)))(
-        `report failed (${(error as Error).message})`,
-      );
+        allowance: null,
+        runId: options.runId ?? null,
+        demand: poolDemand.demand,
+        poolLeasable: poolDemand.leasable,
+        demandExceedsLeasable: poolDemand.demandExceedsLeasable,
+      };
+      try {
+        reportSink({
+          ...base,
+          leasable: result.leasable,
+          uniqueIps: result.uniqueIps,
+          changesSpent: result.changesSpent,
+          bucketDays: result.bucketDays,
+          gateway: null,
+          holdUntil: null,
+          proxyKey,
+          egressProxyKey: null,
+          proxyOutcome: proxyOutcomeForResult(result),
+        });
+      } catch (error) {
+        log(`report failed (${(error as Error).message})`);
+      }
+    }
+    return result;
+  } finally {
+    try {
+      state.detachEgressListener?.();
+    } catch {
+      // The listener detach is best-effort cleanup.
+    }
+    const supervisor = options.egress?.vpnGate?.supervisor;
+    if (supervisor !== undefined) {
+      try {
+        await supervisor.cleanup();
+      } catch (error) {
+        log(`vpngate: supervisor cleanup failed (${(error as Error).message})`);
+      }
     }
   }
-  return result;
 }
 
-async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
+async function runSlotCore(
+  options: SlotOptions,
+  state: RunSlotState,
+): Promise<SlotResult> {
   const log = options.log ?? ((line: string) => console.log(line));
   const currentPoolDemand = (): PoolDemandView => poolDemandView(options.poolState);
   const demandExceedsLeasable = (): boolean => currentPoolDemand().demandExceedsLeasable;
@@ -485,6 +528,101 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     });
   if (options.inbox !== undefined) options.inbox.setPushListener(signalWake);
 
+  // ---- Egress selection (ticket 05) ----
+  //
+  // Selection happens before any Tuxler login and is fixed for the whole Cycle.
+  // An explicit `proxy` pin (manual TUXLER_PROXY selection) keeps its previous
+  // behaviour; otherwise the runner tries non-US VPN Gate, then US VPN Gate,
+  // then its sweep selector, and never switches egress after this point.
+  let egressSelection: EgressSelection =
+    options.proxy === undefined
+      ? {
+          kind: "direct",
+          identity: null,
+          rejections: [],
+          vpnGateFallbackReason: null,
+        }
+      : {
+          kind: "sweep",
+          proxy: options.proxy,
+          identity: formatProxyKey(options.proxy),
+          rejections: [],
+          vpnGateFallbackReason: null,
+        };
+  if (
+    options.proxy === undefined &&
+    options.egress !== undefined &&
+    (options.egress.vpnGate !== undefined ||
+      options.egress.sweep !== undefined ||
+      options.egress.directEgressIp !== undefined ||
+      options.egress.loadExclusions !== undefined)
+  ) {
+    let directIp: string;
+    try {
+      directIp = await resolveDirectEgressIp(options.egress.directEgressIp);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      log(`egress selection failed: ${detail}`);
+      return {
+        recycle: true,
+        reason: "egress-selection-failed",
+        bucket: emptyBucketState(),
+        reports: [],
+        uniqueIps: 0,
+        leasable: 0,
+        changesSpent: 0,
+        bucketDays: [],
+      };
+    }
+    let excludeIps: ReadonlySet<string> = new Set<string>();
+    let excludeKeys: ReadonlySet<string> = new Set<string>();
+    if (options.egress.loadExclusions !== undefined) {
+      try {
+        const exclusions = await options.egress.loadExclusions();
+        excludeIps = exclusions.excludeIps;
+        excludeKeys = exclusions.excludeKeys;
+      } catch (error) {
+        log(
+          `egress: snapshot exclusions unavailable (${(error as Error).message})`,
+        );
+      }
+    }
+    egressSelection = await selectRunnerEgress({
+      email: options.email,
+      password: options.password,
+      ownIp: directIp,
+      excludeIps,
+      excludeKeys,
+      log,
+      ...(options.egress.vpnGate === undefined ? {} : { vpnGate: options.egress.vpnGate }),
+      ...(options.egress.sweep === undefined ? {} : { sweep: options.egress.sweep }),
+    });
+  }
+  const proxy: ProxyConfig | undefined = egressSelection.proxy;
+  const egressIdentity = egressSelection.identity;
+  state.egressIdentity = egressIdentity;
+  let egressLost: string | null = null;
+  let egressLoginRejected = false;
+  const vpnGateSupervisor = options.egress?.vpnGate?.supervisor;
+  if (
+    egressSelection.kind === "vpngate" &&
+    egressSelection.tunnel !== undefined &&
+    egressIdentity !== null &&
+    vpnGateSupervisor !== undefined &&
+    vpnGateSupervisor.addTunnelDownListener !== undefined
+  ) {
+    const identity = egressIdentity;
+    state.detachEgressListener = vpnGateSupervisor.addTunnelDownListener((health, detail) => {
+      if (health.role !== "egress" || health.identity !== identity) return;
+      if (egressLost !== null) return;
+      egressLost = detail === "" ? "the egress tunnel dropped" : detail;
+      log(
+        `egress: selected tunnel ${identity} lost (${detail}); ending cycle without switching egress`,
+      );
+      signalWake();
+    });
+  }
+
   let reactionChain: Promise<void> = Promise.resolve();
   let pendingRefill = false;
   /** Builders mid-`build()`: reactions settle silently, Roots probe-only. */
@@ -517,9 +655,22 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       email: options.email,
       password: options.password,
       ...(options.relayHost === undefined ? {} : { relayHost: options.relayHost }),
-      ...(options.proxy === undefined ? {} : { proxy: options.proxy }),
+      ...(proxy === undefined ? {} : { proxy }),
     });
   } catch (error) {
+    if (egressLost !== null) {
+      log(`egress: tunnel lost during bucket read (${egressLost})`);
+      return {
+        recycle: true,
+        reason: "egress-tunnel-lost",
+        bucket: emptyBucketState(),
+        reports: [],
+        uniqueIps: 0,
+        leasable: 0,
+        changesSpent: 0,
+        bucketDays: [],
+      };
+    }
     // Never spend against a bucket we could not read. A bad credential is
     // terminal — a new runner would be refused the same way — so it must not
     // recycle; anything else may be this address or this path, so try a new VM.
@@ -550,6 +701,20 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   log(
     `egress ip ${bucket.clientIp ?? "?"} · tier ${bucket.tier} · used ${bucket.changesUsed ?? "?"}/${bucket.changesLimit ?? "?"} · reset ${bucket.resetAt ?? "?"}`,
   );
+
+  if (egressLost !== null) {
+    log(`egress: tunnel lost before the build (${egressLost})`);
+    return {
+      recycle: true,
+      reason: "egress-tunnel-lost",
+      bucket,
+      reports: [],
+      uniqueIps: 0,
+      leasable: 0,
+      changesSpent: 0,
+      bucketDays: [],
+    };
+  }
 
   if (isSpent(bucket, options.allowPartiallySpentBucket ?? false)) {
     // This address already produced its IPs today. Another forest here would inherit
@@ -758,9 +923,8 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
         phase: stopRequested ? "stopped" : draining ? "draining" : holding ? "holding" : "building",
         ...currentTotals,
         bucketDays: changes.counters(),
-        ...(options.proxy === undefined ? {} : { proxyKey: formatProxyKey(options.proxy) }),
-        egressProxyKey:
-          options.proxy === undefined ? null : formatProxyKey(options.proxy),
+        ...(egressIdentity === null ? {} : { proxyKey: egressIdentity }),
+        egressProxyKey: egressIdentity,
         ...(proxyOutcome === undefined ? {} : { proxyOutcome }),
         // The live remainder across home and every exit bucket, not the home
         // bucket's opening allowance: the cockpit shows this next to
@@ -1025,7 +1189,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       ...(options.resolveEndpoint === undefined
         ? {}
         : { resolveEndpoint: options.resolveEndpoint }),
-      ...(options.proxy === undefined ? {} : { proxy: options.proxy }),
+      ...(proxy === undefined ? {} : { proxy }),
       ...(options.probe === undefined ? {} : { probe: options.probe }),
       onEvent: (event) => {
         if (event.kind === "ready" || event.kind === "dead" || event.kind === "refused") {
@@ -1342,6 +1506,11 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
         hostingBanned = true;
         return null;
       }
+      if (report.loginRejected) {
+        egressLoginRejected = true;
+        return null;
+      }
+      if (egressLost !== null) return null;
       return report.ready === 0 ? null : builder;
     } catch (error) {
       buildingBuilders.delete(builder);
@@ -1365,7 +1534,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   const growOneChild = async (skip: Set<TreeBuilder>): Promise<boolean> => {
     for (const builder of builders) {
       if (skip.has(builder)) continue;
-      if (stopRequested || draining) return false;
+      if (stopRequested || draining || egressLost !== null || egressLoginRejected) return false;
       // A builder holds one depth-0 tree; a dead Root has no subtree to grow.
       const snapshot = builder.snapshot();
       const root = snapshot.exits.find((exit) => exit.depth === 0);
@@ -1398,6 +1567,11 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
         hostingBanned = true;
         return false;
       }
+      if (builder.snapshot().loginRejected) {
+        egressLoginRejected = true;
+        return false;
+      }
+      if (egressLost !== null) return false;
       if (child === null) {
         skip.add(builder);
         continue;
@@ -1442,6 +1616,8 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       !stopRequested &&
       !draining &&
       !hostingBanned &&
+      egressLost === null &&
+      !egressLoginRejected &&
       demandAllowsGrowth()
     ) {
       let bought = false;
@@ -1455,6 +1631,8 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
         stopRequested ||
         draining ||
         purchases >= passBudget ||
+        egressLost !== null ||
+        egressLoginRejected ||
         !demandAllowsGrowth()
       ) {
         break;
@@ -1589,7 +1767,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
           if (exitFill.stopped || controller.signal.aborted) return;
           const outcome = await runExitFillPass({
             client,
-            egressProxyKey: options.proxy === undefined ? null : formatProxyKey(options.proxy),
+            egressProxyKey: egressIdentity,
             echo,
             lookup,
             ownIps,
@@ -1682,7 +1860,15 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   let flushedDroppedInBuild = 0;
   for (let root = 0; root < startingRoots; root += 1) {
     await applyCommands();
-    if (stopRequested || draining || hostingBanned) break;
+    if (
+      stopRequested ||
+      draining ||
+      hostingBanned ||
+      egressLost !== null ||
+      egressLoginRejected
+    ) {
+      break;
+    }
 
     const builder = createBuilder(demandDrivenGrowth ? branchFloor : branch);
     builders.push(builder);
@@ -1707,6 +1893,15 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
 
     if (report.hostingBanned) {
       hostingBanned = true;
+      builder.stop();
+      break;
+    }
+    if (report.loginRejected) {
+      egressLoginRejected = true;
+      builder.stop();
+      break;
+    }
+    if (egressLost !== null) {
       builder.stop();
       break;
     }
@@ -1740,7 +1935,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       flushedDroppedInBuild = droppedInBuild;
       await refill();
       await flushReactions();
-      if (hostingBanned) break;
+      if (hostingBanned || egressLost !== null || egressLoginRejected) break;
     }
   }
 
@@ -1791,7 +1986,42 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     };
   };
 
+  /**
+   * End the Cycle when the fixed egress itself failed: a dropped VPN Gate tunnel
+   * or a Tuxler login rejection. No new egress is selected in this Cycle; a
+   * fresh Slot takes over after a tunnel loss.
+   */
+  const endEgressEnded = async (
+    reason: "egress-tunnel-lost" | "login-rejected",
+  ): Promise<SlotResult> => {
+    await flushReactions();
+    options.inbox?.failAll("slot ended before the command was applied");
+    await stopExitFill();
+    const summary = totals();
+    for (const builder of builders) builder.stop();
+    await releaseRegistry();
+    log(
+      reason === "egress-tunnel-lost"
+        ? "egress-tunnel-lost: the selected egress tunnel dropped; ending the Cycle without switching egress"
+        : "login-rejected: Tuxler refused the login through the selected egress; ending the Cycle without switching egress",
+    );
+    emitBucketDays();
+    return {
+      recycle: reason === "egress-tunnel-lost",
+      reason,
+      bucket,
+      reports,
+      uniqueIps: summary.uniqueIps,
+      leasable: summary.leasable,
+      changesSpent: summary.changesSpent,
+      bucketDays: changes.counters(),
+    };
+  };
+
   if (hostingBanned) return endHostingBanned();
+  if (egressLost !== null || egressLoginRejected) {
+    return endEgressEnded(egressLost !== null ? "egress-tunnel-lost" : "login-rejected");
+  }
 
   /** Mark one P2P Exit dead, remove its dialer, unregister it as dead and refill. */
   const retireP2pExit = async (held: HeldP2pExit, failure: string): Promise<void> => {
@@ -1959,6 +2189,9 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     await refill();
   }
   if (hostingBanned) return endHostingBanned();
+  if (egressLost !== null || egressLoginRejected) {
+    return endEgressEnded(egressLost !== null ? "egress-tunnel-lost" : "login-rejected");
+  }
 
   const forestTotals = totals();
   const uniqueIps = forestTotals.uniqueIps;
@@ -2009,13 +2242,19 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   // or a command landing in the inbox), whichever comes first: events are the
   // normal path, the tick only a backstop. Commands are still applied at the
   // top of every turn, so stop feels immediate rather than waiting 30 s.
-  while (Date.now() < until && !stopRequested && !hostingBanned) {
+  while (
+    Date.now() < until &&
+    !stopRequested &&
+    !hostingBanned &&
+    egressLost === null &&
+    !egressLoginRejected
+  ) {
     if (wakeGeneration === wakeGenerationAtWait) {
       await waitForWakeOrTick(tickMs);
     }
     wakeGenerationAtWait = wakeGeneration;
     await applyCommands();
-    if (stopRequested) break;
+    if (stopRequested || egressLost !== null || egressLoginRejected) break;
 
     // Reactions observed while the loop was busy (or waking it) settle and
     // publish before any cadence block runs; a death or a dropped ready exit
@@ -2025,7 +2264,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       await refill();
       await publish();
       await flushReactions();
-      if (hostingBanned) break;
+      if (hostingBanned || egressLost !== null || egressLoginRejected) break;
     }
 
     if (Date.now() - lastProbe >= probeInterval) {
@@ -2043,7 +2282,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       // turn the death was found, not at the next heartbeat.
       if (retired > 0) await publish();
       lastProbe = Date.now();
-      if (hostingBanned) break;
+      if (hostingBanned || egressLost !== null || egressLoginRejected) break;
     }
 
     if (Date.now() - lastBeat >= heartbeatMs) {
@@ -2064,7 +2303,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       if (dropped > 0) await refill();
       await publish();
       lastBeat = Date.now();
-      if (hostingBanned) break;
+      if (hostingBanned || egressLost !== null || egressLoginRejected) break;
     }
 
     if (Date.now() - lastLog >= 120_000) {
@@ -2132,16 +2371,20 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   // and rotation reuses the existing `budget-exhausted` reason so the workflow,
   // the Supervisor and the protocol need no change.
   return {
-    recycle: !stopRequested && !hostingBanned,
+    recycle: !stopRequested && !hostingBanned && !egressLoginRejected,
     reason: stopRequested
       ? "stop-requested"
       : hostingBanned
         ? "hosting-banned"
-        : draining
-          ? "drained"
-          : rotated || budgetHit || builtRoots < startingRoots
-            ? "budget-exhausted"
-            : "hold-complete",
+        : egressLost !== null
+          ? "egress-tunnel-lost"
+          : egressLoginRejected
+            ? "login-rejected"
+            : draining
+              ? "drained"
+              : rotated || budgetHit || builtRoots < startingRoots
+                ? "budget-exhausted"
+                : "hold-complete",
     bucket,
     reports,
     uniqueIps: finalUniqueIps,
