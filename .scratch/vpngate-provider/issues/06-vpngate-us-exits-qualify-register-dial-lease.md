@@ -4,7 +4,7 @@
 
 **Blocked by:** 01 (VPN Gate exit source and identity contract), 02 (Configurable auto-spawn, total slot ceiling, and tunnel cap), 03 (VPN Gate provider list client and ranking), 04 (VPN tunnel supervisor runtime), 05 (VPN Gate egress selection and fixed-cycle egress)
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 **Checks:** `npm test`, `npm run verify:worker`
 

@@ -46,6 +46,7 @@ import {
 } from "../src/vpngate/egress-selection.ts";
 import { VpnGateProviderClient } from "../src/vpngate/provider.ts";
 import { createVpnTunnelSupervisor } from "../src/vpngate/tunnel-supervisor.ts";
+import type { VpnGateExitSource } from "../src/vpngate/us-exits.ts";
 import {
   GATEWAY_LEASE_SOCKET_CAP_ENV,
   GATEWAY_SWEEP_MS_ENV,
@@ -300,6 +301,7 @@ const vpnTunnelCapSource = settingSource(
 // the runner tries VPN Gate (non-US, then US) and falls back to the sweep feeds
 // before Tuxler login, and cleans up the tunnel supervisor at cycle end.
 let egress: RunnerEgressOptions | undefined;
+let vpnGateExits: VpnGateExitSource | undefined;
 if (proxy === undefined) {
   const vpnSupervisor = createVpnTunnelSupervisor({
     cap: vpnTunnelCap,
@@ -310,6 +312,10 @@ if (proxy === undefined) {
     feeds: resolveSweepFeeds({ env: process.env }),
     ...(exitFillPool === undefined ? {} : { pool: exitFillPool }),
   });
+  vpnGateExits = {
+    provider: vpnProvider,
+    supervisor: vpnSupervisor,
+  };
   egress = {
     vpnGate: {
       provider: vpnProvider,
@@ -382,6 +388,7 @@ const result = await runSlot({
   ...(Number.isFinite(branchFloor) ? { branchFloor } : {}),
   vpnTunnelCap,
   ...(egress === undefined ? {} : { egress }),
+  ...(vpnGateExits === undefined ? {} : { vpnGateExits }),
   ...(registry === undefined ? {} : { registry }),
   ...(proxy === undefined ? {} : { proxy }),
   ...(channel === undefined ? {} : { report: (report) => channel.report(report) }),

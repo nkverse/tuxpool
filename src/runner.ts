@@ -51,6 +51,7 @@ import {
   EXIT_FILL_DEFAULT_ECHO_URL,
   P2P_PROBE_TIMEOUT_MS,
   buildExitFillRecord,
+  buildVpnGateExitRecord,
   defaultExitFillEcho,
   probeP2pExit,
   runExitFillPass,
@@ -76,6 +77,9 @@ import {
   type EgressSelection,
   type RunnerEgressOptions,
 } from "./vpngate/egress-selection.ts";
+import type { VpnGateNode } from "./vpngate/provider.ts";
+import type { VpnTunnel } from "./vpngate/tunnel-supervisor.ts";
+import type { VpnGateExitSource } from "./vpngate/us-exits.ts";
 
 type RecycleReason =
   | "egress-ip-reused"
@@ -265,9 +269,15 @@ export interface SlotOptions {
   /**
    * Pool proxy-memory client for the background exit-fill pass. The script
    * injects the authenticated HTTP client; tests inject a fake. Absent means
-   * this Slot runs no exit fill.
+   * this Slot runs no exit fill unless a VPN Gate exit source is configured.
    */
   exitFillPool?: ExitFillCandidateClient | null;
+  /**
+   * VPN Gate US exit source used by the background exit-fill pass: the shared
+   * provider client and Slot tunnel supervisor. Defaults to the egress VPN Gate
+   * source when that supervisor can open US exit tunnels.
+   */
+  vpnGateExits?: VpnGateExitSource | null;
   /**
    * Feed list for the lazy feed fallback. Absent resolves the sweep operator
    * overrides and the five built-in feeds; an empty list disables fallback.
@@ -301,6 +311,14 @@ interface HeldP2pExit {
   /** Last failure detail, held locally until a second failure retires the Exit. */
   probeFailure: string | null;
   probeFailures: number;
+  settledProbeAt: number | null;
+}
+
+interface HeldVpnGateExit {
+  identity: string;
+  record: ExitRecord;
+  tunnel: VpnTunnel;
+  node: VpnGateNode;
   settledProbeAt: number | null;
 }
 
@@ -450,8 +468,13 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
     } catch {
       // The listener detach is best-effort cleanup.
     }
-    const supervisor = options.egress?.vpnGate?.supervisor;
-    if (supervisor !== undefined) {
+    const supervisors = new Set<{ cleanup?: () => Promise<void> }>();
+    const egressSupervisor = options.egress?.vpnGate?.supervisor;
+    if (egressSupervisor !== undefined) supervisors.add(egressSupervisor);
+    const exitSupervisor = options.vpnGateExits?.supervisor;
+    if (exitSupervisor !== undefined) supervisors.add(exitSupervisor);
+    for (const supervisor of supervisors) {
+      if (supervisor.cleanup === undefined) continue;
       try {
         await supervisor.cleanup();
       } catch (error) {
@@ -604,6 +627,21 @@ async function runSlotCore(
   let egressLost: string | null = null;
   let egressLoginRejected = false;
   const vpnGateSupervisor = options.egress?.vpnGate?.supervisor;
+  const vpnGateExitSource: VpnGateExitSource | null = (() => {
+    if (options.vpnGateExits !== undefined && options.vpnGateExits !== null) {
+      return options.vpnGateExits;
+    }
+    const egressVpnGate = options.egress?.vpnGate;
+    if (egressVpnGate === undefined || egressVpnGate === null) return null;
+    const candidate = egressVpnGate.supervisor as unknown as Partial<
+      VpnGateExitSource["supervisor"]
+    >;
+    if (typeof candidate.acquireUsExit !== "function") return null;
+    return {
+      provider: egressVpnGate.provider,
+      supervisor: egressVpnGate.supervisor as unknown as VpnGateExitSource["supervisor"],
+    };
+  })();
   if (
     egressSelection.kind === "vpngate" &&
     egressSelection.tunnel !== undefined &&
@@ -748,6 +786,7 @@ async function runSlotCore(
   let budgetHit = false;
   let hostingBanned = false;
   const heldP2pExits = new Map<string, HeldP2pExit>();
+  const heldVpnGateExits = new Map<string, HeldVpnGateExit>();
   const exitFill = {
     abort: null as AbortController | null,
     task: null as Promise<void> | null,
@@ -828,20 +867,25 @@ async function runSlotCore(
   let gatewayNullReason: GatewayNullReason = "tunnel-not-published";
   let tunnelPublished = false;
 
-  /** P2P Exits this Slot holds that still count as leasable supply. */
-  const heldLiveP2pExits = (): ExitRecord[] =>
-    [...heldP2pExits.values()]
+  /** P2P and VPN Gate Exits this Slot holds that still count as leasable supply. */
+  const heldLiveExitFillExits = (): ExitRecord[] => [
+    ...[...heldP2pExits.values()]
       .filter((held) => held.record.live === true)
-      .map((held) => held.record);
+      .map((held) => held.record),
+    ...[...heldVpnGateExits.values()]
+      .filter((held) => held.record.live === true)
+      .map((held) => held.record),
+  ];
 
   const totals = () => {
     const snapshots = builders.map((builder) => builder.snapshot());
-    const p2p = heldLiveP2pExits();
+    const exitFillHeld = heldLiveExitFillExits();
     return {
-      leasable: snapshots.reduce((total, snap) => total + snap.leasable, 0) + p2p.length,
+      leasable:
+        snapshots.reduce((total, snap) => total + snap.leasable, 0) + exitFillHeld.length,
       uniqueIps: new Set([
         ...snapshots.flatMap((snap) => snap.exits.map((exit) => exit.ip)),
-        ...p2p.map((exit) => exit.ip),
+        ...exitFillHeld.map((exit) => exit.ip),
       ]).size,
       changesSpent: snapshots.reduce((total, snap) => total + snap.changesSpent, 0),
     };
@@ -972,6 +1016,12 @@ async function runSlotCore(
       // fresh CONNECT with the server-side credentials the Slot validated.
       dials.set(held.identity, (target) => connectViaProxy(proxy, target));
     }
+    for (const held of heldVpnGateExits.values()) {
+      const proxy = held.tunnel.proxy;
+      // A VPN Gate Exit dials through its node-local loopback SOCKS endpoint,
+      // keyed by the credential-free vpngate:<HostName> identity.
+      dials.set(held.identity, (target) => connectViaProxy(proxy, target));
+    }
     return dials;
   };
 
@@ -981,6 +1031,14 @@ async function runSlotCore(
     for (const builder of builders) {
       for (const exit of builder.snapshot().exits) ips.add(exit.ip);
     }
+    return ips;
+  };
+
+  /** P2P and VPN Gate Exit IPs held in this Slot, for duplicate refusal. */
+  const heldExitFillIps = (): Set<string> => {
+    const ips = new Set<string>();
+    for (const held of heldP2pExits.values()) ips.add(held.record.ip);
+    for (const held of heldVpnGateExits.values()) ips.add(held.record.ip);
     return ips;
   };
 
@@ -1419,10 +1477,44 @@ async function runSlotCore(
     }
   };
 
+  /** Refresh one held VPN Gate Exit's registry record while the Slot holds it. */
+  const vpnGateRecordForRegistry = (held: HeldVpnGateExit, now: number): ExitRecord => {
+    const record: ExitRecord = {
+      ...held.record,
+      probeOk: true,
+      probeFailure: null,
+      lastProbeAt: now,
+      probeExpiresAt: now + p2pProbeExpiryWindow(),
+      live: true,
+      lastSeen: now,
+    };
+    held.record = record;
+    held.settledProbeAt = now;
+    return record;
+  };
+
+  const settleVpnGateExits = async (force = false): Promise<void> => {
+    if (options.registry === undefined) return;
+    const now = Date.now();
+    for (const held of heldVpnGateExits.values()) {
+      if (!force && held.settledProbeAt !== null) continue;
+      const record = vpnGateRecordForRegistry(held, now);
+      try {
+        const result = await options.registry.register(record);
+        if (result.status === "shadowed") {
+          log(`registry: VPN Gate ${held.identity} shadowed — keeping it held locally`);
+        }
+      } catch (error) {
+        log(`registry: register ${held.identity} failed (${(error as Error).message})`);
+      }
+    }
+  };
+
   const settle = async (force = false): Promise<number> => {
     let dropped = 0;
     for (const builder of builders) dropped += await settleBuilder(builder, force);
     await settleP2pExits(force);
+    if (force) await settleVpnGateExits(true);
     return dropped;
   };
 
@@ -1718,6 +1810,105 @@ async function runSlotCore(
     return true;
   };
 
+  /**
+   * Register one qualifying VPN Gate US exit on the Slot Gateway and Pool
+   * registry. The dialer enters `heldVpnGateExits` before the publish so a
+   * Lease issued in the same turn finds the vpngate:<HostName> entry.
+   */
+  const registerVpnGateExit = async (qualified: ExitFillQualified): Promise<boolean> => {
+    if (exitFill.stopped) return false;
+    const vpnGate = qualified.vpnGate;
+    if (vpnGate === undefined) return false;
+    const now = Date.now();
+    const expiryWindow = probeInterval > 0 ? probeInterval * 2 : 60_000;
+    const record = buildVpnGateExitRecord({
+      qualified,
+      slot: slotName,
+      bucket: bucket.clientIp,
+      probeExpiresAt: now + expiryWindow,
+      now,
+    });
+    const identity = exitIdentity(record);
+    if (identity.toLowerCase() !== vpnGate.identity.toLowerCase()) {
+      log(`exit-fill vpngate ${vpnGate.identity} verdict=invalid-node detail="identity mismatch"`);
+      return false;
+    }
+    if (
+      egressIdentity !== null &&
+      egressIdentity.toLowerCase() === identity.toLowerCase()
+    ) {
+      log(
+        `exit-fill vpngate ${identity} verdict=egress-node ` +
+          `detail="VPN Gate node is this Slot's active egress"`,
+      );
+      return false;
+    }
+    if (heldVpnGateExits.has(identity)) return false;
+    for (const held of heldP2pExits.values()) {
+      if (held.record.ip === record.ip) {
+        log(
+          `exit-fill vpngate ${identity} verdict=duplicate-ip ` +
+            `detail="echoed exit IP ${record.ip} duplicates a P2P Exit held by the slot"`,
+        );
+        return false;
+      }
+    }
+    for (const held of heldVpnGateExits.values()) {
+      if (
+        held.record.ip === record.ip ||
+        held.identity.toLowerCase() === identity.toLowerCase()
+      ) {
+        log(
+          `exit-fill vpngate ${identity} verdict=duplicate-ip ` +
+            `detail="echoed exit IP ${record.ip} duplicates a VPN Gate Exit held by the slot"`,
+        );
+        return false;
+      }
+    }
+    if (options.registry !== undefined) {
+      try {
+        const result = await options.registry.register(record);
+        if (result.status === "shadowed") {
+          log(
+            `exit-fill vpngate ${identity} verdict=duplicate-ip ` +
+              `detail="registry shadowed it with an existing Exit on IP ${record.ip}"`,
+          );
+          return false;
+        }
+      } catch (error) {
+        log(`registry: register ${identity} failed (${(error as Error).message})`);
+        return false;
+      }
+    }
+    if (exitFill.stopped) {
+      if (options.registry !== undefined) {
+        await unregisterExit(
+          { ip: record.ip, port: record.port, slot: slotName, identity },
+          identity,
+        );
+      }
+      return false;
+    }
+    heldVpnGateExits.set(identity, {
+      identity,
+      record,
+      tunnel: vpnGate.tunnel,
+      node: vpnGate.node,
+      settledProbeAt: null,
+    });
+    log(
+      `exit-fill: holding ${identity} ip=${record.ip} ` +
+        `tunnel=${vpnGate.tunnel.proxy.host}:${vpnGate.tunnel.proxy.port}`,
+    );
+    await publish();
+    return true;
+  };
+
+  const registerQualifiedExit = (qualified: ExitFillQualified): Promise<boolean> =>
+    qualified.vpnGate !== undefined
+      ? registerVpnGateExit(qualified)
+      : registerP2pExit(qualified);
+
   /** Resolve the Runner's own egress IPs used to reject duplicate P2P Exits. */
   const resolveOwnIps = async (): Promise<Set<string>> => {
     const ownIps = new Set<string>();
@@ -1748,10 +1939,16 @@ async function runSlotCore(
       return;
     }
     const client = options.exitFillPool ?? null;
-    if (client === null) {
+    if (client === null && vpnGateExitSource === null) {
       exitFill.wanted = false;
       return;
     }
+    const passClient: ExitFillCandidateClient = client ?? {
+      async fetchExitFillCandidates() {
+        return { records: [], cooling: [] };
+      },
+      async reportVerdicts() {},
+    };
     exitFill.wanted = false;
     const controller = new AbortController();
     exitFill.abort = controller;
@@ -1766,14 +1963,24 @@ async function runSlotCore(
           exitFill.wanted = false;
           if (exitFill.stopped || controller.signal.aborted) return;
           const outcome = await runExitFillPass({
-            client,
+            client: passClient,
             egressProxyKey: egressIdentity,
             echo,
             lookup,
             ownIps,
             heldTuxlerIps,
+            heldExitIps: heldExitFillIps,
             heldProxyKeys: () =>
               new Set([...heldP2pExits.values()].map((held) => formatProxyKey(held.proxy))),
+            ...(vpnGateExitSource === null
+              ? {}
+              : {
+                  vpnGate: {
+                    provider: vpnGateExitSource.provider,
+                    supervisor: vpnGateExitSource.supervisor,
+                    activeEgressIdentity: egressIdentity,
+                  },
+                }),
             ...(options.exitFillFeeds === undefined ? {} : { feeds: options.exitFillFeeds }),
             endpoint,
             timeoutMs: SWEEP_DEFAULT_MAX_PROBE_MS,
@@ -1784,7 +1991,7 @@ async function runSlotCore(
               ? {}
               : { concurrency: options.exitFillConcurrency }),
             signal: controller.signal,
-            onQualified: registerP2pExit,
+            onQualified: registerQualifiedExit,
             log,
           });
           if (outcome.status !== "aborted" && !exitFill.stopped) {
@@ -1836,7 +2043,7 @@ async function runSlotCore(
     if (task !== null) await task;
   };
 
-  /** Abort fill, remove P2P dialers and unregister every held P2P Exit. */
+  /** Abort fill, remove exit dialers and unregister every held P2P/VPN Gate Exit. */
   const releaseP2pExits = async (): Promise<void> => {
     await stopExitFill();
     for (const held of [...heldP2pExits.values()]) {
@@ -1848,6 +2055,28 @@ async function runSlotCore(
         slot: slotName,
         identity: held.identity,
       });
+    }
+    for (const held of [...heldVpnGateExits.values()]) {
+      heldVpnGateExits.delete(held.identity);
+      if (vpnGateExitSource !== null) {
+        try {
+          await vpnGateExitSource.supervisor.release(held.tunnel);
+        } catch (error) {
+          log(
+            `vpngate: release ${held.identity} failed (${(error as Error).message})`,
+          );
+        }
+      }
+      if (options.registry === undefined) continue;
+      await unregisterExit(
+        {
+          ip: held.record.ip,
+          port: held.record.port,
+          slot: slotName,
+          identity: held.identity,
+        },
+        held.identity,
+      );
     }
   };
 

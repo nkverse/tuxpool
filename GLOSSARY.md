@@ -65,8 +65,8 @@ node's address. It is not the **Tunnel** to the **Gateway relay**.
 _Avoid_: tunnel (unqualified), forward
 
 **Exit-fill**:
-The background **runner** step that asks Pool proxy memory first, falls back to **VPN Gate
-nodes** and the sweep feeds, proves **US** consumer-ASN candidates through the IP echo and
+The background **runner** step that tries **VPN Gate nodes** first, then Pool proxy memory and
+the sweep feeds, proves **US** consumer-ASN candidates through the IP echo and
 routing registry, and registers passing **P2P residential exits** and **VPN Gate exits** on
 the **slot**'s **gateway**.
 _Avoid_: proxy sweep, pool fill
