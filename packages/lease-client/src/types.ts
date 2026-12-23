@@ -159,8 +159,25 @@ interface SlotTunnelHealthView extends SlotTunnelHealth {
   stale: boolean;
 }
 
+/** Pool-level auto-spawn reconciliation decision, named for the cockpit. */
+interface AutoSpawnDecisionView {
+  reason: string;
+  desiredAutoSlots: number;
+  liveAutoSlots: number;
+  declaredSlots: number;
+  onlineUsNodes: number;
+  maxTotalSlots: number;
+  tunnelCap: number;
+}
+
 interface SlotView {
   slot: string;
+  /** True for an ephemeral auto slot named `auto-<n>`; absent reads as false. */
+  auto?: boolean;
+  /** True while an auto slot is draining for removal; absent reads as false. */
+  retiring?: boolean;
+  /** The latest pool-level auto-spawn decision, when the snapshot carries it. */
+  autoSpawnDecision?: AutoSpawnDecisionView | null;
   /** Durable operator intent, independent of any runner. */
   desired: "running" | "stopped";
   /** The runner's own egress IP — its bucket. */

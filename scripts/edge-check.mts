@@ -1502,6 +1502,11 @@ async function main(): Promise<void> {
     const duplicate = await putConfig({ ...stored, slots: ["slot-0", "slot-0"] });
     assert.equal(duplicate.status, 400);
     assert.deepEqual(await duplicate.json(), { error: 'duplicate slot name "slot-0"' });
+    const declaredAuto = await putConfig({ ...stored, slots: ["slot-0", "auto-0"] });
+    assert.equal(declaredAuto.status, 400);
+    assert.deepEqual(await declaredAuto.json(), {
+      error: 'invalid slot name "auto-0": must match slot-[a-z0-9-]{1,24}',
+    });
     const badRoots = await putConfig({
       ...stored,
       defaults: { ...stored.defaults, roots: 11 },
@@ -1623,6 +1628,27 @@ async function main(): Promise<void> {
     );
     ok("config save auto-cleans stale slots absent from config");
     staleRunner.ws.close();
+
+    // An ephemeral auto slot connects and appears in the snapshot marked auto,
+    // remaining absent from operator config inventory.
+    const autoRunner = await socket({ role: "runner", slot: "auto-0", runId: "run-auto" });
+    await waitFor(autoRunner.state, (m) => m.type === "hello", "auto runner hello");
+    const withAuto = await waitForSnapshot(
+      (snapshot) => snapshot.slots.some((slot) => slot.slot === "auto-0" && slot.auto === true),
+      "the auto slot with its auto marker",
+    );
+    assert.equal(
+      withAuto.config.slots.includes("auto-0"),
+      false,
+      "the auto slot never enters operator config inventory",
+    );
+    assert.equal(
+      withAuto.slots.find((slot) => slot.slot === "auto-0")?.autoSpawnDecision?.reason,
+      "auto-spawn-seed-missing",
+      "the slot view carries the named auto-spawn reason",
+    );
+    ok("an auto slot appears marked in the snapshot and stays out of config inventory");
+    autoRunner.ws.close();
 
     extraRunner.ws.send(
       JSON.stringify({ type: "ack", id: stopCommand.command.id, ok: true, result: "stopped" }),

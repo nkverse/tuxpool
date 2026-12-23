@@ -288,6 +288,7 @@ export function SlotTable({
         row.countryLabel.toLowerCase().includes(needle) ||
         row.supplyReasonLabel.toLowerCase().includes(needle) ||
         (row.spawnDecisionLabel ?? "").toLowerCase().includes(needle) ||
+        (row.autoSpawnDecisionLabel ?? "").toLowerCase().includes(needle) ||
         row.gatewayLabel.toLowerCase().includes(needle)
       );
     });
@@ -400,9 +401,19 @@ export function SlotTable({
         width: proportional(1, { minWidth: 56 }),
         sortable: true,
         renderCell: row => (
-          <Text weight="semibold" hasTabularNumbers>
-            {row.slot}
-          </Text>
+          <HStack gap={1} vAlign="center">
+            <Text weight="semibold" hasTabularNumbers>
+              {row.slot}
+            </Text>
+            {row.auto ? (
+              <Text
+                type="supporting"
+                color="secondary"
+                data-testid={`slot-auto-marker-${row.slot}`}>
+                auto
+              </Text>
+            ) : null}
+          </HStack>
         ),
       },
       runtime: {
@@ -672,6 +683,9 @@ export function SlotTable({
                 <Text hasTabularNumbers>{activeRow.deadlineLabel}</Text>
               </MetadataListItem>
             )}
+            <MetadataListItem label="Kind">
+              <Text data-testid="slot-detail-kind">{activeRow.kindLabel}</Text>
+            </MetadataListItem>
             <MetadataListItem label="Desired">
               <Text data-testid={`desired-${activeRow.slot}`}>
                 {activeRow.desired}
@@ -730,6 +744,11 @@ export function SlotTable({
             <MetadataListItem label="Spawn decision">
               <Text data-testid="slot-detail-spawn-decision">
                 {activeRow.spawnDecisionLabel ?? "—"}
+              </Text>
+            </MetadataListItem>
+            <MetadataListItem label="Auto-spawn">
+              <Text data-testid="slot-detail-auto-spawn">
+                {activeRow.autoSpawnDecisionLabel ?? "—"}
               </Text>
             </MetadataListItem>
             <MetadataListItem label="Fresh yield">

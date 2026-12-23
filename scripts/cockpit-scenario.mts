@@ -319,6 +319,7 @@ let wranglerExit: { code: number | null; signal: string | null } | null = null;
 let wranglerLog = "";
 let stubDispatches = 0;
 let runner: WebSocket | null = null;
+let autoRunner: WebSocket | null = null;
 let consumer: WebSocket | null = null;
 /** The Lease the consumer socket holds, so the browser step can release it. */
 let consumerLease: { id: string; exit: string } | null = null;
@@ -732,6 +733,7 @@ async function stopWrangler(): Promise<void> {
 interface SeedSnapshot {
   slots: {
     slot: string;
+    auto?: boolean;
     runtime: string;
     connected: boolean;
     desired: string;
@@ -858,12 +860,48 @@ async function seedPool(): Promise<void> {
     },
   });
 
+  // Seed one live ephemeral auto slot through the runner socket path: it is
+  // absent from config.slots and carries the auto marker the cockpit shows.
+  const autoTicket = await api<{ ticket: string }>("/v1/ticket", {
+    role: "runner",
+    slot: "auto-0",
+    runId: "scenario-auto-run",
+  });
+  const autoSocket = new WebSocket(
+    `${base.replace(/^http/, "ws")}/v1/socket?ticket=${encodeURIComponent(autoTicket.ticket)}`,
+  );
+  autoRunner = autoSocket;
+  await new Promise<void>((resolve, reject) => {
+    autoSocket.addEventListener("open", () => resolve(), { once: true });
+    autoSocket.addEventListener("error", () => reject(new Error("auto runner socket failed")), {
+      once: true,
+    });
+  });
+  autoSocket.send(
+    JSON.stringify({
+      type: "report",
+      report: {
+        slot: "auto-0",
+        bucket: EXIT.bucket,
+        country: EXIT.country,
+        phase: "holding",
+        leasable: 0,
+        uniqueIps: 0,
+        changesSpent: 0,
+        allowance: 50,
+        runId: "scenario-auto-run",
+        gateway: { host: "127.0.0.1", port: await freePort() },
+      },
+    }),
+  );
+
   // The socket report and the HTTP register reach the same Durable Object; wait
   // until the snapshot the browser will read already has the seeded rows.
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
     const snapshot = await api<SeedSnapshot>("/v1/snapshot");
     const slot = snapshot.slots.find(entry => entry.slot === SLOT);
+    const autoSlot = snapshot.slots.find(entry => entry.slot === "auto-0");
     const exit = snapshot.exits.find(
       entry => entry.ip === EXIT.ip && entry.port === EXIT.port,
     );
@@ -887,6 +925,9 @@ async function seedPool(): Promise<void> {
       slot?.connected === true &&
       slot.runtime === "holding" &&
       slot.tunnelHealth?.onlineUsNodes === 7 &&
+      autoSlot?.auto === true &&
+      autoSlot.connected === true &&
+      autoSlot.runtime === "holding" &&
       exit !== undefined &&
       child !== undefined &&
       p2p !== undefined &&
@@ -1581,6 +1622,41 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     }
   } else {
     await assertSourceSummaryRows();
+  }
+
+  if (!production) {
+    await browserWait(
+      '[data-testid="slot-row-auto-0"]',
+      "the Slots table did not render the auto slot row",
+      20_000,
+    );
+    await browserWait(
+      '[data-testid="slot-auto-marker-auto-0"]',
+      "the auto slot row is missing its auto marker",
+      20_000,
+    );
+    assert.equal(
+      (await browserText('[data-testid="slot-auto-marker-auto-0"]')).trim().toLowerCase(),
+      "auto",
+      "the auto marker text changed",
+    );
+    await ab(["find", "testid", "slot-row-auto-0", "click"]);
+    await browserWait(
+      '[data-testid="slot-detail-kind"]',
+      "the auto slot inspector did not render its kind",
+      20_000,
+    );
+    assert.equal(
+      (await browserText('[data-testid="slot-detail-kind"]')).trim(),
+      "Auto slot",
+      "the auto slot is not distinguishable in the inspector",
+    );
+    await ab(["find", "testid", `slot-row-${SLOT}`, "click"]);
+    await browserWait(
+      `[data-testid="desired-${SLOT}"]`,
+      "the inspector did not return to the declared slot",
+      20_000,
+    );
   }
 
   }
@@ -3513,6 +3589,11 @@ async function cleanupAll(): Promise<string[]> {
   if (runner !== null) {
     runner.close();
     runner = null;
+  }
+
+  if (autoRunner !== null) {
+    autoRunner.close();
+    autoRunner = null;
   }
 
   if (consumer !== null) {

@@ -626,6 +626,13 @@ test("dispatch inputs carry effective settings and their source", () => {
   });
 });
 
+test("dispatch inputs pass an auto slot name through without the declared prefix convention", () => {
+  const defaults = defaultPoolConfig(0).defaults;
+  const inputs = buildDispatchInputs("auto-0", null, null, defaults);
+  assert.equal(inputs.slot, "auto-0");
+  assert.equal(buildDispatchInputs("slot-4", null, null, defaults).slot, "4");
+});
+
 test("the default config carries the documented proxies block", () => {
   assert.deepEqual(defaultPoolConfig(0).proxies, {
     knownGoodTtlMs: 86_400_000,

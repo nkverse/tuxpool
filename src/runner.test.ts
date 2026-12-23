@@ -3145,6 +3145,49 @@ test("drain with a spent Bucket and a below-threshold pool finishes the hold", a
   }
 });
 
+test("drain stops new exit-fill and tunnel acquisition while finishing the hold", async () => {
+  const relay = await refillRelay(0);
+  const inbox = new CommandInbox();
+  const acks: Array<Promise<string>> = [];
+  let exitFillCalls = 0;
+  let queued = false;
+  try {
+    const result = await runSlot({
+      ...refillOptions(relay, {
+        roots: 1,
+        branch: 0,
+        holdMinutes: 0.01,
+        tickMs: 5,
+        probeIntervalMs: 60_000,
+      }),
+      slot: "local",
+      inbox,
+      exitFillPool: {
+        async fetchExitFillCandidates() {
+          exitFillCalls += 1;
+          return { records: [], cooling: [] };
+        },
+        async reportVerdicts() {},
+      },
+      exitFillFeeds: [],
+      report: (report) => {
+        if (queued || report.phase !== "holding") return;
+        queued = true;
+        acks.push(inbox.push(controlCommand("drain")));
+      },
+    });
+    const [ack] = await Promise.all(acks);
+
+    assert.equal(ack, "draining");
+    assert.equal(exitFillCalls, 0, "drain prevents any new exit-fill or tunnel acquisition pass");
+    assert.equal(result.reason, "drained");
+    assert.equal(result.recycle, true);
+    assert.ok(result.leasable >= 1, "the held exits finish the hold");
+  } finally {
+    await relay.close();
+  }
+});
+
 test("stop during a below-threshold hold wins with stop-requested and no recycle", async () => {
   const relay = await refillRelay(10);
   const inbox = new CommandInbox();

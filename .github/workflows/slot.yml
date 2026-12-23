@@ -18,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       slot:
-        description: Slot index (owns its concurrency group)
+        description: Slot index or auto slot name (owns its concurrency group)
         required: true
         default: "0"
       os:
@@ -140,7 +140,7 @@ jobs:
           # The Lease signing key. It is never the pool token: a deployment that
           # omits it publishes no Gateway and fails closed.
           TUXPOOL_LEASE_SECRET: ${{ secrets.TUXPOOL_LEASE_SECRET }}
-          TUXPOOL_SLOT: slot-${{ inputs.slot }}
+          TUXPOOL_SLOT: ${{ startsWith(inputs.slot, 'auto-') && inputs.slot || format('slot-{0}', inputs.slot) }}
           # The outbound tunnel that publishes the Gateway on the relay host. A
           # blank host or user means no tunnel, and the slot publishes no address.
           TUXPOOL_RELAY_HOST: ${{ vars.TUXPOOL_RELAY_HOST }}

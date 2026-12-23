@@ -27,14 +27,19 @@ import {
   validateStartParams,
   withProxyDefaults,
   withSpawnDefaults,
+  workflowSlotName,
   type PoolConfig,
 } from "../pool/config.ts";
 import {
+  autoSlotName,
   decideSpawn,
   deriveFreshYield,
+  desiredAutoSlots,
   effectiveRunnerMinutesReserve,
   emptyRunnerMinutesLedger,
+  evaluateAutoSeed,
   FRESH_YIELD_WINDOW_MS,
+  isAutoSlotName,
   isSupplyHealthy,
   reconcileRunnerMinutes,
   releaseRunnerMinutes,
@@ -42,6 +47,7 @@ import {
   rollRunnerMinutesLedger,
   runnerMinutesView,
   spawnPolicyConfig,
+  type AutoSeedSlotFact,
   type RootYieldObservation,
   type RunnerMinutesLedger,
 } from "../pool/spawn-policy.ts";
@@ -72,6 +78,7 @@ import {
 } from "@tuxpool/protocol/machines";
 
 import type {
+  AutoSpawnDecisionView,
   ChannelHealthView,
   ClientMessage,
   CommandAction,
@@ -232,6 +239,8 @@ interface RuntimeSlotView {
   tunnelHealth: SlotTunnelHealth | null;
   /** The latest spawn decision the pool itself made for this slot; wins over a reported one. */
   poolSpawnDecision: SpawnDecisionView | null;
+  /** Why this ephemeral auto slot is draining for removal; null unless retiring. */
+  autoRetireReason: string | null;
   connectedAt: number | null;
   lastSeen: number;
   runtime: RuntimeState;
@@ -955,6 +964,7 @@ export class PoolObject implements DurableObject {
     const configured = new Set(this.config().slots);
     const retention = Math.max(ttl * 2, SLOT_TTL_MS);
     for (const [slot, view] of Object.entries(this.state.slots)) {
+      if (isAutoSlotName(slot)) continue;
       if (now - view.lastSeen <= retention) continue;
       const intent = this.state.desired[slot]?.state ?? "running";
       const orphanRunning = intent === "running" && !configured.has(slot);
@@ -978,7 +988,7 @@ export class PoolObject implements DurableObject {
     // An orphaned running intent can outlive its view. It would otherwise keep
     // showing as `awaiting-supervisor` forever, so drop it past the same window.
     for (const [slot, entry] of Object.entries(this.state.desired)) {
-      if (configured.has(slot)) continue;
+      if (configured.has(slot) || isAutoSlotName(slot)) continue;
       if (this.state.slots[slot] !== undefined) continue;
       if (entry.state !== "running") continue;
       if (now - entry.updatedAt <= retention) continue;
@@ -1199,6 +1209,7 @@ export class PoolObject implements DurableObject {
       await this.removeSlotEverywhere(slot, issuedBy, now);
     }
     await this.cleanupStaleSlots(issuedBy, now);
+    await this.reconcileAutoSlots(now);
 
     await this.persist();
     this.broadcast();
@@ -1231,7 +1242,9 @@ export class PoolObject implements DurableObject {
     if (this.state.config === null) return false;
     const configured = new Set(this.config().slots);
     const stale = this.staleSlotNames(configured).filter(
-      (slot) => issuedBy !== "alarm" || /^slot-[a-z0-9-]{1,24}$/.test(slot),
+      (slot) =>
+        !isAutoSlotName(slot) &&
+        (issuedBy !== "alarm" || /^slot-[a-z0-9-]{1,24}$/.test(slot)),
     );
     for (const slot of stale) {
       await this.removeSlotEverywhere(slot, issuedBy, now);
@@ -1603,6 +1616,7 @@ export class PoolObject implements DurableObject {
       runnerMinutes: null,
       tunnelHealth: null,
       poolSpawnDecision: null,
+      autoRetireReason: null,
       connectedAt: null,
       lastSeen: now,
       runtime: intent === "stopped" ? "stopped" : "awaiting-supervisor",
@@ -1831,6 +1845,7 @@ export class PoolObject implements DurableObject {
       config: policy,
       holdMinutes: dispatchHoldMinutes,
       reserveMinutes,
+      ...(isAutoSlotName(slot) ? { autoCapacity: true } : {}),
     });
     this.ensureView(slot, now).poolSpawnDecision = decision;
     if (decision.outcome !== "approved") {
@@ -1999,7 +2014,7 @@ export class PoolObject implements DurableObject {
         console.error(`slot-cancel-failed slot=${slot}: invalid run lookup body`);
         return;
       }
-      const workflowSlot = slot.replace(/^slot-/, "");
+      const workflowSlot = workflowSlotName(slot);
       const matching: string[] = [];
       for (const raw of parsed.workflow_runs) {
         if (raw === null || typeof raw !== "object") continue;
@@ -2731,6 +2746,7 @@ export class PoolObject implements DurableObject {
     if (!isEffectivelyLive(record, now)) return false;
     const view = this.state.slots[record.slot];
     if (view === undefined || view.gateway === null) return false;
+    if (view.autoRetireReason !== null) return false;
     if (this.runnerSockets(record.slot).length === 0) return false;
     const proxyKey = exitProxyKey(record);
     if (proxyKey !== null && this.runningEgressProxyKeys().has(proxyKey)) return false;
@@ -2892,8 +2908,9 @@ export class PoolObject implements DurableObject {
       ...Object.keys(this.state.desired),
       ...this.config().slots,
     ]);
+    const autoDecision = this.autoSpawnDecision(now);
     const slots = [...names]
-      .map((slot) => this.slotView(slot, now))
+      .map((slot) => this.slotView(slot, now, autoDecision))
       .sort((a, b) => a.slot.localeCompare(b.slot));
     const connected = slots.filter((slot) => slot.connected);
     const leases = this.state.leases
@@ -2975,7 +2992,11 @@ export class PoolObject implements DurableObject {
   }
 
   /** A runtime view, or an intent-only slot when no runner has reported yet. */
-  private slotView(slot: string, now: number): SlotView {
+  private slotView(
+    slot: string,
+    now: number,
+    autoSpawnDecision: AutoSpawnDecisionView | null = null,
+  ): SlotView {
     const intent = this.state.desired[slot];
     const desired = intent?.state ?? "running";
     const view = this.state.slots[slot];
@@ -2985,6 +3006,9 @@ export class PoolObject implements DurableObject {
       const presentation = runtimePresentation(runtime);
       return {
         slot,
+        auto: isAutoSlotName(slot),
+        retiring: false,
+        autoSpawnDecision,
         desired,
         bucket: null,
         egressProxyKey: null,
@@ -3039,6 +3063,9 @@ export class PoolObject implements DurableObject {
         : { ...view.channel, status: "disconnected", retrying: false, nextRetryAt: null };
     return {
       slot: view.slot,
+      auto: isAutoSlotName(view.slot),
+      retiring: view.autoRetireReason !== null,
+      autoSpawnDecision,
       desired,
       bucket: view.bucket,
       egressProxyKey: view.egressProxyKey,
@@ -3198,6 +3225,260 @@ export class PoolObject implements DurableObject {
     }
   }
 
+  // --- auto slots ---------------------------------------------------------
+
+  /** Every auto slot name currently held in runtime or intent state. */
+  private autoSlotNames(): string[] {
+    const names = new Set<string>();
+    for (const slot of Object.keys(this.state.slots)) {
+      if (isAutoSlotName(slot)) names.add(slot);
+    }
+    for (const slot of Object.keys(this.state.desired)) {
+      if (isAutoSlotName(slot)) names.add(slot);
+    }
+    for (const slot of this.slotActors.keys()) {
+      if (isAutoSlotName(slot)) names.add(slot);
+    }
+    return [...names].sort((left, right) => {
+      const leftIndex = Number(left.slice("auto-".length));
+      const rightIndex = Number(right.slice("auto-".length));
+      return leftIndex - rightIndex || left.localeCompare(right);
+    });
+  }
+
+  /** The next free auto slot name, reusing a removed index's clear name. */
+  private nextAutoSlotName(): string {
+    const used = new Set(this.autoSlotNames());
+    for (let index = 0; ; index += 1) {
+      const name = autoSlotName(index);
+      if (!used.has(name)) return name;
+    }
+  }
+
+  /** Whether an auto slot has a live runner or an outstanding dispatch window. */
+  private autoSlotAlive(slot: string, now: number): boolean {
+    if (this.runnerSockets(slot).length > 0) return true;
+    const view = this.state.slots[slot];
+    return (
+      view !== undefined &&
+      view.runtime === "awaiting-supervisor" &&
+      view.deadlineAt !== null &&
+      view.deadlineAt > now
+    );
+  }
+
+  /** The seed facts for one declared slot's fresh inventory report. */
+  private seedFacts(declaredSlots: readonly string[], now: number): AutoSeedSlotFact[] {
+    return declaredSlots.map((slot) => {
+      const view = this.state.slots[slot];
+      const intent = this.state.desired[slot]?.state ?? "running";
+      return {
+        declared: true,
+        desiredRunning: intent === "running",
+        connected: view?.connected === true && this.runnerSockets(slot).length > 0,
+        tunnelHealth:
+          view === undefined || view.tunnelHealth === null
+            ? null
+            : tunnelHealthView(view.tunnelHealth, view.lastSeen, now),
+        lastSeen: view?.lastSeen ?? 0,
+      };
+    });
+  }
+
+  private autoSpawnDecision(now: number): AutoSpawnDecisionView {
+    const config = this.config();
+    const effective = this.effectiveDefaults();
+    const seed = evaluateAutoSeed(this.seedFacts(config.slots, now), now);
+    const demand = desiredAutoSlots({
+      autoSpawnEnabled: effective.autoSpawnEnabled.value,
+      seedFresh: seed.status === "fresh",
+      seedReason:
+        seed.status === "missing" || seed.status === "stale" || seed.status === "stopped"
+          ? seed.status
+          : undefined,
+      declaredSlotCount: config.slots.length,
+      onlineUsNodes: seed.onlineUsNodes,
+      vpnTunnelCap: effective.vpnTunnelCap.value,
+      maxTotalSlots: effective.maxTotalSlots.value,
+    });
+    return {
+      reason: demand.reason,
+      desiredAutoSlots: demand.desiredAutoSlots,
+      liveAutoSlots: this.autoSlotNames().length,
+      declaredSlots: config.slots.length,
+      onlineUsNodes: seed.onlineUsNodes,
+      maxTotalSlots: effective.maxTotalSlots.value,
+      tunnelCap: effective.vpnTunnelCap.value,
+    };
+  }
+
+  /** The spawn-decision shape recorded on an auto slot drained for removal. */
+  private autoRetireDecision(
+    reason: string,
+    slot: string,
+    now: number,
+  ): SpawnDecisionView {
+    const config = this.config();
+    const effective = this.effectiveDefaults();
+    const policy = spawnPolicyConfig(config.defaults, effective.maxTotalSlots.value);
+    return {
+      outcome: "refused",
+      reason,
+      concurrentRunners: this.concurrentRunnerCount(now, slot),
+      baselineConcurrentRunners: policy.baselineConcurrentRunners,
+      maxConcurrentRunners: policy.maxConcurrentRunners,
+      inventory: this.snapshot().counts.leasable,
+      demand: this.totalDemand(),
+    };
+  }
+
+  /**
+   * Reconcile ephemeral auto slots from the fresh seed inventory: create and
+   * dispatch up to the desired count through the same workflow path as declared
+   * slots, and gracefully drain surplus slots (stop new leases, keep existing
+   * leases and the hold, remove after the runner and leases finish). Declared
+   * slots are never touched here.
+   */
+  private async reconcileAutoSlots(
+    now: number,
+    justLost: ReadonlySet<string> = new Set(),
+  ): Promise<boolean> {
+    const config = this.config();
+    const effective = this.effectiveDefaults();
+    const seed = evaluateAutoSeed(this.seedFacts(config.slots, now), now);
+    const demand = desiredAutoSlots({
+      autoSpawnEnabled: effective.autoSpawnEnabled.value,
+      seedFresh: seed.status === "fresh",
+      seedReason:
+        seed.status === "missing" || seed.status === "stale" || seed.status === "stopped"
+          ? seed.status
+          : undefined,
+      declaredSlotCount: config.slots.length,
+      onlineUsNodes: seed.onlineUsNodes,
+      vpnTunnelCap: effective.vpnTunnelCap.value,
+      maxTotalSlots: effective.maxTotalSlots.value,
+    });
+
+    const allNames = this.autoSlotNames();
+    const retiring: string[] = [];
+    const serving: string[] = [];
+    for (const slot of allNames) {
+      const view = this.state.slots[slot];
+      if (view?.autoRetireReason != null) retiring.push(slot);
+      else serving.push(slot);
+    }
+    const wanted = new Set(serving.slice(0, demand.desiredAutoSlots));
+    const scaleDownReason =
+      demand.desiredAutoSlots === 0 ? demand.reason : "auto-spawn-surplus";
+    let changed = false;
+
+    for (const slot of serving) {
+      if (wanted.has(slot)) continue;
+      const view = this.ensureView(slot, now);
+      if (
+        view.autoRetireReason !== scaleDownReason ||
+        view.poolSpawnDecision?.reason !== scaleDownReason ||
+        view.poolSpawnDecision?.outcome !== "refused"
+      ) {
+        view.autoRetireReason = scaleDownReason;
+        view.poolSpawnDecision = this.autoRetireDecision(scaleDownReason, slot, now);
+        changed = true;
+      }
+    }
+    if (demand.desiredAutoSlots === 0) {
+      for (const slot of retiring) {
+        const view = this.state.slots[slot];
+        if (view === undefined) continue;
+        if (
+          view.autoRetireReason !== demand.reason ||
+          view.poolSpawnDecision?.reason !== demand.reason ||
+          view.poolSpawnDecision?.outcome !== "refused"
+        ) {
+          view.autoRetireReason = demand.reason;
+          view.poolSpawnDecision = this.autoRetireDecision(demand.reason, slot, now);
+          changed = true;
+        }
+      }
+    }
+
+    const retiringNow = allNames.filter((slot) => {
+      const view = this.state.slots[slot];
+      return !wanted.has(slot) || view?.autoRetireReason != null;
+    });
+    for (const slot of retiringNow) {
+      const view = this.state.slots[slot];
+      if (view === undefined) {
+        if (this.state.desired[slot] !== undefined) {
+          await this.removeSlotEverywhere(slot, "alarm", now);
+          changed = true;
+        }
+        continue;
+      }
+      if (this.runnerSockets(slot).length > 0) {
+        const runtime = this.slotStateFor(slot, now).runtime;
+        const pendingDrain = this.state.commands.some(
+          (command) =>
+            command.slot === slot &&
+            command.action === "drain" &&
+            (command.status === "queued" || command.status === "delivered"),
+        );
+        if ((runtime === "building" || runtime === "holding") && !pendingDrain) {
+          const command = await this.command({ action: "drain", slot }, "alarm");
+          if (command.status !== "failed") changed = true;
+        }
+        continue;
+      }
+      const activeLease = this.state.leases.some(
+        (lease) => lease.slot === slot && lease.expiresAt > now,
+      );
+      if (activeLease) continue;
+      await this.removeSlotEverywhere(slot, "alarm", now);
+      changed = true;
+    }
+
+    const wantedNow = allNames.filter((slot) => {
+      const view = this.state.slots[slot];
+      return wanted.has(slot) && view?.autoRetireReason == null;
+    });
+    for (const slot of wantedNow) {
+      const intent = this.state.desired[slot]?.state ?? "running";
+      if (intent !== "running") continue;
+      if (this.autoSlotAlive(slot, now)) continue;
+      if (justLost.has(slot)) continue;
+      if (!this.canDispatch()) continue;
+      await this.command({ action: "start", slot }, "alarm");
+    }
+
+    if (this.canDispatch()) {
+      const totalAutoNow = this.autoSlotNames().length;
+      const wantedCount = allNames.filter((slot) => wanted.has(slot)).length;
+      const createCount = Math.min(
+        Math.max(0, demand.desiredAutoSlots - wantedCount),
+        Math.max(0, effective.maxTotalSlots.value - config.slots.length - totalAutoNow),
+      );
+      for (let index = 0; index < createCount; index += 1) {
+        const slot = this.nextAutoSlotName();
+        delete this.state.removedSlots[slot];
+        this.setDesired(slot, "running", now);
+        this.ensureView(slot, now, {
+          runtime: "awaiting-supervisor",
+          runtimeSince: now,
+          deadlineAt: null,
+          autoRetireReason: null,
+          lastSeen: now,
+        });
+        changed = true;
+        await this.command({ action: "start", slot }, "alarm");
+      }
+    }
+
+    if (changed) {
+      await this.persist();
+      this.broadcast();
+    }
+    return changed;
+  }
+
   // --- alarm --------------------------------------------------------------
 
   async alarm(): Promise<void> {
@@ -3228,7 +3509,7 @@ export class PoolObject implements DurableObject {
           evidence = await this.liveGitHubRuns();
           evidenceRead = true;
         }
-        const workflowSlot = slot.replace(/^slot-/, "");
+        const workflowSlot = workflowSlotName(slot);
         const liveRun = evidence?.some((run) => isSlotRunAlive(run, workflowSlot));
         if (liveRun) {
           // A live GitHub run proves provisioning, however slow: at the
@@ -3299,6 +3580,7 @@ export class PoolObject implements DurableObject {
     // Replace dead slots last: a loss that just landed is visible in the
     // snapshot above before a retry takes the slot back to awaiting-supervisor.
     await this.reconcileDeadSlots(now, justLost);
+    await this.reconcileAutoSlots(now, justLost);
     // Persist already re-arms; this covers the no-change case too.
     await this.armAlarm();
   }
@@ -3523,6 +3805,10 @@ function migrateSlot(
     runnerMinutes: readRunnerMinutes(record.runnerMinutes),
     tunnelHealth: readTunnelHealth(record.tunnelHealth),
     poolSpawnDecision: readSpawnDecision(record.poolSpawnDecision),
+    autoRetireReason:
+      typeof record.autoRetireReason === "string" && record.autoRetireReason !== ""
+        ? record.autoRetireReason
+        : null,
     connectedAt: typeof record.connectedAt === "number" ? record.connectedAt : null,
     lastSeen: typeof record.lastSeen === "number" ? record.lastSeen : now,
     runtime,

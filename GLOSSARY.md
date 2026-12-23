@@ -10,7 +10,8 @@ _Avoid_: worker, node, agent
 
 **Auto slot**:
 An ephemeral **slot**, named `auto-<n>`, that the **pool** creates, drains and removes to
-cover exit capacity beyond the operator-declared **slots**.
+cover exit capacity beyond the operator-declared **slots**. It is absent from operator config
+inventory and marked as an auto slot in the **pool** snapshot and cockpit.
 _Avoid_: dynamic slot, extra runner, worker
 
 **Auto-spawn**:
