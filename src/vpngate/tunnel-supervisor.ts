@@ -181,7 +181,7 @@ export interface VpnTunnelSupervisorOptions {
   /** Directory for per-tunnel temp configs; defaults to the OS temp directory. */
   tempRoot?: string;
   /** SOCKS CONNECT target used to prove the tunnel carries a request. */
-  readinessTarget?: { host: string; port: number };
+  readinessTarget?: { host: string; port: number; path?: string };
   /** Total readiness window; defaults to 20 s. */
   readinessTimeoutMs?: number;
   /** Wait between readiness attempts; defaults to 250 ms. */
@@ -284,8 +284,9 @@ const SIGNAL_NUMBERS: Record<VpnTunnelSignal, number> = {
   SIGINT: 2,
   SIGTERM: 15,
 };
-const DEFAULT_READINESS_HOST = "api.ipify.org";
+const DEFAULT_READINESS_HOST = "1.1.1.1";
 const DEFAULT_READINESS_PORT = 80;
+const DEFAULT_READINESS_PATH = "/cdn-cgi/trace";
 const DEFAULT_READINESS_TIMEOUT_MS = 20_000;
 const DEFAULT_READINESS_RETRY_MS = 250;
 const DEFAULT_READINESS_ATTEMPT_TIMEOUT_MS = 3_000;
@@ -451,7 +452,7 @@ export class VpnTunnelSupervisor {
   private readonly log: (line: string) => void;
   private readonly now: () => number;
   private readonly tempRoot: string;
-  private readonly readinessTarget: { host: string; port: number };
+  private readonly readinessTarget: { host: string; port: number; path: string };
   private readonly readinessTimeoutMs: number;
   private readonly readinessRetryMs: number;
   private readonly readinessAttemptTimeoutMs: number;
@@ -487,9 +488,10 @@ export class VpnTunnelSupervisor {
     this.log = options.log ?? (() => {});
     this.now = options.now ?? Date.now;
     this.tempRoot = options.tempRoot ?? os.tmpdir();
-    this.readinessTarget = options.readinessTarget ?? {
-      host: DEFAULT_READINESS_HOST,
-      port: DEFAULT_READINESS_PORT,
+    this.readinessTarget = {
+      host: options.readinessTarget?.host ?? DEFAULT_READINESS_HOST,
+      port: options.readinessTarget?.port ?? DEFAULT_READINESS_PORT,
+      path: options.readinessTarget?.path ?? DEFAULT_READINESS_PATH,
     };
     this.readinessTimeoutMs = positiveOr(
       options.readinessTimeoutMs,
@@ -1535,15 +1537,21 @@ export class VpnTunnelSupervisor {
         raw += chunk.toString("utf8");
         const split = raw.indexOf("\r\n\r\n");
         if (split === -1) return;
-        const body = raw.slice(split + 4).trim();
-        if (net.isIP(body) === 0) return;
-        if (body === expectedIp.trim()) {
+        const body = raw.slice(split + 4);
+        const trace = /(?:^|\n)ip=([^\s]+)/.exec(body);
+        const observed = trace !== null && net.isIP(trace[1]!.trim()) !== 0
+          ? trace[1]!.trim()
+          : net.isIP(body.trim()) !== 0
+            ? body.trim()
+            : null;
+        if (observed === null) return;
+        if (observed === expectedIp.trim()) {
           succeed();
           return;
         }
         fail(
           new Error(
-            `readiness echo returned ${body}, not the VPN Gate node address ${expectedIp}`,
+            `readiness echo returned ${observed}, not the VPN Gate node address ${expectedIp}`,
           ),
         );
       };
@@ -1560,7 +1568,7 @@ export class VpnTunnelSupervisor {
       socket.once("end", onEnd);
       socket.once("close", onClose);
       socket.write(
-        `GET / HTTP/1.0\r\nHost: ${this.readinessTarget.host}\r\nConnection: close\r\n\r\n`,
+        `GET ${this.readinessTarget.path} HTTP/1.0\r\nHost: ${this.readinessTarget.host}\r\nConnection: close\r\n\r\n`,
       );
     });
   }
