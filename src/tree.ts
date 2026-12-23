@@ -32,7 +32,7 @@ import type { ChangeRequest } from "./tuxler/change.ts";
 import { IpLedger } from "./ip-ledger.ts";
 import { HOME_SUPPLY_KEY, SupplyTracker } from "./supply.ts";
 import { MAX_BRANCH } from "./limits.ts";
-import type { BucketDayCounter } from "./pool/protocol.ts";
+import { exitIdentity, type BucketDayCounter } from "./pool/protocol.ts";
 
 /** Distinguishes builder instances in the ledger's owner ids. */
 let treeSequence = 0;
@@ -848,7 +848,7 @@ export class TreeBuilder {
       const path =
         resolve === undefined ? chain : chain.map((hop) => resolve(hop.host, hop.port));
       dials.set(
-        `${node.ip}:${exit.port}`,
+        exitIdentity({ ip: node.ip, port: exit.port, source: "tuxler" }),
         exitTunnelDialer({
           relayHosts: [exit.host],
           exitPort: exit.port,

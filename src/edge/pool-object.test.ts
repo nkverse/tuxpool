@@ -15,6 +15,8 @@ import { defaultPoolConfig, type PoolConfig } from "../pool/config.ts";
 import {
   LEASE_TOKEN_VERSION,
   MAX_LEASE_TOKEN_BYTES,
+  exitIdentity,
+  parseExitIdentity,
   signLeaseToken,
   verifyLeaseToken,
   type CommandRecord,
@@ -2556,6 +2558,7 @@ test("an expired probe cannot win a duplicate", async () => {
     country: "US",
     city: null,
     slot: "slot-old",
+    source: "tuxler",
     bucket: "203.0.113.9",
     live: true,
     probeOk: true,
@@ -2573,6 +2576,7 @@ test("an expired probe cannot win a duplicate", async () => {
     country: "US",
     city: null,
     slot: "slot-new",
+    source: "tuxler",
     bucket: "203.0.113.9",
     live: false,
     probeOk: true,
@@ -2652,10 +2656,10 @@ test("an old record with no probe fields loads unverified", async () => {
   assert.equal((await pool.list())[0]?.live, false);
 });
 
-test("the snapshot reports schema 8", () => {
+test("the snapshot reports schema 9", () => {
   const fake = fakeContext(undefined);
   const pool = new PoolObject(fake.ctx, env as never);
-  assert.equal(pool.snapshot().schema, 8);
+  assert.equal(pool.snapshot().schema, 9);
 });
 
 test("register refuses a record without a relay host and stores nothing", async () => {
@@ -3078,7 +3082,7 @@ test("a consumer demand receives one signed Lease per live Exit and the snapshot
     "two Leases from one Slot are unique under (host, port, username)",
   );
 
-  assert.equal(snapshot.schema, 8);
+  assert.equal(snapshot.schema, 9);
   assert.equal(snapshot.leases.length, 2);
   assert.equal(snapshot.counts.leased, 2);
   assert.deepEqual(
@@ -6452,4 +6456,266 @@ test("alarm reconcile auto-cleans stale slots absent from config without another
     }),
     true,
   );
+});
+
+// ---------------------------------------------------------------------------
+// Source-labeled Exits and namespaced P2P identities (free-residential-exits 01).
+// ---------------------------------------------------------------------------
+
+test("a p2p residential Exit registers without a Tuxler relay chain, stays live on probe evidence and leases on its namespaced identity", async () => {
+  const consumer = consumerSocket("consumer-p2p");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {});
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  const response = await pool.fetch(
+    registerRequest({
+      ip: "198.51.100.50",
+      port: 1080,
+      slot: "slot-a",
+      source: "p2p-residential",
+      protocol: "socks5",
+      host: "proxy.example.test",
+      feed: "stormsia",
+      country: "United States",
+      city: null,
+      bucket: "203.0.113.9",
+      live: true,
+      requestedCountry: "US",
+      relayCountryIso: "US",
+      registryCountry: "US",
+      probedCountry: "US",
+      probedIp: "198.51.100.50",
+      probeOk: true,
+      lastProbeAt: NOW,
+      probeExpiresAt: NOW + MINUTE,
+      firstSeen: NOW,
+      lastSeen: NOW,
+      username: "secret-user",
+      password: "secret-pass",
+    }),
+  );
+  assert.equal(response.status, 200);
+
+  const snapshot = pool.snapshot();
+  const exit = snapshot.exits.find((record) => record.ip === "198.51.100.50");
+  assert.equal(exit?.source, "p2p-residential");
+  assert.equal(exit?.feed, "stormsia");
+  assert.equal(exit?.protocol, "socks5");
+  assert.equal(exit?.host, "proxy.example.test");
+  assert.equal(exit?.live, true, "probe evidence without a relay chain still proves liveness");
+  assert.equal(exit !== undefined ? exitIdentity(exit) : "", "p2p:socks5:proxy.example.test:1080");
+
+  const lease = snapshot.leases[0];
+  assert.equal(lease?.source, "p2p-residential");
+  assert.equal(lease?.feed, "stormsia");
+  assert.equal(lease?.exit, "p2p:socks5:proxy.example.test:1080");
+  assert.equal(lease?.exitIp, "198.51.100.50");
+  assert.deepEqual(parseExitIdentity(lease?.exit ?? ""), {
+    source: "p2p-residential",
+    protocol: "socks5",
+    host: "proxy.example.test",
+    port: 1080,
+  });
+  assert.equal(sentLeases(consumer)[0]?.source, "p2p-residential");
+  assert.equal(sentLeases(consumer)[0]?.feed, "stormsia");
+  const claims = await verifyLeaseToken(env.LEASE_SECRET, sentLeases(consumer)[0]?.password ?? "", {
+    slot: "slot-a",
+    exits: new Set([lease?.exit ?? ""]),
+    username: sentLeases(consumer)[0]?.username ?? "",
+  });
+  assert.equal(claims?.lease, lease?.id);
+
+  const serialized = JSON.stringify(snapshot);
+  assert.ok(serialized.includes("stormsia"), "the feed attribution reaches the snapshot");
+  assert.equal(serialized.includes("secret-user"), false, "credentials never reach the snapshot");
+  assert.equal(serialized.includes("secret-pass"), false, "credentials never reach the snapshot");
+});
+
+test("a P2P identity and a Tuxler identity for the same IP and port coexist in leases and unregister by identity", async () => {
+  const consumer = consumerSocket("consumer-both");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {});
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 2 }),
+  );
+
+  const tuxlerResponse = await pool.fetch(
+    registerRequest(
+      liveRecord({
+        ip: "198.51.100.60",
+        port: 30_060,
+        slot: "slot-a",
+        firstSeen: NOW,
+        lastSeen: NOW,
+      }),
+    ),
+  );
+  assert.equal(tuxlerResponse.status, 200);
+  const p2pResponse = await pool.fetch(
+    registerRequest({
+      ip: "198.51.100.60",
+      port: 30_060,
+      slot: "slot-a",
+      source: "p2p-residential",
+      protocol: "http",
+      host: "proxy.example.test",
+      feed: "monosans",
+      country: "United States",
+      city: null,
+      bucket: "203.0.113.9",
+      live: true,
+      requestedCountry: "US",
+      relayCountryIso: "US",
+      registryCountry: "US",
+      probedCountry: "US",
+      probedIp: "198.51.100.60",
+      probeOk: true,
+      lastProbeAt: NOW,
+      probeExpiresAt: NOW + MINUTE,
+      firstSeen: NOW + 1,
+      lastSeen: NOW + 1,
+    }),
+  );
+  assert.equal(p2pResponse.status, 200);
+
+  const snapshot = pool.snapshot();
+  assert.equal(snapshot.exits.length, 2);
+  assert.deepEqual(
+    snapshot.leases.map((lease) => lease.exit).sort(),
+    ["198.51.100.60:30060", "p2p:http:proxy.example.test:30060"],
+  );
+  for (const lease of snapshot.leases) {
+    assert.equal(lease.source, lease.exit.startsWith("p2p:") ? "p2p-residential" : "tuxler");
+    const claims = await verifyLeaseToken(env.LEASE_SECRET, sentLeases(consumer).find((sent) => sent.id === lease.id)?.password ?? "", {
+      slot: "slot-a",
+      exits: new Set([lease.exit]),
+      username: lease.username,
+    });
+    assert.equal(claims?.lease, lease.id);
+  }
+
+  const removed = await pool.fetch(
+    new Request("https://pool/unregister", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        ip: "198.51.100.60",
+        port: 30_060,
+        slot: "slot-a",
+        identity: "p2p:http:proxy.example.test:30060",
+      }),
+    }),
+  );
+  assert.equal(removed.status, 200);
+  assert.equal(((await removed.json()) as { removed: boolean }).removed, true);
+  assert.deepEqual(
+    pool.snapshot().exits.map((exit) => exitIdentity(exit)),
+    ["198.51.100.60:30060"],
+    "removing the P2P identity leaves the Tuxler identity intact",
+  );
+});
+
+test("P2P validation refuses missing protocol, credential-bearing host or feed, and legacy records load as tuxler", async () => {
+  const consumer = consumerSocket("consumer-validation");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {});
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const base = {
+    ip: "198.51.100.71",
+    port: 1081,
+    slot: "slot-a",
+    source: "p2p-residential",
+    country: "United States",
+    requestedCountry: "US",
+    relayCountryIso: "US",
+    registryCountry: "US",
+    probedCountry: "US",
+    probeOk: true,
+    lastProbeAt: NOW,
+    probeExpiresAt: NOW + MINUTE,
+    firstSeen: NOW,
+    lastSeen: NOW,
+  };
+  const refused: Array<Record<string, unknown>> = [
+    { ...base, host: "proxy.example.test" },
+    { ...base, protocol: "socks5" },
+    { ...base, protocol: "socks5", host: "user:pass@proxy.example.test" },
+    { ...base, protocol: "socks5", host: "proxy.example.test", feed: "user:pass@host" },
+    { ...base, protocol: "socks5", host: "proxy.example.test", registryCountry: "DE" },
+    { ...base, source: "other", protocol: "socks5", host: "proxy.example.test" },
+  ];
+  for (const record of refused) {
+    const response = await pool.fetch(registerRequest(record));
+    assert.equal(response.status, 400, `must refuse ${JSON.stringify(record)}`);
+  }
+  assert.deepEqual(pool.snapshot().exits, []);
+
+  const legacy = await pool.fetch(
+    registerRequest({
+      ip: "198.51.100.72",
+      relayHost: "server53.ipsharkk.com",
+      port: 30_072,
+      depth: 0,
+      slot: "slot-a",
+      country: "United States",
+      bucket: "203.0.113.9",
+      live: false,
+      requestedCountry: "US",
+      relayCountryIso: "US",
+      registryCountry: "US",
+      probedCountry: "US",
+      probedIp: "198.51.100.72",
+      probeOk: true,
+      lastProbeAt: NOW,
+      probeExpiresAt: NOW + MINUTE,
+      firstSeen: NOW,
+      lastSeen: NOW,
+    }),
+  );
+  assert.equal(legacy.status, 200);
+  assert.equal(pool.snapshot().exits[0]?.source, "tuxler");
+});
+
+test("stored Exits and Leases written before source existed load with tuxler defaults", async () => {
+  const consumer = consumerSocket("consumer-legacy");
+  const runner = runnerSocket("slot-a");
+  const exit = liveRecord({ ip: "198.51.100.80", port: 30_080, slot: "slot-a" });
+  const lease = staleLease("slot-a", "198.51.100.80:30080", "socket-consumer-legacy");
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-a"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
+      exits: { "198.51.100.80:30080": exit },
+      slots: {
+        "slot-a": storedView("slot-a", {
+          gateway: { host: "127.0.0.1", port: 41_000 },
+          ownerSocketId: "socket-slot-a",
+        }),
+      },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+      leases: [lease],
+    }),
+    [consumer, runner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const snapshot = pool.snapshot();
+  assert.equal(snapshot.exits[0]?.source, "tuxler");
+  assert.equal(snapshot.leases[0]?.source, "tuxler");
+  assert.equal("feed" in (snapshot.leases[0] ?? {}), false);
 });

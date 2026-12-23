@@ -283,7 +283,22 @@ test("stored records round-trip only well-formed credential-free keys", () => {
   });
   assert.deepEqual(Object.keys(loaded), ["socks5:192.0.2.10:1080"]);
   assert.equal(loaded["socks5:192.0.2.10:1080"]?.username, "u");
+  assert.equal(loaded["socks5:192.0.2.10:1080"]?.exitSource, null);
   assert.deepEqual(readStoredProxyRecords(undefined), {});
+});
+
+test("proxy records carry an additive exit source beside the feed attribution", () => {
+  const records: Record<string, StoredProxyRecord> = {};
+  applyProxyVerdict(
+    records,
+    input({ exitSource: "p2p-residential" }),
+    SETTINGS,
+    NOW,
+  );
+  const summary = proxyHealthSummary(records, SETTINGS, NOW);
+  assert.equal(summary.records[0]?.source, "unit");
+  assert.equal(summary.records[0]?.exitSource, "p2p-residential");
+  assert.equal("password" in (summary.records[0] ?? {}), false);
 });
 
 test("runner proxy outcomes map success, failure, hard and neutral without touching neutral health", () => {

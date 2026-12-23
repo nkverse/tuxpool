@@ -25,7 +25,7 @@ import type {
   PoolSnapshot,
   ServerMessage,
 } from "../src/pool/protocol.ts";
-import { verifyLeaseToken } from "../src/pool/protocol.ts";
+import { exitIdentity, parseExitIdentity, verifyLeaseToken } from "../src/pool/protocol.ts";
 import type { ExitRecord, RegisterResult } from "../src/pool/registry.ts";
 
 function arg(name: string, fallback = ""): string {
@@ -280,6 +280,7 @@ function exit(over: Partial<ExitRecord> & Pick<ExitRecord, "ip" | "slot">): Exit
     city: "Springfield",
     bucket: "203.0.113.9",
     live: true,
+    source: "tuxler",
     firstSeen: Date.now(),
     lastSeen: Date.now(),
     ...over,
@@ -1481,6 +1482,12 @@ async function main(): Promise<void> {
     assert.ok(typeof stored.updatedAt === "number" && stored.updatedAt > 0);
     assert.deepEqual(await readConfig(), stored);
     ok("PUT stores the complete document and GET reads it back");
+    assert.deepEqual(stored.proxies, defaultDoc.proxies);
+    assert.equal(
+      stored.defaults.maxConcurrentRunners,
+      defaultDoc.defaults.maxConcurrentRunners,
+    );
+    ok("an older config document without optional blocks loads with defaults");
 
     // Each invalid field is refused with one stable message and changes nothing.
     const invalidName = await putConfig({ ...stored, slots: ["slot-0", "Slot-1"] });
@@ -1776,7 +1783,7 @@ async function main(): Promise<void> {
       "consumer hello",
     )) as Extract<ServerMessage, { type: "hello" }>;
     assert.equal(consumerHello.role, "consumer");
-    assert.equal(consumerHello.snapshot.schema, 8);
+    assert.equal(consumerHello.snapshot.schema, 9);
     assert.deepEqual(consumerHello.snapshot.exits, [], "a consumer never sees a relay port");
     assert.deepEqual(consumerHello.snapshot.leases, []);
     assert.equal(consumerHello.snapshot.counts.leased, 0);
@@ -1866,7 +1873,7 @@ async function main(): Promise<void> {
     ok("two consumers never hold the same Exit at once");
 
     const withLeases = await api<PoolSnapshot>("/v1/snapshot");
-    assert.equal(withLeases.schema, 8);
+    assert.equal(withLeases.schema, 9);
     assert.equal(withLeases.counts.leased, withLeases.leases.length);
     assert.ok(withLeases.leases.length >= 4);
     assert.ok(
@@ -1879,7 +1886,7 @@ async function main(): Promise<void> {
       ),
       "the snapshot carries Leases with their usernames and without their tokens",
     );
-    ok("the snapshot carries the Lease list, each username and a leased count at schema 8");
+    ok("the snapshot carries the Lease list, each username and a leased count at schema 9");
 
     await api<RegisterResult>("/v1/register", { record: leaseExit(5) });
     const fullTwo = await waitForLeases(consumerTwo.state, 2, "consumer two's second Lease");
@@ -2136,6 +2143,207 @@ async function main(): Promise<void> {
     ok("the lease checks clean up after themselves");
   }
   // --- end Lease feed -------------------------------------------------------
+
+  // --- source-labeled Exits and namespaced P2P identities ------------------
+  if (!isLoopbackPool) {
+    console.log("  --  source-labeled Exit checks skipped: they need a loopback pool");
+  } else {
+    const sourceSlot = `edge-source-${octet()}`;
+    const sourceGateway = {
+      host: "127.0.0.1",
+      port: 43_000 + Math.floor(Math.random() * 800),
+    };
+    const sourcePort = 35_000 + Math.floor(Math.random() * 300);
+    const sourceRunner = await socket({
+      role: "runner",
+      slot: sourceSlot,
+      runId: "run-source",
+    });
+    await waitFor(sourceRunner.state, (m) => m.type === "hello", "source runner hello");
+    sourceRunner.ws.send(
+      JSON.stringify({
+        type: "report",
+        report: {
+          slot: sourceSlot,
+          bucket: "203.0.113.9",
+          country: "US",
+          phase: "holding",
+          leasable: 4,
+          uniqueIps: 4,
+          changesSpent: 1,
+          allowance: 50,
+          runId: "run-source",
+          gateway: sourceGateway,
+        },
+      }),
+    );
+    await waitForSnapshot(
+      (snapshot) => snapshot.slots.some((slot) => slot.slot === sourceSlot && slot.gateway !== null),
+      "the source runner to report its Gateway",
+    );
+
+    const now = Date.now();
+    const tuxlerRecord = exit({
+      ip: ip(160),
+      port: sourcePort,
+      slot: sourceSlot,
+      country: "United States",
+      requestedCountry: "US",
+      relayCountryIso: "US",
+      registryCountry: "US",
+      probedCountry: "US",
+      probedIp: ip(160),
+      probeOk: true,
+      lastProbeAt: now,
+      probeExpiresAt: now + 2 * 60_000,
+      live: false,
+      firstSeen: now,
+      lastSeen: now,
+    });
+    // A legacy writer omits source; the Pool must accept it as tuxler.
+    const { source: _legacySource, ...legacyWireRecord } = tuxlerRecord;
+    void _legacySource;
+    await api<RegisterResult>("/v1/register", { record: legacyWireRecord });
+
+    const p2pRecord = {
+      ip: tuxlerRecord.ip,
+      port: tuxlerRecord.port,
+      slot: sourceSlot,
+      source: "p2p-residential",
+      protocol: "socks5",
+      host: "proxy.example.test",
+      feed: "stormsia",
+      country: "United States",
+      city: null,
+      bucket: "203.0.113.9",
+      live: true,
+      requestedCountry: "US",
+      relayCountryIso: "US",
+      registryCountry: "US",
+      probedCountry: "US",
+      probedIp: tuxlerRecord.ip,
+      probeOk: true,
+      lastProbeAt: now,
+      probeExpiresAt: now + 2 * 60_000,
+      firstSeen: now + 1,
+      lastSeen: now + 1,
+      // A credential-bearing payload must never reach the snapshot or identity.
+      username: "edge-proxy-user",
+      password: "edge-proxy-pass",
+    };
+    const p2pKey = "p2p:socks5:proxy.example.test:" + String(p2pRecord.port);
+    await api<RegisterResult>("/v1/register", { record: p2pRecord });
+
+    const sourceSnapshot = await waitForSnapshot(
+      (snapshot) =>
+        snapshot.exits.some((record) => exitIdentity(record) === p2pKey) &&
+        snapshot.exits.some((record) => exitIdentity(record) === `${tuxlerRecord.ip}:${tuxlerRecord.port}`),
+      "the source-labeled Exits to appear",
+    );
+    const tuxlerView = sourceSnapshot.exits.find(
+      (record) => exitIdentity(record) === `${tuxlerRecord.ip}:${tuxlerRecord.port}`,
+    );
+    const p2pView = sourceSnapshot.exits.find((record) => exitIdentity(record) === p2pKey);
+    assert.equal(tuxlerView?.source, "tuxler", "a legacy record without source defaults to tuxler");
+    assert.equal(p2pView?.source, "p2p-residential");
+    assert.equal(p2pView?.feed, "stormsia");
+    assert.equal(p2pView?.protocol, "socks5");
+    assert.equal(p2pView?.host, "proxy.example.test");
+    assert.equal(p2pView?.live, true, "P2P probe evidence is live without a relay chain");
+    const serializedSourceSnapshot = JSON.stringify(sourceSnapshot);
+    assert.equal(
+      serializedSourceSnapshot.includes('"feed":"stormsia"'),
+      true,
+      "the P2P feed attribution reaches the credential-free Snapshot",
+    );
+    assert.equal(serializedSourceSnapshot.includes("edge-proxy-user"), false);
+    assert.equal(serializedSourceSnapshot.includes("edge-proxy-pass"), false);
+    assert.ok(p2pView !== undefined);
+    assert.deepEqual(parseExitIdentity(exitIdentity(p2pView)), {
+      source: "p2p-residential",
+      protocol: "socks5",
+      host: "proxy.example.test",
+      port: p2pRecord.port,
+    });
+    ok("Snapshot Exits carry source, a legacy record defaults to tuxler, and P2P feed attribution is credential-free");
+
+    const sourceConsumer = await consumerSocket();
+    await waitFor(sourceConsumer.state, (m) => m.type === "hello", "source consumer hello");
+    sourceConsumer.ws.send(JSON.stringify({ type: "demand", parallel: 2, country: "US" }));
+    const sourceLeases = await waitForLeases(sourceConsumer.state, 2, "source-labeled Leases");
+    const sourceSnapshotWithLeases = await waitForSnapshot(
+      (snapshot) =>
+        snapshot.leases.some((lease) => lease.source === "p2p-residential" && lease.feed === "stormsia") &&
+        snapshot.leases.some((lease) => lease.source === "tuxler"),
+      "Leases with both sources",
+    );
+    const p2pLease = sourceSnapshotWithLeases.leases.find(
+      (lease) => lease.source === "p2p-residential",
+    );
+    const tuxlerLease = sourceSnapshotWithLeases.leases.find((lease) => lease.source === "tuxler");
+    assert.ok(p2pLease !== undefined && tuxlerLease !== undefined);
+    assert.equal(p2pLease.feed, "stormsia");
+    assert.equal(p2pLease.exit, p2pKey);
+    assert.equal(tuxlerLease.exit, `${tuxlerRecord.ip}:${tuxlerRecord.port}`);
+    assert.notEqual(p2pLease.exit, tuxlerLease.exit);
+    assert.ok(
+      sourceLeases.some((lease) => lease.source === "p2p-residential" && lease.feed === "stormsia"),
+      "the consumer Lease message carries the source and feed",
+    );
+    if (leaseSecret !== "") {
+      // The snapshot never carries a password; verify the token the consumer received.
+      const p2pMessage = sourceLeases.find((lease) => lease.id === p2pLease.id);
+      assert.ok(p2pMessage !== undefined);
+      const verified = await verifyLeaseToken(leaseSecret, p2pMessage.password, {
+        slot: sourceSlot,
+        exits: new Set([p2pKey]),
+        username: p2pMessage.username,
+      });
+      assert.equal(verified?.lease, p2pMessage.id, "the P2P token names its namespaced Exit");
+      const collided = await verifyLeaseToken(leaseSecret, p2pMessage.password, {
+        slot: sourceSlot,
+        exits: new Set([`${tuxlerRecord.ip}:${tuxlerRecord.port}`]),
+        username: p2pMessage.username,
+      });
+      assert.equal(collided, null, "a P2P token never verifies against the Tuxler ip:port key");
+      const tuxlerMessage = sourceLeases.find((lease) => lease.id === tuxlerLease.id);
+      assert.ok(tuxlerMessage !== undefined);
+      const verifiedTuxler = await verifyLeaseToken(leaseSecret, tuxlerMessage.password, {
+        slot: sourceSlot,
+        exits: new Set([`${tuxlerRecord.ip}:${tuxlerRecord.port}`]),
+        username: tuxlerMessage.username,
+      });
+      assert.equal(verifiedTuxler?.lease, tuxlerMessage.id);
+    }
+    ok("active Leases carry source and a namespaced P2P identity never collides with Tuxler in tokens or Lease keys");
+
+    const removed = await api<{ removed: boolean }>("/v1/unregister", {
+      ip: p2pRecord.ip,
+      port: p2pRecord.port,
+      slot: sourceSlot,
+      identity: p2pKey,
+    });
+    assert.equal(removed.removed, true);
+    const afterP2pRemoval = await waitForSnapshot(
+      (snapshot) => !snapshot.exits.some((record) => exitIdentity(record) === p2pKey),
+      "the P2P Exit to leave by identity",
+    );
+    assert.ok(
+      afterP2pRemoval.exits.some(
+        (record) => exitIdentity(record) === `${tuxlerRecord.ip}:${tuxlerRecord.port}`,
+      ),
+      "unregistering the P2P identity leaves the Tuxler Exit intact",
+    );
+    ok("unregister accepts a namespaced P2P identity and leaves the Tuxler ip:port record");
+    sourceConsumer.ws.close();
+    await api("/v1/unregister", {
+      ip: tuxlerRecord.ip,
+      port: tuxlerRecord.port,
+      slot: sourceSlot,
+    });
+    sourceRunner.ws.close();
+  }
+  // --- end source-labeled Exits and namespaced P2P identities --------------
 
   // --- Lease loss and expiry -----------------------------------------------
   // Each reason is driven over the real Worker: an Exit that leaves the
@@ -2747,6 +2955,7 @@ async function main(): Promise<void> {
       (record) => record.key === proxyKey,
     );
     assert.equal(proxyRecord?.status, "known-good");
+    assert.equal(proxyRecord?.exitSource, null);
     assert.equal(proxySnapshot.proxyHealth.counts.knownGood >= 1, true);
     assert.equal(proxySnapshot.config.proxies?.maxRecords, 500);
     const snapshotText = JSON.stringify(proxySnapshot);

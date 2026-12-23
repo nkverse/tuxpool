@@ -43,6 +43,7 @@ function poolRecord(
   return {
     key: `socks5:${host}:1080`,
     source: "stormsia",
+    exitSource: null,
     protocol: "socks5",
     host,
     port: 1080,

@@ -34,6 +34,12 @@ interface GatewayAddress {
   port: number;
 }
 
+/** Where an Exit came from. Consumers see it read-only. */
+type ExitSource = "tuxler" | "p2p-residential";
+
+/** The upstream dial protocol of a `p2p-residential` Exit. */
+type ProxyProtocol = "socks5" | "http";
+
 /**
  * One Exit reserved for one consumer until release, loss, or expiry. The Pool
  * never re-points an active Lease at a different Exit, and a Lease never names
@@ -53,6 +59,10 @@ export interface Lease {
   password: string;
   /** The Exit's country, or null when the Slot did not say. */
   country: string | null;
+  /** The Exit's source label, read-only for consumers. */
+  source: ExitSource;
+  /** The free-feed name for a P2P Exit, secondary attribution only. */
+  feed?: string | null;
   issuedAt: number;
   /** The earlier of the Exit's rotation deadline and the lease ceiling. */
   expiresAt: number;
@@ -94,6 +104,14 @@ interface ExitRecord {
   city: string | null;
   /** The slot (or runner) that holds it, e.g. `slot-3`. */
   slot: string;
+  /** Where the Exit came from; legacy records without it load as `tuxler`. */
+  source: ExitSource;
+  /** Free-feed registry name for a P2P Exit; never holds credentials. */
+  feed?: string | null;
+  /** Upstream proxy protocol for a P2P Exit. */
+  protocol?: ProxyProtocol;
+  /** Upstream proxy host for a P2P Exit; the identity never includes credentials. */
+  host?: string | null;
   /** The runner's own egress IP — its bucket. */
   bucket: string | null;
   /** True while the last probe passed and is fresh; the Durable Object computes it. */
@@ -258,8 +276,11 @@ type ProxyStatus = "known-good" | "cooling" | "untested";
 
 interface ProxyRecordView {
   key: string;
+  /** Feed or verdict attribution; not the Exit source vocabulary. */
   source: string | null;
-  protocol: "socks5" | "http";
+  /** The Exit source this proxy was observed as, or null. */
+  exitSource: ExitSource | null;
+  protocol: ProxyProtocol;
   host: string;
   port: number;
   country: string | null;
@@ -297,7 +318,7 @@ interface PoolConfig {
 interface PoolSnapshot {
   version: 1;
   /** The Durable Object's snapshot contract; see `SNAPSHOT_SCHEMA` in the protocol. */
-  schema: 8;
+  schema: 9;
   now: number;
   exits: ExitRecord[];
   slots: SlotView[];
