@@ -5560,6 +5560,10 @@ test("an old config without a proxies block loads with defaults in the snapshot"
     counts: { knownGood: 0, cooling: 0, untested: 0 },
     total: 0,
     records: [],
+    bySource: {
+      tuxler: { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
+      "p2p-residential": { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
+    },
   });
 });
 
@@ -5694,6 +5698,10 @@ test("older runner reports and malformed proxy fields are still accepted without
     counts: { knownGood: 0, cooling: 0, untested: 0 },
     total: 0,
     records: [],
+    bySource: {
+      tuxler: { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
+      "p2p-residential": { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
+    },
   });
   await pool.webSocketMessage(
     runner as unknown as WebSocket,
@@ -6685,6 +6693,178 @@ test("P2P validation refuses missing protocol, credential-bearing host or feed, 
   );
   assert.equal(legacy.status, 200);
   assert.equal(pool.snapshot().exits[0]?.source, "tuxler");
+});
+
+test("per-source live counts and lifetime evidence update on birth and death, and survive a reload", async () => {
+  const fake = fakeContext(storedState());
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const bornAt = Date.now() - 5_000;
+
+  const tuxler = liveRecord({
+    ip: "198.51.100.90",
+    port: 30_090,
+    slot: "slot-a",
+    firstSeen: bornAt,
+    lastSeen: bornAt,
+  });
+  assert.equal((await pool.fetch(registerRequest(tuxler))).status, 200);
+  const p2p = {
+    ip: "198.51.100.91",
+    port: 1080,
+    slot: "slot-a",
+    source: "p2p-residential",
+    protocol: "socks5",
+    host: "lifetime.example.test",
+    feed: "stormsia",
+    country: "United States",
+    bucket: "203.0.113.9",
+    live: true,
+    requestedCountry: "US",
+    relayCountryIso: "US",
+    registryCountry: "US",
+    probedCountry: "US",
+    probedIp: "198.51.100.91",
+    probeOk: true,
+    lastProbeAt: Date.now(),
+    probeExpiresAt: Date.now() + MINUTE,
+    firstSeen: bornAt,
+    lastSeen: bornAt,
+  };
+  assert.equal((await pool.fetch(registerRequest(p2p))).status, 200);
+
+  let summary = pool.snapshot().proxyHealth.bySource;
+  assert.deepEqual(summary, {
+    tuxler: { live: 1, averageLifetimeMs: null, lifetimeSamples: 0 },
+    "p2p-residential": { live: 1, averageLifetimeMs: null, lifetimeSamples: 0 },
+  });
+  const p2pProxy = (fake.state().proxies as Record<string, Record<string, unknown>>)[
+    "socks5:lifetime.example.test:1080"
+  ];
+  assert.equal(p2pProxy?.bornAt, bornAt);
+  assert.equal(p2pProxy?.diedAt, null);
+  assert.equal(p2pProxy?.exitSource, "p2p-residential");
+
+  await pool.unregister("198.51.100.90", 30_090, "slot-a");
+  const p2pKey = "p2p:socks5:lifetime.example.test:1080";
+  await pool.unregister("198.51.100.91", 1080, "slot-a", p2pKey);
+
+  summary = pool.snapshot().proxyHealth.bySource;
+  assert.deepEqual(summary?.tuxler && {
+    live: summary.tuxler.live,
+    samples: summary.tuxler.lifetimeSamples,
+    averaged: (summary.tuxler.averageLifetimeMs ?? 0) > 0,
+  }, { live: 0, samples: 1, averaged: true });
+  assert.deepEqual(summary?.["p2p-residential"] && {
+    live: summary["p2p-residential"].live,
+    samples: summary["p2p-residential"].lifetimeSamples,
+    averaged: (summary["p2p-residential"].averageLifetimeMs ?? 0) > 0,
+  }, { live: 0, samples: 1, averaged: true });
+  const diedProxy = (fake.state().proxies as Record<string, Record<string, unknown>>)[
+    "socks5:lifetime.example.test:1080"
+  ];
+  assert.equal(typeof diedProxy?.diedAt, "number");
+
+  const reloaded = new PoolObject(fake.ctx, env as never);
+  await settle();
+  assert.deepEqual(reloaded.snapshot().proxyHealth.bySource, summary);
+});
+
+test("legacy stored state without lifetime fields loads empty evidence defaults", async () => {
+  const fake = fakeContext(storedState());
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const bySource = pool.snapshot().proxyHealth.bySource;
+  assert.deepEqual(bySource, {
+    tuxler: { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
+    "p2p-residential": { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
+  });
+  const stored = fake.state();
+  assert.deepEqual(stored.exitLifetimes, {
+    tuxler: { sumMs: 0, samples: 0 },
+    "p2p-residential": { sumMs: 0, samples: 0 },
+  });
+});
+
+test("prune, duplicate eviction and slot removal each record exactly one death", async () => {
+  const config: PoolConfig = {
+    slots: ["slot-a", "slot-b"],
+    defaults: defaultPoolConfig(0).defaults,
+    updatedAt: 1,
+  };
+  const oldSeen = NOW - 31 * 60_000;
+  const fake = fakeContext(
+    storedState({
+      config,
+      exits: {
+        "198.51.100.95:30095": liveRecord({
+          ip: "198.51.100.95",
+          port: 30_095,
+          slot: "slot-a",
+          firstSeen: oldSeen - 1_000,
+          lastSeen: oldSeen,
+        }),
+        "198.51.100.96:30096": liveRecord({
+          ip: "198.51.100.96",
+          port: 30_096,
+          slot: "slot-b",
+          firstSeen: NOW - 2_000,
+          lastSeen: NOW,
+        }),
+      },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  await pool.prune(10_000);
+  let evidence = fake.state().exitLifetimes as Record<string, Record<string, number>>;
+  assert.equal(evidence.tuxler?.samples, 1, "prune records one Tuxler death");
+
+  await pool.fetch(
+    new Request("https://pool/config", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(config),
+    }),
+  );
+  evidence = fake.state().exitLifetimes as Record<string, Record<string, number>>;
+  assert.equal(evidence.tuxler?.samples, 1, "saving config with the same slots records no death");
+
+  const narrower: PoolConfig = { ...config, slots: ["slot-a"] };
+  await pool.fetch(
+    new Request("https://pool/config", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(narrower),
+    }),
+  );
+  evidence = fake.state().exitLifetimes as Record<string, Record<string, number>>;
+  assert.equal(evidence.tuxler?.samples, 2, "removing the slot records its held Exit once");
+
+  await pool.fetch(
+    registerRequest(
+      liveRecord({
+        ip: "198.51.100.97",
+        port: 30_097,
+        slot: "slot-a",
+        firstSeen: NOW,
+        lastSeen: NOW,
+      }),
+    ),
+  );
+  await pool.fetch(
+    registerRequest(
+      liveRecord({
+        ip: "198.51.100.97",
+        port: 30_098,
+        slot: "slot-a",
+        firstSeen: NOW - 1,
+        lastSeen: NOW,
+      }),
+    ),
+  );
+  evidence = fake.state().exitLifetimes as Record<string, Record<string, number>>;
+  assert.equal(evidence.tuxler?.samples, 3, "duplicate eviction records the loser once");
 });
 
 // ---------------------------------------------------------------------------

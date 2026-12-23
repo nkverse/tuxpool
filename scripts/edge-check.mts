@@ -3310,6 +3310,106 @@ async function main(): Promise<void> {
 
     fillConsumer.ws.close();
     fillRunner.ws.close();
+
+    const lifetimeSlot = `edge-lifetime-${octet()}`;
+    const lifetimeBorn = Date.now() - 4_000;
+    const beforeLifetime = (await api<PoolSnapshot>("/v1/snapshot")).proxyHealth.bySource;
+    const tuxlerBefore = beforeLifetime?.tuxler;
+    const p2pBefore = beforeLifetime?.["p2p-residential"];
+    assert.ok(
+      tuxlerBefore !== undefined && p2pBefore !== undefined,
+      "the Snapshot always emits both per-source summaries",
+    );
+
+    const tuxlerLifetimeRecord = exit({
+      ip: ip(190),
+      port: 31_900,
+      slot: lifetimeSlot,
+      country: "United States",
+      requestedCountry: "US",
+      relayCountryIso: "US",
+      registryCountry: "US",
+      probedCountry: "US",
+      probedIp: ip(190),
+      probeOk: true,
+      lastProbeAt: Date.now(),
+      probeExpiresAt: Date.now() + 2 * 60_000,
+      live: false,
+      firstSeen: lifetimeBorn,
+      lastSeen: lifetimeBorn,
+    });
+    await api<RegisterResult>("/v1/register", { record: tuxlerLifetimeRecord });
+    const withTuxlerLifetime = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(
+      withTuxlerLifetime.proxyHealth.bySource?.tuxler?.live,
+      tuxlerBefore.live + 1,
+      "a registered Tuxler Exit increments the Tuxler live count",
+    );
+    assert.equal(
+      withTuxlerLifetime.proxyHealth.bySource?.tuxler?.lifetimeSamples,
+      tuxlerBefore.lifetimeSamples,
+      "birth alone records no completed lifetime sample",
+    );
+    await api("/v1/unregister", {
+      ip: tuxlerLifetimeRecord.ip,
+      port: tuxlerLifetimeRecord.port,
+      slot: lifetimeSlot,
+    });
+    const afterTuxlerLifetime = await api<PoolSnapshot>("/v1/snapshot");
+    const tuxlerAfter = afterTuxlerLifetime.proxyHealth.bySource?.tuxler;
+    assert.equal(tuxlerAfter?.live, tuxlerBefore.live);
+    assert.equal(tuxlerAfter?.lifetimeSamples, tuxlerBefore.lifetimeSamples + 1);
+    assert.ok((tuxlerAfter?.averageLifetimeMs ?? 0) > 0);
+    ok("Tuxler per-source live count, average lifetime and sample count update on death");
+
+    const p2pLifetimeRecord = {
+      ip: ip(191),
+      port: 31_980,
+      slot: lifetimeSlot,
+      source: "p2p-residential",
+      protocol: "socks5",
+      host: "lifetime.example.test",
+      feed: "stormsia",
+      country: "United States",
+      city: null,
+      bucket: "203.0.113.9",
+      live: true,
+      requestedCountry: "US",
+      relayCountryIso: "US",
+      registryCountry: "US",
+      probedCountry: "US",
+      probedIp: ip(191),
+      probeOk: true,
+      lastProbeAt: Date.now(),
+      probeExpiresAt: Date.now() + 2 * 60_000,
+      firstSeen: lifetimeBorn,
+      lastSeen: lifetimeBorn,
+    };
+    const p2pLifetimeKey = `p2p:socks5:lifetime.example.test:${p2pLifetimeRecord.port}`;
+    await api<RegisterResult>("/v1/register", { record: p2pLifetimeRecord });
+    const withP2pLifetime = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(
+      withP2pLifetime.proxyHealth.bySource?.["p2p-residential"]?.live,
+      p2pBefore.live + 1,
+      "a registered P2P Exit increments the P2P residential live count",
+    );
+    await api("/v1/unregister", {
+      ip: p2pLifetimeRecord.ip,
+      port: p2pLifetimeRecord.port,
+      slot: lifetimeSlot,
+      identity: p2pLifetimeKey,
+    });
+    const afterP2pLifetime = await api<PoolSnapshot>("/v1/snapshot");
+    const p2pAfter = afterP2pLifetime.proxyHealth.bySource?.["p2p-residential"];
+    assert.equal(p2pAfter?.live, p2pBefore.live);
+    assert.equal(p2pAfter?.lifetimeSamples, p2pBefore.lifetimeSamples + 1);
+    assert.ok((p2pAfter?.averageLifetimeMs ?? 0) > 0);
+    assert.ok(
+      afterP2pLifetime.proxyHealth.bySource?.tuxler?.lifetimeSamples ===
+        tuxlerAfter?.lifetimeSamples,
+      "P2P death leaves Tuxler lifetime evidence unchanged",
+    );
+    ok("P2P residential per-source live count, average lifetime and sample count persist through death");
   }
 
   console.log(`\n${passed} checks passed`);

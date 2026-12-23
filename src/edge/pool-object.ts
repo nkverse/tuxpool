@@ -117,13 +117,20 @@ import {
 import {
   applyProxyVerdict,
   applyRunnerProxyOutcome,
+  emptyExitLifetimeEvidence,
+  exitSourceSummaries,
+  noteProxyExitBorn,
+  noteProxyExitDied,
   parseProxyKey,
   parseProxyVerdictBatch,
   proxyCandidatesForExitFill,
   proxyCandidatesForSweep,
   proxyHealthSummary,
   pruneProxyRecords,
+  readExitLifetimeEvidence,
   readStoredProxyRecords,
+  recordExitLifetime,
+  type ExitLifetimeEvidence,
   type StoredProxyRecord,
 } from "./proxy-memory.ts";
 
@@ -277,6 +284,8 @@ interface StoredState {
   recentRootIps: Array<{ ip: string; at: number }>;
   /** Credential-free proxy health memory; older documents have none. */
   proxies: Record<string, StoredProxyRecord>;
+  /** Completed Exit lifetime evidence per source; older documents have none. */
+  exitLifetimes: ExitLifetimeEvidence;
   /** Slots hard-deleted from inventory: late runners for these are refused. */
   removedSlots: Record<string, number>;
 }
@@ -358,6 +367,7 @@ const emptyState = (): StoredState => ({
   rootYieldObservations: [],
   recentRootIps: [],
   proxies: {},
+  exitLifetimes: emptyExitLifetimeEvidence(),
   removedSlots: {},
 });
 
@@ -478,8 +488,24 @@ export class PoolObject implements DurableObject {
       rootYieldObservations: readRootYieldObservations(stored.rootYieldObservations),
       recentRootIps: readRecentRootIps(stored.recentRootIps, now),
       proxies: readStoredProxyRecords(stored.proxies),
+      exitLifetimes: readExitLifetimeEvidence(stored.exitLifetimes),
       removedSlots: readRemovedSlots(stored.removedSlots),
     };
+  }
+
+  /** Record one Exit birth in proxy health memory. */
+  private noteExitBorn(record: ExitRecord, now: number): void {
+    noteProxyExitBorn(this.state.proxies, record, record.firstSeen, now);
+  }
+
+  /**
+   * Record one Exit death: accumulate its lifetime for its source and mark any
+   * matching P2P proxy record died. Every deletion path calls this exactly once.
+   */
+  private noteExitDied(record: ExitRecord, now: number): void {
+    const source: ExitSource = isExitSource(record.source) ? record.source : "tuxler";
+    recordExitLifetime(this.state.exitLifetimes, source, record.firstSeen, now);
+    noteProxyExitDied(this.state.proxies, record, now);
   }
 
   /** Live sockets are the truth; a document written before a restart may disagree. */
@@ -772,16 +798,18 @@ export class PoolObject implements DurableObject {
       now,
     );
     this.state.exits[key] = stored;
+    this.noteExitBorn(stored, now);
 
     // A probe that has expired since the last write is no longer live, and an
     // expired exit must not win a duplicate just because its stored flag says so.
     for (const other of Object.values(this.state.exits)) applyLiveness(other, now);
     const { keep, evicted } = reconcile(Object.values(this.state.exits));
     for (const loser of evicted) {
-      const key = recordKey(loser);
-      delete this.state.exits[key];
+      const loserKey = recordKey(loser);
+      delete this.state.exits[loserKey];
+      this.noteExitDied(loser, now);
       this.state.duplicatesRemoved += 1;
-      this.loseExitLeases(key, removalReason(loser));
+      this.loseExitLeases(loserKey, removalReason(loser));
     }
 
     const survived = keep.some((kept) => recordKey(kept) === key);
@@ -843,6 +871,7 @@ export class PoolObject implements DurableObject {
     for (const [key, record] of Object.entries(this.state.exits)) {
       if (now - record.lastSeen > ttl) {
         delete this.state.exits[key];
+        this.noteExitDied(record, now);
         dropped.push(record);
         this.loseExitLeases(key, removalReason(record));
         changed = true;
@@ -1141,7 +1170,9 @@ export class PoolObject implements DurableObject {
     await this.cancelSlotWorkflowRun(slot, runId);
     this.loseSlotLeases(slot, "slot-gone");
     for (const [key, record] of Object.entries(this.state.exits)) {
-      if (record.slot === slot) delete this.state.exits[key];
+      if (record.slot !== slot) continue;
+      delete this.state.exits[key];
+      this.noteExitDied(record, now);
     }
     delete this.state.slots[slot];
     delete this.state.desired[slot];
@@ -1197,6 +1228,7 @@ export class PoolObject implements DurableObject {
     const record = this.state.exits[key];
     if (record === undefined || record.slot !== slot) return false;
     delete this.state.exits[key];
+    this.noteExitDied(record, Date.now());
     this.loseExitLeases(key, removalReason(record));
     await this.fulfillDemands();
     await this.persist();
@@ -2740,6 +2772,7 @@ export class PoolObject implements DurableObject {
         this.state.proxies,
         normalizeProxySettings(this.config().proxies),
         now,
+        exitSourceSummaries(this.state.exitLifetimes, exits),
       ),
       repo: this.env.GITHUB_REPO ?? "",
     };
