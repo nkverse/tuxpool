@@ -30,6 +30,8 @@ import { FIELD_BOUNDS, boundsText } from "./validation-bounds.ts";
 
 interface SlotControlsProps {
   slot: string;
+  /** True for an ephemeral auto slot; stop removes it and suppresses auto-spawn. */
+  auto?: boolean;
   /** The snapshot's accepted-actions list; the server owns every decision. */
   actions: readonly SlotActionView[];
   defaults: PoolDefaults;
@@ -47,6 +49,7 @@ interface SlotControlsProps {
  */
 export function SlotControls({
   slot,
+  auto = false,
   actions,
   defaults,
   commands,
@@ -170,6 +173,7 @@ export function SlotControls({
           <VStack gap={1}>
             <StopControl
               slot={slot}
+              auto={auto}
               action={stop}
               request={stopRequest}
               onSend={sendCommand}
@@ -489,6 +493,7 @@ function DrainControl({
 
 interface StopControlProps {
   slot: string;
+  auto: boolean;
   action: SlotActionView;
   request: RequestController;
   onSend: (body: CommandRequest) => Promise<CommandSendResult>;
@@ -496,6 +501,7 @@ interface StopControlProps {
 
 function StopControl({
   slot,
+  auto,
   action,
   request,
   onSend,
@@ -536,7 +542,9 @@ function StopControl({
           title={`Stop ${slot}?`}
           description={
             error ??
-            "The runner stops serving this slot, and it stays stopped across supervisor cycles until you start it again."
+            (auto
+              ? "The auto slot is removed and auto-spawn is suppressed until you toggle auto-spawn off and on or change Max total slots."
+              : "The runner stops serving this slot, and it stays stopped across supervisor cycles until you start it again.")
           }
           actionLabel="Stop slot"
           actionVariant="destructive"
