@@ -59,7 +59,7 @@ npm run worktree:new -- --ticket <name> [--branch <name>]  # isolated worktree u
 deploy cannot leave the Durable Object on its previous class. `prod:check` reads
 `TUXPOOL_POOL_URL` and `TUXPOOL_POOL_TOKEN` from the environment, or from a
 repo-root `.env`, and never prints the token or cookie. It asserts the live
-snapshot is schema 9, so an object still on old code fails the release gate
+snapshot is schema 10, so an object still on old code fails the release gate
 instead of passing. It exits non-zero with a named failed check. Run it after
 `npm run deploy`; it does not deploy anything.
 
@@ -144,6 +144,22 @@ not an input.
     `rotate` replaces one held exit (`arg` is its IP).
   - A command is acked only after the owning runner applied it, not when it was
     received.
+- **VPN Gate and auto slots:** `vpngate` is an Exit source identified by
+  `vpngate:<HostName>` and dialled through the holding runner's local tunnel
+  SOCKS5 proxy. Runners report per-slot `tunnelHealth` with the egress node or
+  fallback identity, active US exit tunnels, last list refresh, online US nodes
+  and a server-evaluated staleness flag. Config defaults expose
+  `autoSpawnEnabled` (default true, env `TUXPOOL_AUTO_SPAWN_ENABLED`),
+  `maxTotalSlots` (default 8, range 1..50, env `TUXPOOL_AUTO_SPAWN_MAX_SLOTS`)
+  and `vpnTunnelCap` (default 32, range 2..64, env `TUXPOOL_VPN_TUNNEL_CAP`);
+  the snapshot publishes stored defaults plus `effectiveDefaults` with source
+  provenance. The pool reconciles ephemeral `auto-<n>` slots from fresh
+  runner-reported US VPN Gate inventory, marks them `auto` in the snapshot,
+  drains surplus or unseeded slots gracefully, and suppresses auto-spawn on
+  operator stop or drain of an auto slot until auto-spawn is toggled or the
+  total ceiling changes. Auto-spawn decisions carry named reasons, auto slots
+  never enter `config.slots`, and the snapshot schema is 10 for all of these
+  fields and the `vpngate` per-source summaries.
 - **Live feed:** `POST /v1/ticket`, then `wss://<worker>/v1/socket?ticket=…`. UI
   sockets receive a full snapshot on every change; runner sockets receive commands.
 - **Auth:** `POST /v1/session` exchanges `POOL_TOKEN` for a 7-day `HttpOnly`

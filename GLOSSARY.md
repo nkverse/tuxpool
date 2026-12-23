@@ -86,8 +86,9 @@ the **slot**'s **gateway**.
 _Avoid_: proxy sweep, pool fill
 
 **Proxy key**:
-The credential-free `protocol:host:port` identity of a free proxy used by Pool proxy memory,
-role exclusion, sweep candidates and runner egress reports.
+The credential-free `protocol:host:port` identity of a free proxy or `vpngate:<HostName>`
+identity of a **VPN Gate node** used by Pool proxy memory, role exclusion, sweep candidates and
+runner egress reports.
 _Avoid_: proxy URL, proxy address
 
 **Egress proxy key**:
