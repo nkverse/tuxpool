@@ -38,6 +38,8 @@ dashboard ◀── WebSocket ── Durable Object ◀────────�
 npm run probe:depth -- --depth 1 --branch 5   # build a tree, report the yield
 npm run probe:us                              # US yield inside a child bucket
 npm run probe:ban                             # plan + hosting-ban check, 0 changes
+npm run pool:snapshot                         # read-only live Pool snapshot via session login
+npm run pool:command -- start slot-0          # write: start, stop, drain or rotate a slot
 npm test                                      # protocol + tree tests
 ```
 

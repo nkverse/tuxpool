@@ -20,9 +20,11 @@ Issue tracker, triage labels and domain docs: see the Agent skills section in th
 
 ### Ops checks & invariants
 
-- Before claiming pool state, run a live check: `node --import tsx scripts/snapshot-summary.mts`
-  (consumer feed, read-only); `npm run relay:status` for relay hosts; `gh run view <id>`
-  for CI conclusions. The owner-HTTP `scripts/snapshot.mts` may 403 with the local token.
+- Before claiming pool state, run a live check: `npm run pool:snapshot` (owner snapshot
+  via session login, read-only) or `node --import tsx scripts/snapshot-summary.mts`
+  (consumer feed, read-only); `npm run pool:command -- <action> <slot> [arg]` writes
+  Pool commands; `npm run relay:status` for relay hosts; `gh run view <id>` for CI
+  conclusions.
 - Counting a Root's children: count live depth-1 exits from the snapshot, never
   `root.children` — `dropNode` (`src/tree.ts`) retains shadow-dropped leaves; see the
   `growOneChild` comment in `src/runner.ts`.

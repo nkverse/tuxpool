@@ -21,6 +21,7 @@
     "live:proof": "node --env-file-if-exists=.env.local --import tsx scripts/live-proof.mts",
     "pool:snapshot": "node --import tsx scripts/snapshot.mts",
     "pool:snapshot:summary": "node --import tsx scripts/snapshot-summary.mts",
+    "pool:command": "node --import tsx scripts/pool-command.mts",
     "relay:status": "node --env-file-if-exists=.env --import tsx scripts/relay-status.mts",
     "relay:push": "node --env-file-if-exists=.env --import tsx scripts/relay-push.mts",
     "check:tailnet": "node --env-file-if-exists=.env --import tsx scripts/check-tailnet.mts",
