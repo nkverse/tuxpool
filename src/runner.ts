@@ -244,8 +244,8 @@ export interface SlotOptions {
    */
   exitFillPool?: ExitFillCandidateClient | null;
   /**
-   * Feed list for the feed fallback (ticket 05); accepted as an injectable seam
-   * now so tests can pass it, unused while the fill reads Pool memory only.
+   * Feed list for the lazy feed fallback. Absent resolves the sweep operator
+   * overrides and the five built-in feeds; an empty list disables fallback.
    */
   exitFillFeeds?: readonly SweepFeed[];
   /** The CONNECT echo through a candidate proxy; defaults to the IP echo endpoint. */
@@ -1481,6 +1481,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
         heldTuxlerIps,
         heldProxyKeys: () =>
           new Set([...heldP2pExits.values()].map((held) => formatProxyKey(held.proxy))),
+        ...(options.exitFillFeeds === undefined ? {} : { feeds: options.exitFillFeeds }),
         endpoint,
         timeoutMs: SWEEP_DEFAULT_MAX_PROBE_MS,
         ...(options.exitFillTimeBoxMs === undefined

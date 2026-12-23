@@ -25,10 +25,15 @@ import {
 } from "./proxy.ts";
 import {
   SWEEP_DEFAULT_CONNECT_TIMEOUT_MS,
+  SWEEP_FEED_FETCH_TIMEOUT_MS,
+  fetchSweepFeeds,
   poolRecordCandidate,
+  rankSweepCandidates,
+  resolveSweepFeeds,
   type PoolProxyResponse,
   type ProxyVerdictReport,
   type SweepCandidate,
+  type SweepFeed,
   type SweepVerdict,
 } from "./sweep.ts";
 import {
@@ -96,6 +101,13 @@ export interface ExitFillPassOptions {
   ownIps: ReadonlySet<string>;
   heldTuxlerIps: () => ReadonlySet<string>;
   heldProxyKeys: () => ReadonlySet<string>;
+  /**
+   * Feed list for the lazy feed fallback. Absent resolves the sweep's
+   * operator overrides and built-in feeds; an empty list disables fallback.
+   */
+  feeds?: readonly SweepFeed[];
+  /** Test seam for feed fetching; defaults to global fetch. */
+  feedFetch?: typeof fetch;
   endpoint: ProbeEndpoint | null;
   timeoutMs: number;
   timeBoxMs?: number;
@@ -498,105 +510,177 @@ export async function runExitFillPass(
     return outcome;
   }
 
+  const coolingKeys = new Set<string>();
+  const nowAtFetch = clock();
+  for (const entry of response.cooling ?? []) {
+    if (
+      entry !== null &&
+      typeof entry === "object" &&
+      typeof entry.key === "string" &&
+      entry.cooldownUntil > nowAtFetch
+    ) {
+      coolingKeys.add(entry.key);
+    }
+  }
   const seen = new Set<string>();
-  const candidates: SweepCandidate[] = [];
+  const excludedProxyKey = (key: string): boolean =>
+    (options.egressProxyKey !== null && key === options.egressProxyKey) ||
+    options.heldProxyKeys().has(key) ||
+    coolingKeys.has(key);
+  const memoryCandidates: SweepCandidate[] = [];
   for (const record of response.records as ProxyCandidateRecord[]) {
     if (record === null || typeof record !== "object") continue;
     const key = `${record.protocol}:${record.host}:${record.port}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    if (options.heldProxyKeys().has(key)) continue;
-    candidates.push(poolRecordCandidate(record));
+    if (excludedProxyKey(key)) continue;
+    memoryCandidates.push(poolRecordCandidate(record));
   }
-  outcome.candidates = candidates.length;
+  outcome.candidates = memoryCandidates.length;
   log?.(
-    `exit-fill: candidates=${candidates.length} concurrency=${concurrency} ` +
+    `exit-fill: candidates=${memoryCandidates.length} concurrency=${concurrency} ` +
       `timeBoxMs=${timeBoxMs} egress=${options.egressProxyKey ?? "direct"}`,
   );
-  if (candidates.length === 0) return outcome;
-  if (clock() >= deadline) {
-    outcome.status = "time-box";
-    return outcome;
-  }
 
-  let cursor = 0;
-  let timedOut = false;
   let aborted = false;
-  const workers = Array.from(
-    { length: Math.min(concurrency, candidates.length) },
-    async () => {
-      for (;;) {
-        if (options.signal.aborted) {
-          aborted = true;
-          return;
-        }
-        if (cursor >= candidates.length) return;
-        if (clock() >= deadline) {
-          timedOut = true;
-          return;
-        }
-        const index = cursor;
-        cursor += 1;
-        const candidate = candidates[index]!;
-        if (options.heldProxyKeys().has(formatProxyKey(candidate.proxy))) continue;
-        const result = await qualifyCandidate(candidate, options);
-        if ("aborted" in result) {
-          aborted = true;
-          return;
-        }
-        if (options.signal.aborted) {
-          aborted = true;
-          return;
-        }
-        outcome.probed += 1;
-        if (!result.ok) {
-          outcome.rejected += 1;
-          log?.(
-            `exit-fill ${index + 1}/${candidates.length} ${candidate.url} ` +
-              `verdict=${result.verdict} detail="${oneLine(result.detail)}"`,
-          );
+  let timedOut = false;
+  const probedKeys = new Set<string>();
+  const probeBatch = async (batch: readonly SweepCandidate[]): Promise<void> => {
+    if (batch.length === 0) return;
+    let cursor = 0;
+    const workers = Array.from(
+      { length: Math.min(concurrency, batch.length) },
+      async () => {
+        for (;;) {
+          if (options.signal.aborted) {
+            aborted = true;
+            return;
+          }
+          if (cursor >= batch.length) return;
+          if (clock() >= deadline) {
+            timedOut = true;
+            return;
+          }
+          const index = cursor;
+          cursor += 1;
+          const candidate = batch[index]!;
+          const key = formatProxyKey(candidate.proxy);
+          if (probedKeys.has(key)) continue;
+          if (excludedProxyKey(key)) continue;
+          probedKeys.add(key);
+          const result = await qualifyCandidate(candidate, options);
+          if ("aborted" in result) {
+            aborted = true;
+            return;
+          }
+          if (options.signal.aborted) {
+            aborted = true;
+            return;
+          }
+          outcome.probed += 1;
+          if (!result.ok) {
+            outcome.rejected += 1;
+            log?.(
+              `exit-fill ${index + 1}/${batch.length} ${candidate.url} ` +
+                `verdict=${result.verdict} detail="${oneLine(result.detail)}"`,
+            );
+            await reportVerdict(
+              exitFillVerdictReport(candidate, result.verdict, {
+                ...(result.asnOrg === null ? {} : { asnOrg: result.asnOrg }),
+                ...(result.asnClass === null ? {} : { asnClass: result.asnClass }),
+              }),
+            );
+            continue;
+          }
+          let kept = false;
+          try {
+            kept = await options.onQualified(result);
+          } catch (error) {
+            log?.(
+              `exit-fill: register ${formatProxyLabel(candidate.proxy)} failed (${errorDetail(
+                error,
+                candidate.proxy,
+              )})`,
+            );
+          }
+          if (kept) {
+            outcome.qualified += 1;
+            log?.(
+              `exit-fill ${index + 1}/${batch.length} ${candidate.url} ` +
+                `qualified ip=${result.echoedIp} feed=${candidate.source ?? "?"}`,
+            );
+          } else {
+            outcome.rejected += 1;
+            log?.(
+              `exit-fill ${index + 1}/${batch.length} ${candidate.url} ` +
+                `verdict=excluded detail="not kept by the slot"`,
+            );
+          }
           await reportVerdict(
-            exitFillVerdictReport(candidate, result.verdict, {
+            exitFillVerdictReport(candidate, kept ? "unbanned" : "excluded", {
               ...(result.asnOrg === null ? {} : { asnOrg: result.asnOrg }),
-              ...(result.asnClass === null ? {} : { asnClass: result.asnClass }),
+              asnClass: result.asnClass,
             }),
           );
-          continue;
         }
-        let kept = false;
-        try {
-          kept = await options.onQualified(result);
-        } catch (error) {
-          log?.(
-            `exit-fill: register ${formatProxyLabel(candidate.proxy)} failed (${errorDetail(
-              error,
-              candidate.proxy,
-            )})`,
-          );
-        }
-        if (kept) {
-          outcome.qualified += 1;
-          log?.(
-            `exit-fill ${index + 1}/${candidates.length} ${candidate.url} ` +
-              `qualified ip=${result.echoedIp} feed=${candidate.source ?? "?"}`,
-          );
+      },
+    );
+    await Promise.all(workers);
+  };
+
+  // Memory candidates always run to exhaustion (or the pass deadline) before
+  // the feed fallback is fetched: no feed work may jump ahead of memory.
+  if (memoryCandidates.length > 0) {
+    if (clock() >= deadline) {
+      outcome.status = "time-box";
+      return outcome;
+    }
+    await probeBatch(memoryCandidates);
+  }
+
+  const canFetchFeeds =
+    !aborted && !timedOut && !options.signal.aborted && clock() < deadline;
+  if (canFetchFeeds) {
+    const feeds = options.feeds ?? resolveSweepFeeds({ env: process.env });
+    if (feeds.length > 0) {
+      const remaining = deadline - clock();
+      if (remaining <= 0) {
+        timedOut = true;
+      } else {
+        const fetched = await fetchSweepFeeds(feeds, {
+          ...(options.feedFetch === undefined ? {} : { fetchImpl: options.feedFetch }),
+          timeoutMs: Math.min(
+            SWEEP_FEED_FETCH_TIMEOUT_MS,
+            Math.max(1, Math.floor(remaining)),
+          ),
+          ...(log === undefined ? {} : { log }),
+          signal: options.signal,
+        });
+        if (options.signal.aborted) {
+          aborted = true;
         } else {
-          outcome.rejected += 1;
-          log?.(
-            `exit-fill ${index + 1}/${candidates.length} ${candidate.url} ` +
-              `verdict=excluded detail="not kept by the slot"`,
-          );
+          const usableFeed = fetched.candidates.filter((candidate) => {
+            const key = formatProxyKey(candidate.proxy);
+            return (
+              !seen.has(key) && !probedKeys.has(key) && !excludedProxyKey(key)
+            );
+          });
+          // No fixed Exit cap: rank and interleave every remaining feed candidate.
+          const rankedFeed = rankSweepCandidates(usableFeed, usableFeed.length);
+          outcome.candidates += rankedFeed.length;
+          if (rankedFeed.length > 0) {
+            log?.(`exit-fill: feed candidates=${rankedFeed.length}`);
+          }
+          if (clock() >= deadline) {
+            timedOut = true;
+          } else {
+            await probeBatch(rankedFeed);
+          }
         }
-        await reportVerdict(
-          exitFillVerdictReport(candidate, kept ? "unbanned" : "excluded", {
-            ...(result.asnOrg === null ? {} : { asnOrg: result.asnOrg }),
-            asnClass: result.asnClass,
-          }),
-        );
       }
-    },
-  );
-  await Promise.all(workers);
+    }
+  }
+
   if (options.signal.aborted || aborted) outcome.status = "aborted";
   else if (timedOut) outcome.status = "time-box";
   return outcome;
