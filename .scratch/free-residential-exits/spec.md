@@ -1,6 +1,6 @@
 # Free residential exits as a labeled second source in the Pool
 
-**Status:** ready-for-agent
+**Status:** implemented
 
 ## Problem Statement
 

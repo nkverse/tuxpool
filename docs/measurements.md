@@ -992,3 +992,124 @@ each Bucket contributes at most its own 10 Change allowance, and the reported
 total is the live remainder across all of them. The cockpit labels the field
 `Allowance (home + roots)` with a tooltip explaining that same Pool-wide total;
 the computation changed neither before nor after this clarification.
+
+## 21. Per-source live Exits and observed lifetime comparison (2026-12-23)
+
+The free residential Exits work shipped on `main` at commit
+`7465655fa53f3689fc5bb68999fba03013ed1b65`. `npm run deploy` built the web
+workspace, passed the Astryx doctor on `dist` and deployed Worker `tuxpool-edge`
+to `https://tuxpool-edge.vonii.workers.dev`. Verbatim tail:
+
+```
+Uploaded tuxpool-edge (12.10 sec)
+Deployed tuxpool-edge triggers (1.43 sec)
+  https://tuxpool-edge.vonii.workers.dev
+Current Version ID: 5c9ab054-15ae-4a76-9522-4e1206a2f941
+```
+
+`npm run prod:check` passed 17 checks against the deployed Worker, including
+schema 9, exit source labels, `proxyHealth.bySource` lifetime stats,
+credential-free Snapshot and candidate responses, and candidate auth refusals.
+Relevant verbatim lines:
+
+```
+ok 9 - the cookie reads /v1/snapshot at protocol 1, schema 9, with config and repo
+ok 10 - Snapshot exits and leases carry valid source labels and feed shapes
+ok 11 - Snapshot proxyHealth.bySource covers tuxler and p2p-residential with lifetime stats
+ok 12 - Snapshot exits and proxyHealth expose no credentials and leases omit password
+ok 13 - unauthenticated candidate requests return 401 without credentials
+ok 14 - a UI session cookie is refused (403) by exit-fill candidates without credentials
+ok 15 - a UI session cookie is accepted by /v1/proxy-candidates as documented
+prod:check passed 17 check(s) against https://tuxpool-edge.vonii.workers.dev
+```
+
+For the live measurement, the pre-deploy Slot run was stopped and the Pool
+`start` command started production `slot.yml` run `51371669113` on `main` at
+commit `7465655f`. The Slot used the default exit-fill budget (5-minute time
+box, concurrency 8, no fixed cap) and held from about `15:47:34Z` to
+`16:17:34Z`. The production Snapshot at `2026-12-23T15:57:39.704Z` had 60
+Exits (48 `p2p-residential`, 12 `tuxler`), 49 leasable, `changesSpent=41` and
+`allowance=27`. Verbatim count and per-source blocks:
+
+```
+  "counts": {
+    "exits": 60,
+    "uniqueIps": 60,
+    "leasable": 49,
+    "demand": 0,
+    "slots": 2,
+    "connectedSlots": 1,
+    "leased": 0,
+    "leaseErrors": 0,
+    "duplicatesRemoved": 57,
+    "leasesIssued": 33,
+    "leasesExpiredWhileHeld": 0,
+    "leasesEndedByDemandReduction": 0,
+    "leasesEndedByLoss": 4,
+    "leasesReleased": 29
+  },
+```
+
+```
+    "bySource": {
+      "tuxler": {
+        "live": 1,
+        "averageLifetimeMs": 185455,
+        "lifetimeSamples": 36
+      },
+      "p2p-residential": {
+        "live": 48,
+        "averageLifetimeMs": 223008,
+        "lifetimeSamples": 15
+      }
+    },
+```
+
+The Cockpit read at about `15:57:17Z` showed the same lifetime averages and
+sample counts, with Tuxler live 2 rather than 1 because the live count varies
+between snapshots. Verbatim summary, source rows, row count and filter count
+from the Cockpit DOM check:
+
+```
+"summary": "Exits 60 Unique IPs 60 Leasable 50 Connected slots 1 Changes spent 41 Allowance left 27 Duplicates removed 57 Tuxler live 2 avg lifetime 3m 5s 36 samples P2P residential live 48 avg lifetime 3m 43s 15 samples",
+"sourceRows": {
+  "tuxler": "Tuxler\nlive 2\navg lifetime 3m 5s\n36 samples",
+  "p2p-residential": "P2P residential\nlive 48\navg lifetime 3m 43s\n15 samples"
+},
+"rowCount": "60",
+"sourceFilterCount": "\"0\"",
+```
+
+The exit table carried source tags for both sources in the same read: `tuxler`
+on Tuxler Exits and `p2p-residentialproxyscrape` on P2P residential Exits
+(tag `p2p-residential` with feed attribution `proxyscrape`), across all 60 rows
+(`rowCount` 60), with no source filter control (`sourceFilterCount` `0`).
+
+**What it shows:**
+
+- **The deploy and production check are green.** Worker version
+  `5c9ab054-15ae-4a76-9522-4e1206a2f941` serves schema 9 with source-labeled
+  Exits, per-source lifetime stats, credential-free Snapshot and candidate
+  responses, and refused unauthenticated and UI-session candidate requests.
+- **Both sources are live and leasable together.** The Snapshot counts 60
+  Exits (48 P2P residential, 12 Tuxler) and 49 leasable, with
+  `changesSpent=41` and `allowance=27`, so P2P residential Exits add leasable
+  supply without spending Tuxler Changes.
+- **The hypothesis is preliminarily confirmed in this sample.** P2P residential
+  average observed lifetime is `223008` ms (3m 43s) against Tuxler `185455` ms
+  (3m 5s), about 38 seconds or 20 percent longer. The operator's hypothesis
+  that P2P residential Exits live longer than Tuxler Exits is supported for
+  this sample. The sample is small (15 P2P lifetime samples against 36 Tuxler
+  samples) and comes from one Slot and one Cycle, so it is a preliminary
+  confirmation, not a rate measurement.
+- **Live counts vary between snapshots.** The Cockpit read at about `15:57:17Z`
+  showed Tuxler live 2 and leasable 50 while the Snapshot at
+  `15:57:39.704Z` showed Tuxler live 1 and leasable 49; averages and sample
+  counts matched, so the difference is ordinary churn rather than a reporting
+  mismatch.
+
+**Cost and caveats:** 41 Tuxler Changes spent and 27 allowance left across the
+home and Root Buckets for the run; P2P residential exit-fill costs no Tuxler
+Changes. One Slot and one Cycle, default 5-minute exit-fill time box at
+concurrency 8, one Snapshot and one Cockpit read; observed average lifetime is
+born-to-died evidence from proxy memory, not a controlled rate measurement.
