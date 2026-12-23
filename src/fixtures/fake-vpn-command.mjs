@@ -101,6 +101,10 @@ if (program === "openvpn" || program === "microsocks") {
   process.exit(process.env.FAKE_VPN_SUDO === "fail" ? 1 : 0);
 } else if (command === "sudo" && args[0] === "-n" && args[1] === "apt-get") {
   if (args.includes("install")) {
+    const delay = Number(process.env.FAKE_VPN_INSTALL_DELAY_MS ?? "0");
+    if (Number.isFinite(delay) && delay > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
     if (process.env.FAKE_VPN_INSTALL === "fail") {
       process.stderr.write("fake apt install refused\n");
       process.exit(1);

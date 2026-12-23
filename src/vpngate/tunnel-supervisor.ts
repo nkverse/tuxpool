@@ -191,6 +191,8 @@ export interface VpnTunnelSupervisorOptions {
   readinessAttemptTimeoutMs?: number;
   /** Timeout for preflight and namespace commands; defaults to 15 s. */
   commandTimeoutMs?: number;
+  /** Timeout for the on-demand apt-get update and install; defaults to 180 s. */
+  installTimeoutMs?: number;
   /** Time a child gets after SIGTERM before SIGKILL; defaults to 2 s. */
   stopTimeoutMs?: number;
   /** Test seam for the loopback host-side forwarder. */
@@ -294,6 +296,7 @@ const DEFAULT_READINESS_TIMEOUT_MS = 20_000;
 const DEFAULT_READINESS_RETRY_MS = 250;
 const DEFAULT_READINESS_ATTEMPT_TIMEOUT_MS = 3_000;
 const DEFAULT_COMMAND_TIMEOUT_MS = 15_000;
+const DEFAULT_INSTALL_TIMEOUT_MS = 180_000;
 const DEFAULT_STOP_TIMEOUT_MS = 2_000;
 const MAX_CAPTURE_CHARS = 4096;
 const MAX_DETAIL_CHARS = 400;
@@ -460,6 +463,7 @@ export class VpnTunnelSupervisor {
   private readonly readinessRetryMs: number;
   private readonly readinessAttemptTimeoutMs: number;
   private readonly commandTimeoutMs: number;
+  private readonly installTimeoutMs: number;
   private readonly stopTimeoutMs: number;
   private readonly startForwarder: (
     target: { host: string; port: number },
@@ -507,6 +511,7 @@ export class VpnTunnelSupervisor {
       DEFAULT_READINESS_ATTEMPT_TIMEOUT_MS,
     );
     this.commandTimeoutMs = positiveOr(options.commandTimeoutMs, DEFAULT_COMMAND_TIMEOUT_MS);
+    this.installTimeoutMs = positiveOr(options.installTimeoutMs, DEFAULT_INSTALL_TIMEOUT_MS);
     this.stopTimeoutMs = positiveOr(options.stopTimeoutMs, DEFAULT_STOP_TIMEOUT_MS);
     this.startForwarder = options.startForwarder ?? startLoopbackForwarder;
     this.syncCommand =
@@ -907,11 +912,19 @@ export class VpnTunnelSupervisor {
     }
     if (missing.length === 0) return { ready: true };
 
-    const update = await this.runCommand("sudo", ["-n", "apt-get", "update", "-qq"]);
+    const installOptions = { timeoutMs: this.installTimeoutMs };
+    const update = await this.runCommand(
+      "sudo",
+      ["-n", "apt-get", "update", "-qq"],
+      installOptions,
+    );
     const install = await this.runCommand(
       "sudo",
       ["-n", "apt-get", "install", "-y", "-qq", "openvpn", "microsocks"],
-      { env: { ...process.env, DEBIAN_FRONTEND: "noninteractive" } },
+      {
+        ...installOptions,
+        env: { ...process.env, DEBIAN_FRONTEND: "noninteractive" },
+      },
     );
     if (!update.ok || !install.ok) {
       const failed = !update.ok ? update : install;
@@ -942,8 +955,9 @@ export class VpnTunnelSupervisor {
   private runCommand(
     command: string,
     args: string[],
-    options: { env?: NodeJS.ProcessEnv; input?: string } = {},
+    options: { env?: NodeJS.ProcessEnv; input?: string; timeoutMs?: number } = {},
   ): Promise<CommandResult> {
+    const timeoutMs = options.timeoutMs ?? this.commandTimeoutMs;
     let child: ChildProcess;
     try {
       const spawnOptions: SpawnOptions = {
@@ -1009,9 +1023,9 @@ export class VpnTunnelSupervisor {
           signal: "SIGKILL",
           stdout,
           stderr,
-          error: `${command} timed out after ${this.commandTimeoutMs} ms`,
+          error: `${command} timed out after ${timeoutMs} ms`,
         });
-      }, this.commandTimeoutMs);
+      }, timeoutMs);
     });
   }
 

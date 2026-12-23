@@ -490,6 +490,27 @@ test("missing binaries trigger an install attempt before a tunnel starts", async
   }
 });
 
+test("the package install command gets its own longer timeout", async () => {
+  const h = await setupHarness({
+    env: {
+      FAKE_VPN_BINARIES: "",
+      FAKE_VPN_INSTALL: "ok",
+      FAKE_VPN_INSTALL_DELAY_MS: "180",
+    },
+  });
+  try {
+    const supervisor = h.makeSupervisor({
+      cap: 2,
+      commandTimeoutMs: 40,
+      installTimeoutMs: 2_000,
+    });
+    const result = await supervisor.acquireUsExit(h.node());
+    assert.equal(result.status, "ready");
+  } finally {
+    await h.close();
+  }
+});
+
 test("unavailable install, sudo or tun returns a named skip without failing the cycle", async () => {
   const installHarness = await setupHarness({
     env: { FAKE_VPN_BINARIES: "", FAKE_VPN_INSTALL: "fail" },
