@@ -20,21 +20,50 @@ import {
 import { TuxlerSessionError } from "./tuxler/control.ts";
 import { IpLedger } from "./ip-ledger.ts";
 import type { CommandInbox } from "./pool/command-inbox.ts";
-import type { BucketDayCounter, GatewayNullReason, RunnerReport } from "./pool/protocol.ts";
+import {
+  exitIdentity,
+  type BucketDayCounter,
+  type ExitRecord,
+  type GatewayNullReason,
+  type RunnerReport,
+} from "./pool/protocol.ts";
 import { startPublisher, type Publisher, type RelayPublishOptions } from "./tunnel-publish.ts";
 import type { TunnelConfig } from "./tunnel.ts";
 import type { PoolRegistry } from "./pool/registry.ts";
 import type { EndpointResolver } from "./tuxler/transport.ts";
-import { formatProxyKey, type ProxyConfig } from "./tuxler/proxy.ts";
+import {
+  connectViaProxy,
+  formatProxyKey,
+  type ProxyConfig,
+} from "./tuxler/proxy.ts";
 import { startGateway } from "./tuxler/gateway.ts";
 import type { SocksServer, TunnelDialer } from "./tuxler/socks.ts";
 import {
   ChangeLedger,
   TreeBuilder,
+  parseProbeEndpoint,
   type ProbeFn,
   type TreeEvent,
   type TreeReport,
 } from "./tree.ts";
+import {
+  EXIT_FILL_DEFAULT_ECHO_URL,
+  buildExitFillRecord,
+  defaultExitFillEcho,
+  runExitFillPass,
+  type ExitFillCandidateClient,
+  type ExitFillEchoFn,
+  type ExitFillQualified,
+} from "./tuxler/exit-fill.ts";
+import {
+  SWEEP_DEFAULT_MAX_PROBE_MS,
+  fetchOwnEgressIp,
+  type SweepFeed,
+} from "./tuxler/sweep.ts";
+import {
+  cymruLookup,
+  type AsnLookup,
+} from "./tuxler/validate.ts";
 import { HOME_SUPPLY_KEY, SupplyTracker } from "./supply.ts";
 import { MAX_BRANCH, MAX_ROOTS } from "./limits.ts";
 import { decideRotation, rotateBelowFor } from "./rotation.ts";
@@ -208,7 +237,39 @@ export interface SlotOptions {
    * `refillBudget` overrides it through `TUXPOOL_REFILL_BUDGET`.
    */
   refillBudget?: number;
+  /**
+   * Pool proxy-memory client for the background exit-fill pass. The script
+   * injects the authenticated HTTP client; tests inject a fake. Absent means
+   * this Slot runs no exit fill.
+   */
+  exitFillPool?: ExitFillCandidateClient | null;
+  /**
+   * Feed list for the feed fallback (ticket 05); accepted as an injectable seam
+   * now so tests can pass it, unused while the fill reads Pool memory only.
+   */
+  exitFillFeeds?: readonly SweepFeed[];
+  /** The CONNECT echo through a candidate proxy; defaults to the IP echo endpoint. */
+  exitFillEcho?: ExitFillEchoFn;
+  /** The routing registry/ASN lookup; defaults to Team Cymru. */
+  exitFillLookup?: AsnLookup;
+  /**
+   * The Runner's own public egress IP, or a resolver for it, so an echoed
+   * candidate IP equal to it is rejected. Defaults to this Slot's bucket IP.
+   */
+  ownEgressIp?: string | (() => string | Promise<string>);
+  /** Exit-fill time box in ms; defaults to five minutes. */
+  exitFillTimeBoxMs?: number;
+  /** Exit-fill probe concurrency; defaults to 8. */
+  exitFillConcurrency?: number;
+  /** Optional IP echo URL override; defaults to EXIT_PROBE_URL or ipwho.is. */
+  exitFillEchoUrl?: string;
   log?: (line: string) => void;
+}
+
+interface HeldP2pExit {
+  identity: string;
+  record: ExitRecord;
+  proxy: ProxyConfig;
 }
 
 export interface SlotResult {
@@ -481,6 +542,10 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   const reports: TreeReport[] = [];
   let budgetHit = false;
   let hostingBanned = false;
+  const heldP2pExits = new Map<string, HeldP2pExit>();
+  let exitFillAbort: AbortController | null = null;
+  let exitFillTask: Promise<void> | null = null;
+  let exitFillStopped = false;
   /**
    * Exits the registry has already kept. A heartbeat re-settles every held exit,
    * and only the first keep may reset the Bucket's empty streak — otherwise the
@@ -664,7 +729,22 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     for (const builder of builders) {
       for (const [key, dial] of builder.gatewayDials()) dials.set(key, dial);
     }
+    for (const held of heldP2pExits.values()) {
+      const proxy = held.proxy;
+      // A P2P Exit is its own upstream proxy: no Tuxler xor framing, just a
+      // fresh CONNECT with the server-side credentials the Slot validated.
+      dials.set(held.identity, (target) => connectViaProxy(proxy, target));
+    }
     return dials;
+  };
+
+  /** Every Tuxler Exit IP currently held by this Slot, for duplicate refusal. */
+  const heldTuxlerIps = (): Set<string> => {
+    const ips = new Set<string>();
+    for (const builder of builders) {
+      for (const exit of builder.snapshot().exits) ips.add(exit.ip);
+    }
+    return ips;
   };
 
   /**
@@ -1302,6 +1382,165 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     }
   };
 
+  /**
+   * Register one qualifying P2P Exit on the Slot Gateway and Pool registry.
+   * The dialer enters `heldP2pExits` before the publish so a Lease issued in
+   * the same turn already finds the namespaced identity and upstream proxy.
+   */
+  const registerP2pExit = async (qualified: ExitFillQualified): Promise<boolean> => {
+    if (exitFillStopped) return false;
+    const now = Date.now();
+    // A zero probe interval is a test cadence; keep the fresh probe evidence
+    // long enough to be live while the Slot holds.
+    const expiryWindow = probeInterval > 0 ? probeInterval * 2 : 60_000;
+    const record = buildExitFillRecord({
+      qualified,
+      slot: slotName,
+      bucket: bucket.clientIp,
+      probeExpiresAt: now + expiryWindow,
+      now,
+    });
+    const identity = exitIdentity(record);
+    if (heldP2pExits.has(identity)) return false;
+    for (const held of heldP2pExits.values()) {
+      if (held.record.ip === record.ip || formatProxyKey(held.proxy) === formatProxyKey(qualified.candidate.proxy)) {
+        return false;
+      }
+    }
+    if (options.registry !== undefined) {
+      try {
+        const result = await options.registry.register(record);
+        if (result.status === "shadowed") {
+          log(`registry: P2P ${identity} shadowed — dropping it`);
+          return false;
+        }
+      } catch (error) {
+        log(`registry: register ${identity} failed (${(error as Error).message})`);
+        return false;
+      }
+    }
+    if (exitFillStopped) {
+      if (options.registry !== undefined) {
+        try {
+          await options.registry.unregister(
+            record.ip,
+            record.port,
+            slotName,
+            undefined,
+            identity,
+          );
+        } catch (error) {
+          log(`registry: unregister ${identity} failed (${(error as Error).message})`);
+        }
+      }
+      return false;
+    }
+    heldP2pExits.set(identity, { identity, record, proxy: qualified.candidate.proxy });
+    log(`exit-fill: holding ${identity} ip=${record.ip}`);
+    await publish();
+    return true;
+  };
+
+  /** Start the memory-first exit-fill pass in the background after Holding. */
+  const startExitFill = (): void => {
+    if (exitFillTask !== null || exitFillStopped) return;
+    const client = options.exitFillPool ?? null;
+    if (client === null) return;
+    const controller = new AbortController();
+    exitFillAbort = controller;
+    const echo = options.exitFillEcho ?? defaultExitFillEcho;
+    const lookup = options.exitFillLookup ?? cymruLookup();
+    const endpoint = parseProbeEndpoint(
+      options.exitFillEchoUrl ?? process.env.EXIT_PROBE_URL ?? EXIT_FILL_DEFAULT_ECHO_URL,
+    );
+    const task = (async () => {
+      const ownIps = new Set<string>();
+      if (typeof bucket.clientIp === "string" && bucket.clientIp.trim() !== "") {
+        ownIps.add(bucket.clientIp.trim());
+      }
+      try {
+        if (typeof options.ownEgressIp === "string") {
+          if (options.ownEgressIp.trim() !== "") ownIps.add(options.ownEgressIp.trim());
+        } else if (typeof options.ownEgressIp === "function") {
+          const resolved = (await options.ownEgressIp()).trim();
+          if (resolved !== "") ownIps.add(resolved);
+        } else if (ownIps.size === 0) {
+          const resolved = (await fetchOwnEgressIp()).trim();
+          if (resolved !== "") ownIps.add(resolved);
+        }
+      } catch {
+        log("exit-fill: own egress IP unavailable");
+      }
+      if (exitFillStopped || controller.signal.aborted) return;
+      const outcome = await runExitFillPass({
+        client,
+        egressProxyKey: options.proxy === undefined ? null : formatProxyKey(options.proxy),
+        echo,
+        lookup,
+        ownIps,
+        heldTuxlerIps,
+        heldProxyKeys: () =>
+          new Set([...heldP2pExits.values()].map((held) => formatProxyKey(held.proxy))),
+        endpoint,
+        timeoutMs: SWEEP_DEFAULT_MAX_PROBE_MS,
+        ...(options.exitFillTimeBoxMs === undefined
+          ? {}
+          : { timeBoxMs: options.exitFillTimeBoxMs }),
+        ...(options.exitFillConcurrency === undefined
+          ? {}
+          : { concurrency: options.exitFillConcurrency }),
+        signal: controller.signal,
+        onQualified: registerP2pExit,
+        onVerdict: async (report) => {
+          try {
+            await client.reportVerdicts([report]);
+          } catch {
+            log("exit-fill: verdict report failed");
+          }
+        },
+        log,
+      });
+      if (outcome.status !== "aborted" && !exitFillStopped) {
+        log(
+          `exit-fill: ${outcome.status} probed=${outcome.probed} ` +
+            `qualified=${outcome.qualified} rejected=${outcome.rejected}`,
+        );
+      }
+    })();
+    exitFillTask = task.catch(() => {
+      log("exit-fill: pass failed");
+    });
+  };
+
+  /** Abort an in-flight fill pass and wait for it to settle. */
+  const stopExitFill = async (): Promise<void> => {
+    exitFillStopped = true;
+    exitFillAbort?.abort();
+    const task = exitFillTask;
+    exitFillTask = null;
+    if (task !== null) await task;
+  };
+
+  /** Abort fill, remove P2P dialers and unregister every held P2P Exit. */
+  const releaseP2pExits = async (): Promise<void> => {
+    await stopExitFill();
+    for (const held of [...heldP2pExits.values()]) {
+      heldP2pExits.delete(held.identity);
+      if (options.registry === undefined) continue;
+      try {
+        await options.registry.unregister(
+          held.record.ip,
+          held.record.port,
+          slotName,
+          undefined,
+          held.identity,
+        );
+      } catch (error) {
+        log(`registry: unregister ${held.identity} failed (${(error as Error).message})`);
+      }
+    }
+  };
+
   // The sequential build settles and publishes after every Root, so exits are
   // visible as they register instead of only once the whole forest is built.
   // Builders settled here are not settled again by the post-build pass below;
@@ -1383,6 +1622,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
    * for three minutes, because the cockpit would show them as alive.
    */
   const releaseRegistry = async (): Promise<void> => {
+    await releaseP2pExits();
     if (options.registry === undefined) return;
     for (const builder of builders) {
       for (const exit of builder.snapshot().exits) {
@@ -1525,6 +1765,9 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   holding = true;
   await publish();
   await applyCommands();
+  // Exit fill starts after Holding is published, in the background: it must
+  // never delay the Tuxler lease supply the Slot already holds.
+  if (!stopRequested) startExitFill();
   const tickMs = options.tickMs ?? HOLD_TICK_MS;
   const heartbeatMs = options.heartbeatMs ?? 30_000;
   let lastLog = 0;
@@ -1637,6 +1880,10 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   const finalChangesSpent = finalSnapshots.reduce((total, snap) => total + snap.changesSpent, 0);
   const finalBucketDays = changes.counters();
   emitBucketDays();
+  // Every Slot ending path ends its held P2P Exits before the final report:
+  // abort any fill still running, remove their dialers and unregister each
+  // namespaced identity so the Pool ends its Leases with lease-lost.
+  await releaseP2pExits();
   // The cockpit's last word: every path out of the loop above (hold-complete,
   // rotation, drain, stop) ends without another heartbeat, so publish the forest
   // the Slot actually held before the builders are stopped. Without this the

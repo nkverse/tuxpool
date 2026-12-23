@@ -7347,3 +7347,109 @@ test("stored Exits and Leases written before source existed load with tuxler def
   assert.equal(snapshot.leases[0]?.source, "tuxler");
   assert.equal("feed" in (snapshot.leases[0] ?? {}), false);
 });
+
+test("a Slot unregister or rotation ends its held P2P Exit, loses the Lease and keeps proxy health memory", async () => {
+  const consumer = consumerSocket("consumer-p2p-end");
+  const runner = runnerSocket("slot-a");
+  const gateway = { host: "127.0.0.1", port: 41_000 };
+  const fake = leaseFixture(
+    consumer,
+    runner,
+    {},
+    { gateway, holdUntil: NOW + MINUTE },
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const registered = await pool.fetch(
+    registerRequest(p2pRecord("192.0.2.60", "198.51.100.60")),
+  );
+  assert.equal(registered.status, 200);
+  const born = pool.snapshot().proxyHealth.bySource?.["p2p-residential"]?.live;
+  assert.equal(born, 1);
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  const [lease] = sentLeases(consumer);
+  assert.equal(lease?.source, "p2p-residential");
+
+  await pool.unregister(
+    "198.51.100.60",
+    1080,
+    "slot-a",
+    "p2p:socks5:192.0.2.60:1080",
+  );
+  assert.deepEqual(sentLosses(consumer), [{ id: lease?.id, reason: "unregistered" }]);
+  const snapshot = pool.snapshot();
+  assert.deepEqual(snapshot.exits, []);
+  assert.deepEqual(snapshot.leases, []);
+  const p2pSummary = snapshot.proxyHealth.bySource?.["p2p-residential"];
+  assert.equal(p2pSummary?.live, 0);
+  assert.equal(p2pSummary?.lifetimeSamples, 1);
+  assert.equal(typeof p2pSummary?.averageLifetimeMs, "number");
+  const record = snapshot.proxyHealth.records.find(
+    (entry) => entry.key === "socks5:192.0.2.60:1080",
+  );
+  assert.equal(record?.exitSource, "p2p-residential");
+  assert.equal(typeof record?.lastSeen, "number");
+});
+
+test("Slot removal and runner disconnect end held P2P Exits with lease-lost while proxy memory survives", async () => {
+  for (const ending of ["removal", "disconnect"] as const) {
+    const consumer = consumerSocket(`consumer-p2p-${ending}`);
+    const runner = runnerSocket("slot-a");
+    const gateway = { host: "127.0.0.1", port: 41_000 };
+    const fake = leaseFixture(
+      consumer,
+      runner,
+      {},
+      { gateway, holdUntil: NOW + MINUTE },
+    );
+    const pool = new PoolObject(fake.ctx, env as never);
+    await settle();
+    const config = pool.config();
+    const host = ending === "removal" ? "192.0.2.61" : "192.0.2.62";
+    const exitIp = ending === "removal" ? "198.51.100.61" : "198.51.100.62";
+    const registered = await pool.fetch(registerRequest(p2pRecord(host, exitIp)));
+    assert.equal(registered.status, 200);
+    await pool.webSocketMessage(
+      consumer as unknown as WebSocket,
+      JSON.stringify({ type: "demand", parallel: 1 }),
+    );
+    const [lease] = sentLeases(consumer);
+    assert.equal(lease?.source, "p2p-residential");
+
+    if (ending === "removal") {
+      const removed = await pool.fetch(
+        new Request("https://pool/config", {
+          method: "PUT",
+          headers: { "content-type": "application/json", "x-pool-role": "ui" },
+          body: JSON.stringify({ ...config, slots: [] }),
+        }),
+      );
+      assert.equal(removed.status, 200);
+    } else {
+      runner.closed = true;
+      await pool.webSocketClose(runner as unknown as WebSocket);
+    }
+    assert.deepEqual(sentLosses(consumer), [{ id: lease?.id, reason: "slot-gone" }]);
+    const snapshot = pool.snapshot();
+    assert.deepEqual(
+      snapshot.exits.filter((exit) => exit.source === "p2p-residential"),
+      [],
+      `${ending} ends the held P2P Exit`,
+    );
+    assert.deepEqual(snapshot.leases, []);
+    assert.equal(
+      snapshot.proxyHealth.records.some(
+        (record) => record.key === `socks5:${host}:1080` && record.exitSource === "p2p-residential",
+      ),
+      true,
+      `${ending} keeps proxy health memory`,
+    );
+    assert.ok(
+      (snapshot.proxyHealth.bySource?.["p2p-residential"]?.lifetimeSamples ?? 0) >= 1,
+      `${ending} records the P2P Exit death`,
+    );
+  }
+});

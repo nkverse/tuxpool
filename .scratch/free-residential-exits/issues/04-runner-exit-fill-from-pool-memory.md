@@ -4,7 +4,7 @@
 
 **Blocked by:** 01 (Source-labeled Exits, namespaced P2P identity, and read-only Cockpit labels), 02 (Per-source Exit lifetime evidence in proxy memory, Snapshot, and Cockpit), 03 (Pool candidate endpoint and two-way egress versus lease exclusion)
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] An injected candidate that passes every qualification rule appears as a `p2p-residential` Exit on the Slot Gateway and in the Snapshot, is leasable in the same Cycle, and a Lease dials the upstream proxy through the stable endpoint with a valid token and source metadata.
 - [ ] A candidate failing reachability, echo country, registry country, ASN class, own-egress IP equality, or Tuxler Exit IP duplication is rejected and never registered.

@@ -2165,6 +2165,15 @@ export class PoolObject implements DurableObject {
           view.uniqueIps = 0;
           view.egressProxyKey = null;
           view.lastSeen = now;
+          // P2P Exits are Slot-held: a lost Runner socket ends them with the
+          // Slot, and their Leases are lost below as `slot-gone`.
+          for (const [key, record] of Object.entries(this.state.exits)) {
+            if (record.slot !== attachment.slot || record.source !== "p2p-residential") {
+              continue;
+            }
+            delete this.state.exits[key];
+            this.noteExitDied(record, now);
+          }
           this.applySlotTransition(
             attachment.slot,
             { type: "RUNNER_DISCONNECTED", at: now },
