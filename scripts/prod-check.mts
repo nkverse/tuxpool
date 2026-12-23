@@ -38,6 +38,11 @@ const COOKIE_FLAGS = [
   "Max-Age=604800",
 ];
 const TIMEOUT_MS = 20_000;
+// An immediate code update restarts the Durable Object lazily on its next
+// request, so a correct deploy can answer from the old class for a while.
+// Production once needed more than 30 seconds after deploy, so allow 90 seconds
+// for the restart lag before treating a schema mismatch as a release failure.
+const SCHEMA_CONVERGENCE_DEADLINE_MS = 90_000;
 
 let passed = 0;
 
@@ -470,10 +475,9 @@ async function main(): Promise<void> {
   );
   expectStatus(snapshotResponse, 200, "snapshot status");
   let snapshot = await jsonBody(snapshotResponse, "snapshot JSON");
-  // An immediate code update restarts the object lazily on its next request,
-  // so a correct deploy can answer from the old class for a few seconds. Wait
-  // the restart out before treating a schema mismatch as a release failure.
-  const schemaDeadline = Date.now() + 30_000;
+  // Wait out the immediate-restart lag before treating a schema mismatch as a
+  // release failure: a deploy can briefly serve the previous object class.
+  const schemaDeadline = Date.now() + SCHEMA_CONVERGENCE_DEADLINE_MS;
   while (snapshot.schema !== SNAPSHOT_SCHEMA && Date.now() < schemaDeadline) {
     await delay(1_000);
     const retryResponse = await get(`${base}/v1/snapshot`, {
