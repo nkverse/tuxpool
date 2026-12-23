@@ -28,6 +28,16 @@ When your output names a domain concept (in an issue title, a refactor proposal,
 
 If the concept you need isn't in the glossary yet, that's a signal: either you're inventing language the project doesn't use (reconsider) or there's a real gap (note it for `/domain-modeling`).
 
+## Update on change
+
+When a spec or ticket adds or removes persisted state, changes an invariant, or introduces or
+retires a domain term, update `GLOSSARY.md` and `docs/state-map.md` in the same change.
+`docs/state-map.md` claims to describe every piece of state, so it must stay truthful to that
+claim; a missing or stale row is a doc bug, not an acceptable omission.
+
+`npm run check:issues` scans `docs/` for prose rules: no em dash character, no tab character,
+and sentence-case headings that open with a capital. Keep updates to those rules.
+
 ## Flag ADR conflicts
 
 If your output contradicts an existing ADR, surface it explicitly rather than silently overriding:
