@@ -4,13 +4,20 @@
 
 **Blocked by:** 02 (Configurable auto-spawn, total slot ceiling, and tunnel cap), 07 (VPN Gate exit liveness, refresh, refill, and inventory reporting)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Checks:** `npm test`, `npm run verify:worker`, `npm run e2e:browser`
 
-- [ ] Without a fresh inventory report from a running declared seed Slot, no auto slot is created; a running declared Slot report enables reconciliation, and a stale report, stopped seed Slot or disabled auto-spawn drives desired auto slots to zero.
-- [ ] Desired auto count uses ceiling of online US nodes over tunnel cap minus one, reserves declared slots even when stopped, clamps at zero, and never lets declared plus live auto slots exceed maximum total slots.
-- [ ] Auto slots are named `auto-<n>`, appear in snapshots across reload while alive with an auto marker at `slot-auto-marker-<slot>`, stay absent from `config.slots`, and are dispatched and removed through the Pool workflow path.
-- [ ] Auto-spawn dispatches bypass Tuxler demand and fresh-yield refusals but observe the total ceiling and pace on the runner-minutes backstop, and the named reason is visible on the Slot.
-- [ ] Surplus, disabled, stale-seed and lost-seed paths drain auto slots gracefully so live Leases finish before removal; declared slots are never auto-drained or removed.
-- [ ] The named checks pass: `npm test`, `npm run verify:worker`, `npm run e2e:browser`.
+- [x] Without a fresh inventory report from a running declared seed Slot, no auto slot is created; a running declared Slot report enables reconciliation, and a stale report, stopped seed Slot or disabled auto-spawn drives desired auto slots to zero.
+- [x] Desired auto count uses ceiling of online US nodes over tunnel cap minus one, reserves declared slots even when stopped, clamps at zero, and never lets declared plus live auto slots exceed maximum total slots.
+- [x] Auto slots are named `auto-<n>`, appear in snapshots across reload while alive with an auto marker at `slot-auto-marker-<slot>`, stay absent from `config.slots`, and are dispatched and removed through the Pool workflow path.
+- [x] Auto-spawn dispatches bypass Tuxler demand and fresh-yield refusals but observe the total ceiling and pace on the runner-minutes backstop, and the named reason is visible on the Slot.
+- [x] Surplus, disabled, stale-seed and lost-seed paths drain auto slots gracefully so live Leases finish before removal; declared slots are never auto-drained or removed.
+- [x] The named checks pass: `npm test`, `npm run verify:worker`, `npm run e2e:browser`.
+
+## Comments
+
+- Branch: `vpngate/08-auto-slot-runtime-seed-gated-auto-spawn`
+- Commit: `fb4545a6` (seed-gated auto-slot reconciliation, desired-auto formula and capacity dispatch policy, graceful auto drain and removal with retiring lease exclusion, auto slot marker and inspector distinction, workflow auto slot pass-through, runner drain exit-fill stop, tests, edge check and browser fixture)
+- Checks: `npm test` passed (1317 tests), `npm run lint` passed, `npm run check:issues` passed, `npm run verify:worker` passed (126 checks), `npm run e2e:browser` passed (local, 31.7s), `npm run web:build` passed, Astryx `doctor` source (24 pass, 0 fail) and `doctor --built dist` (26 pass, 0 fail) passed.
+- TDD: the new spawn-policy, config/workflow, web model and PoolObject auto-slot tests failed before implementation (`desiredAutoSlots`/`evaluateAutoSeed` missing and auto reconcile absent) and passed after.
