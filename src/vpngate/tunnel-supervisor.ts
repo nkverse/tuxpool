@@ -238,6 +238,7 @@ interface TunnelResources {
   hostInterface: string | null;
   nsIp: string | null;
   addressIndex: number | null;
+  dnsDir: string | null;
   tempDir: string | null;
   openvpn: RunningChild | null;
   microsocks: RunningChild | null;
@@ -631,6 +632,7 @@ export class VpnTunnelSupervisor {
         hostInterface: null,
         nsIp: null,
         addressIndex: null,
+        dnsDir: null,
         tempDir: null,
         openvpn: null,
         microsocks: null,
@@ -831,6 +833,13 @@ export class VpnTunnelSupervisor {
           // Best effort on process exit.
         }
       }
+      if (resources.dnsDir !== null) {
+        try {
+          this.syncCommand("sudo", ["-n", "rm", "-rf", resources.dnsDir]);
+        } catch {
+          // Best effort on process exit.
+        }
+      }
       if (resources.tempDir !== null) {
         try {
           fsSync.rmSync(resources.tempDir, { recursive: true, force: true });
@@ -925,13 +934,21 @@ export class VpnTunnelSupervisor {
   private runCommand(
     command: string,
     args: string[],
-    options: { env?: NodeJS.ProcessEnv } = {},
+    options: { env?: NodeJS.ProcessEnv; input?: string } = {},
   ): Promise<CommandResult> {
     let child: ChildProcess;
     try {
-      const spawnOptions: SpawnOptions = { stdio: ["ignore", "pipe", "pipe"] };
+      const spawnOptions: SpawnOptions = {
+        stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+      };
       if (options.env !== undefined) spawnOptions.env = options.env;
       child = this.spawn(command, args, spawnOptions);
+      if (options.input !== undefined) {
+        child.stdin?.on("error", () => {
+          // The child may exit before reading all input; close handles status.
+        });
+        child.stdin?.end(options.input);
+      }
     } catch (error) {
       return Promise.resolve({
         ok: false,
@@ -1173,6 +1190,13 @@ export class VpnTunnelSupervisor {
       "allow established return traffic",
     );
 
+    // A network namespace has its own loopback, so the host's
+    // systemd-resolved stub at 127.0.0.53 is unreachable inside it. ip netns
+    // exec bind-mounts /etc/netns/<namespace>/resolv.conf over /etc/resolv.conf
+    // when present; without it hostname dials through microsocks fail with a
+    // generic SOCKS5 CONNECT error even though IP readiness passes.
+    await this.configureNamespaceDns(resources, namespace);
+
     resources.openvpn = this.spawnTunnelChild(
       "sudo",
       [
@@ -1257,6 +1281,32 @@ export class VpnTunnelSupervisor {
     };
     await this.waitForReadiness(record, endpoint);
     return endpoint;
+  }
+
+  private async configureNamespaceDns(
+    resources: TunnelResources,
+    namespace: string,
+  ): Promise<void> {
+    const dir = `/etc/netns/${namespace}`;
+    const mkdir = await this.runCommand("sudo", ["-n", "mkdir", "-p", dir]);
+    if (!mkdir.ok) {
+      throw new TunnelFailure(
+        "network-setup-failed",
+        `creating namespace DNS directory failed: ${describeFailure(mkdir)}`,
+      );
+    }
+    resources.dnsDir = dir;
+    const write = await this.runCommand(
+      "sudo",
+      ["-n", "tee", `${dir}/resolv.conf`],
+      { input: "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" },
+    );
+    if (!write.ok) {
+      throw new TunnelFailure(
+        "network-setup-failed",
+        `writing namespace DNS resolver failed: ${describeFailure(write)}`,
+      );
+    }
   }
 
   private async detectHostInterface(): Promise<string> {
@@ -1564,6 +1614,16 @@ export class VpnTunnelSupervisor {
           if (resources.hostVeth !== null) {
             await this.runCommand("sudo", ["-n", "ip", "link", "del", resources.hostVeth]);
           }
+        }
+      }
+      if (resources.dnsDir !== null) {
+        const dnsDir = resources.dnsDir;
+        resources.dnsDir = null;
+        const result = await this.runCommand("sudo", ["-n", "rm", "-rf", dnsDir]);
+        if (!result.ok) {
+          this.log(
+            `vpngate: removing namespace DNS directory ${dnsDir} failed (${describeFailure(result)})`,
+          );
         }
       }
       if (resources.tempDir !== null) {

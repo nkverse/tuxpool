@@ -29,6 +29,7 @@ interface LogEntry {
   program?: string;
   signal?: string;
   code?: number;
+  input?: string;
 }
 
 interface SpawnRecord {
@@ -603,6 +604,41 @@ test("an OpenVPN child that exits before readiness is a named observable failure
     const ops = namespaceOps(h.log());
     assert.deepEqual(ops.del, ops.add);
     assert.deepEqual(listFiles(h.tempRoot), []);
+  } finally {
+    await h.close();
+  }
+});
+
+test("the tunnel namespace receives DNS resolver config and cleanup removes it", async () => {
+  const h = await setupHarness();
+  try {
+    const supervisor = h.makeSupervisor({ cap: 2 });
+    const result = await supervisor.acquireUsExit(h.node());
+    assert.equal(result.status, "ready");
+    if (result.status !== "ready") return;
+    const namespace = result.tunnel.namespace;
+    const resolvPath = `/etc/netns/${namespace}/resolv.conf`;
+    const tee = spawnEvents(h.log()).find(
+      (entry) =>
+        entry.command === "sudo" &&
+        entry.args !== undefined &&
+        entry.args.join(" ").includes(`tee ${resolvPath}`),
+    );
+    assert.ok(tee !== undefined, "the namespace resolver config was written with sudo");
+    assert.match(
+      tee.input ?? "",
+      /nameserver 1\.1\.1\.1/,
+      "the namespace resolver names a public DNS server reachable through the tunnel",
+    );
+
+    await supervisor.stop();
+    const removed = spawnEvents(h.log()).some(
+      (entry) =>
+        entry.command === "sudo" &&
+        entry.args !== undefined &&
+        entry.args.join(" ").includes(`rm -rf /etc/netns/${namespace}`),
+    );
+    assert.equal(removed, true, "cleanup removes the namespace resolver directory");
   } finally {
     await h.close();
   }
