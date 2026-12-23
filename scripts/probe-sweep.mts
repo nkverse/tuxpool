@@ -23,7 +23,6 @@
  * credentials and the pool token are never logged.
  */
 import { appendFileSync } from "node:fs";
-import { isIP } from "node:net";
 import {
   SWEEP_DEFAULT_CONCURRENCY,
   SWEEP_DEFAULT_CONFIRM_CONNECTIONS,
@@ -39,20 +38,25 @@ import {
   httpPoolProxyClient,
   probeCandidateViaTuxler,
   resolveSweepFeeds,
+  sweepExclusionsFromSnapshot,
   sweepWithPool,
 } from "../src/tuxler/sweep.ts";
 
 /**
- * Previous bucket egress IPs reported by running slots. Re-sweeping one of them
- * repeats a spent or failed bucket (for example a flaky proxy whose root logins
- * all failed without spending a change), so the sweep skips them. Best effort:
- * a missing or unreadable snapshot leaves the list empty.
+ * Previous bucket egress IPs of running slots plus active P2P Lease proxy keys
+ * read from the Pool snapshot. Re-sweeping a previous bucket repeats a spent or
+ * failed bucket, and picking an actively leased proxy would use a consumer's
+ * exit as Tuxler login egress. Best effort: a missing or unreadable snapshot
+ * leaves both sets empty.
  */
-async function fetchExcludedBucketIps(): Promise<Set<string>> {
-  const excluded = new Set<string>();
+async function fetchSweepExclusions(): Promise<{
+  excludeIps: Set<string>;
+  excludeKeys: Set<string>;
+}> {
+  const empty = { excludeIps: new Set<string>(), excludeKeys: new Set<string>() };
   const poolUrl = process.env.TUXPOOL_POOL_URL;
   const poolToken = process.env.TUXPOOL_POOL_TOKEN;
-  if (!poolUrl || !poolToken) return excluded;
+  if (!poolUrl || !poolToken) return empty;
   try {
     const response = await fetch(`${poolUrl.replace(/\/+$/, "")}/v1/snapshot`, {
       headers: { authorization: `Bearer ${poolToken}` },
@@ -60,30 +64,26 @@ async function fetchExcludedBucketIps(): Promise<Set<string>> {
     });
     if (!response.ok) {
       console.log(`sweep: pool snapshot unavailable (HTTP ${response.status})`);
-      return excluded;
+      return empty;
     }
-    const body: unknown = await response.json();
-    const slots =
-      body !== null && typeof body === "object" && Array.isArray((body as { slots?: unknown }).slots)
-        ? ((body as { slots: unknown[] }).slots)
-        : [];
-    for (const raw of slots) {
-      if (raw === null || typeof raw !== "object") continue;
-      const slot = raw as Record<string, unknown>;
-      if (slot.desired === "stopped") continue;
-      if (typeof slot.bucket === "string" && isIP(slot.bucket) !== 0) {
-        excluded.add(slot.bucket);
-      }
+    const exclusions = sweepExclusionsFromSnapshot(await response.json());
+    if (exclusions.excludeIps.size > 0) {
+      console.log(
+        `sweep: excluding previous bucket egress IP(s)=${[...exclusions.excludeIps].sort().join(",")}`,
+      );
     }
-    if (excluded.size > 0) {
-      console.log(`sweep: excluding previous bucket egress IP(s)=${[...excluded].sort().join(",")}`);
+    if (exclusions.excludeKeys.size > 0) {
+      console.log(
+        `sweep: excluding active lease proxy key(s)=${[...exclusions.excludeKeys].sort().join(",")}`,
+      );
     }
+    return exclusions;
   } catch (error) {
     console.log(
       `sweep: pool snapshot unavailable (${error instanceof Error ? error.message : String(error)})`,
     );
+    return empty;
   }
-  return excluded;
 }
 
 function arg(name: string, fallback: string): string {
@@ -158,7 +158,7 @@ try {
   process.exit(1);
 }
 console.log(`sweep: direct egress ip=${ownIp}`);
-const excludedIps = await fetchExcludedBucketIps();
+const { excludeIps: excludedIps, excludeKeys } = await fetchSweepExclusions();
 
 const poolUrl = process.env.TUXPOOL_POOL_URL ?? "";
 const poolToken = process.env.TUXPOOL_POOL_TOKEN ?? "";
@@ -168,6 +168,7 @@ const poolClient =
     : null;
 console.log(
   `sweep: excluded=${excludedIps.size > 0 ? [...excludedIps].sort().join(",") : "none"} ` +
+    `excludedKeys=${excludeKeys.size} ` +
     `poolMemory=${poolClient === null ? "off" : "on"}`,
 );
 
@@ -178,6 +179,7 @@ const { winner, results, candidates } = await sweepWithPool({
   concurrency,
   timeBoxMs,
   excludeIps: excludedIps,
+  excludeKeys,
   probe: (candidate) =>
     probeCandidateViaTuxler(candidate, {
       email,

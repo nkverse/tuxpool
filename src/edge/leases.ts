@@ -9,6 +9,7 @@
  */
 import {
   exitIdentity,
+  exitProxyKey,
   type ExitRecord,
   type GatewayAddress,
   type LeaseView,
@@ -55,6 +56,11 @@ export interface LeaseAllocationInput {
    * count (`countLeasable`) is unaffected.
    */
   suppressedExits?: ReadonlyMap<string, ReadonlySet<string>>;
+  /**
+   * Credential-free proxy keys (`protocol:host:port`) that must not be leased,
+   * for example a free proxy currently serving as a running Slot's Tuxler egress.
+   */
+  excludedProxyKeys?: ReadonlySet<string>;
   /** The Lease ceiling; the Slot's hold deadline may end a Lease sooner. */
   leaseMaxMs?: number;
   /** The consumer parallel ceiling; defaults to `MAX_CONSUMER_PARALLEL`. */
@@ -68,6 +74,8 @@ export interface LeasableInput {
   leases: readonly Pick<LeaseView, "exit" | "expiresAt">[];
   exits: readonly ExitRecord[];
   slots: readonly SlotView[];
+  /** Credential-free proxy keys that must not be leased right now. */
+  excludedProxyKeys?: ReadonlySet<string>;
   now: number;
 }
 
@@ -203,24 +211,35 @@ export function allocateLeases(input: LeaseAllocationInput): LeaseAssignment[] {
 
 /** Every Exit the allocator would consider now, without the per-Lease filter. */
 function offerableExits(
-  input: { exits: readonly ExitRecord[]; slots: readonly SlotView[]; now: number },
+  input: {
+    exits: readonly ExitRecord[];
+    slots: readonly SlotView[];
+    excludedProxyKeys?: ReadonlySet<string>;
+    now: number;
+  },
   slots: ReadonlyMap<string, SlotView> = new Map(
     input.slots.map((slot) => [slot.slot, slot]),
   ),
 ): ExitRecord[] {
-  return input.exits.filter((record) => isOfferable(record, slots, input.now));
+  return input.exits.filter((record) =>
+    isOfferable(record, slots, input.now, input.excludedProxyKeys),
+  );
 }
 
 /**
  * Whether the allocator may offer this Exit at all: it is live, its Slot is
- * connected and published a Gateway, is not draining, and still has hold time.
+ * connected and published a Gateway, is not draining, still has hold time, and
+ * a P2P Exit's proxy key is not excluded as a running Slot egress.
  */
 function isOfferable(
   record: ExitRecord,
   slots: ReadonlyMap<string, SlotView>,
   now: number,
+  excludedProxyKeys: ReadonlySet<string> | undefined,
 ): boolean {
   if (!record.live) return false;
+  const proxyKey = exitProxyKey(record);
+  if (proxyKey !== null && excludedProxyKeys?.has(proxyKey) === true) return false;
   const slot = slots.get(record.slot);
   return (
     slot !== undefined &&

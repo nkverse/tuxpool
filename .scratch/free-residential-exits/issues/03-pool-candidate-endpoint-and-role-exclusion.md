@@ -4,7 +4,7 @@
 
 **Blocked by:** 01 (Source-labeled Exits, namespaced P2P identity, and read-only Cockpit labels)
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] The authenticated candidate endpoint returns only US consumer-ASN records that are not cooling, not a running Slot's Tuxler egress, not the requesting Runner's own egress, and not under an active Lease; unauthenticated callers are refused.
 - [ ] Credentials appear only in the authenticated candidate response and never in the Snapshot, Cockpit, Leases, logs, or error messages.

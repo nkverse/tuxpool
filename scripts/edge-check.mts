@@ -2971,6 +2971,345 @@ async function main(): Promise<void> {
     assert.equal(candidate?.username, "edge-secret-user");
     assert.equal(candidate?.password, "edge-secret-pass");
     ok("the authenticated candidate endpoint returns pool records with server-side credentials");
+
+    // --- exit-fill candidates and two-way role exclusion ------------------
+    const fillUser = "edge-fill-user";
+    const fillPass = "edge-fill-pass";
+    const fillHost = (n: number) => `${prefix}.${100 + n}`;
+    const fillKey = (n: number) => `socks5:${fillHost(n)}:1080`;
+    const fillCountry = `Q${String.fromCharCode(65 + Math.floor(Math.random() * 26))}`;
+    const egressSlot = `edge-ef-egress-${octet()}`;
+    const fillSlot = `edge-ef-${octet()}-${octet()}`;
+    const fillGateway = {
+      host: "127.0.0.1",
+      port: 44_000 + Math.floor(Math.random() * 1_000),
+    };
+    const fillExit = (
+      slot: string,
+      proxyHost: string,
+      exitIp: string,
+      over: Partial<ExitRecord> = {},
+    ): ExitRecord =>
+      exit({
+        ip: exitIp,
+        port: 1080,
+        slot,
+        source: "p2p-residential",
+        protocol: "socks5",
+        host: proxyHost,
+        feed: "stormsia",
+        country: fillCountry,
+        requestedCountry: fillCountry,
+        relayCountryIso: fillCountry,
+        registryCountry: fillCountry,
+        probedCountry: fillCountry,
+        probedIp: exitIp,
+        probeOk: true,
+        lastProbeAt: Date.now(),
+        probeExpiresAt: Date.now() + 2 * 60_000,
+        live: false,
+        firstSeen: Date.now(),
+        lastSeen: Date.now(),
+        ...over,
+      });
+
+    const fillVerdicts = [
+      { key: fillKey(10), verdict: "unbanned" },
+      { key: fillKey(11), verdict: "unbanned", asnClass: "hosting" },
+      { key: fillKey(12), verdict: "unbanned", country: "DE" },
+      { key: fillKey(13), verdict: "banned" },
+      { key: fillKey(14), verdict: "unbanned" },
+      { key: fillKey(15), verdict: "unbanned" },
+      { key: fillKey(16), verdict: "unbanned" },
+      { key: fillKey(17), verdict: "unbanned", country: "United States" },
+    ].map((entry) => ({
+      username: fillUser,
+      password: fillPass,
+      source: "edge-check",
+      country: "US",
+      asnOrg: "Comcast",
+      asnClass: "consumer",
+      ...entry,
+    }));
+    const fillVerdict = await api<{ ok: boolean; updated: number }>("/v1/proxy-verdicts", {
+      verdicts: fillVerdicts,
+    });
+    assert.equal(fillVerdict.updated, fillVerdicts.length);
+
+    const egressRunner = await socket({
+      role: "runner",
+      slot: egressSlot,
+      runId: "run-ef-egress",
+    });
+    await waitFor(egressRunner.state, (m) => m.type === "hello", "egress runner hello");
+    const sendEgressReport = async (egressProxyKey: string | null): Promise<void> => {
+      egressRunner.ws.send(
+        JSON.stringify({
+          type: "report",
+          report: {
+            slot: egressSlot,
+            bucket: "203.0.113.9",
+            country: "US",
+            phase: "building",
+            leasable: 0,
+            uniqueIps: 0,
+            changesSpent: 0,
+            allowance: null,
+            runId: "run-ef-egress",
+            egressProxyKey,
+          },
+        }),
+      );
+      await waitForSnapshot(
+        (snapshot) =>
+          snapshot.slots.some(
+            (slot) => slot.slot === egressSlot && slot.egressProxyKey === egressProxyKey,
+          ),
+        `egress key ${egressProxyKey ?? "null"}`,
+      );
+    };
+    await sendEgressReport(fillKey(15));
+
+    const fillRunner = await socket({
+      role: "runner",
+      slot: fillSlot,
+      runId: "run-ef",
+    });
+    await waitFor(fillRunner.state, (m) => m.type === "hello", "fill runner hello");
+    const fillHoldUntil = Date.now() + 5 * 60_000;
+    fillRunner.ws.send(
+      JSON.stringify({
+        type: "report",
+        report: {
+          slot: fillSlot,
+          bucket: "203.0.113.9",
+          country: fillCountry,
+          phase: "holding",
+          leasable: 1,
+          uniqueIps: 1,
+          changesSpent: 0,
+          allowance: null,
+          runId: "run-ef",
+          gateway: fillGateway,
+          holdUntil: fillHoldUntil,
+          egressProxyKey: null,
+        },
+      }),
+    );
+    await waitForSnapshot(
+      (snapshot) =>
+        snapshot.slots.some(
+          (slot) => slot.slot === fillSlot && slot.gateway?.port === fillGateway.port,
+        ),
+      "the exit-fill slot gateway",
+    );
+    await api<RegisterResult>("/v1/register", {
+      record: fillExit(fillSlot, fillHost(14), ip(150)),
+    });
+    const fillConsumer = await consumerSocket();
+    await waitFor(fillConsumer.state, (m) => m.type === "hello", "fill consumer hello");
+    fillConsumer.ws.send(
+      JSON.stringify({ type: "demand", parallel: 1, country: fillCountry }),
+    );
+    const [fillLease] = await waitForLeases(fillConsumer.state, 1, "the P2P role Lease");
+    assert.equal(fillLease.source, "p2p-residential");
+    await waitForSnapshot(
+      (snapshot) =>
+        snapshot.leases.some(
+          (lease) => lease.slot === fillSlot && lease.country === fillCountry,
+        ),
+      "the P2P Lease in the snapshot",
+    );
+
+    const fillUnauth = await fetch(`${url}/v1/exit-fill-candidates`);
+    assert.equal(fillUnauth.status, 401);
+    const fillUnauthText = await fillUnauth.text();
+    assert.equal(fillUnauthText.includes(fillUser), false);
+    assert.equal(fillUnauthText.includes(fillPass), false);
+
+    const fillLogin = await fetch(`${url}/v1/session`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token }),
+    });
+    const fillCookieValue = /^tuxpool_session=([^;]+)/.exec(
+      fillLogin.headers.get("set-cookie") ?? "",
+    )?.[1];
+    assert.ok(fillCookieValue !== undefined, "the exit-fill check has a UI session cookie");
+    const fillCookie = await fetch(`${url}/v1/exit-fill-candidates`, {
+      headers: { cookie: `tuxpool_session=${fillCookieValue}` },
+    });
+    assert.equal(fillCookie.status, 403);
+    const fillCookieText = await fillCookie.text();
+    assert.equal(fillCookieText.includes(fillUser), false);
+    assert.equal(fillCookieText.includes(fillPass), false);
+    ok("unauthenticated and UI-cookie exit-fill candidate requests are refused without credentials");
+
+    const fillBearer = await fetch(
+      `${url}/v1/exit-fill-candidates?egress=${encodeURIComponent(fillKey(16))}`,
+      { headers: { authorization: `Bearer ${token}` } },
+    );
+    assert.equal(fillBearer.status, 200);
+    const fillBody = (await fillBearer.json()) as {
+      records: Array<{ key: string; username?: string; password?: string }>;
+      cooling: Array<{ key: string; cooldownUntil: number }>;
+    };
+    const fillKeys = new Set(fillBody.records.map((record) => record.key));
+    assert.equal(fillKeys.has(fillKey(10)), true);
+    assert.equal(fillKeys.has(fillKey(17)), true);
+    assert.equal(fillKeys.has(fillKey(11)), false, "hosting ASN is not an exit-fill candidate");
+    assert.equal(fillKeys.has(fillKey(12)), false, "non-US is not an exit-fill candidate");
+    assert.equal(fillKeys.has(fillKey(13)), false, "cooling is not an exit-fill candidate");
+    assert.equal(fillKeys.has(fillKey(14)), false, "active lease is excluded");
+    assert.equal(fillKeys.has(fillKey(15)), false, "running slot egress is excluded");
+    assert.equal(fillKeys.has(fillKey(16)), false, "requesting runner own egress is excluded");
+    const fillAllowed = fillBody.records.find((record) => record.key === fillKey(10));
+    assert.equal(fillAllowed?.username, fillUser);
+    assert.equal(fillAllowed?.password, fillPass);
+    assert.equal(
+      fillBody.cooling.some((entry) => entry.key === fillKey(13)),
+      true,
+      "the cooling candidate is named",
+    );
+    ok("exit-fill candidates return US consumer records with credentials and apply every exclusion");
+
+    const fillSnapshotText = JSON.stringify(await api<PoolSnapshot>("/v1/snapshot"));
+    assert.equal(fillSnapshotText.includes(fillUser), false);
+    assert.equal(fillSnapshotText.includes(fillPass), false);
+    const fillBadEgress = await fetch(
+      `${url}/v1/exit-fill-candidates?egress=${encodeURIComponent(
+        `socks5:${fillUser}:${fillPass}@${fillHost(16)}:1080`,
+      )}`,
+      { headers: { authorization: `Bearer ${token}` } },
+    );
+    assert.equal(fillBadEgress.status, 400);
+    const fillBadEgressText = await fillBadEgress.text();
+    assert.equal(fillBadEgressText.includes(fillUser), false);
+    assert.equal(fillBadEgressText.includes(fillPass), false);
+    const fillBadRegister = await fetch(`${url}/v1/register`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        record: fillExit(fillSlot, `user:${fillPass}@${fillHost(12)}`, ip(151)),
+      }),
+    });
+    assert.equal(fillBadRegister.status, 400);
+    const fillBadRegisterText = await fillBadRegister.text();
+    assert.equal(fillBadRegisterText.includes(fillPass), false);
+    ok("credentials stay out of the Snapshot and error messages");
+
+    const refuseEgress = await fetch(`${url}/v1/register`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        record: fillExit(fillSlot, fillHost(15), ip(152)),
+      }),
+    });
+    assert.equal(refuseEgress.status, 409);
+
+    await sendEgressReport(fillKey(10));
+    const rotated = await fetch(
+      `${url}/v1/exit-fill-candidates?egress=${encodeURIComponent(fillKey(16))}`,
+      { headers: { authorization: `Bearer ${token}` } },
+    );
+    const rotatedKeys = new Set(
+      ((await rotated.json()) as { records: Array<{ key: string }> }).records.map(
+        (record) => record.key,
+      ),
+    );
+    assert.equal(rotatedKeys.has(fillKey(15)), true, "rotating the egress frees the old key");
+    assert.equal(rotatedKeys.has(fillKey(10)), false, "the new egress key is excluded");
+    await sendEgressReport(null);
+    const cleared = await fetch(
+      `${url}/v1/exit-fill-candidates?egress=${encodeURIComponent(fillKey(16))}`,
+      { headers: { authorization: `Bearer ${token}` } },
+    );
+    const clearedKeys = new Set(
+      ((await cleared.json()) as { records: Array<{ key: string }> }).records.map(
+        (record) => record.key,
+      ),
+    );
+    assert.equal(clearedKeys.has(fillKey(10)), true, "a null report clears the egress key");
+    const acceptedAfterEgress = await api<RegisterResult>("/v1/register", {
+      record: fillExit(fillSlot, fillHost(15), ip(152)),
+    });
+    assert.equal(acceptedAfterEgress.status, "kept");
+    ok("running egress excludes exit-fill and registration and clears on rotation and report null");
+
+    const sweepActive = await api<{
+      records: Array<{ key: string }>;
+      cooling: Array<{ key: string }>;
+    }>("/v1/proxy-candidates");
+    const sweepActiveKeys = new Set(sweepActive.records.map((record) => record.key));
+    assert.equal(sweepActiveKeys.has(fillKey(14)), false, "the active P2P lease is not for sweep");
+    assert.equal(sweepActiveKeys.has(fillKey(12)), true, "non-US stays selectable for login");
+    const refuseLease = await fetch(`${url}/v1/register`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        record: fillExit(fillSlot, fillHost(14), ip(153)),
+      }),
+    });
+    assert.equal(refuseLease.status, 409);
+
+    fillConsumer.ws.send(JSON.stringify({ type: "demand", parallel: 0 }));
+    await waitForSnapshot(
+      (snapshot) => !snapshot.leases.some((lease) => lease.country === fillCountry),
+      "the P2P role Lease to end",
+    );
+    const sweepReleased = await api<{ records: Array<{ key: string }> }>(
+      "/v1/proxy-candidates",
+    );
+    assert.equal(
+      sweepReleased.records.some((record) => record.key === fillKey(14)),
+      true,
+      "ending the Lease restores the sweep candidate",
+    );
+    const fillReleased = await fetch(
+      `${url}/v1/exit-fill-candidates?egress=${encodeURIComponent(fillKey(16))}`,
+      { headers: { authorization: `Bearer ${token}` } },
+    );
+    assert.equal(
+      ((await fillReleased.json()) as { records: Array<{ key: string }> }).records.some(
+        (record) => record.key === fillKey(14),
+      ),
+      true,
+      "ending the Lease clears the exit-fill exclusion",
+    );
+    ok("active Lease excludes sweep and registration and clears when the Lease ends");
+
+    await sendEgressReport(fillKey(17));
+    const beforeClose = await fetch(
+      `${url}/v1/exit-fill-candidates?egress=${encodeURIComponent(fillKey(16))}`,
+      { headers: { authorization: `Bearer ${token}` } },
+    );
+    assert.equal(
+      ((await beforeClose.json()) as { records: Array<{ key: string }> }).records.some(
+        (record) => record.key === fillKey(17),
+      ),
+      false,
+    );
+    egressRunner.ws.close();
+    await waitForSnapshot(
+      (snapshot) =>
+        snapshot.slots.find((slot) => slot.slot === egressSlot)?.egressProxyKey === null,
+      "the egress key to clear on disconnect",
+    );
+    const afterClose = await fetch(
+      `${url}/v1/exit-fill-candidates?egress=${encodeURIComponent(fillKey(16))}`,
+      { headers: { authorization: `Bearer ${token}` } },
+    );
+    assert.equal(
+      ((await afterClose.json()) as { records: Array<{ key: string }> }).records.some(
+        (record) => record.key === fillKey(17),
+      ),
+      true,
+      "disconnect clears the egress exclusion",
+    );
+    ok("a runner disconnect clears its egress exclusion");
+
+    fillConsumer.ws.close();
+    fillRunner.ws.close();
   }
 
   console.log(`\n${passed} checks passed`);

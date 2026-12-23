@@ -92,7 +92,9 @@ import {
   PROTOCOL_VERSION,
   SNAPSHOT_SCHEMA,
   exitIdentity,
+  exitProxyKey,
   isExitSource,
+  p2pProxyKeyFromExitIdentity,
   isProxyProtocol,
   isRuntimeState,
   normaliseDeadlineScale,
@@ -115,7 +117,9 @@ import {
 import {
   applyProxyVerdict,
   applyRunnerProxyOutcome,
+  parseProxyKey,
   parseProxyVerdictBatch,
+  proxyCandidatesForExitFill,
   proxyCandidatesForSweep,
   proxyHealthSummary,
   pruneProxyRecords,
@@ -163,6 +167,11 @@ interface DesiredEntry {
 interface RuntimeSlotView {
   slot: string;
   bucket: string | null;
+  /**
+   * The credential-free Tuxler egress proxy key reported by the current runner
+   * incarnation, cleared on a new report, disconnect or removal.
+   */
+  egressProxyKey: string | null;
   country: string | null;
   connected: boolean;
   leasable: number;
@@ -508,6 +517,7 @@ export class PoolObject implements DurableObject {
       const wasAttached = view.connected;
       view.connected = false;
       view.ownerSocketId = null;
+      view.egressProxyKey = null;
       if (wasAttached) {
         this.applySlotTransition(slot, { type: "RUNNER_DISCONNECTED", at: now }, now, { touch: false });
         if (intent === "stopped") this.settleStopped(slot, now);
@@ -666,6 +676,10 @@ export class PoolObject implements DurableObject {
       return this.handleProxyCandidates(url);
     }
 
+    if (path === "/exit-fill-candidates" && request.method === "GET") {
+      return this.handleExitFillCandidates(url);
+    }
+
     if (request.method !== "POST") return fail("method not allowed", 405);
 
     let body: unknown;
@@ -706,6 +720,17 @@ export class PoolObject implements DurableObject {
     // fact about the slot's request, not a refresh of an existing exit.
     const refusal = countryRefusal(record, this.state.slots[record.slot]?.country ?? null);
     if (refusal !== null) return fail(`register refused: ${refusal}`);
+    if (record.source === "p2p-residential") {
+      const proxyKey = exitProxyKey(record);
+      if (proxyKey !== null) {
+        if (this.runningEgressProxyKeys().has(proxyKey)) {
+          return fail("register refused: proxy is in use as a running slot egress", 409);
+        }
+        if (this.activeLeasedP2pProxyKeys(Date.now()).has(proxyKey)) {
+          return fail("register refused: proxy is under an active lease", 409);
+        }
+      }
+    }
     const result = await this.register(record);
     return json(result);
   }
@@ -900,7 +925,65 @@ export class PoolObject implements DurableObject {
   private handleProxyCandidates(_url: URL): Response {
     const now = Date.now();
     const settings = normalizeProxySettings(this.config().proxies);
-    return json(proxyCandidatesForSweep(this.state.proxies, settings, now));
+    return json(
+      proxyCandidatesForSweep(
+        this.state.proxies,
+        settings,
+        now,
+        this.activeLeasedP2pProxyKeys(now),
+      ),
+    );
+  }
+
+  /** Proxy keys currently used as a running Slot's Tuxler egress. */
+  private runningEgressProxyKeys(): Set<string> {
+    const keys = new Set<string>();
+    for (const view of Object.values(this.state.slots)) {
+      if (view.egressProxyKey === null) continue;
+      if (this.runnerSockets(view.slot).length === 0) continue;
+      if (view.runtime === "stopped" || view.runtime === "lost") continue;
+      const key = readEgressProxyKey(view.egressProxyKey);
+      if (key !== null) keys.add(key);
+    }
+    return keys;
+  }
+
+  /** Credential-free proxy keys under an active P2P consumer Lease. */
+  private activeLeasedP2pProxyKeys(now: number): Set<string> {
+    const keys = new Set<string>();
+    for (const lease of this.state.leases) {
+      if (lease.expiresAt <= now) continue;
+      const key = p2pProxyKeyFromExitIdentity(lease.exit);
+      if (key !== null) keys.add(key);
+    }
+    return keys;
+  }
+
+  /**
+   * Authenticated exit-fill candidates: US consumer-ASN proxy memory only, with
+   * credentials, excluding cooling records, running Slot egresses, the
+   * requesting Runner's own egress and proxies under an active Lease.
+   */
+  private handleExitFillCandidates(url: URL): Response {
+    const now = Date.now();
+    const excludeKeys = new Set<string>();
+    const egressParam = url.searchParams.get("egress");
+    if (egressParam !== null && egressParam.trim() !== "") {
+      const parsed = parseProxyKey(egressParam);
+      if (parsed === null) return fail("egress must be a credential-free proxy key");
+      excludeKeys.add(`${parsed.protocol}:${parsed.host}:${parsed.port}`);
+    } else {
+      const slotParam = url.searchParams.get("slot");
+      if (slotParam !== null && slotParam.trim() !== "") {
+        const view = this.state.slots[slotParam.trim()];
+        const key = view === undefined ? null : readEgressProxyKey(view.egressProxyKey);
+        if (key !== null) excludeKeys.add(key);
+      }
+    }
+    for (const key of this.runningEgressProxyKeys()) excludeKeys.add(key);
+    for (const key of this.activeLeasedP2pProxyKeys(now)) excludeKeys.add(key);
+    const settings = normalizeProxySettings(this.config().proxies);
+    return json(proxyCandidatesForExitFill(this.state.proxies, settings, now, excludeKeys));
   }
 
   /** Apply sweep or runner verdict reports to credential-free proxy memory. */
@@ -1321,6 +1404,7 @@ export class PoolObject implements DurableObject {
     const view: RuntimeSlotView = {
       slot,
       bucket: null,
+      egressProxyKey: null,
       country: null,
       connected: false,
       leasable: 0,
@@ -1809,6 +1893,7 @@ export class PoolObject implements DurableObject {
       const view = this.ensureView(slot, now);
       view.bucket = request.headers.get("x-pool-bucket") ?? view.bucket ?? null;
       view.country = request.headers.get("x-pool-country") ?? view.country ?? null;
+      view.egressProxyKey = null;
       view.connected = true;
       view.ownerSocketId = attachment.socketId;
       view.runId = runId ?? view.runId ?? null;
@@ -2046,6 +2131,7 @@ export class PoolObject implements DurableObject {
           view.gateway = null;
           view.leasable = 0;
           view.uniqueIps = 0;
+          view.egressProxyKey = null;
           view.lastSeen = now;
           this.applySlotTransition(
             attachment.slot,
@@ -2295,6 +2381,7 @@ export class PoolObject implements DurableObject {
       demands,
       reserved: [...this.reservedExits],
       suppressedExits: this.activeSuppressedExits(now),
+      excludedProxyKeys: this.runningEgressProxyKeys(),
       leaseMaxMs: this.leaseMaxMs,
       maxParallel: this.maxConsumerParallel,
       now,
@@ -2450,6 +2537,8 @@ export class PoolObject implements DurableObject {
     const view = this.state.slots[record.slot];
     if (view === undefined || view.gateway === null) return false;
     if (this.runnerSockets(record.slot).length === 0) return false;
+    const proxyKey = exitProxyKey(record);
+    if (proxyKey !== null && this.runningEgressProxyKeys().has(proxyKey)) return false;
     return !this.state.leases.some(
       (lease) => lease.exit === exit && lease.expiresAt > now,
     );
@@ -2467,6 +2556,11 @@ export class PoolObject implements DurableObject {
     const previousGateway = view.gateway;
     const nextGateway = readGateway(report.gateway);
     view.bucket = report.bucket;
+    // Every report supersedes the stored egress key: the new key replaces the
+    // previous one, and an explicit or legacy null clears it.
+    view.egressProxyKey = readEgressProxyKey(
+      report.egressProxyKey !== undefined ? report.egressProxyKey : report.proxyKey,
+    );
     view.country = report.country;
     view.leasable = report.leasable;
     view.uniqueIps = report.uniqueIps;
@@ -2625,6 +2719,7 @@ export class PoolObject implements DurableObject {
           leases: this.state.leases,
           exits,
           slots,
+          excludedProxyKeys: this.runningEgressProxyKeys(),
           now,
         }),
         demand: this.totalDemand(),
@@ -2692,6 +2787,7 @@ export class PoolObject implements DurableObject {
         slot,
         desired,
         bucket: null,
+        egressProxyKey: null,
         country: null,
         connected: false,
         leasable: 0,
@@ -2744,6 +2840,7 @@ export class PoolObject implements DurableObject {
       slot: view.slot,
       desired,
       bucket: view.bucket,
+      egressProxyKey: view.egressProxyKey,
       country: view.country,
       connected,
       leasable: view.leasable,
@@ -3199,6 +3296,7 @@ function migrateSlot(
   return {
     slot,
     bucket: typeof record.bucket === "string" ? record.bucket : null,
+    egressProxyKey: readEgressProxyKey(record.egressProxyKey),
     country: typeof record.country === "string" ? record.country : null,
     connected: record.connected === true,
     leasable: typeof record.leasable === "number" ? record.leasable : 0,
@@ -3803,6 +3901,13 @@ function isEffectivelyLive(
 function applyLiveness(record: ExitRecord, now: number): ExitRecord {
   record.live = isEffectivelyLive(record, now);
   return record;
+}
+
+/** A credential-free proxy key from a report or stored view, or null when absent/malformed. */
+function readEgressProxyKey(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const parts = parseProxyKey(value);
+  return parts === null ? null : `${parts.protocol}:${parts.host}:${parts.port}`;
 }
 
 /** Upper-case a country claim; absent or blank is no claim at all. */

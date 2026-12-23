@@ -119,6 +119,32 @@ export function exitIdentity(
 }
 
 /** Parse a credential-free Exit identity; malformed or credential-bearing text is rejected. */
+/**
+ * The credential-free proxy key `protocol:host:port` for a P2P Exit, or null
+ * for a Tuxler Exit and a malformed P2P record. This is the key proxy memory,
+ * sweep candidates and Runner egress reports use, so role exclusion can compare
+ * a free proxy across all three.
+ */
+export function exitProxyKey(
+  record: Pick<ExitRecord, "source" | "protocol" | "host" | "port">,
+): string | null {
+  if (record.source !== "p2p-residential") return null;
+  if (!isProxyProtocol(record.protocol)) return null;
+  const host = typeof record.host === "string" ? record.host.trim() : "";
+  if (host === "" || !validIdentityHost(host)) return null;
+  if (!Number.isInteger(record.port) || record.port < 1 || record.port > 65_535) return null;
+  return `${record.protocol}:${host}:${record.port}`;
+}
+
+/** Strip a P2P Exit identity back to its credential-free proxy key, or null. */
+export function p2pProxyKeyFromExitIdentity(identity: string): string | null {
+  const parsed = parseExitIdentity(identity);
+  if (parsed === null || parsed.source !== "p2p-residential" || parsed.protocol === null) {
+    return null;
+  }
+  return `${parsed.protocol}:${parsed.host}:${parsed.port}`;
+}
+
 export function parseExitIdentity(identity: string): ParsedExitIdentity | null {
   if (typeof identity !== "string" || identity === "" || /[\s/@]/.test(identity)) return null;
   if (identity.startsWith("p2p:")) {
@@ -266,6 +292,12 @@ export interface SlotView {
   desired: "running" | "stopped";
   /** The runner's own egress IP — its bucket. */
   bucket: string | null;
+  /**
+   * The credential-free proxy key `protocol:host:port` currently used as this
+   * running Slot's Tuxler egress, or null when none is reported. Optional so
+   * snapshots written before the field existed still load.
+   */
+  egressProxyKey?: string | null;
   country: string | null;
   /** True while a runner socket is attached. */
   connected: boolean;
@@ -711,6 +743,12 @@ export interface RunnerReport {
   demandExceedsLeasable?: boolean;
   /** Selected proxy's credential-free key `protocol:host:port`, when one was used. */
   proxyKey?: string | null;
+  /**
+   * The credential-free key of the Tuxler egress proxy while this Runner is
+   * running; `null` when none is used or the Cycle has ended. Additive, so an
+   * older report without it still loads and clears any stored key.
+   */
+  egressProxyKey?: string | null;
   /**
    * Named Cycle outcome for proxy health. Optional so an older report without
    * these fields still loads and is accepted.

@@ -115,6 +115,10 @@ async function route(request: Request, env: Env): Promise<Response> {
     return socket(request, url, env);
   }
 
+  if (request.method === "GET" && path === "/v1/exit-fill-candidates") {
+    return exitFillCandidates(request, url, env);
+  }
+
   const target = PROXY_ROUTES[path];
   if (target !== undefined) {
     return proxy(request, url, env, target);
@@ -288,6 +292,36 @@ async function socket(request: Request, url: URL, env: Env): Promise<Response> {
 
   // 101 carries a webSocket handle; rebuilding the Response would drop it.
   return stub(env).fetch(forwarded);
+}
+
+/**
+ * Credentialed exit-fill candidates are for the authenticated Runner bearer
+ * only. A cockpit session cookie is a valid read credential elsewhere but must
+ * never see proxy credentials, so it is refused before anything is forwarded.
+ */
+async function exitFillCandidates(
+  request: Request,
+  url: URL,
+  env: Env,
+): Promise<Response> {
+  if (!bearerMatches(request.headers.get("authorization"), env.POOL_TOKEN)) {
+    const auth = await authenticate(request, env);
+    if (auth?.viaCookie === true) return json({ error: "forbidden" }, 403);
+    return json({ error: "unauthorized" }, 401);
+  }
+
+  const headers = new Headers();
+  const accept = request.headers.get("accept");
+  if (accept !== null) headers.set("accept", accept);
+  headers.set("x-pool-role", "runner");
+
+  const response = await stub(env).fetch(
+    new Request(`https://pool/exit-fill-candidates${url.search}`, {
+      method: "GET",
+      headers,
+    }),
+  );
+  return withCors(response);
 }
 
 async function proxy(
