@@ -190,6 +190,31 @@ test("a requested port that ssh does not report is accepted once the child stays
   }
 });
 
+test("a silent fixture child stays alive like ssh until it is killed", async () => {
+  const child = spawn(
+    process.execPath,
+    [FIXTURE, "-N", "-R", "127.0.0.1:39500:127.0.0.1:40100"],
+    {
+      env: { ...process.env, FAKE_SSH_SILENT: "1", FAKE_SSH_EXIT_AFTER_MS: "0" },
+      stdio: ["ignore", "ignore", "pipe"],
+    },
+  );
+  let exited = false;
+  const closed = new Promise<number | null>((resolve) => {
+    child.once("close", (code) => {
+      exited = true;
+      resolve(code);
+    });
+  });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(exited, false, "the silent child outlives the accept window");
+  } finally {
+    child.kill("SIGTERM");
+  }
+  assert.equal(await closed, 0);
+});
+
 test("a child that exits before accepting the requested port is refused", async () => {
   const seam = fixture({ FAKE_SSH_SILENT: "1", FAKE_SSH_EXIT_AFTER_MS: "5" });
   await assert.rejects(
