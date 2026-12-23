@@ -1332,6 +1332,27 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       `slot row for ${SLOT} does not show live data ${JSON.stringify(expected)}: ${slotRow.replace(/\s+/g, " ")}`,
     );
   }
+  if (!production) {
+    for (const [source, expected] of [
+      ["tuxler", ["Tuxler", "live 2", "no samples", "0 samples"]],
+      ["p2p-residential", ["P2P residential", "live 1", "no samples", "0 samples"]],
+    ] as const) {
+      await browserWait(
+        `[data-testid="totals-source-${source}"]`,
+        `the Pool summary did not render the ${source} row`,
+        20_000,
+      );
+      const sourceRow = (
+        await browserText(`[data-testid="totals-source-${source}"]`)
+      ).replace(/\s+/g, " ");
+      for (const text of expected) {
+        assert.ok(
+          sourceRow.includes(text),
+          `the ${source} summary row does not show ${JSON.stringify(text)}: ${sourceRow}`,
+        );
+      }
+    }
+  }
 
   }
 

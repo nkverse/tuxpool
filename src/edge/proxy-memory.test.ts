@@ -5,6 +5,10 @@ import { DEFAULT_PROXY_SETTINGS, type ProxySettings } from "@tuxpool/protocol";
 import {
   applyProxyVerdict,
   applyRunnerProxyOutcome,
+  emptyExitLifetimeEvidence,
+  exitSourceSummaries,
+  noteProxyExitBorn,
+  noteProxyExitDied,
   parseProxyKey,
   parseProxyVerdict,
   parseProxyVerdictBatch,
@@ -12,7 +16,9 @@ import {
   proxyCandidatesForSweep,
   proxyHealthSummary,
   proxyStatus,
+  readExitLifetimeEvidence,
   readStoredProxyRecords,
+  recordExitLifetime,
   type StoredProxyRecord,
   type ProxyVerdictInput,
 } from "./proxy-memory.ts";
@@ -299,6 +305,78 @@ test("proxy records carry an additive exit source beside the feed attribution", 
   assert.equal(summary.records[0]?.source, "unit");
   assert.equal(summary.records[0]?.exitSource, "p2p-residential");
   assert.equal("password" in (summary.records[0] ?? {}), false);
+});
+
+test("per-source lifetime evidence defaults both sources and averages completed samples", () => {
+  const evidence = emptyExitLifetimeEvidence();
+  const liveExits = [{ source: "tuxler" as const }, { source: "tuxler" as const }];
+  let summary = exitSourceSummaries(evidence, liveExits);
+  assert.deepEqual(summary, {
+    tuxler: { live: 2, averageLifetimeMs: null, lifetimeSamples: 0 },
+    "p2p-residential": { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
+  });
+
+  recordExitLifetime(evidence, "tuxler", 1_000, 3_000);
+  recordExitLifetime(evidence, "tuxler", 2_000, 1_500);
+  recordExitLifetime(evidence, "p2p-residential", 5_000, 11_000);
+  summary = exitSourceSummaries(evidence, liveExits);
+  assert.deepEqual(summary.tuxler, {
+    live: 2,
+    averageLifetimeMs: 1_000,
+    lifetimeSamples: 2,
+  });
+  assert.deepEqual(summary["p2p-residential"], {
+    live: 0,
+    averageLifetimeMs: 6_000,
+    lifetimeSamples: 1,
+  });
+
+  const reported = proxyHealthSummary({}, SETTINGS, NOW, summary);
+  assert.deepEqual(reported.bySource, summary);
+  const defaults = proxyHealthSummary({}, SETTINGS, NOW);
+  assert.deepEqual(defaults.bySource, {
+    tuxler: { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
+    "p2p-residential": { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
+  });
+});
+
+test("stored lifetime evidence fills zero defaults for legacy or malformed state", () => {
+  assert.deepEqual(readExitLifetimeEvidence(undefined), emptyExitLifetimeEvidence());
+  assert.deepEqual(
+    readExitLifetimeEvidence({
+      tuxler: { sumMs: 5_000, samples: 2 },
+      "p2p-residential": { sumMs: "bad", samples: -1 },
+    }),
+    {
+      tuxler: { sumMs: 5_000, samples: 2 },
+      "p2p-residential": { sumMs: 0, samples: 0 },
+    },
+  );
+});
+
+test("P2P stored proxy records persist bornAt and diedAt beside exitSource", () => {
+  const records: Record<string, StoredProxyRecord> = {};
+  applyProxyVerdict(records, input(), SETTINGS, NOW);
+  const exit = {
+    source: "p2p-residential" as const,
+    protocol: "socks5" as const,
+    host: "192.0.2.10",
+    port: 1080,
+    country: "US",
+    firstSeen: NOW - 10_000,
+  };
+  const bornAt = NOW - 10_000;
+  noteProxyExitBorn(records, exit, bornAt, NOW);
+  assert.equal(records["socks5:192.0.2.10:1080"]?.bornAt, bornAt);
+  assert.equal(records["socks5:192.0.2.10:1080"]?.diedAt, null);
+  assert.equal(records["socks5:192.0.2.10:1080"]?.exitSource, "p2p-residential");
+
+  noteProxyExitDied(records, exit, NOW);
+  assert.equal(records["socks5:192.0.2.10:1080"]?.diedAt, NOW);
+
+  const loaded = readStoredProxyRecords(records);
+  assert.equal(loaded["socks5:192.0.2.10:1080"]?.bornAt, bornAt);
+  assert.equal(loaded["socks5:192.0.2.10:1080"]?.diedAt, NOW);
 });
 
 test("runner proxy outcomes map success, failure, hard and neutral without touching neutral health", () => {

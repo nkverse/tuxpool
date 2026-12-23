@@ -6,6 +6,7 @@ import {
   exitIdentity,
   parseExitIdentity,
   type ExitRecord,
+  type ProxyHealthSummary,
 } from "./index.ts";
 
 function record(over: Partial<ExitRecord>): ExitRecord {
@@ -91,4 +92,22 @@ test("parseExitIdentity rejects credentials and malformed identities", () => {
 
 test("the snapshot schema is bumped for the source fields", () => {
   assert.equal(SNAPSHOT_SCHEMA, 9);
+});
+
+test("older proxy health summaries without per-source lifetime evidence still satisfy the contract", () => {
+  const legacy: ProxyHealthSummary = {
+    counts: { knownGood: 0, cooling: 0, untested: 0 },
+    total: 0,
+    records: [],
+  };
+  assert.equal(legacy.bySource, undefined);
+  const current: ProxyHealthSummary = {
+    ...legacy,
+    bySource: {
+      tuxler: { live: 1, averageLifetimeMs: 5_000, lifetimeSamples: 2 },
+      "p2p-residential": { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
+    },
+  };
+  assert.equal(current.bySource?.tuxler?.averageLifetimeMs, 5_000);
+  assert.equal(current.bySource?.["p2p-residential"]?.lifetimeSamples, 0);
 });

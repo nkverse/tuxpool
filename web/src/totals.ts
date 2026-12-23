@@ -1,4 +1,5 @@
 import type { PoolSnapshot } from "@tuxpool/protocol";
+import { sourceLifetimeRows, type SourceLifetimeRow } from "./exit-lifetime-model.ts";
 
 /** The headline totals the cockpit shows above the tables. */
 export interface PoolTotals {
@@ -10,6 +11,8 @@ export interface PoolTotals {
   /** `null` when no connected slot is metered; render it as `unmetered`. */
   allowanceLeft: number | null;
   duplicatesRemoved: number;
+  /** Per-source live counts and observed lifetimes, with old-snapshot defaults. */
+  sourceLifetimes: SourceLifetimeRow[];
 }
 
 /**
@@ -41,5 +44,6 @@ export function computeTotals(snapshot: PoolSnapshot): PoolTotals {
     changesSpent,
     allowanceLeft: metered ? allowanceLeft : null,
     duplicatesRemoved: snapshot.counts.duplicatesRemoved,
+    sourceLifetimes: sourceLifetimeRows(snapshot),
   };
 }

@@ -7,7 +7,10 @@
  */
 import {
   isExitSource,
+  isProxyProtocol,
+  type ExitRecord,
   type ExitSource,
+  type ExitSourceSummary,
   type ProxyCandidateRecord,
   type ProxyHealthSummary,
   type ProxyProtocol,
@@ -16,6 +19,108 @@ import {
   type ProxyStatus,
   type ProxyVerdict,
 } from "@tuxpool/protocol";
+
+/** Completed lifetime sums kept per Exit source across Cycle boundaries. */
+interface ExitLifetimeCounter {
+  sumMs: number;
+  samples: number;
+}
+
+export type ExitLifetimeEvidence = Record<ExitSource, ExitLifetimeCounter>;
+
+const EXIT_SOURCES: readonly ExitSource[] = ["tuxler", "p2p-residential"];
+
+export function emptyExitLifetimeEvidence(): ExitLifetimeEvidence {
+  return {
+    tuxler: { sumMs: 0, samples: 0 },
+    "p2p-residential": { sumMs: 0, samples: 0 },
+  };
+}
+
+/** Load completed lifetime evidence, defaulting legacy or malformed entries to zero. */
+export function readExitLifetimeEvidence(value: unknown): ExitLifetimeEvidence {
+  const evidence = emptyExitLifetimeEvidence();
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return evidence;
+  const raw = value as Record<string, unknown>;
+  for (const source of EXIT_SOURCES) {
+    const entry = raw[source];
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const fields = entry as Record<string, unknown>;
+    const sumMs = finiteNumber(fields.sumMs);
+    const samples = finiteNumber(fields.samples);
+    if (sumMs !== null && sumMs >= 0) {
+      evidence[source].sumMs = sumMs;
+    }
+    if (samples !== null && samples >= 0) {
+      evidence[source].samples = Math.floor(samples);
+    }
+  }
+  return evidence;
+}
+
+/** Record one completed Exit lifetime; a clock skew clamps the duration at zero. */
+export function recordExitLifetime(
+  evidence: ExitLifetimeEvidence,
+  source: ExitSource,
+  bornAt: number,
+  diedAt: number,
+): void {
+  const duration = Math.max(0, diedAt - bornAt);
+  evidence[source].sumMs += duration;
+  evidence[source].samples += 1;
+}
+
+/** Per-source live counts and average observed lifetime from current Exits and evidence. */
+export function exitSourceSummaries(
+  evidence: ExitLifetimeEvidence,
+  liveExits: ReadonlyArray<Pick<ExitRecord, "source"> | { source?: unknown }>,
+): Record<ExitSource, ExitSourceSummary> {
+  const live: Record<ExitSource, number> = { tuxler: 0, "p2p-residential": 0 };
+  for (const exit of liveExits) {
+    const source: ExitSource = isExitSource(exit.source) ? exit.source : "tuxler";
+    live[source] += 1;
+  }
+  const summary = {} as Record<ExitSource, ExitSourceSummary>;
+  for (const source of EXIT_SOURCES) {
+    const counter = evidence[source];
+    summary[source] = {
+      live: live[source],
+      averageLifetimeMs:
+        counter.samples > 0 ? Math.round(counter.sumMs / counter.samples) : null,
+      lifetimeSamples: counter.samples,
+    };
+  }
+  return summary;
+}
+
+function normaliseBySource(
+  bySource?: Partial<Record<ExitSource, ExitSourceSummary>>,
+): Record<ExitSource, ExitSourceSummary> {
+  const summary = {} as Record<ExitSource, ExitSourceSummary>;
+  for (const source of EXIT_SOURCES) {
+    const entry = bySource?.[source];
+    summary[source] = {
+      live:
+        entry !== undefined && typeof entry.live === "number" && Number.isFinite(entry.live)
+          ? Math.max(0, Math.floor(entry.live))
+          : 0,
+      averageLifetimeMs:
+        entry !== undefined &&
+        typeof entry.averageLifetimeMs === "number" &&
+        Number.isFinite(entry.averageLifetimeMs) &&
+        entry.averageLifetimeMs >= 0
+          ? entry.averageLifetimeMs
+          : null,
+      lifetimeSamples:
+        entry !== undefined &&
+        typeof entry.lifetimeSamples === "number" &&
+        Number.isFinite(entry.lifetimeSamples)
+          ? Math.max(0, Math.floor(entry.lifetimeSamples))
+          : 0,
+    };
+  }
+  return summary;
+}
 
 const PROXY_VERDICTS: readonly ProxyVerdict[] = [
   "unbanned",
@@ -49,6 +154,10 @@ export interface StoredProxyRecord {
   lastVerdict: string | null;
   lastSeen: number;
   cooldownUntil: number | null;
+  /** Epoch ms this proxy was observed as a held Exit; null when never one. */
+  bornAt: number | null;
+  /** Epoch ms its last held Exit lifetime ended; null while held or never one. */
+  diedAt: number | null;
 }
 
 export interface ProxyVerdictInput {
@@ -229,6 +338,8 @@ export function applyProxyVerdict(
     lastVerdict: null,
     lastSeen: now,
     cooldownUntil: null,
+    bornAt: null,
+    diedAt: null,
   };
   if (input.username !== undefined) record.username = input.username;
   if (input.password !== undefined) record.password = input.password;
@@ -331,6 +442,7 @@ export function proxyHealthSummary(
   records: Record<string, StoredProxyRecord>,
   settings: ProxySettings,
   now: number,
+  bySource?: Partial<Record<ExitSource, ExitSourceSummary>>,
 ): ProxyHealthSummary {
   const views = Object.values(records)
     .filter((record) => now - record.lastSeen <= settings.retentionMs)
@@ -342,7 +454,7 @@ export function proxyHealthSummary(
     else if (view.status === "cooling") counts.cooling += 1;
     else counts.untested += 1;
   }
-  return { counts, total: views.length, records: views };
+  return { counts, total: views.length, records: views, bySource: normaliseBySource(bySource) };
 }
 
 /**
@@ -474,6 +586,8 @@ export function applyRunnerProxyOutcome(
     lastVerdict: null,
     lastSeen: now,
     cooldownUntil: null,
+    bornAt: null,
+    diedAt: null,
   };
   record.lastSeen = now;
   record.lastVerdict = lower;
@@ -513,8 +627,86 @@ function readStoredRecord(value: unknown): StoredProxyRecord | null {
     lastVerdict: boundedString(raw.lastVerdict, 40),
     lastSeen: timestamp(raw.lastSeen) ?? 0,
     cooldownUntil: timestamp(raw.cooldownUntil),
+    bornAt: timestamp(raw.bornAt),
+    diedAt: timestamp(raw.diedAt),
   };
   return record;
+}
+
+/** The credential-free proxy-memory key for a P2P Exit, or null for a relay Exit. */
+function exitProxyKey(
+  exit: Pick<ExitRecord, "source" | "protocol" | "host" | "port">,
+): string | null {
+  if (exit.source !== "p2p-residential") return null;
+  const host = typeof exit.host === "string" ? exit.host.trim() : "";
+  if (!isProxyProtocol(exit.protocol) || host === "") return null;
+  return makeProxyKey(exit.protocol, host, exit.port);
+}
+
+function ensureExitProxyRecord(
+  records: Record<string, StoredProxyRecord>,
+  exit: Pick<ExitRecord, "source" | "protocol" | "host" | "port" | "country">,
+  now: number,
+): StoredProxyRecord | null {
+  const key = exitProxyKey(exit);
+  if (key === null) return null;
+  const existing = records[key];
+  if (existing !== undefined) return existing;
+  const parts = parseProxyKey(key);
+  if (parts === null) return null;
+  const record: StoredProxyRecord = {
+    key,
+    source: null,
+    exitSource: exit.source,
+    protocol: parts.protocol,
+    host: parts.host,
+    port: parts.port,
+    country: typeof exit.country === "string" ? exit.country : null,
+    asnOrg: null,
+    asnClass: null,
+    uptimePct: null,
+    rttMs: null,
+    lastSuccessAt: null,
+    lastFailureReason: null,
+    lastVerdict: null,
+    lastSeen: now,
+    cooldownUntil: null,
+    bornAt: null,
+    diedAt: null,
+  };
+  records[key] = record;
+  return record;
+}
+
+/** Mark a P2P proxy record as born when its Exit is registered or held. */
+export function noteProxyExitBorn(
+  records: Record<string, StoredProxyRecord>,
+  exit: Pick<ExitRecord, "source" | "protocol" | "host" | "port" | "country" | "firstSeen">,
+  bornAt: number,
+  now: number,
+): string | null {
+  const record = ensureExitProxyRecord(records, exit, now);
+  if (record === null) return null;
+  record.exitSource = exit.source;
+  record.bornAt = bornAt;
+  record.diedAt = null;
+  record.lastSeen = now;
+  return record.key;
+}
+
+/** Mark a P2P proxy record as died when its Exit is removed or retired. */
+export function noteProxyExitDied(
+  records: Record<string, StoredProxyRecord>,
+  exit: Pick<ExitRecord, "source" | "protocol" | "host" | "port" | "country" | "firstSeen">,
+  diedAt: number,
+): string | null {
+  const record = ensureExitProxyRecord(records, exit, diedAt);
+  if (record === null) return null;
+  record.exitSource = exit.source;
+  if (record.bornAt === null) record.bornAt = exit.firstSeen;
+  record.diedAt = diedAt;
+  record.lastSeen = diedAt;
+  return record.key;
 }
 
 /** Load only well-formed stored proxy records; older documents have none. */

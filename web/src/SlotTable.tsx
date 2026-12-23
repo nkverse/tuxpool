@@ -188,27 +188,52 @@ function PoolSummary({
   hasActiveFilter: boolean;
 }) {
   return (
-    <HStack gap={3} vAlign="center" wrap="wrap" data-testid="pool-summary">
-      {hasActiveFilter ? (
-        <HStack gap={1.5} vAlign="center">
-          <Text color="secondary">Pool-wide totals:</Text>
-        </HStack>
-      ) : null}
-      {POOL_METRICS.map(metric => {
-        const value = totals[metric.key];
-        return (
-          <HStack key={metric.key} gap={1.5} vAlign="center">
-            <Text color="secondary">{metric.label}</Text>
+    <VStack gap={1} data-testid="pool-summary">
+      <HStack gap={3} vAlign="center" wrap="wrap">
+        {hasActiveFilter ? (
+          <HStack gap={1.5} vAlign="center">
+            <Text color="secondary">Pool-wide totals:</Text>
+          </HStack>
+        ) : null}
+        {POOL_METRICS.map(metric => {
+          const value = totals[metric.key];
+          return (
+            <HStack key={metric.key} gap={1.5} vAlign="center">
+              <Text color="secondary">{metric.label}</Text>
+              <Text
+                weight="semibold"
+                hasTabularNumbers={typeof value === "number"}
+                data-testid={metric.testId}>
+                {value === null ? "unmetered" : String(value)}
+              </Text>
+            </HStack>
+          );
+        })}
+      </HStack>
+      <HStack gap={3} vAlign="center" wrap="wrap" data-testid="pool-source-summary">
+        {totals.sourceLifetimes.map(row => (
+          <HStack
+            key={row.source}
+            gap={1.5}
+            vAlign="center"
+            data-testid={`totals-source-${row.source}`}>
+            <Text color="secondary">{row.label}</Text>
             <Text
               weight="semibold"
-              hasTabularNumbers={typeof value === "number"}
-              data-testid={metric.testId}>
-              {value === null ? "unmetered" : String(value)}
+              hasTabularNumbers
+              data-testid={`totals-source-${row.source}-live`}>
+              {`live ${row.live}`}
+            </Text>
+            <Text color="secondary">
+              {`avg lifetime ${row.averageLabel}`}
+            </Text>
+            <Text color="secondary">
+              {`${row.lifetimeSamples} samples`}
             </Text>
           </HStack>
-        );
-      })}
-    </HStack>
+        ))}
+      </HStack>
+    </VStack>
   );
 }
 
