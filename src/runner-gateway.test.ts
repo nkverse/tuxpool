@@ -27,6 +27,7 @@ import {
   type ExitRecord,
   type PoolRegistry,
   type RegisterResult,
+  type UnregisterProbeState,
 } from "./pool/registry.ts";
 import { runSlot, type SlotOptions } from "./runner.ts";
 import { startFakeProxy } from "./fixtures/fake-proxy.ts";
@@ -135,7 +136,14 @@ async function refillRelay(): Promise<FakeRelay> {
 class RecordingRegistry implements PoolRegistry {
   private readonly inner = new MemoryRegistry();
   readonly registered: ExitRecord[] = [];
-  readonly unregistered: Array<{ ip: string; port: number; slot: string; identity?: string }> = [];
+  readonly unregistered: Array<{
+    ip: string;
+    port: number;
+    slot: string;
+    identity?: string;
+    probeFailure?: string | null;
+    probeOk?: boolean;
+  }> = [];
 
   async register(record: ExitRecord, now?: number): Promise<RegisterResult> {
     this.registered.push(record);
@@ -156,14 +164,23 @@ class RecordingRegistry implements PoolRegistry {
     slot: string,
     now?: number,
     identity?: string,
+    probe?: UnregisterProbeState,
   ): Promise<boolean> {
     this.unregistered.push({
       ip,
       port,
       slot,
       ...(identity === undefined ? {} : { identity }),
+      ...(probe === undefined
+        ? {}
+        : {
+            ...(probe.probeFailure === undefined
+              ? {}
+              : { probeFailure: probe.probeFailure }),
+            ...(probe.probeOk === undefined ? {} : { probeOk: probe.probeOk }),
+          }),
     });
-    return this.inner.unregister(ip, port, slot, now, identity);
+    return this.inner.unregister(ip, port, slot, now, identity, probe);
   }
 
   async list(): Promise<ExitRecord[]> {
@@ -1224,6 +1241,382 @@ test("rotation ends held P2P Exits with their namespaced identity", async () => 
       false,
     );
   } finally {
+    await relay.close();
+  }
+});
+
+test("a P2P Exit survives one probe failure then dies, ends dead, leaves the dial map and refills while holding", async () => {
+  const relay = await refillRelay();
+  const registry = new RecordingRegistry();
+  const inbox = new CommandInbox();
+  const echoServer = await startTcpEcho();
+  const proxy1 = await startFakeProxy({
+    protocol: "socks5",
+    requireAuth: { username: "p1-user", password: "p1-pass" },
+    forwardTo: { host: "127.0.0.1", port: echoServer.port },
+  });
+  const proxy2 = await startFakeProxy({
+    protocol: "socks5",
+    requireAuth: { username: "p2-user", password: "p2-pass" },
+    forwardTo: { host: "127.0.0.1", port: echoServer.port },
+  });
+  const batches = [
+    [
+      exitFillRecord("socks5", "127.0.0.1", proxy1.port, {
+        username: "p1-user",
+        password: "p1-pass",
+      }),
+    ],
+    [
+      exitFillRecord("socks5", "127.0.0.1", proxy2.port, {
+        username: "p2-user",
+        password: "p2-pass",
+        source: "reused",
+      }),
+    ],
+  ];
+  let fetchCalls = 0;
+  const verdicts: ProxyVerdictReport[] = [];
+  const client: ExitFillCandidateClient = {
+    async fetchExitFillCandidates(): Promise<PoolProxyResponse> {
+      const batch = batches[Math.min(fetchCalls, batches.length - 1)] ?? [];
+      fetchCalls += 1;
+      return { records: batch, cooling: [] };
+    },
+    async reportVerdicts(reports) {
+      verdicts.push(...reports);
+    },
+  };
+  const logs: string[] = [];
+  const reports: RunnerReport[] = [];
+  let holdingAddress: GatewayAddress | null = null;
+  let livenessCalls = 0;
+  let secondProbeStarted = false;
+  let releaseSecondProbe = (): void => {};
+  const secondProbeGate = new Promise<void>((resolve) => {
+    releaseSecondProbe = resolve;
+  });
+  const qualificationEcho: ExitFillEchoFn = async ({ candidate }) => {
+    if (candidate.proxy.port === proxy1.port) {
+      return { kind: "ok", ip: "198.51.100.200", country: "US" };
+    }
+    if (candidate.proxy.port === proxy2.port) {
+      return { kind: "ok", ip: "198.51.100.201", country: "US" };
+    }
+    return { kind: "tunnel", detail: "unexpected candidate" };
+  };
+  const livenessProbe: ExitFillEchoFn = async ({ candidate }) => {
+    if (candidate.proxy.port === proxy1.port) {
+      livenessCalls += 1;
+      if (livenessCalls === 1) {
+        return { kind: "tunnel", detail: "first liveness failure p1-pass" };
+      }
+      secondProbeStarted = true;
+      await secondProbeGate;
+      return { kind: "tunnel", detail: "second liveness failure p1-pass" };
+    }
+    if (candidate.proxy.port === proxy2.port) {
+      return { kind: "ok", ip: "198.51.100.201", country: "US" };
+    }
+    return { kind: "tunnel", detail: "unexpected liveness probe" };
+  };
+  let stopPromise: Promise<string> | null = null;
+  const running = runSlot({
+    ...options(relay, {
+      holdMinutes: 0.05,
+      tickMs: 5,
+      probeIntervalMs: 20,
+      heartbeatMs: 60_000,
+      bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+      exitFillPool: client,
+      exitFillFeeds: [],
+      exitFillEcho: qualificationEcho,
+      exitFillProbe: livenessProbe,
+      exitFillLookup: lookupUsConsumer,
+      inbox,
+      log: (line) => logs.push(line),
+      report: (report) => {
+        reports.push(report);
+        if (report.gateway !== null && report.gateway !== undefined && holdingAddress === null) {
+          holdingAddress = report.gateway;
+        }
+      },
+      registry,
+    }),
+    slot: "local",
+    leaseSecret: LEASE_SECRET,
+  });
+  try {
+    const initialRegistered = await waitUntil(
+      () =>
+        holdingAddress !== null &&
+        registry.registered.some(
+          (record) =>
+            record.source === "p2p-residential" && record.port === proxy1.port,
+        ),
+      4_000,
+    );
+    assert.equal(initialRegistered, true, "the P2P Exit registered after Holding");
+    const identity1 = `p2p:socks5:127.0.0.1:${proxy1.port}`;
+    const identity2 = `p2p:socks5:127.0.0.1:${proxy2.port}`;
+    const firstFailure = await waitUntil(
+      () =>
+        livenessCalls >= 1 &&
+        logs.some((line) => line.startsWith("p2p probe:") && line.includes("1 definitive")),
+      2_000,
+    );
+    assert.equal(firstFailure, true, "the first definitive P2P probe failure was observed");
+    assert.equal(
+      (await registry.list()).some((record) => record.source === "p2p-residential"),
+      true,
+      "one definitive failure leaves the P2P Exit held",
+    );
+    assert.equal(
+      registry.unregistered.some((entry) => entry.identity === identity1),
+      false,
+      "one definitive failure does not unregister the P2P Exit",
+    );
+    const address = holdingAddress;
+    assert.ok(address !== null);
+    assert.equal(
+      await leaseEcho(address, identity1, "chatty.example.test"),
+      "hello-through-the-child",
+      "the exit still dials through the Gateway after one failed probe",
+    );
+
+    const secondStarted = await waitUntil(() => secondProbeStarted, 2_000);
+    assert.equal(secondStarted, true, "the next liveness sweep started");
+    releaseSecondProbe();
+    const diedAndRefilled = await waitUntil(
+      () =>
+        registry.unregistered.some((entry) => entry.identity === identity1) &&
+        registry.registered.some(
+          (record) => record.source === "p2p-residential" && record.port === proxy2.port,
+        ),
+      4_000,
+    );
+    assert.equal(diedAndRefilled, true, "the second failure died and refilled while holding");
+
+    const death = registry.unregistered.find((entry) => entry.identity === identity1);
+    assert.equal(death?.probeOk, false);
+    assert.equal(typeof death?.probeFailure, "string");
+    assert.equal(death?.probeFailure?.includes("second liveness failure"), true);
+    assert.equal(death?.probeFailure?.includes("p1-pass"), false, "death detail is redacted");
+    assert.equal(fetchCalls, 2, "the refill pass asked Pool memory for replacements");
+    assert.equal(
+      (await registry.list()).some((record) => record.port === proxy1.port),
+      false,
+      "the dead P2P Exit left the registry and leasable supply",
+    );
+    await assert.rejects(
+      () => leaseEcho(address, identity1, "chatty.example.test"),
+      "the dead P2P Exit left the Gateway dial map",
+    );
+    assert.equal(
+      await leaseEcho(address, identity2, "chatty.example.test"),
+      "hello-through-the-child",
+      "the replacement P2P Exit serves leases through its upstream proxy",
+    );
+    assert.equal(proxy1.requests.length, 1);
+    assert.equal(proxy2.requests.length, 1, "the replacement upstream proxy carries the lease");
+    assert.equal(relay.stats().changeRequests, 3, "P2P death and refill spent no Tuxler Changes");
+
+    const serialized = JSON.stringify({
+      logs,
+      reports,
+      registered: registry.registered,
+      unregistered: registry.unregistered,
+      verdicts,
+    });
+    for (const secret of ["p1-user", "p1-pass", "p2-user", "p2-pass"]) {
+      assert.equal(serialized.includes(secret), false, `${secret} never leaked`);
+    }
+    stopPromise = inbox.push(stopCommandRecord());
+    const result = await running;
+    assert.equal(await stopPromise, "stopped");
+    assert.equal(result.reason, "stop-requested");
+    assert.equal(result.changesSpent, 3, "P2P death and refill left Tuxler changes spent unchanged");
+    assert.equal(relay.stats().changeRequests, 3);
+    assert.equal(
+      registry.unregistered.some((entry) => entry.identity === identity2),
+      true,
+      "stopping the Slot cleans up the replacement P2P Exit",
+    );
+    assert.equal(
+      (await registry.list()).some((record) => record.source === "p2p-residential"),
+      false,
+      "no P2P Exit remains in the registry after cleanup",
+    );
+    assert.equal(
+      reports.filter((report) => report.phase === "holding").every((report) => report.changesSpent === 3),
+      true,
+      "holding reports left Tuxler changes spent unchanged",
+    );
+  } finally {
+    releaseSecondProbe();
+    if (stopPromise === null) {
+      stopPromise = inbox.push(stopCommandRecord());
+    }
+    await stopPromise;
+    await running;
+    await proxy1.close();
+    await proxy2.close();
+    await echoServer.close();
+    await relay.close();
+  }
+});
+
+test("a P2P refill pass has its own time box, concurrency 8, no fixed cap and checks memory before feeds", async () => {
+  const relay = await refillRelay();
+  const registry = new RecordingRegistry();
+  const inbox = new CommandInbox();
+  const feedEvents: number[] = [];
+  const events: string[] = [];
+  let feedRequests = 0;
+  const feedServer = http.createServer((_request, response) => {
+    feedRequests += 1;
+    feedEvents.push(feedRequests);
+    events.push(`feed-fetch:${feedRequests}`);
+    response.writeHead(200, { "content-type": "text/plain" });
+    response.end(feedRequests === 2 ? "socks5://127.0.0.1:25999\n" : "");
+  });
+  feedServer.listen(0, "127.0.0.1");
+  await once(feedServer, "listening");
+  const feedAddress = feedServer.address();
+  if (feedAddress === null || typeof feedAddress === "string") throw new Error("no feed port");
+  const initialPort = 25_000;
+  const feedPort = 25_999;
+  const refillPorts = Array.from({ length: 12 }, (_, index) => 25_100 + index);
+  const portIp = new Map<number, string>([[initialPort, "198.51.100.111"], [feedPort, "198.51.100.222"]]);
+  refillPorts.forEach((port, index) => portIp.set(port, `198.51.100.${130 + index}`));
+  const batches = [
+    [exitFillRecord("socks5", "init.example.test", initialPort, { source: "stormsia" })],
+    refillPorts.map((port, index) =>
+      exitFillRecord("socks5", `mem${index}.example.test`, port, { source: "reused" }),
+    ),
+  ];
+  let fetchCalls = 0;
+  const client: ExitFillCandidateClient = {
+    async fetchExitFillCandidates(): Promise<PoolProxyResponse> {
+      const batch = batches[Math.min(fetchCalls, batches.length - 1)] ?? [];
+      fetchCalls += 1;
+      return { records: batch, cooling: [] };
+    },
+    async reportVerdicts() {},
+  };
+  const refillDelay = 15;
+  let activeRefillProbes = 0;
+  let maxActiveRefillProbes = 0;
+  const qualificationEcho: ExitFillEchoFn = async ({ candidate }) => {
+    const port = candidate.proxy.port;
+    const ip = portIp.get(port);
+    if (ip === undefined) return { kind: "tunnel", detail: "unknown candidate" };
+    const isRefillMemory = refillPorts.includes(port);
+    if (isRefillMemory) {
+      activeRefillProbes += 1;
+      maxActiveRefillProbes = Math.max(maxActiveRefillProbes, activeRefillProbes);
+      events.push(`probe-start:${port}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, isRefillMemory ? refillDelay : 1));
+    if (isRefillMemory) {
+      activeRefillProbes -= 1;
+      events.push(`probe-end:${port}`);
+    }
+    return { kind: "ok", ip, country: "US" };
+  };
+  let triggerDeath = false;
+  const livenessProbe: ExitFillEchoFn = async ({ candidate }) => {
+    const port = candidate.proxy.port;
+    const ip = portIp.get(port);
+    if (ip === undefined) return { kind: "tunnel", detail: "unknown liveness candidate" };
+    if (port === initialPort && triggerDeath) {
+      return { kind: "tunnel", detail: "dead after initial fill" };
+    }
+    return { kind: "ok", ip, country: "US" };
+  };
+  let stopPromise: Promise<string> | null = null;
+  const running = runSlot({
+    ...options(relay, {
+      holdMinutes: 0.1,
+      tickMs: 5,
+      probeIntervalMs: 20,
+      heartbeatMs: 60_000,
+      bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+      exitFillPool: client,
+      exitFillFeeds: [
+        { name: "stormsia", url: `http://127.0.0.1:${feedAddress.port}/list.txt` },
+      ],
+      exitFillEcho: qualificationEcho,
+      exitFillProbe: livenessProbe,
+      exitFillLookup: lookupUsConsumer,
+      exitFillTimeBoxMs: 400,
+      inbox,
+      log: () => {},
+      registry,
+    }),
+    slot: "local",
+    leaseSecret: LEASE_SECRET,
+  });
+  try {
+    const initialDone = await waitUntil(
+      () =>
+        fetchCalls >= 1 &&
+        feedRequests >= 1 &&
+        registry.registered.some(
+          (record) => record.source === "p2p-residential" && record.port === initialPort,
+        ),
+      4_000,
+    );
+    assert.equal(initialDone, true, "the initial fill pass completed before the refill");
+    events.length = 0;
+    const initialFeedEvents = feedEvents.length;
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    triggerDeath = true;
+    const refilled = await waitUntil(
+      () =>
+        registry.unregistered.some((entry) =>
+          entry.identity === `p2p:socks5:init.example.test:${initialPort}`,
+        ) &&
+        refillPorts.every((port) =>
+          registry.registered.some(
+            (record) => record.source === "p2p-residential" && record.port === port,
+          ),
+        ) &&
+        registry.registered.some(
+          (record) => record.source === "p2p-residential" && record.port === feedPort,
+        ),
+      4_000,
+    );
+    assert.equal(refilled, true, "the refill pass replaced the dead P2P Exit with no fixed cap");
+    assert.equal(fetchCalls, 2, "the refill asked Pool memory again");
+    assert.equal(maxActiveRefillProbes, 8, "the refill pass ran at concurrency 8");
+    assert.equal(
+      events.filter((event) => event.startsWith("probe-start:")).length,
+      12,
+      "every memory candidate was probed",
+    );
+    const feedFetchEvent = feedRequests > initialFeedEvents;
+    assert.equal(feedFetchEvent, true, "the refill fell back to the feed after memory");
+    const refillFeedIndex = events.indexOf("feed-fetch:2");
+    const lastMemoryProbeEnd = Math.max(
+      ...refillPorts.map((port) => events.indexOf(`probe-end:${port}`)),
+    );
+    assert.ok(
+      refillFeedIndex >= 0 && lastMemoryProbeEnd >= 0 && lastMemoryProbeEnd < refillFeedIndex,
+      "every memory probe completed before the refill feed fetch",
+    );
+    assert.equal(relay.stats().changeRequests, 3, "the refill pass spent no Tuxler Changes");
+    stopPromise = inbox.push(stopCommandRecord());
+    const result = await running;
+    assert.equal(await stopPromise, "stopped");
+    assert.equal(result.reason, "stop-requested");
+    assert.equal(result.changesSpent, 3);
+  } finally {
+    triggerDeath = true;
+    if (stopPromise === null) stopPromise = inbox.push(stopCommandRecord());
+    await stopPromise;
+    await running;
+    await new Promise<void>((resolve) => feedServer.close(() => resolve()));
     await relay.close();
   }
 });

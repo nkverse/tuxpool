@@ -7453,3 +7453,166 @@ test("Slot removal and runner disconnect end held P2P Exits with lease-lost whil
     );
   }
 });
+
+test("a P2P probe-failure unregister ends its Lease as dead while the proxy memory record remains", async () => {
+  const consumer = consumerSocket("consumer-p2p-dead");
+  const runner = runnerSocket("slot-a");
+  const gateway = { host: "127.0.0.1", port: 41_000 };
+  const fake = leaseFixture(
+    consumer,
+    runner,
+    {},
+    { gateway, holdUntil: NOW + MINUTE },
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  await pool.fetch(
+    proxyVerdictRequest({
+      verdicts: [
+        proxyKeyBody("socks5:192.0.2.70:1080", { exitSource: "p2p-residential" }),
+      ],
+    }),
+  );
+  const registered = await pool.fetch(
+    registerRequest(p2pRecord("192.0.2.70", "198.51.100.70")),
+  );
+  assert.equal(registered.status, 200);
+  const registeredBody = (await registered.json()) as { status: string };
+  assert.equal(registeredBody.status, "kept");
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  await settle();
+  const [lease] = sentLeases(consumer);
+  assert.equal(lease?.source, "p2p-residential");
+  assert.equal(pool.snapshot().leases[0]?.exit, "p2p:socks5:192.0.2.70:1080");
+
+  const refreshed = await pool.fetch(
+    registerRequest(
+      p2pRecord("192.0.2.70", "198.51.100.70", {
+        lastProbeAt: NOW + 100,
+        probeExpiresAt: NOW + 2 * MINUTE,
+      }),
+    ),
+  );
+  assert.equal(refreshed.status, 200, "the owning slot may refresh its leased P2P Exit");
+
+  const transition = await pool.fetch(
+    new Request("https://pool/unregister", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        ip: "198.51.100.70",
+        port: 1080,
+        slot: "slot-a",
+        identity: "p2p:socks5:192.0.2.70:1080",
+        probeFailure: "probe tunnel",
+        probeOk: false,
+      }),
+    }),
+  );
+  assert.equal(transition.status, 200);
+  assert.deepEqual(await transition.json(), { removed: true });
+  assert.deepEqual(sentLosses(consumer), [{ id: lease?.id, reason: "dead" }]);
+  const snapshot = pool.snapshot();
+  assert.deepEqual(snapshot.exits, [], "the dead P2P Exit leaves leasable supply");
+  assert.deepEqual(snapshot.leases, []);
+  const memory = snapshot.proxyHealth.records.find(
+    (record) => record.key === "socks5:192.0.2.70:1080",
+  );
+  assert.equal(memory?.exitSource, "p2p-residential");
+  assert.equal(
+    typeof (fake.state().proxies as Record<string, Record<string, unknown>>)[
+      "socks5:192.0.2.70:1080"
+    ]?.diedAt,
+    "number",
+  );
+});
+
+test("qualified P2P proxy memory survives a Slot Cycle and a Pool reload for the next Slot", async () => {
+  const gateway = { host: "127.0.0.1", port: 41_000 };
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-a", "slot-b"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
+      slots: {
+        "slot-a": storedView("slot-a", {
+          gateway,
+          ownerSocketId: "socket-slot-a",
+          holdUntil: NOW + MINUTE,
+        }),
+      },
+      desired: {
+        "slot-a": { state: "running", updatedAt: NOW },
+        "slot-b": { state: "running", updatedAt: NOW },
+      },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  await pool.fetch(
+    proxyVerdictRequest({
+      verdicts: [
+        proxyKeyBody("socks5:192.0.2.80:1080", {
+          username: "cycle-user",
+          password: "cycle-pass",
+          exitSource: "p2p-residential",
+        }),
+      ],
+    }),
+  );
+  const registered = await pool.fetch(
+    registerRequest(p2pRecord("192.0.2.80", "198.51.100.80")),
+  );
+  assert.equal(registered.status, 200);
+  await pool.unregister(
+    "198.51.100.80",
+    1080,
+    "slot-a",
+    "p2p:socks5:192.0.2.80:1080",
+  );
+  assert.deepEqual(pool.snapshot().exits, []);
+
+  const reloaded = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const candidates = await exitFillCandidates(reloaded);
+  const candidate = candidates.records.find(
+    (record) => record.key === "socks5:192.0.2.80:1080",
+  );
+  assert.ok(candidate !== undefined, "the next Slot sees the qualified proxy in memory");
+  assert.equal(candidate.username, "cycle-user");
+  assert.equal(candidate.password, "cycle-pass");
+  assert.equal(
+    reloaded.snapshot().proxyHealth.records.find(
+      (record) => record.key === "socks5:192.0.2.80:1080",
+    )?.status,
+    "known-good",
+  );
+
+  const next = await reloaded.fetch(
+    registerRequest(
+      p2pRecord("192.0.2.80", "198.51.100.81", {
+        slot: "slot-b",
+        firstSeen: NOW + 1_000,
+        lastSeen: NOW + 1_000,
+        lastProbeAt: NOW + 1_000,
+        probeExpiresAt: NOW + 1_000 + MINUTE,
+      }),
+    ),
+  );
+  assert.equal(next.status, 200, "the next Slot registers the remembered proxy as its P2P Exit");
+  const snapshot = reloaded.snapshot();
+  assert.equal(snapshot.exits[0]?.source, "p2p-residential");
+  assert.equal(snapshot.exits[0]?.slot, "slot-b");
+  assert.equal(
+    snapshot.proxyHealth.records.find(
+      (record) => record.key === "socks5:192.0.2.80:1080",
+    )?.username,
+    undefined,
+    "snapshot memory stays credential-free",
+  );
+});

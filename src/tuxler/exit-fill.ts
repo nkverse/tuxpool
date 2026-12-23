@@ -54,6 +54,8 @@ export const EXIT_FILL_DEFAULT_TIME_BOX_MS = 5 * 60_000;
 export const EXIT_FILL_DEFAULT_CONCURRENCY = 8;
 /** Default IP echo endpoint; `EXIT_PROBE_URL` overrides it, as for Tuxler probes. */
 export const EXIT_FILL_DEFAULT_ECHO_URL = "http://ipwho.is/";
+/** Per-probe timeout for held P2P liveness, matching the Tuxler probe timeout. */
+export const P2P_PROBE_TIMEOUT_MS = 5_000;
 
 /** The exposed exit-fill candidate and verdict endpoints of Pool proxy memory. */
 export interface ExitFillCandidateClient {
@@ -302,6 +304,95 @@ export async function defaultExitFillEcho(
   });
 }
 
+export interface P2pProbeInput {
+  record: Pick<
+    ExitRecord,
+    "ip" | "source" | "feed" | "protocol" | "host" | "port" | "country"
+  >;
+  proxy: ProxyConfig;
+  echo: ExitFillEchoFn;
+  endpoint: ProbeEndpoint | null;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+function p2pProbeCandidate(record: P2pProbeInput["record"], proxy: ProxyConfig): SweepCandidate {
+  return {
+    proxy,
+    url: formatProxyLabel(proxy),
+    proxyUrl: "",
+    protocol: proxy.protocol,
+    country: record.country ?? "US",
+    asnOrg: null,
+    outIp: null,
+    rttMs: null,
+    uptimePct: null,
+    asnClass: "consumer",
+    source: record.feed ?? "p2p-residential",
+  };
+}
+
+/**
+ * Probe one held P2P Exit through its upstream proxy, using the existing echo
+ * path. The probe only passes when the echo reports the held exit IP and US;
+ * every detail is redacted so credentials never reach logs or records.
+ */
+export async function probeP2pExit(input: P2pProbeInput): Promise<ProbeResult> {
+  const proxy = input.proxy;
+  const candidate = p2pProbeCandidate(input.record, proxy);
+  let result: ProbeResult;
+  try {
+    result = await input.echo({
+      candidate,
+      proxy,
+      endpoint: input.endpoint,
+      timeoutMs: input.timeoutMs ?? P2P_PROBE_TIMEOUT_MS,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+  } catch (error) {
+    return {
+      kind: "endpoint",
+      detail: `probe failed: ${errorDetail(error, proxy)}`,
+    };
+  }
+  if (result.kind !== "ok") {
+    const detail =
+      result.detail === null || result.detail === undefined
+        ? result.detail
+        : redactSecrets(result.detail, proxy);
+    return { ...result, ...(detail === undefined ? {} : { detail }) };
+  }
+  const echoedIp = typeof result.ip === "string" ? result.ip.trim() : "";
+  const echoedCountry =
+    typeof result.country === "string" ? result.country.trim().toUpperCase() : "";
+  const heldIp = input.record.ip.trim();
+  if (echoedIp === "" || net.isIP(echoedIp) === 0) {
+    return {
+      kind: "mismatch",
+      ip: result.ip ?? null,
+      country: result.country ?? null,
+      detail: "the echo named no valid exit IP",
+    };
+  }
+  if (echoedIp !== heldIp) {
+    return {
+      kind: "mismatch",
+      ip: echoedIp,
+      country: echoedCountry === "" ? null : echoedCountry,
+      detail: `echoed exit IP ${echoedIp} does not match held exit IP ${heldIp}`,
+    };
+  }
+  if (echoedCountry !== "US") {
+    return {
+      kind: "mismatch",
+      ip: echoedIp,
+      country: echoedCountry === "" ? null : echoedCountry,
+      detail: `echoed country ${echoedCountry === "" ? "missing" : echoedCountry} is not US`,
+    };
+  }
+  return { kind: "ok", ip: echoedIp, country: "US" };
+}
+
 interface Rejected {
   ok: false;
   verdict: SweepVerdict;
@@ -436,7 +527,11 @@ async function qualifyCandidate(
 function exitFillVerdictReport(
   candidate: SweepCandidate,
   verdict: SweepVerdict,
-  extra: { asnOrg?: string | null; asnClass?: AsnClass | null } = {},
+  extra: {
+    asnOrg?: string | null;
+    asnClass?: AsnClass | null;
+    country?: string | null;
+  } = {},
 ): ProxyVerdictReport {
   return {
     key: formatProxyKey(candidate.proxy),
@@ -445,7 +540,7 @@ function exitFillVerdictReport(
     host: candidate.proxy.host,
     port: candidate.proxy.port,
     source: candidate.source ?? null,
-    country: candidate.country,
+    country: extra.country !== undefined ? extra.country : candidate.country,
     asnOrg: extra.asnOrg !== undefined ? extra.asnOrg : candidate.asnOrg,
     asnClass: extra.asnClass !== undefined ? extra.asnClass : candidate.asnClass,
     uptimePct: candidate.uptimePct,
@@ -620,6 +715,7 @@ export async function runExitFillPass(
             exitFillVerdictReport(candidate, kept ? "unbanned" : "excluded", {
               ...(result.asnOrg === null ? {} : { asnOrg: result.asnOrg }),
               asnClass: result.asnClass,
+              country: kept ? "US" : candidate.country,
             }),
           );
         }

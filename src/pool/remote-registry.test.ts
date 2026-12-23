@@ -220,6 +220,38 @@ test("unregister sends an optional namespaced identity when provided", async () 
   });
 });
 
+test("unregister sends probe-failure liveness evidence when retiring a dead Exit", async () => {
+  const server = createServer(() => json({ removed: true }));
+  const registry = registryOn(server);
+
+  assert.equal(
+    await registry.unregister(
+      "7.7.7.7",
+      30_000,
+      "slot-2",
+      undefined,
+      "p2p:socks5:proxy.example.test:30000",
+      {
+        probeFailure: "probe tunnel",
+        probeOk: false,
+        lastProbeAt: 9_500,
+        probeExpiresAt: 10_500,
+      },
+    ),
+    true,
+  );
+  assert.deepEqual(server.calls[0].body, {
+    ip: "7.7.7.7",
+    port: 30_000,
+    slot: "slot-2",
+    identity: "p2p:socks5:proxy.example.test:30000",
+    probeFailure: "probe tunnel",
+    probeOk: false,
+    lastProbeAt: 9_500,
+    probeExpiresAt: 10_500,
+  });
+});
+
 test("prune and list reject a response that is not an array", async () => {
   const server = createServer(() => json({ exits: [] }));
 

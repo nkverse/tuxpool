@@ -4,7 +4,7 @@
 
 **Blocked by:** 05 (Feed fallback discovery for exit-fill)
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] A P2P Exit failing one probe remains live; failing a second consecutive definitive probe marks it dead, ends its Leases with lease-lost, removes it from leasable supply, and starts a refill pass while the Slot still holds.
 - [ ] A refill pass probes Pool memory before feeds, has its own 5-minute time box and concurrency 8, has no fixed cap, and registers replacement `p2p-residential` Exits as they qualify.

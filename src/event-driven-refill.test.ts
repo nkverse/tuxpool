@@ -17,15 +17,22 @@ import test from "node:test";
 
 import type { BucketState } from "./bucket.ts";
 import { CommandInbox } from "./pool/command-inbox.ts";
-import type { CommandRecord, RunnerReport } from "./pool/protocol.ts";
+import type { CommandRecord, ProxyCandidateRecord, RunnerReport } from "./pool/protocol.ts";
 import {
   MemoryRegistry,
   type ExitRecord,
   type PoolRegistry,
   type RegisterResult,
+  type UnregisterProbeState,
 } from "./pool/registry.ts";
 import { runSlot, type SlotOptions } from "./runner.ts";
+import type {
+  ExitFillCandidateClient,
+  ExitFillEchoFn,
+} from "./tuxler/exit-fill.ts";
 import { FakeRelay, type FakeChange } from "./tuxler/fake-relay.ts";
+import type { PoolProxyResponse, ProxyVerdictReport } from "./tuxler/sweep.ts";
+import type { AsnLookup } from "./tuxler/validate.ts";
 
 const EMAIL = "operator@example.test";
 const PASSWORD = "correct-horse-battery";
@@ -75,7 +82,15 @@ const freshBucket = (changesLimit = 10): BucketState => ({
 class RecordingRegistry implements PoolRegistry {
   private readonly inner = new MemoryRegistry();
   readonly registered: ExitRecord[] = [];
-  readonly unregistered: Array<{ ip: string; port: number; slot: string; at: number }> = [];
+  readonly unregistered: Array<{
+    ip: string;
+    port: number;
+    slot: string;
+    at: number;
+    identity?: string;
+    probeFailure?: string | null;
+    probeOk?: boolean;
+  }> = [];
   heartbeatCalls = 0;
 
   async register(record: ExitRecord, now?: number): Promise<RegisterResult> {
@@ -92,9 +107,30 @@ class RecordingRegistry implements PoolRegistry {
     return this.inner.prune(ttlMs, now);
   }
 
-  async unregister(ip: string, port: number, slot: string): Promise<boolean> {
-    this.unregistered.push({ ip, port, slot, at: Date.now() });
-    return this.inner.unregister(ip, port, slot);
+  async unregister(
+    ip: string,
+    port: number,
+    slot: string,
+    now?: number,
+    identity?: string,
+    probe?: UnregisterProbeState,
+  ): Promise<boolean> {
+    this.unregistered.push({
+      ip,
+      port,
+      slot,
+      at: Date.now(),
+      ...(identity === undefined ? {} : { identity }),
+      ...(probe === undefined
+        ? {}
+        : {
+            ...(probe.probeFailure === undefined
+              ? {}
+              : { probeFailure: probe.probeFailure }),
+            ...(probe.probeOk === undefined ? {} : { probeOk: probe.probeOk }),
+          }),
+    });
+    return this.inner.unregister(ip, port, slot, now, identity, probe);
   }
 
   async list(): Promise<ExitRecord[]> {
@@ -518,6 +554,196 @@ test("a rotated exit-ready publishes in the same turn, with no heartbeat advanci
     await slotPromise;
   } finally {
     await slotPromise;
+    await relay.close();
+  }
+});
+
+function p2pCandidate(host: string, port: number): ProxyCandidateRecord {
+  return {
+    key: `socks5:${host}:${port}`,
+    source: "stormsia",
+    exitSource: null,
+    protocol: "socks5",
+    host,
+    port,
+    username: "coalesce-user",
+    password: "coalesce-pass",
+    country: "US",
+    asnOrg: "Comcast",
+    asnClass: "consumer",
+    uptimePct: null,
+    rttMs: null,
+    lastSuccessAt: null,
+    lastFailureReason: null,
+    lastVerdict: null,
+    lastSeen: Date.now(),
+    cooldownUntil: null,
+    status: "known-good",
+  };
+}
+
+test("a P2P death during an in-flight fill pass coalesces a follow-up refill and spends no Tuxler Changes", async () => {
+  const relay = await FakeRelay.start({
+    changes: distinctChanges(12),
+    changesUsed: 0,
+    changesLimit: 10,
+    viaExitChangesUsed: 8,
+    tunnelHosts: TUNNELS,
+  });
+  const registry = new RecordingRegistry();
+  const inbox = new CommandInbox();
+  const batches = [
+    [
+      p2pCandidate("first-p2p.example.test", 27_001),
+      p2pCandidate("blocked-p2p.example.test", 27_002),
+    ],
+    [p2pCandidate("replacement-p2p.example.test", 27_003)],
+  ];
+  let fetchCalls = 0;
+  const verdicts: ProxyVerdictReport[] = [];
+  const client: ExitFillCandidateClient = {
+    async fetchExitFillCandidates(): Promise<PoolProxyResponse> {
+      const batch = batches[Math.min(fetchCalls, batches.length - 1)] ?? [];
+      fetchCalls += 1;
+      return { records: batch, cooling: [] };
+    },
+    async reportVerdicts(reports) {
+      verdicts.push(...reports);
+    },
+  };
+  const echoIpsByPort = new Map<number, string>([
+    [27_001, "198.51.100.101"],
+    [27_003, "198.51.100.103"],
+  ]);
+  let blockedStarted = false;
+  let releaseBlocked = (): void => {};
+  const blockedGate = new Promise<void>((resolve) => {
+    releaseBlocked = resolve;
+  });
+  const qualificationEcho: ExitFillEchoFn = async ({ candidate }) => {
+    const port = candidate.proxy.port;
+    if (port === 27_002) {
+      blockedStarted = true;
+      await blockedGate;
+      return { kind: "tunnel", detail: "initial candidate rejected" };
+    }
+    const ip = echoIpsByPort.get(port);
+    return ip === undefined
+      ? { kind: "tunnel", detail: "unknown candidate" }
+      : { kind: "ok", ip, country: "US" };
+  };
+  const livenessProbe: ExitFillEchoFn = async ({ candidate }) => {
+    if (candidate.proxy.port === 27_001) {
+      return { kind: "tunnel", detail: "first P2P Exit is dead" };
+    }
+    const ip = echoIpsByPort.get(candidate.proxy.port);
+    return ip === undefined
+      ? { kind: "tunnel", detail: "unknown liveness candidate" }
+      : { kind: "ok", ip, country: "US" };
+  };
+  const lookupUsConsumer: AsnLookup = async () => ({
+    asn: 7922,
+    prefix: "192.0.2.0/24",
+    country: "US",
+    name: "COMCAST-7922 - Comcast Cable Communications, LLC",
+  });
+  const reports: RunnerReport[] = [];
+  let stopPromise: Promise<string> | null = null;
+  const running = runSlot({
+    ...slotOptions(relay, {
+      holdMinutes: 0.1,
+      probeIntervalMs: 15,
+      heartbeatMs: 60_000,
+      bucketReader: async () => freshBucket(1),
+      probe: async (input) => ({ kind: "ok", ip: input.ip, country: "US" }),
+      registry,
+      inbox,
+      log: () => {},
+      report: (report) => reports.push(report),
+      exitFillPool: client,
+      exitFillFeeds: [],
+      exitFillEcho: qualificationEcho,
+      exitFillProbe: livenessProbe,
+      exitFillLookup: lookupUsConsumer,
+    }),
+    slot: "local",
+  });
+  try {
+    const firstHeld = await waitUntil(
+      () =>
+        registry.registered.some(
+          (record) => record.source === "p2p-residential" && record.port === 27_001,
+        ) && blockedStarted,
+      3_000,
+    );
+    assert.equal(firstHeld, true, "the initial pass held one exit and was still probing another");
+    const diedDuringPass = await waitUntil(
+      () =>
+        registry.unregistered.some(
+          (entry) =>
+            entry.identity === "p2p:socks5:first-p2p.example.test:27001" &&
+            entry.probeFailure !== undefined,
+        ),
+      3_000,
+    );
+    assert.equal(diedDuringPass, true, "the P2P Exit died while the initial pass was in flight");
+    assert.equal(fetchCalls, 1, "the follow-up pass was coalesced behind the running pass");
+    releaseBlocked();
+
+    const refilled = await waitUntil(
+      () =>
+        registry.registered.some(
+          (record) => record.source === "p2p-residential" && record.port === 27_003,
+        ),
+      4_000,
+    );
+    assert.equal(refilled, true, "the coalesced follow-up pass registered a replacement");
+    assert.equal(fetchCalls, 2, "Pool memory was asked again by the follow-up pass");
+    const death = registry.unregistered.find(
+      (entry) => entry.identity === "p2p:socks5:first-p2p.example.test:27001",
+    );
+    assert.equal(death?.probeOk, false);
+    assert.equal(death?.probeFailure, "first P2P Exit is dead");
+    assert.equal(relay.stats().changeRequests, 3, "the P2P death and refill spent no Tuxler Changes");
+
+    const holding = reports.filter((report) => report.phase === "holding");
+    assert.ok(holding.length >= 2, "holding reports cover the death and the refill");
+    assert.equal(
+      holding.every(
+        (report) =>
+          report.changesSpent === 3 &&
+          report.allowance === 0 &&
+          JSON.stringify(report.bucketDays) === JSON.stringify(holding[0]!.bucketDays),
+      ),
+      true,
+      "changesSpent, allowance and bucketDays stayed unchanged across P2P death and refill",
+    );
+    assert.equal(
+      JSON.stringify(verdicts).includes("coalesce-pass"),
+      false,
+      "verdicts stayed credential-free",
+    );
+    stopPromise = inbox.push(controlCommand("stop"));
+    const result = await running;
+    assert.equal(await stopPromise, "stopped");
+    assert.equal(result.reason, "stop-requested");
+    assert.equal(result.changesSpent, 3);
+    assert.equal(
+      registry.unregistered.some(
+        (entry) => entry.identity === "p2p:socks5:replacement-p2p.example.test:27003",
+      ),
+      true,
+      "cleanup unregisters the replacement P2P Exit",
+    );
+    assert.equal(
+      (await registry.list()).some((record) => record.source === "p2p-residential"),
+      false,
+    );
+  } finally {
+    releaseBlocked();
+    if (stopPromise === null) stopPromise = inbox.push(controlCommand("stop"));
+    await stopPromise;
+    await running;
     await relay.close();
   }
 });
