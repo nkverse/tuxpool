@@ -4,12 +4,18 @@
 
 **Blocked by:** 01 (Source-labeled Exits, namespaced P2P identity, and read-only Cockpit labels), 02 (Per-source Exit lifetime evidence in proxy memory, Snapshot, and Cockpit), 03 (Pool candidate endpoint and two-way egress versus lease exclusion)
 
-**Status:** claimed
+**Status:** resolved
 
-- [ ] An injected candidate that passes every qualification rule appears as a `p2p-residential` Exit on the Slot Gateway and in the Snapshot, is leasable in the same Cycle, and a Lease dials the upstream proxy through the stable endpoint with a valid token and source metadata.
-- [ ] A candidate failing reachability, echo country, registry country, ASN class, own-egress IP equality, or Tuxler Exit IP duplication is rejected and never registered.
-- [ ] Both SOCKS5 and HTTP CONNECT credentialed upstreams qualify and dial, while credentials never appear in logs, the Snapshot, the Cockpit, or Leases.
-- [ ] The exit-fill pass starts after the Tuxler build without delaying the Holding report or Tuxler lease serving, and Exits appear as they pass rather than only when the pass ends.
-- [ ] The pass stops at the 5-minute time box or candidate exhaustion, runs at concurrency 8, has no fixed per-Slot cap, and its budget constants are script-level with environment overrides rather than PoolConfig fields.
-- [ ] Slot stop, removal, or rotation ends held P2P Exits and ends their Leases with lease-lost; proxy health memory survives the Cycle.
-- [ ] `npm test` including the Runner FakeRelay and Gateway/SOCKS suites, `npm run lint`, and `npm run verify:worker` pass.
+- [x] An injected candidate that passes every qualification rule appears as a `p2p-residential` Exit on the Slot Gateway and in the Snapshot, is leasable in the same Cycle, and a Lease dials the upstream proxy through the stable endpoint with a valid token and source metadata.
+- [x] A candidate failing reachability, echo country, registry country, ASN class, own-egress IP equality, or Tuxler Exit IP duplication is rejected and never registered.
+- [x] Both SOCKS5 and HTTP CONNECT credentialed upstreams qualify and dial, while credentials never appear in logs, the Snapshot, the Cockpit, or Leases.
+- [x] The exit-fill pass starts after the Tuxler build without delaying the Holding report or Tuxler lease serving, and Exits appear as they pass rather than only when the pass ends.
+- [x] The pass stops at the 5-minute time box or candidate exhaustion, runs at concurrency 8, has no fixed per-Slot cap, and its budget constants are script-level with environment overrides rather than PoolConfig fields.
+- [x] Slot stop, removal, or rotation ends held P2P Exits and ends their Leases with lease-lost; proxy health memory survives the Cycle.
+- [x] `npm test` including the Runner FakeRelay and Gateway/SOCKS suites, `npm run lint`, and `npm run verify:worker` pass.
+
+## Comments
+
+- Branch: `free-residential-exits/04-runner-exit-fill-from-pool-memory`.
+- Commit: `a3ea4190`.
+- Checks passed: `npm run check:issues`, `npm run lint`, `npm test`, `npm run web:build`, `npm run verify:worker`, `npm run preflight`.
