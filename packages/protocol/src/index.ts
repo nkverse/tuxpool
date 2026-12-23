@@ -70,6 +70,9 @@ export interface GatewayAddress {
 /** Where an Exit came from. Consumers see it read-only. */
 export type ExitSource = "tuxler" | "p2p-residential";
 
+/** The canonical Exit source list, in the order the Cockpit shows it. */
+export const EXIT_SOURCES: readonly ExitSource[] = ["tuxler", "p2p-residential"];
+
 /** The upstream dial protocol of a `p2p-residential` Exit. */
 export type ProxyProtocol = "socks5" | "http";
 
@@ -81,6 +84,14 @@ export function isProxyProtocol(value: unknown): value is ProxyProtocol {
   return value === "socks5" || value === "http";
 }
 
+/**
+ * The one credential-free host validator: no whitespace, credentials, path or
+ * slash, and only host characters (dots, hyphens, colons for IPv6, underscore).
+ */
+export function isValidProxyHost(host: string): boolean {
+  return host !== "" && !/[\s/@\\]/.test(host) && /^[A-Za-z0-9._:-]+$/.test(host);
+}
+
 /** A parsed, credential-free Exit identity. */
 export interface ParsedExitIdentity {
   source: ExitSource;
@@ -90,35 +101,12 @@ export interface ParsedExitIdentity {
   port: number;
 }
 
-function validIdentityHost(host: string): boolean {
-  return host !== "" && !/[\s/@]/.test(host) && /^[A-Za-z0-9._:-]+$/.test(host);
-}
-
 function readIdentityPort(text: string): number | null {
   if (!/^\d+$/.test(text)) return null;
   const port = Number(text);
   return Number.isInteger(port) && port >= 1 && port <= 65_535 ? port : null;
 }
 
-/**
- * The credential-free identity used everywhere an Exit key is needed. A Tuxler
- * Exit keeps `ip:port`; a P2P residential Exit is namespaced as
- * `p2p:<protocol>:<host>:<port>` so it can never collide with a Tuxler key.
- */
-export function exitIdentity(
-  record: Pick<ExitRecord, "ip" | "port" | "source" | "protocol" | "host">,
-): string {
-  if (record.source === "p2p-residential") {
-    const protocol = isProxyProtocol(record.protocol) ? record.protocol : "socks5";
-    const host = record.host !== null && record.host !== undefined && record.host.trim() !== ""
-      ? record.host.trim()
-      : record.ip;
-    return `p2p:${protocol}:${host}:${record.port}`;
-  }
-  return `${record.ip}:${record.port}`;
-}
-
-/** Parse a credential-free Exit identity; malformed or credential-bearing text is rejected. */
 /**
  * The credential-free proxy key `protocol:host:port` for a P2P Exit, or null
  * for a Tuxler Exit and a malformed P2P record. This is the key proxy memory,
@@ -131,9 +119,32 @@ export function exitProxyKey(
   if (record.source !== "p2p-residential") return null;
   if (!isProxyProtocol(record.protocol)) return null;
   const host = typeof record.host === "string" ? record.host.trim() : "";
-  if (host === "" || !validIdentityHost(host)) return null;
+  if (host === "" || !isValidProxyHost(host)) return null;
   if (!Number.isInteger(record.port) || record.port < 1 || record.port > 65_535) return null;
   return `${record.protocol}:${host}:${record.port}`;
+}
+
+/**
+ * The credential-free identity used everywhere an Exit key is needed. A Tuxler
+ * Exit keeps `ip:port`; a P2P residential Exit is namespaced as
+ * `p2p:<protocol>:<host>:<port>` so it can never collide with a Tuxler key.
+ * A malformed P2P record uses `unknown` for its protocol rather than
+ * fabricating `socks5`; the boundary rejects such records before storage.
+ */
+export function exitIdentity(
+  record: Pick<ExitRecord, "ip" | "port" | "source" | "protocol" | "host">,
+): string {
+  if (record.source === "p2p-residential") {
+    const key = exitProxyKey(record);
+    if (key !== null) return `p2p:${key}`;
+    const protocol = isProxyProtocol(record.protocol) ? record.protocol : "unknown";
+    const host =
+      typeof record.host === "string" && record.host.trim() !== ""
+        ? record.host.trim()
+        : record.ip;
+    return `p2p:${protocol}:${host}:${record.port}`;
+  }
+  return `${record.ip}:${record.port}`;
 }
 
 /** Strip a P2P Exit identity back to its credential-free proxy key, or null. */
@@ -145,6 +156,7 @@ export function p2pProxyKeyFromExitIdentity(identity: string): string | null {
   return `${parsed.protocol}:${parsed.host}:${parsed.port}`;
 }
 
+/** Parse a credential-free Exit identity; malformed or credential-bearing text is rejected. */
 export function parseExitIdentity(identity: string): ParsedExitIdentity | null {
   if (typeof identity !== "string" || identity === "" || /[\s/@]/.test(identity)) return null;
   if (identity.startsWith("p2p:")) {
@@ -155,7 +167,7 @@ export function parseExitIdentity(identity: string): ParsedExitIdentity | null {
     const protocol = rest.slice(0, first);
     if (!isProxyProtocol(protocol)) return null;
     const host = rest.slice(first + 1, last);
-    if (!validIdentityHost(host)) return null;
+    if (!isValidProxyHost(host)) return null;
     const port = readIdentityPort(rest.slice(last + 1));
     if (port === null) return null;
     return { source: "p2p-residential", protocol, host, port };
@@ -163,7 +175,7 @@ export function parseExitIdentity(identity: string): ParsedExitIdentity | null {
   const last = identity.lastIndexOf(":");
   if (last <= 0) return null;
   const host = identity.slice(0, last);
-  if (!validIdentityHost(host)) return null;
+  if (!isValidProxyHost(host)) return null;
   const port = readIdentityPort(identity.slice(last + 1));
   if (port === null) return null;
   return { source: "tuxler", protocol: null, host, port };
@@ -441,7 +453,11 @@ export type ProxyVerdict =
 export interface ProxyRecordView {
   /** Credential-free identity: `protocol:host:port`. */
   key: string;
-  /** Feed or verdict attribution; not the Exit source vocabulary. */
+  /**
+   * Pre-existing wire field: the feed or verdict attribution (for example a feed
+   * name or `runner`), never the Exit source vocabulary. It keeps its historical
+   * name for cpAA compatibility; `exitSource` carries the Exit source.
+   */
   source: string | null;
   /** The Exit source this proxy was observed as, or null when never registered as one. */
   exitSource: ExitSource | null;

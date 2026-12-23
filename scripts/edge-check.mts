@@ -2205,8 +2205,50 @@ async function main(): Promise<void> {
     void _legacySource;
     await api<RegisterResult>("/v1/register", { record: legacyWireRecord });
 
-    const p2pRecord = {
+    // The duplicate-IP rule is global across sources: a P2P record on the same
+    // residential IP loses to the older live Tuxler record and is evicted.
+    const duplicateP2p = {
       ip: tuxlerRecord.ip,
+      port: tuxlerRecord.port + 1,
+      slot: sourceSlot,
+      source: "p2p-residential",
+      protocol: "socks5",
+      host: "duplicate.example.test",
+      feed: "stormsia",
+      country: "United States",
+      city: null,
+      bucket: "203.0.113.9",
+      live: true,
+      requestedCountry: "US",
+      relayCountryIso: "US",
+      registryCountry: "US",
+      probedCountry: "US",
+      probedIp: tuxlerRecord.ip,
+      probeOk: true,
+      lastProbeAt: now,
+      probeExpiresAt: now + 2 * 60_000,
+      firstSeen: now + 2,
+      lastSeen: now + 2,
+    };
+    const duplicateResult = await api<RegisterResult>("/v1/register", {
+      record: duplicateP2p,
+    });
+    assert.equal(
+      duplicateResult.status,
+      "shadowed",
+      "a P2P Exit on a Tuxler Exit's IP is a duplicate across sources",
+    );
+    assert.equal(duplicateResult.evicted.length, 1);
+    assert.equal(duplicateResult.evicted[0]?.source, "p2p-residential");
+    await waitForSnapshot(
+      (snapshot) =>
+        snapshot.exits.filter((record) => record.ip === tuxlerRecord.ip).length === 1,
+      "the cross-source duplicate IP to be shadowed",
+    );
+
+    const p2pExitIp = ip(161);
+    const p2pRecord = {
+      ip: p2pExitIp,
       port: tuxlerRecord.port,
       slot: sourceSlot,
       source: "p2p-residential",
@@ -2221,7 +2263,7 @@ async function main(): Promise<void> {
       relayCountryIso: "US",
       registryCountry: "US",
       probedCountry: "US",
-      probedIp: tuxlerRecord.ip,
+      probedIp: p2pExitIp,
       probeOk: true,
       lastProbeAt: now,
       probeExpiresAt: now + 2 * 60_000,
@@ -2273,6 +2315,7 @@ async function main(): Promise<void> {
     assert.equal(sourceSlotView?.changesSpent, 1, "P2P registration leaves changesSpent unchanged");
     assert.equal(sourceSlotView?.allowance, 50, "P2P registration leaves allowance unchanged");
     ok("Snapshot Exits carry source, a legacy record defaults to tuxler, and P2P feed attribution is credential-free");
+    ok("a duplicate IP across Tuxler and P2P sources is shadowed and evicted");
 
     const sourceConsumer = await consumerSocket();
     await waitFor(sourceConsumer.state, (m) => m.type === "hello", "source consumer hello");
@@ -3188,6 +3231,7 @@ async function main(): Promise<void> {
     const fillBody = (await fillBearer.json()) as {
       records: Array<{ key: string; username?: string; password?: string }>;
       cooling: Array<{ key: string; cooldownUntil: number }>;
+      excluded?: string[];
     };
     const fillKeys = new Set(fillBody.records.map((record) => record.key));
     assert.equal(fillKeys.has(fillKey(10)), true);
@@ -3206,6 +3250,20 @@ async function main(): Promise<void> {
       true,
       "the cooling candidate is named",
     );
+    assert.ok(
+      fillBody.excluded?.includes(fillKey(14)),
+      "the active P2P Lease key is named as excluded for feed fallback",
+    );
+    assert.ok(
+      fillBody.excluded?.includes(fillKey(15)),
+      "the running Slot egress key is named as excluded for feed fallback",
+    );
+    assert.ok(
+      fillBody.excluded?.includes(fillKey(16)),
+      "the requesting Runner's own egress key is named as excluded",
+    );
+    assert.equal(JSON.stringify(fillBody.excluded).includes(fillUser), false);
+    assert.equal(JSON.stringify(fillBody.excluded).includes(fillPass), false);
     ok("exit-fill candidates return US consumer records with credentials and apply every exclusion");
 
     const fillSnapshotText = JSON.stringify(await api<PoolSnapshot>("/v1/snapshot"));

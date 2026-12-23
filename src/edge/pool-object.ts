@@ -50,6 +50,7 @@ import {
   type ExitRecord,
   type RegisterResult,
   type UnregisterProbeState,
+  type UnregisterRequest,
 } from "../pool/registry.ts";
 import {
   aliveRun,
@@ -123,7 +124,10 @@ import {
   applyProxyVerdict,
   applyRunnerProxyOutcome,
   emptyExitLifetimeEvidence,
+  emptyExitLifetimeRecords,
   exitSourceSummaries,
+  noteExitLifetimeBorn,
+  noteExitLifetimeDied,
   noteProxyExitBorn,
   noteProxyExitDied,
   parseProxyKey,
@@ -133,9 +137,11 @@ import {
   proxyHealthSummary,
   pruneProxyRecords,
   readExitLifetimeEvidence,
+  readExitLifetimeRecords,
   readStoredProxyRecords,
   recordExitLifetime,
   type ExitLifetimeEvidence,
+  type ExitLifetimeRecords,
   type StoredProxyRecord,
 } from "./proxy-memory.ts";
 
@@ -291,6 +297,8 @@ interface StoredState {
   proxies: Record<string, StoredProxyRecord>;
   /** Completed Exit lifetime evidence per source; older documents have none. */
   exitLifetimes: ExitLifetimeEvidence;
+  /** Per-Exit born and died timestamps for every source; older documents have none. */
+  exitLifetimeRecords: ExitLifetimeRecords;
   /** Slots hard-deleted from inventory: late runners for these are refused. */
   removedSlots: Record<string, number>;
 }
@@ -373,6 +381,7 @@ const emptyState = (): StoredState => ({
   recentRootIps: [],
   proxies: {},
   exitLifetimes: emptyExitLifetimeEvidence(),
+  exitLifetimeRecords: emptyExitLifetimeRecords(),
   removedSlots: {},
 });
 
@@ -494,22 +503,26 @@ export class PoolObject implements DurableObject {
       recentRootIps: readRecentRootIps(stored.recentRootIps, now),
       proxies: readStoredProxyRecords(stored.proxies),
       exitLifetimes: readExitLifetimeEvidence(stored.exitLifetimes),
+      exitLifetimeRecords: readExitLifetimeRecords(stored.exitLifetimeRecords),
       removedSlots: readRemovedSlots(stored.removedSlots),
     };
   }
 
-  /** Record one Exit birth in proxy health memory. */
+  /** Record one Exit birth in proxy health and lifetime memory. */
   private noteExitBorn(record: ExitRecord, now: number): void {
+    noteExitLifetimeBorn(this.state.exitLifetimeRecords, record, record.firstSeen);
     noteProxyExitBorn(this.state.proxies, record, record.firstSeen, now);
   }
 
   /**
-   * Record one Exit death: accumulate its lifetime for its source and mark any
-   * matching P2P proxy record died. Every deletion path calls this exactly once.
+   * Record one Exit death: accumulate its lifetime for its source, store its
+   * died timestamp and mark any matching P2P proxy record died. Every deletion
+   * path calls this exactly once.
    */
   private noteExitDied(record: ExitRecord, now: number): void {
     const source: ExitSource = isExitSource(record.source) ? record.source : "tuxler";
     recordExitLifetime(this.state.exitLifetimes, source, record.firstSeen, now);
+    noteExitLifetimeDied(this.state.exitLifetimeRecords, record, now);
     noteProxyExitDied(this.state.proxies, record, now);
   }
 
@@ -768,10 +781,11 @@ export class PoolObject implements DurableObject {
     if (record.source === "p2p-residential" && !this.isP2pRefresh(record)) {
       const proxyKey = exitProxyKey(record);
       if (proxyKey !== null) {
-        if (this.runningEgressProxyKeys().has(proxyKey)) {
+        const exclusions = this.proxyRoleExclusions(Date.now());
+        if (exclusions.runningEgress.has(proxyKey)) {
           return fail("register refused: proxy is in use as a running slot egress", 409);
         }
-        if (this.activeLeasedP2pProxyKeys(Date.now()).has(proxyKey)) {
+        if (exclusions.leased.has(proxyKey)) {
           return fail("register refused: proxy is under an active lease", 409);
         }
       }
@@ -803,9 +817,7 @@ export class PoolObject implements DurableObject {
           at: now,
           outcome:
             seenRecently ||
-            Object.values(this.state.exits).some(
-              (other) => (other.source ?? "tuxler") === "tuxler" && other.ip === record.ip,
-            )
+            Object.values(this.state.exits).some((other) => other.ip === record.ip)
               ? ("duplicate" as const)
               : ("fresh" as const),
         }
@@ -821,21 +833,24 @@ export class PoolObject implements DurableObject {
       now,
     );
     this.state.exits[key] = stored;
-    this.noteExitBorn(stored, now);
 
     // A probe that has expired since the last write is no longer live, and an
     // expired exit must not win a duplicate just because its stored flag says so.
     for (const other of Object.values(this.state.exits)) applyLiveness(other, now);
     const { keep, evicted } = reconcile(Object.values(this.state.exits));
+    const survived = keep.some((kept) => recordKey(kept) === key);
+    // A shadowed newcomer was never held, so it records neither a birth nor a
+    // zero-duration death; only a kept record is born and only a previously
+    // existing loser dies.
+    if (survived) this.noteExitBorn(stored, now);
     for (const loser of evicted) {
       const loserKey = recordKey(loser);
+      const wasExisting = loserKey !== key || existing !== undefined;
       delete this.state.exits[loserKey];
-      this.noteExitDied(loser, now);
+      if (wasExisting) this.noteExitDied(loser, now);
       this.state.duplicatesRemoved += 1;
       this.loseExitLeases(loserKey, removalReason(loser));
     }
-
-    const survived = keep.some((kept) => recordKey(kept) === key);
     if (rootObservation !== null) {
       this.state.rootYieldObservations = [
         ...this.state.rootYieldObservations.filter(
@@ -1011,6 +1026,17 @@ export class PoolObject implements DurableObject {
     return keys;
   }
 
+  /** Active role exclusions for one operation, each set computed once. */
+  private proxyRoleExclusions(now: number): {
+    runningEgress: Set<string>;
+    leased: Set<string>;
+  } {
+    return {
+      runningEgress: this.runningEgressProxyKeys(),
+      leased: this.activeLeasedP2pProxyKeys(now),
+    };
+  }
+
   /**
    * Authenticated exit-fill candidates: US consumer-ASN proxy memory only, with
    * credentials, excluding cooling records, running Slot egresses, the
@@ -1032,10 +1058,14 @@ export class PoolObject implements DurableObject {
         if (key !== null) excludeKeys.add(key);
       }
     }
-    for (const key of this.runningEgressProxyKeys()) excludeKeys.add(key);
-    for (const key of this.activeLeasedP2pProxyKeys(now)) excludeKeys.add(key);
+    const exclusions = this.proxyRoleExclusions(now);
+    for (const key of exclusions.runningEgress) excludeKeys.add(key);
+    for (const key of exclusions.leased) excludeKeys.add(key);
     const settings = normalizeProxySettings(this.config().proxies);
-    return json(proxyCandidatesForExitFill(this.state.proxies, settings, now, excludeKeys));
+    return json({
+      ...proxyCandidatesForExitFill(this.state.proxies, settings, now, excludeKeys),
+      excluded: [...excludeKeys].sort(),
+    });
   }
 
   /** Apply sweep or runner verdict reports to credential-free proxy memory. */
@@ -1279,27 +1309,23 @@ export class PoolObject implements DurableObject {
           : { probeExpiresAt: input.probeExpiresAt as number | null }),
       };
     }
-    const removed = await this.unregister(
-      input.ip,
-      input.port,
-      input.slot,
-      input.identity as string | undefined,
-      probe,
-    );
+    const request: UnregisterRequest = {
+      ip: input.ip,
+      port: input.port,
+      slot: input.slot,
+      ...(input.identity === undefined ? {} : { identity: input.identity as string }),
+      ...(probe === undefined ? {} : { probe }),
+    };
+    const removed = await this.unregister(request);
     return json({ removed });
   }
 
   /** Only the slot holding the exit may remove it, so a loser cannot delete a win. */
-  async unregister(
-    ip: string,
-    port: number,
-    slot: string,
-    identity?: string,
-    probe?: UnregisterProbeState,
-  ): Promise<boolean> {
-    const key = identity ?? `${ip}:${port}`;
+  async unregister(request: UnregisterRequest): Promise<boolean> {
+    const key = request.identity ?? `${request.ip}:${request.port}`;
     const record = this.state.exits[key];
-    if (record === undefined || record.slot !== slot) return false;
+    if (record === undefined || record.slot !== request.slot) return false;
+    const probe = request.probe;
     if (probe !== undefined) {
       if (probe.probeFailure !== undefined) record.probeFailure = probe.probeFailure;
       if (probe.probeOk !== undefined) record.probeOk = probe.probeOk;

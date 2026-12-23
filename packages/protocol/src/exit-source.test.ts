@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  EXIT_SOURCES,
   SNAPSHOT_SCHEMA,
   exitIdentity,
+  exitProxyKey,
+  isValidProxyHost,
   parseExitIdentity,
   type ExitRecord,
   type ProxyHealthSummary,
@@ -88,6 +91,70 @@ test("parseExitIdentity rejects credentials and malformed identities", () => {
   ]) {
     assert.equal(parseExitIdentity(identity), null, `${JSON.stringify(identity)} must be rejected`);
   }
+});
+
+test("the canonical Exit source list is exported in display order", () => {
+  assert.deepEqual([...EXIT_SOURCES], ["tuxler", "p2p-residential"]);
+});
+
+test("proxy host validation and exitProxyKey use one canonical codec", () => {
+  assert.equal(isValidProxyHost("proxy.example.test"), true);
+  assert.equal(isValidProxyHost("203.0.113.44"), true);
+  assert.equal(isValidProxyHost("2001:db8::1"), true);
+  for (const host of ["", "bad host", "user@host", "host/path", "host\\path"]) {
+    assert.equal(isValidProxyHost(host), false, JSON.stringify(host));
+  }
+  const p2p = record({
+    source: "p2p-residential",
+    protocol: "http",
+    host: "proxy.example.test",
+    port: 8080,
+  });
+  assert.equal(exitProxyKey(p2p), "http:proxy.example.test:8080");
+  assert.equal(exitProxyKey(record({ source: "tuxler" })), null);
+  assert.equal(
+    exitProxyKey({ ...p2p, protocol: "socks4" as never }),
+    null,
+    "an invalid protocol is rejected rather than normalized",
+  );
+  assert.equal(exitProxyKey({ ...p2p, host: "user@proxy.example.test" as never }), null);
+  assert.equal(exitProxyKey({ ...p2p, host: "" }), null);
+  assert.equal(exitProxyKey({ ...p2p, port: 0 }), null);
+});
+
+test("exitIdentity does not pretend an invalid P2P protocol is socks5", () => {
+  const malformed = record({
+    source: "p2p-residential",
+    protocol: "socks4" as never,
+    host: "proxy.example.test",
+    port: 1080,
+  });
+  assert.equal(exitProxyKey(malformed), null);
+  assert.equal(exitIdentity(malformed), "p2p:unknown:proxy.example.test:1080");
+});
+
+test("ProxyRecordView.source stays the feed attribution field beside exitSource", () => {
+  const view: ProxyHealthSummary["records"][number] = {
+    key: "socks5:192.0.2.10:1080",
+    source: "stormsia",
+    exitSource: "tuxler",
+    protocol: "socks5",
+    host: "192.0.2.10",
+    port: 1080,
+    country: "US",
+    asnOrg: "Comcast",
+    asnClass: "consumer",
+    uptimePct: null,
+    rttMs: null,
+    lastSuccessAt: null,
+    lastFailureReason: null,
+    lastVerdict: null,
+    lastSeen: 1,
+    cooldownUntil: null,
+    status: "known-good",
+  };
+  assert.equal(view.source, "stormsia");
+  assert.equal(view.exitSource, "tuxler");
 });
 
 test("the snapshot schema is bumped for the source fields", () => {

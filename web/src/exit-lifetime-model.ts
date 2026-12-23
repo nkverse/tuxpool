@@ -5,7 +5,12 @@
  * Every source the summary renders gets a complete row, with zero live counts,
  * no average lifetime and zero samples until evidence exists.
  */
-import type { ExitSource, ExitSourceSummary, PoolSnapshot } from "@tuxpool/protocol";
+import {
+  EXIT_SOURCES,
+  type ExitSource,
+  type ExitSourceSummary,
+  type PoolSnapshot,
+} from "@tuxpool/protocol";
 
 export interface SourceLifetimeRow {
   source: ExitSource;
@@ -16,8 +21,6 @@ export interface SourceLifetimeRow {
   /** Compact duration text, or `no samples` when nothing has completed. */
   averageLabel: string;
 }
-
-const EXIT_SOURCE_ORDER: readonly ExitSource[] = ["tuxler", "p2p-residential"];
 
 const EXIT_SOURCE_LABELS: Record<ExitSource, string> = {
   tuxler: "Tuxler",
@@ -72,7 +75,7 @@ function formatAverageLifetime(ms: number | null): string {
 export function sourceLifetimeRows(
   snapshot: Pick<PoolSnapshot, "proxyHealth"> | { proxyHealth?: unknown },
 ): SourceLifetimeRow[] {
-  return EXIT_SOURCE_ORDER.map((source) => {
+  return EXIT_SOURCES.map((source) => {
     const summary = summaryFor(snapshot, source);
     return {
       source,

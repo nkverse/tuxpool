@@ -6,8 +6,11 @@
  * authenticated sweep endpoint; snapshots, summaries and logs never see them.
  */
 import {
+  EXIT_SOURCES,
+  exitIdentity,
+  exitProxyKey,
   isExitSource,
-  isProxyProtocol,
+  isValidProxyHost,
   type ExitRecord,
   type ExitSource,
   type ExitSourceSummary,
@@ -28,7 +31,23 @@ interface ExitLifetimeCounter {
 
 export type ExitLifetimeEvidence = Record<ExitSource, ExitLifetimeCounter>;
 
-const EXIT_SOURCES: readonly ExitSource[] = ["tuxler", "p2p-residential"];
+/** One Exit's born and died timestamps, retained across Cycle boundaries. */
+interface ExitLifetimeRecord {
+  identity: string;
+  source: ExitSource;
+  ip: string;
+  port: number;
+  bornAt: number;
+  diedAt: number | null;
+}
+
+export type ExitLifetimeRecords = Record<string, ExitLifetimeRecord>;
+
+const MAX_EXIT_LIFETIME_RECORDS = 1_000;
+
+export function emptyExitLifetimeRecords(): ExitLifetimeRecords {
+  return {};
+}
 
 export function emptyExitLifetimeEvidence(): ExitLifetimeEvidence {
   return {
@@ -70,13 +89,115 @@ export function recordExitLifetime(
   evidence[source].samples += 1;
 }
 
+/** Keep the most recently active Exit timestamp records, bounded in storage. */
+function trimExitLifetimeRecords(records: ExitLifetimeRecords): void {
+  const entries = Object.values(records);
+  if (entries.length <= MAX_EXIT_LIFETIME_RECORDS) return;
+  entries.sort(
+    (left, right) =>
+      (right.diedAt ?? right.bornAt) - (left.diedAt ?? left.bornAt) ||
+      right.bornAt - left.bornAt ||
+      left.identity.localeCompare(right.identity),
+  );
+  for (const record of entries.slice(MAX_EXIT_LIFETIME_RECORDS)) {
+    delete records[record.identity];
+  }
+}
+
+/** Load persistent per-Exit born/died timestamps; malformed or legacy entries are dropped. */
+export function readExitLifetimeRecords(value: unknown): ExitLifetimeRecords {
+  const records: ExitLifetimeRecords = {};
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return records;
+  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const entry = raw as Record<string, unknown>;
+    if (entry.identity !== key || typeof entry.identity !== "string" || entry.identity === "") {
+      continue;
+    }
+    if (!isExitSource(entry.source)) continue;
+    if (typeof entry.ip !== "string" || entry.ip === "") continue;
+    const port = finiteNumber(entry.port);
+    const bornAt = finiteNumber(entry.bornAt);
+    if (port === null || !Number.isInteger(port) || port < 1 || port > 65_535) continue;
+    if (bornAt === null) continue;
+    const diedAt = entry.diedAt === null ? null : finiteNumber(entry.diedAt);
+    if (entry.diedAt !== null && diedAt === null) continue;
+    records[key] = {
+      identity: key,
+      source: entry.source,
+      ip: entry.ip,
+      port,
+      bornAt,
+      diedAt,
+    };
+  }
+  trimExitLifetimeRecords(records);
+  return records;
+}
+
+function ensureExitLifetimeRecord(
+  records: ExitLifetimeRecords,
+  exit: Pick<ExitRecord, "ip" | "port" | "source" | "protocol" | "host"> & {
+    firstSeen?: number;
+  },
+  fallbackBornAt: number,
+): ExitLifetimeRecord {
+  const identity = exitIdentity(exit);
+  const existing = records[identity];
+  if (existing !== undefined) return existing;
+  const record: ExitLifetimeRecord = {
+    identity,
+    source: isExitSource(exit.source) ? exit.source : "tuxler",
+    ip: exit.ip,
+    port: exit.port,
+    bornAt: typeof exit.firstSeen === "number" ? exit.firstSeen : fallbackBornAt,
+    diedAt: null,
+  };
+  records[identity] = record;
+  trimExitLifetimeRecords(records);
+  return record;
+}
+
+/** Record the born timestamp for any Exit source; returns its stored identity key. */
+export function noteExitLifetimeBorn(
+  records: ExitLifetimeRecords,
+  exit: Pick<ExitRecord, "ip" | "port" | "source" | "protocol" | "host"> & {
+    firstSeen?: number;
+  },
+  bornAt: number,
+): string {
+  const record = ensureExitLifetimeRecord(records, exit, bornAt);
+  record.source = isExitSource(exit.source) ? exit.source : "tuxler";
+  record.ip = exit.ip;
+  record.port = exit.port;
+  record.bornAt = bornAt;
+  record.diedAt = null;
+  return record.identity;
+}
+
+/** Record the died timestamp for any Exit source; returns its stored identity key. */
+export function noteExitLifetimeDied(
+  records: ExitLifetimeRecords,
+  exit: Pick<ExitRecord, "ip" | "port" | "source" | "protocol" | "host"> & {
+    firstSeen?: number;
+  },
+  diedAt: number,
+): string {
+  const record = ensureExitLifetimeRecord(records, exit, diedAt);
+  record.diedAt = diedAt;
+  return record.identity;
+}
+
 /** Per-source live counts and average observed lifetime from current Exits and evidence. */
 export function exitSourceSummaries(
   evidence: ExitLifetimeEvidence,
-  liveExits: ReadonlyArray<Pick<ExitRecord, "source"> | { source?: unknown }>,
+  liveExits: ReadonlyArray<
+    Pick<ExitRecord, "source"> & { live?: unknown } | { source?: unknown; live?: unknown }
+  >,
 ): Record<ExitSource, ExitSourceSummary> {
   const live: Record<ExitSource, number> = { tuxler: 0, "p2p-residential": 0 };
   for (const exit of liveExits) {
+    if ("live" in exit && exit.live === false) continue;
     const source: ExitSource = isExitSource(exit.source) ? exit.source : "tuxler";
     live[source] += 1;
   }
@@ -187,10 +308,6 @@ function finiteNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-function validHost(host: string): boolean {
-  return host !== "" && !/[\s/@]/.test(host) && /^[A-Za-z0-9.:-]+$/.test(host);
-}
-
 function parseProtocol(value: unknown): ProxyProtocol | null {
   if (typeof value !== "string") return null;
   const lower = value.trim().toLowerCase();
@@ -213,14 +330,14 @@ export function parseProxyKey(
   key: string,
 ): { protocol: ProxyProtocol; host: string; port: number } | null {
   const trimmed = key.trim();
-  if (trimmed === "" || trimmed.includes("@") || trimmed.includes("/")) return null;
+  if (trimmed === "" || /[\s/@\\]/.test(trimmed)) return null;
   const first = trimmed.indexOf(":");
   const last = trimmed.lastIndexOf(":");
   if (first === -1 || last <= first) return null;
   const protocol = parseProtocol(trimmed.slice(0, first));
   const host = trimmed.slice(first + 1, last);
   const portText = trimmed.slice(last + 1);
-  if (protocol === null || !validHost(host)) return null;
+  if (protocol === null || !isValidProxyHost(host)) return null;
   if (!/^\d+$/.test(portText)) return null;
   const port = Number(portText);
   if (!Number.isInteger(port) || port < 1 || port > 65_535) return null;
@@ -254,7 +371,7 @@ export function parseProxyVerdict(value: unknown): ProxyVerdictInput | null {
     if (
       protocol !== null &&
       host !== null &&
-      validHost(host) &&
+      isValidProxyHost(host) &&
       Number.isInteger(port) &&
       port >= 1 &&
       port <= 65_535
@@ -313,6 +430,39 @@ export function proxyStatus(
   return "untested";
 }
 
+/** One blank stored record shared by every write path; callers set the facts. */
+function newStoredProxyRecord(input: {
+  key: string;
+  protocol: ProxyProtocol;
+  host: string;
+  port: number;
+  source?: string | null;
+  exitSource?: ExitSource | null;
+  country?: string | null;
+  now: number;
+}): StoredProxyRecord {
+  return {
+    key: input.key,
+    source: input.source ?? null,
+    exitSource: input.exitSource ?? null,
+    protocol: input.protocol,
+    host: input.host,
+    port: input.port,
+    country: input.country ?? null,
+    asnOrg: null,
+    asnClass: null,
+    uptimePct: null,
+    rttMs: null,
+    lastSuccessAt: null,
+    lastFailureReason: null,
+    lastVerdict: null,
+    lastSeen: input.now,
+    cooldownUntil: null,
+    bornAt: null,
+    diedAt: null,
+  };
+}
+
 /** Apply one verdict report to the map in place; returns the record key. */
 export function applyProxyVerdict(
   records: Record<string, StoredProxyRecord>,
@@ -321,26 +471,15 @@ export function applyProxyVerdict(
   now: number,
 ): void {
   const existing = records[input.key];
-  const record: StoredProxyRecord = existing ?? {
-    key: input.key,
-    source: null,
-    exitSource: null,
-    protocol: input.protocol,
-    host: input.host,
-    port: input.port,
-    country: null,
-    asnOrg: null,
-    asnClass: null,
-    uptimePct: null,
-    rttMs: null,
-    lastSuccessAt: null,
-    lastFailureReason: null,
-    lastVerdict: null,
-    lastSeen: now,
-    cooldownUntil: null,
-    bornAt: null,
-    diedAt: null,
-  };
+  const record: StoredProxyRecord =
+    existing ??
+    newStoredProxyRecord({
+      key: input.key,
+      protocol: input.protocol,
+      host: input.host,
+      port: input.port,
+      now,
+    });
   if (input.username !== undefined) record.username = input.username;
   if (input.password !== undefined) record.password = input.password;
   if (input.source !== undefined && input.source !== null) record.source = input.source;
@@ -495,6 +634,32 @@ function isUsConsumerExitFillRecord(record: StoredProxyRecord): boolean {
   return record.asnClass === "consumer" && isUsCountry(record.country);
 }
 
+/** Build one candidate response with a shared filter, cooling split and sort. */
+function collectProxyCandidates(
+  records: Record<string, StoredProxyRecord>,
+  settings: ProxySettings,
+  now: number,
+  excludeKeys: ReadonlySet<string>,
+  include: (record: StoredProxyRecord) => boolean,
+): { records: ProxyCandidateRecord[]; cooling: Array<{ key: string; cooldownUntil: number }> } {
+  const candidates: ProxyCandidateRecord[] = [];
+  const cooling: Array<{ key: string; cooldownUntil: number }> = [];
+  for (const record of Object.values(records)) {
+    if (now - record.lastSeen > settings.retentionMs) continue;
+    if (!include(record)) continue;
+    if (excludeKeys.has(record.key)) continue;
+    const view = toView(record, settings, now);
+    if (view.status === "cooling") {
+      if (view.cooldownUntil !== null) {
+        cooling.push({ key: view.key, cooldownUntil: view.cooldownUntil });
+      }
+      continue;
+    }
+    candidates.push(candidateRecord(record, view));
+  }
+  return sortProxyCandidates({ records: candidates, cooling });
+}
+
 /**
  * Proxy records for the authenticated sweep, sorted known-good first. Cooling
  * records are excluded from `records` but still named in `cooling` so the sweep
@@ -508,19 +673,7 @@ export function proxyCandidatesForSweep(
   now: number,
   excludeKeys: ReadonlySet<string> = new Set(),
 ): { records: ProxyCandidateRecord[]; cooling: Array<{ key: string; cooldownUntil: number }> } {
-  const candidates: ProxyCandidateRecord[] = [];
-  const cooling: Array<{ key: string; cooldownUntil: number }> = [];
-  for (const record of Object.values(records)) {
-    if (now - record.lastSeen > settings.retentionMs) continue;
-    if (excludeKeys.has(record.key)) continue;
-    const view = toView(record, settings, now);
-    if (view.status === "cooling") {
-      if (view.cooldownUntil !== null) cooling.push({ key: view.key, cooldownUntil: view.cooldownUntil });
-      continue;
-    }
-    candidates.push(candidateRecord(record, view));
-  }
-  return sortProxyCandidates({ records: candidates, cooling });
+  return collectProxyCandidates(records, settings, now, excludeKeys, () => true);
 }
 
 /**
@@ -535,20 +688,13 @@ export function proxyCandidatesForExitFill(
   now: number,
   excludeKeys: ReadonlySet<string> = new Set(),
 ): { records: ProxyCandidateRecord[]; cooling: Array<{ key: string; cooldownUntil: number }> } {
-  const candidates: ProxyCandidateRecord[] = [];
-  const cooling: Array<{ key: string; cooldownUntil: number }> = [];
-  for (const record of Object.values(records)) {
-    if (now - record.lastSeen > settings.retentionMs) continue;
-    if (!isUsConsumerExitFillRecord(record)) continue;
-    if (excludeKeys.has(record.key)) continue;
-    const view = toView(record, settings, now);
-    if (view.status === "cooling") {
-      if (view.cooldownUntil !== null) cooling.push({ key: view.key, cooldownUntil: view.cooldownUntil });
-      continue;
-    }
-    candidates.push(candidateRecord(record, view));
-  }
-  return sortProxyCandidates({ records: candidates, cooling });
+  return collectProxyCandidates(
+    records,
+    settings,
+    now,
+    excludeKeys,
+    isUsConsumerExitFillRecord,
+  );
 }
 
 
@@ -625,27 +771,18 @@ export function applyRunnerProxyOutcome(
     return false;
   }
 
-  const existing = records[makeProxyKey(parts.protocol, parts.host, parts.port)];
-  const record: StoredProxyRecord = existing ?? {
-    key: makeProxyKey(parts.protocol, parts.host, parts.port),
-    source: "runner",
-    exitSource: null,
-    protocol: parts.protocol,
-    host: parts.host,
-    port: parts.port,
-    country: null,
-    asnOrg: null,
-    asnClass: null,
-    uptimePct: null,
-    rttMs: null,
-    lastSuccessAt: null,
-    lastFailureReason: null,
-    lastVerdict: null,
-    lastSeen: now,
-    cooldownUntil: null,
-    bornAt: null,
-    diedAt: null,
-  };
+  const recordKey = makeProxyKey(parts.protocol, parts.host, parts.port);
+  const existing = records[recordKey];
+  const record: StoredProxyRecord =
+    existing ??
+    newStoredProxyRecord({
+      key: recordKey,
+      source: "runner",
+      protocol: parts.protocol,
+      host: parts.host,
+      port: parts.port,
+      now,
+    });
   record.lastSeen = now;
   record.lastVerdict = lower;
   record.lastFailureReason = lower;
@@ -690,16 +827,6 @@ function readStoredRecord(value: unknown): StoredProxyRecord | null {
   return record;
 }
 
-/** The credential-free proxy-memory key for a P2P Exit, or null for a relay Exit. */
-function exitProxyKey(
-  exit: Pick<ExitRecord, "source" | "protocol" | "host" | "port">,
-): string | null {
-  if (exit.source !== "p2p-residential") return null;
-  const host = typeof exit.host === "string" ? exit.host.trim() : "";
-  if (!isProxyProtocol(exit.protocol) || host === "") return null;
-  return makeProxyKey(exit.protocol, host, exit.port);
-}
-
 function ensureExitProxyRecord(
   records: Record<string, StoredProxyRecord>,
   exit: Pick<ExitRecord, "source" | "protocol" | "host" | "port" | "country">,
@@ -711,26 +838,15 @@ function ensureExitProxyRecord(
   if (existing !== undefined) return existing;
   const parts = parseProxyKey(key);
   if (parts === null) return null;
-  const record: StoredProxyRecord = {
+  const record = newStoredProxyRecord({
     key,
-    source: null,
     exitSource: exit.source,
     protocol: parts.protocol,
     host: parts.host,
     port: parts.port,
     country: typeof exit.country === "string" ? exit.country : null,
-    asnOrg: null,
-    asnClass: null,
-    uptimePct: null,
-    rttMs: null,
-    lastSuccessAt: null,
-    lastFailureReason: null,
-    lastVerdict: null,
-    lastSeen: now,
-    cooldownUntil: null,
-    bornAt: null,
-    diedAt: null,
-  };
+    now,
+  });
   records[key] = record;
   return record;
 }

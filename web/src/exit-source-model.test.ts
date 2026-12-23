@@ -1,13 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { ExitRecord, LeaseView } from "@tuxpool/protocol";
+import { exitIdentity, type ExitRecord, type LeaseView } from "@tuxpool/protocol";
 import { leaseByExit } from "./exit-lease-model.ts";
-import {
-  exitAddress,
-  exitSourceDisplay,
-  exitsHeldBySlot,
-} from "./exit-source-model.ts";
+import { exitSourceDisplay, exitsHeldBySlot } from "./exit-source-model.ts";
 
 function exit(over: Partial<ExitRecord>): ExitRecord {
   return {
@@ -80,7 +76,7 @@ test("a legacy Exit missing source falls back to tuxler", () => {
   } as ExitRecord;
   assert.equal(exitSourceDisplay(legacy).source, "tuxler");
   assert.equal(exitSourceDisplay(legacy).label, "tuxler");
-  assert.equal(exitAddress(legacy), "198.51.100.20:31020");
+  assert.equal(exitIdentity(legacy), "198.51.100.20:31020");
 });
 
 test("the Exit address is the namespaced identity so a P2P Lease joins its row", () => {
@@ -92,7 +88,7 @@ test("the Exit address is the namespaced identity so a P2P Lease joins its row",
     host: "proxy.example.test",
     feed: "monosans",
   });
-  assert.equal(exitAddress(p2p), "p2p:http:proxy.example.test:31001");
+  assert.equal(exitIdentity(p2p), "p2p:http:proxy.example.test:31001");
   const leases = leaseByExit([
     lease({
       exit: "p2p:http:proxy.example.test:31001",
@@ -100,7 +96,7 @@ test("the Exit address is the namespaced identity so a P2P Lease joins its row",
       feed: "monosans",
     }),
   ]);
-  assert.equal(leases.get(exitAddress(p2p))?.consumer, "consumer-1");
+  assert.equal(leases.get(exitIdentity(p2p))?.consumer, "consumer-1");
   assert.equal(leases.get("198.51.100.10:31001"), undefined);
 });
 
@@ -119,7 +115,7 @@ test("the held exits for a Slot are selected by Slot and sorted by identity", ()
     }),
   ];
   assert.deepEqual(
-    exitsHeldBySlot(exits, "slot-0").map((record) => exitAddress(record)),
+    exitsHeldBySlot(exits, "slot-0").map((record) => exitIdentity(record)),
     ["198.51.100.11:31011", "p2p:socks5:proxy.example.test:31001"],
   );
 });

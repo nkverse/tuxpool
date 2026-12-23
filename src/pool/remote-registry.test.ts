@@ -186,7 +186,15 @@ test("unregister posts ip, port and slot and decodes the removed flag", async ()
   );
   const registry = registryOn(server);
 
-  assert.equal(await registry.unregister("7.7.7.7", 30_000, "slot-2", 9_000), true);
+  assert.equal(
+    await registry.unregister({
+      ip: "7.7.7.7",
+      port: 30_000,
+      slot: "slot-2",
+      now: 9_000,
+    }),
+    true,
+  );
   assert.equal(server.calls.length, 1);
   assert.equal(server.calls[0].method, "POST");
   assert.equal(server.calls[0].path, "/v1/unregister");
@@ -203,13 +211,12 @@ test("unregister sends an optional namespaced identity when provided", async () 
   const registry = registryOn(server);
 
   assert.equal(
-    await registry.unregister(
-      "7.7.7.7",
-      30_000,
-      "slot-2",
-      undefined,
-      "p2p:socks5:proxy.example.test:30000",
-    ),
+    await registry.unregister({
+      ip: "7.7.7.7",
+      port: 30_000,
+      slot: "slot-2",
+      identity: "p2p:socks5:proxy.example.test:30000",
+    }),
     true,
   );
   assert.deepEqual(server.calls[0].body, {
@@ -225,19 +232,18 @@ test("unregister sends probe-failure liveness evidence when retiring a dead Exit
   const registry = registryOn(server);
 
   assert.equal(
-    await registry.unregister(
-      "7.7.7.7",
-      30_000,
-      "slot-2",
-      undefined,
-      "p2p:socks5:proxy.example.test:30000",
-      {
+    await registry.unregister({
+      ip: "7.7.7.7",
+      port: 30_000,
+      slot: "slot-2",
+      identity: "p2p:socks5:proxy.example.test:30000",
+      probe: {
         probeFailure: "probe tunnel",
         probeOk: false,
         lastProbeAt: 9_500,
         probeExpiresAt: 10_500,
       },
-    ),
+    }),
     true,
   );
   assert.deepEqual(server.calls[0].body, {

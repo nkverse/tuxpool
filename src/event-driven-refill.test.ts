@@ -23,7 +23,7 @@ import {
   type ExitRecord,
   type PoolRegistry,
   type RegisterResult,
-  type UnregisterProbeState,
+  type UnregisterRequest,
 } from "./pool/registry.ts";
 import { runSlot, type SlotOptions } from "./runner.ts";
 import type {
@@ -107,14 +107,8 @@ class RecordingRegistry implements PoolRegistry {
     return this.inner.prune(ttlMs, now);
   }
 
-  async unregister(
-    ip: string,
-    port: number,
-    slot: string,
-    now?: number,
-    identity?: string,
-    probe?: UnregisterProbeState,
-  ): Promise<boolean> {
+  async unregister(request: UnregisterRequest): Promise<boolean> {
+    const { ip, port, slot, identity, probe } = request;
     this.unregistered.push({
       ip,
       port,
@@ -130,7 +124,7 @@ class RecordingRegistry implements PoolRegistry {
             ...(probe.probeOk === undefined ? {} : { probeOk: probe.probeOk }),
           }),
     });
-    return this.inner.unregister(ip, port, slot, now, identity, probe);
+    return this.inner.unregister(request);
   }
 
   async list(): Promise<ExitRecord[]> {
@@ -620,8 +614,8 @@ test("a P2P death during an in-flight fill pass coalesces a follow-up refill and
   const blockedGate = new Promise<void>((resolve) => {
     releaseBlocked = resolve;
   });
-  const qualificationEcho: ExitFillEchoFn = async ({ candidate }) => {
-    const port = candidate.proxy.port;
+  const qualificationEcho: ExitFillEchoFn = async ({ proxy }) => {
+    const port = proxy.port;
     if (port === 27_002) {
       blockedStarted = true;
       await blockedGate;
@@ -632,11 +626,11 @@ test("a P2P death during an in-flight fill pass coalesces a follow-up refill and
       ? { kind: "tunnel", detail: "unknown candidate" }
       : { kind: "ok", ip, country: "US" };
   };
-  const livenessProbe: ExitFillEchoFn = async ({ candidate }) => {
-    if (candidate.proxy.port === 27_001) {
+  const livenessProbe: ExitFillEchoFn = async ({ proxy }) => {
+    if (proxy.port === 27_001) {
       return { kind: "tunnel", detail: "first P2P Exit is dead" };
     }
-    const ip = echoIpsByPort.get(candidate.proxy.port);
+    const ip = echoIpsByPort.get(proxy.port);
     return ip === undefined
       ? { kind: "tunnel", detail: "unknown liveness candidate" }
       : { kind: "ok", ip, country: "US" };
@@ -719,9 +713,11 @@ test("a P2P death during an in-flight fill pass coalesces a follow-up refill and
       "changesSpent, allowance and bucketDays stayed unchanged across P2P death and refill",
     );
     assert.equal(
-      JSON.stringify(verdicts).includes("coalesce-pass"),
+      JSON.stringify(
+        verdicts.map(({ username: _username, password: _password, ...rest }) => rest),
+      ).includes("coalesce-pass"),
       false,
-      "verdicts stayed credential-free",
+      "verdicts stayed credential-free outside the authenticated storage fields",
     );
     stopPromise = inbox.push(controlCommand("stop"));
     const result = await running;

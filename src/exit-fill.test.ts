@@ -117,6 +117,7 @@ test("httpPoolProxyClient asks the authenticated exit-fill endpoint with the run
           JSON.stringify({
             records: [candidateRecord("socks5", 16)],
             cooling: [],
+            excluded: ["socks5:198.51.100.9:1080"],
           }),
         );
         return;
@@ -138,6 +139,7 @@ test("httpPoolProxyClient asks the authenticated exit-fill endpoint with the run
     assert.equal(body.records.length, 1);
     assert.equal(body.records[0]?.username, "secret-user");
     assert.equal(body.records[0]?.password, "secret-pass");
+    assert.deepEqual(body.excluded, ["socks5:198.51.100.9:1080"]);
     await client.reportVerdicts([
       {
         key: "socks5:192.0.2.16:10016",
@@ -241,7 +243,7 @@ function passInput(
   const controller = new AbortController();
   const echo: ExitFillEchoFn = async (input) => ({
     kind: "ok",
-    ip: `198.51.100.${Number(input.candidate.proxy.port) - 9_990}`,
+    ip: `198.51.100.${Number(input.candidate!.proxy.port) - 9_990}`,
     country: "US",
   });
   return {
@@ -274,12 +276,12 @@ test("an exit-fill pass runs at concurrency 8 with no fixed exit cap and exhaust
       echo: async (input) => {
         active += 1;
         maxActive = Math.max(maxActive, active);
-        executed.push(input.candidate.url);
+        executed.push(input.candidate!.url);
         await new Promise((resolve) => setTimeout(resolve, 20));
         active -= 1;
         return {
           kind: "ok",
-          ip: `198.51.100.${Number(input.candidate.proxy.port) - 9_990}`,
+          ip: `198.51.100.${Number(input.candidate!.proxy.port) - 9_990}`,
           country: "US",
         };
       },
@@ -309,12 +311,12 @@ test("an exit-fill pass stops starting probes at its time box and settles in-fli
       echo: async (input) => {
         active += 1;
         maxActive = Math.max(maxActive, active);
-        started.push(input.candidate.url);
+        started.push(input.candidate!.url);
         await new Promise((resolve) => setTimeout(resolve, 50));
         active -= 1;
         return {
           kind: "ok",
-          ip: `198.51.100.${Number(input.candidate.proxy.port) - 9_990}`,
+          ip: `198.51.100.${Number(input.candidate!.proxy.port) - 9_990}`,
           country: "US",
         };
       },
@@ -386,8 +388,8 @@ test("empty Pool memory falls back to ranked 2:1 interleaved feeds and registers
       lookup,
       log: (line) => logs.push(line),
       echo: async (input) => {
-        probes.push(`${input.candidate.protocol}:${input.candidate.proxy.host}:${input.candidate.proxy.port}`);
-        return { kind: "ok", ip: echoIpForCandidate(input.candidate), country: "US" };
+        probes.push(`${input.candidate!.protocol}:${input.candidate!.proxy.host}:${input.candidate!.proxy.port}`);
+        return { kind: "ok", ip: echoIpForCandidate(input.candidate!), country: "US" };
       },
       onQualified: async (qualified) => {
         qualifiedList.push(qualified);
@@ -424,7 +426,7 @@ test("empty Pool memory falls back to ranked 2:1 interleaved feeds and registers
   assert.equal(verdictsByPort.get(1044)?.source, "monosans");
   assert.equal(verdictsByPort.get(1044)?.exitSource, "p2p-residential");
   assert.equal(verdictsByPort.get(1040)?.verdict, "banned");
-  const serialized = JSON.stringify({
+  const serializedOutsideStorage = JSON.stringify({
     records: qualifiedList.map((qualified) =>
       buildExitFillRecord({
         qualified,
@@ -434,7 +436,6 @@ test("empty Pool memory falls back to ranked 2:1 interleaved feeds and registers
         now: 1_000,
       }),
     ),
-    verdicts: fake.verdicts,
     logs,
   });
   for (const secret of [
@@ -445,8 +446,14 @@ test("empty Pool memory falls back to ranked 2:1 interleaved feeds and registers
     "mono-user2",
     "mono-pass2",
   ]) {
-    assert.equal(serialized.includes(secret), false, `${secret} never leaked`);
+    assert.equal(serializedOutsideStorage.includes(secret), false, `${secret} never leaked`);
   }
+  // The authenticated verdict POST is server-side storage for proxy credentials,
+  // so a credentialed candidate's verdict carries them for reuse.
+  assert.equal(verdictsByPort.get(1041)?.username, "feed-one-user");
+  assert.equal(verdictsByPort.get(1041)?.password, "feed-one-pass");
+  assert.equal(verdictsByPort.get(1044)?.username, "mono-user2");
+  assert.equal(verdictsByPort.get(1044)?.password, "mono-pass2");
   assert.equal(probes.some((line) => line.includes("mono-")), false);
 });
 
@@ -480,10 +487,10 @@ test("memory candidates are probed before any feed candidate and feeds load only
       egressProxyKey: "socks5:192.0.2.55:10055",
       heldProxyKeys: () => new Set(["http:192.0.2.54:10054"]),
       echo: async (input) => {
-        events.push(`probe-start:${input.candidate.url}`);
+        events.push(`probe-start:${input.candidate!.url}`);
         await new Promise((resolve) => setTimeout(resolve, 10));
-        events.push(`probe-end:${input.candidate.url}`);
-        return { kind: "ok", ip: echoIpForCandidate(input.candidate), country: "US" };
+        events.push(`probe-end:${input.candidate!.url}`);
+        return { kind: "ok", ip: echoIpForCandidate(input.candidate!), country: "US" };
       },
     }),
   );
@@ -532,7 +539,7 @@ test("feeds are not fetched when memory candidates consume the pass time box", a
       timeBoxMs: 70,
       echo: async (input) => {
         await new Promise((resolve) => setTimeout(resolve, 45));
-        return { kind: "ok", ip: echoIpForCandidate(input.candidate), country: "US" };
+        return { kind: "ok", ip: echoIpForCandidate(input.candidate!), country: "US" };
       },
     }),
   );
@@ -568,7 +575,7 @@ test("exit-fill resolves operator sweep feed overrides from the environment", as
         log: (line) => logs.push(line),
         echo: async (input) => ({
           kind: "ok",
-          ip: echoIpForCandidate(input.candidate),
+          ip: echoIpForCandidate(input.candidate!),
           country: "US",
         }),
         onQualified: async (qualified) => {
@@ -627,7 +634,7 @@ test("dead, slow or malformed feeds do not fail the pass when another feed quali
       log: (line) => logs.push(line),
       echo: async (input) => ({
         kind: "ok",
-        ip: echoIpForCandidate(input.candidate),
+        ip: echoIpForCandidate(input.candidate!),
         country: "US",
       }),
       onQualified: async (qualified) => {
@@ -640,16 +647,23 @@ test("dead, slow or malformed feeds do not fail the pass when another feed quali
   assert.equal(outcome.qualified, 1);
   assert.equal(qualifiedList[0]?.candidate.source, "good");
   assert.equal(fake.verdicts.some((verdict) => verdict.source === "good"), true);
-  const serialized = JSON.stringify({ verdicts: fake.verdicts, logs });
-  for (const secret of [
-    "secret-token",
-    "feed-owner",
-    "feed-secret",
-    "good-user",
-    "good-pass",
-  ]) {
-    assert.equal(serialized.includes(secret), false, `${secret} stayed out of verdicts and logs`);
+  const logsText = JSON.stringify(logs);
+  for (const secret of ["secret-token", "feed-owner", "feed-secret", "good-user", "good-pass"]) {
+    assert.equal(logsText.includes(secret), false, `${secret} stayed out of logs`);
   }
+  const verdictsWithoutStorageCredentials = JSON.stringify(
+    fake.verdicts.map(({ username: _username, password: _password, ...rest }) => rest),
+  );
+  for (const secret of ["secret-token", "feed-owner", "feed-secret", "good-user", "good-pass"]) {
+    assert.equal(
+      verdictsWithoutStorageCredentials.includes(secret),
+      false,
+      `${secret} stayed out of non-credential verdict fields`,
+    );
+  }
+  const goodVerdict = fake.verdicts.find((verdict) => verdict.source === "good");
+  assert.equal(goodVerdict?.username, "good-user");
+  assert.equal(goodVerdict?.password, "good-pass");
 });
 
 test("feed candidates share concurrency 8 and the no-fixed-cap pass budget", async () => {
@@ -670,7 +684,7 @@ test("feed candidates share concurrency 8 and the no-fixed-cap pass budget", asy
         maxActive = Math.max(maxActive, active);
         await new Promise((resolve) => setTimeout(resolve, 15));
         active -= 1;
-        return { kind: "ok", ip: echoIpForCandidate(input.candidate), country: "US" };
+        return { kind: "ok", ip: echoIpForCandidate(input.candidate!), country: "US" };
       },
     }),
   );
@@ -743,7 +757,7 @@ test("qualified exit-fill verdicts report US country so proxy memory stays avail
       {
         echo: async (input) => ({
           kind: "ok",
-          ip: echoIpForCandidate(input.candidate),
+          ip: echoIpForCandidate(input.candidate!),
           country: "US",
         }),
       },
@@ -754,6 +768,156 @@ test("qualified exit-fill verdicts report US country so proxy memory stays avail
   assert.equal(qualifiedVerdict?.country, "US");
   assert.equal(qualifiedVerdict?.exitSource, "p2p-residential");
   assert.equal(qualifiedVerdict?.asnClass, "consumer");
+});
+
+test("a slow candidate fetch is cut off by the pass time box and reports time-box", async () => {
+  let seenSignal: AbortSignal | undefined;
+  const client: ExitFillCandidateClient = {
+    fetchExitFillCandidates(_egressKey, signal) {
+      seenSignal = signal;
+      return new Promise<PoolProxyResponse>((_resolve, reject) => {
+        if (signal?.aborted === true) {
+          reject(new Error("aborted"));
+          return;
+        }
+        signal?.addEventListener(
+          "abort",
+          () => reject(new Error("aborted")),
+          { once: true },
+        );
+      });
+    },
+    async reportVerdicts() {},
+  };
+  const started = Date.now();
+  const outcome = await runExitFillPass(
+    passInput(client, {
+      timeBoxMs: 60,
+      feeds: [],
+    }),
+  );
+  assert.equal(outcome.status, "time-box");
+  assert.equal(seenSignal?.aborted, true, "the fetch signal was aborted at the time box");
+  assert.ok(Date.now() - started < 1_000, "the pass returned rather than waiting for the fetch");
+});
+
+test("feed candidates excluded by the Pool role blocks are skipped before probing", async () => {
+  const feeds: SweepFeed[] = [{ name: "stormsia", url: "https://stormsia.example/list.txt" }];
+  const probed: string[] = [];
+  const fake = candidateClient([]);
+  const excludedKey = "socks5:192.0.2.55:1055";
+  const outcome = await runExitFillPass(
+    passInput(
+      {
+        ...fake.client,
+        async fetchExitFillCandidates(): Promise<PoolProxyResponse> {
+          return {
+            records: [],
+            cooling: [],
+            excluded: [excludedKey],
+          };
+        },
+      },
+      {
+        feeds,
+        feedFetch: (async () =>
+          new Response("socks5://192.0.2.55:1055\nsocks5://192.0.2.56:1056\n", {
+            status: 200,
+          })) as typeof fetch,
+        echo: async (input) => {
+          probed.push(`${input.proxy.host}:${input.proxy.port}`);
+          return { kind: "ok", ip: echoIpForCandidate(input.candidate!), country: "US" };
+        },
+      },
+    ),
+  );
+  assert.equal(outcome.qualified, 1);
+  assert.deepEqual(probed, ["192.0.2.56:1056"]);
+  assert.equal(fake.verdicts.some((verdict) => verdict.key === excludedKey), false);
+});
+
+test("a feed-qualified credentialed proxy is stored with credentials and reused by a later pass", async () => {
+  const { applyProxyVerdict, proxyCandidatesForExitFill } = await import(
+    "./edge/proxy-memory.ts"
+  );
+  const { parseProxyVerdictBatch } = await import("./edge/proxy-memory.ts");
+  const { DEFAULT_PROXY_SETTINGS } = await import("@tuxpool/protocol");
+  const feeds: SweepFeed[] = [{ name: "stormsia", url: "https://stormsia.example/list.txt" }];
+  const firstFake = candidateClient([]);
+  const first = await runExitFillPass(
+    passInput(firstFake.client, {
+      feeds,
+      feedFetch: (async () =>
+        new Response(
+          "socks5://reuse-user:reuse-pass@192.0.2.65:1065\n",
+          { status: 200 },
+        )) as typeof fetch,
+      echo: async (input) => ({
+        kind: "ok",
+        ip: echoIpForCandidate(input.candidate!),
+        country: "US",
+      }),
+    }),
+  );
+  assert.equal(first.qualified, 1);
+  assert.equal(firstFake.verdicts.length > 0, true);
+  const lastVerdict = firstFake.verdicts.at(-1);
+  assert.equal(lastVerdict?.username, "reuse-user");
+  assert.equal(lastVerdict?.password, "reuse-pass");
+
+  const stored: Record<string, import("./edge/proxy-memory.ts").StoredProxyRecord> = {};
+  const parsed = parseProxyVerdictBatch({ verdicts: firstFake.verdicts });
+  assert.ok(parsed !== null);
+  for (const verdict of parsed) {
+    applyProxyVerdict(stored, verdict, DEFAULT_PROXY_SETTINGS, Date.now());
+  }
+  const candidates = proxyCandidatesForExitFill(
+    stored,
+    DEFAULT_PROXY_SETTINGS,
+    Date.now(),
+  );
+  const memoryRecord = candidates.records.find(
+    (record) => record.key === "socks5:192.0.2.65:1065",
+  );
+  assert.equal(memoryRecord?.username, "reuse-user");
+  assert.equal(memoryRecord?.password, "reuse-pass");
+
+  const secondFake = candidateClient(candidates.records);
+  const second = await runExitFillPass(
+    passInput(secondFake.client, {
+      feeds: [],
+      echo: async (input) => ({
+        kind: "ok",
+        ip: echoIpForCandidate(input.candidate!),
+        country: "US",
+      }),
+    }),
+  );
+  assert.equal(second.qualified, 1, "the remembered credentialed proxy can qualify again");
+});
+
+test("a P2P liveness probe passes a proxy-only echo input, not a fake sweep candidate", async () => {
+  let seen: import("./tuxler/exit-fill.ts").ExitFillEchoInput | undefined;
+  const result = await probeP2pExit({
+    record: {
+      ip: "198.51.100.77",
+      source: "p2p-residential",
+      feed: "stormsia",
+      protocol: "socks5",
+      host: "192.0.2.77",
+      port: 1080,
+      country: "United States",
+    },
+    proxy: { protocol: "socks5", host: "192.0.2.77", port: 1080 },
+    echo: async (input) => {
+      seen = input;
+      return { kind: "ok", ip: "198.51.100.77", country: "US" };
+    },
+    endpoint: parseProbeEndpoint("http://127.0.0.1/"),
+  });
+  assert.equal(result.kind, "ok");
+  assert.equal(seen?.candidate, undefined);
+  assert.deepEqual(seen?.proxy, { protocol: "socks5", host: "192.0.2.77", port: 1080 });
 });
 
 test("feed candidates stop starting probes at the shared pass time box", async () => {
@@ -774,10 +938,10 @@ test("feed candidates stop starting probes at the shared pass time box", async (
       echo: async (input) => {
         active += 1;
         maxActive = Math.max(maxActive, active);
-        started.push(input.candidate.url);
+        started.push(input.candidate!.url);
         await new Promise((resolve) => setTimeout(resolve, 45));
         active -= 1;
-        return { kind: "ok", ip: echoIpForCandidate(input.candidate), country: "US" };
+        return { kind: "ok", ip: echoIpForCandidate(input.candidate!), country: "US" };
       },
     }),
   );

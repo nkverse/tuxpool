@@ -41,6 +41,8 @@ import os from "node:os";
 import path from "node:path";
 import { inflateSync } from "node:zlib";
 
+import { exitIdentity } from "../src/pool/protocol.ts";
+
 /* --- step selection ---------------------------------------------------- */
 
 // Named steps partition driveBrowser below in run order. login always runs
@@ -204,7 +206,12 @@ const P2P_EXIT = {
   probedCountry: "US",
   probeOk: false,
 };
-const P2P_ADDRESS = `p2p:${P2P_EXIT.protocol}:${P2P_EXIT.host}:${P2P_EXIT.port}`;
+const P2P_ADDRESS = exitIdentity({
+  ...P2P_EXIT,
+  source: "p2p-residential",
+  protocol: "socks5",
+  host: P2P_EXIT.host,
+});
 // A synthetic Exit whose address is long enough that its signed token cannot
 // fit the SOCKS5 password field. The Pool counts the refusal instead of
 // issuing it, and the cockpit must expose that count.
@@ -1334,8 +1341,8 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   }
   if (!production) {
     for (const [source, expected] of [
-      ["tuxler", ["Tuxler", "live 2", "no samples", "0 samples"]],
-      ["p2p-residential", ["P2P residential", "live 1", "no samples", "0 samples"]],
+      ["tuxler", ["Tuxler", "live 1", "no samples", "0 samples"]],
+      ["p2p-residential", ["P2P residential", "live 0", "no samples", "0 samples"]],
     ] as const) {
       await browserWait(
         `[data-testid="totals-source-${source}"]`,

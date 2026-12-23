@@ -8,6 +8,7 @@
  */
 import {
   exitIdentity,
+  isExitSource,
   type ExitRecord,
   type ExitSource,
 } from "@tuxpool/protocol";
@@ -20,27 +21,16 @@ export interface ExitSourceDisplay {
   secondary: string | null;
 }
 
-function exitSource(exit: Pick<ExitRecord, "source"> | { source?: unknown }): ExitSource {
-  return exit.source === "p2p-residential" ? "p2p-residential" : "tuxler";
-}
-
 export function exitSourceDisplay(
   exit: Pick<ExitRecord, "source" | "feed"> | { source?: unknown; feed?: unknown },
 ): ExitSourceDisplay {
-  const source = exitSource(exit);
+  const source: ExitSource = isExitSource(exit.source) ? exit.source : "tuxler";
   if (source === "tuxler") {
     return { source, label: "tuxler", secondary: null };
   }
   const feed =
     typeof exit.feed === "string" && exit.feed.trim() !== "" ? exit.feed.trim() : null;
   return { source, label: "p2p-residential", secondary: feed };
-}
-
-/** The credential-free row address and lease-join key. */
-export function exitAddress(
-  exit: Pick<ExitRecord, "ip" | "port" | "source" | "protocol" | "host">,
-): string {
-  return exitIdentity(exit);
 }
 
 /** The Exits a Slot holds, sorted by their credential-free identity. */
@@ -50,5 +40,5 @@ export function exitsHeldBySlot(
 ): ExitRecord[] {
   return exits
     .filter((exit) => exit.slot === slot)
-    .sort((left, right) => exitAddress(left).localeCompare(exitAddress(right)));
+    .sort((left, right) => exitIdentity(left).localeCompare(exitIdentity(right)));
 }

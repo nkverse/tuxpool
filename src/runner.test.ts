@@ -25,6 +25,7 @@ import {
   type ExitRecord,
   type PoolRegistry,
   type RegisterResult,
+  type UnregisterRequest,
 } from "./pool/registry.ts";
 import {
   MAX_BRANCH,
@@ -236,9 +237,9 @@ class RecordingRegistry implements PoolRegistry {
     return this.inner.prune(ttlMs, now);
   }
 
-  async unregister(ip: string, port: number, slot: string): Promise<boolean> {
-    this.unregistered.push({ ip, port, slot });
-    return this.inner.unregister(ip, port, slot);
+  async unregister(request: UnregisterRequest): Promise<boolean> {
+    this.unregistered.push({ ip: request.ip, port: request.port, slot: request.slot });
+    return this.inner.unregister(request);
   }
 
   async list(): Promise<ExitRecord[]> {
@@ -681,9 +682,9 @@ class RefillRegistry extends RecordingRegistry {
     return super.register(record, now);
   }
 
-  override async unregister(ip: string, port: number, slot: string): Promise<boolean> {
-    this.calls.push({ kind: "unregister", ip, depth: null });
-    return super.unregister(ip, port, slot);
+  override async unregister(request: UnregisterRequest): Promise<boolean> {
+    this.calls.push({ kind: "unregister", ip: request.ip, depth: null });
+    return super.unregister(request);
   }
 }
 

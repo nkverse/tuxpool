@@ -16,7 +16,7 @@ import type {
   ExitRecord,
   PoolRegistry,
   RegisterResult,
-  UnregisterProbeState,
+  UnregisterRequest,
 } from "./registry.ts";
 
 export interface RemoteRegistryOptions {
@@ -104,14 +104,7 @@ export class RemoteRegistry implements PoolRegistry {
     return this.request("POST", "/v1/prune", body, (text) => this.parseRecords(text, "prune"));
   }
 
-  async unregister(
-    ip: string,
-    port: number,
-    slot: string,
-    now?: number,
-    identity?: string,
-    probe?: UnregisterProbeState,
-  ): Promise<boolean> {
+  async unregister(request: UnregisterRequest): Promise<boolean> {
     const body: {
       ip: string;
       port: number;
@@ -123,16 +116,18 @@ export class RemoteRegistry implements PoolRegistry {
       lastProbeAt?: number | null;
       probeExpiresAt?: number | null;
     } = {
-      ip,
-      port,
-      slot,
+      ip: request.ip,
+      port: request.port,
+      slot: request.slot,
     };
-    if (now !== undefined) body.now = now;
-    if (identity !== undefined) body.identity = identity;
-    if (probe?.probeFailure !== undefined) body.probeFailure = probe.probeFailure;
-    if (probe?.probeOk !== undefined) body.probeOk = probe.probeOk;
-    if (probe?.lastProbeAt !== undefined) body.lastProbeAt = probe.lastProbeAt;
-    if (probe?.probeExpiresAt !== undefined) body.probeExpiresAt = probe.probeExpiresAt;
+    if (request.now !== undefined) body.now = request.now;
+    if (request.identity !== undefined) body.identity = request.identity;
+    if (request.probe?.probeFailure !== undefined) body.probeFailure = request.probe.probeFailure;
+    if (request.probe?.probeOk !== undefined) body.probeOk = request.probe.probeOk;
+    if (request.probe?.lastProbeAt !== undefined) body.lastProbeAt = request.probe.lastProbeAt;
+    if (request.probe?.probeExpiresAt !== undefined) {
+      body.probeExpiresAt = request.probe.probeExpiresAt;
+    }
 
     return this.request("POST", "/v1/unregister", body, (text) => {
       const parsed = text === "" ? null : (JSON.parse(text) as { removed?: unknown });

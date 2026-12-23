@@ -17,6 +17,7 @@
 import type { Duplex } from "node:stream";
 
 import { TuxlerSessionError, startSession, type TuxlerSession } from "./tuxler/control.ts";
+import { ECHO_DEFAULT_URL, ECHO_PROBE_TIMEOUT_MS, probeEchoEndpoint } from "./tuxler/echo.ts";
 import type { ProxyConfig } from "./tuxler/proxy.ts";
 import {
   XorSocket,
@@ -486,13 +487,6 @@ const DUPLICATE_RETRIES = 1;
 /** Silence gets the same one-retry cap as a duplicate verdict, for the same reason. */
 const SILENT_RETRIES = 1;
 
-const DEFAULT_EXIT_PROBE_URL = "http://ipwho.is/";
-const PROBE_TIMEOUT_MS = 5_000;
-/** The probe body is far smaller than this; a bigger one is a broken endpoint. */
-const PROBE_MAX_BODY_BYTES = 64 * 1024;
-/** Slack for response headers in front of the capped body. */
-const PROBE_MAX_HEADER_BYTES = 16 * 1024;
-
 /**
  * Parse `EXIT_PROBE_URL`. Only plain `http:` is supported: the tunnel is raw TCP,
  * so `https:` would need a TLS client layered over it, which the probe does not do.
@@ -519,158 +513,36 @@ function errorDetail(error: unknown): string {
 /**
  * The default probe: a plain HTTP/1.1 GET through the exit's own tunnel.
  *
- * The dial is supplied by the builder, so this opens root -> … -> this exit ->
- * endpoint exactly as a lease would. `Connection: close` and `Content-Length`
- * make the response self-delimiting without an HTTP client library.
+ * The dial is supplied by the builder, so this opens root -> ... -> this exit ->
+ * endpoint exactly as a lease would. The shared echo parser reads the endpoint's
+ * answer; this wrapper checks it against the expected IP and requested country.
  */
 export async function defaultProbe(input: ProbeInput): Promise<ProbeResult> {
-  const endpoint = input.endpoint;
-  if (endpoint === null) {
-    return {
-      kind: "endpoint",
-      detail: "EXIT_PROBE_URL must be an http:// URL; https:// needs a TLS client",
-    };
-  }
-
-  let stream: Duplex;
-  try {
-    stream = await input.dial({ host: endpoint.host, port: endpoint.port });
-  } catch (error) {
-    // The exit path could not open at all: that is the exit failing, not the endpoint.
-    return { kind: "tunnel", detail: `dial: ${errorDetail(error)}` };
-  }
-
-  const request =
-    `GET ${endpoint.path} HTTP/1.1\r\n` +
-    `Host: ${endpoint.host}\r\n` +
-    `Connection: close\r\n` +
-    `User-Agent: tuxpool-exit-probe\r\n\r\n`;
-
-  return new Promise<ProbeResult>((resolve) => {
-    let settled = false;
-    let buffer = Buffer.alloc(0);
-
-    const finish = (result: ProbeResult): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      stream.destroy();
-      resolve(result);
-    };
-
-    // This timer settles the promise the caller awaits, so it must not be unref'd.
-    // The exit tunnel opened, so a timeout is about this exit; hold still treats an
-    // all-timeout round as an endpoint outage rather than retiring the forest.
-    const timer = setTimeout(() => finish({ kind: "timeout", detail: "timeout" }), input.timeoutMs);
-
-    const parse = (): void => {
-      const headerEnd = buffer.indexOf("\r\n\r\n");
-      if (headerEnd === -1) {
-        if (buffer.length > PROBE_MAX_HEADER_BYTES) {
-          finish({ kind: "endpoint", detail: "response headers too large" });
-        }
-        return;
-      }
-
-      const header = buffer.subarray(0, headerEnd).toString("latin1");
-      const lines = header.split("\r\n");
-      const status = /^HTTP\/\d\.\d\s+(\d{3})/.exec(lines[0] ?? "");
-      if (status === null) {
-        finish({ kind: "endpoint", detail: "bad HTTP status line" });
-        return;
-      }
-      const code = Number(status[1]);
-      const lengthLine = lines
-        .slice(1)
-        .find((line: string) => line.toLowerCase().startsWith("content-length:"));
-      if (lengthLine === undefined) {
-        finish({ kind: "endpoint", detail: "response had no Content-Length" });
-        return;
-      }
-      const length = Number(lengthLine.slice(lengthLine.indexOf(":") + 1).trim());
-      if (!Number.isInteger(length) || length < 0) {
-        finish({ kind: "endpoint", detail: "response had a bad Content-Length" });
-        return;
-      }
-      if (length > PROBE_MAX_BODY_BYTES) {
-        finish({ kind: "endpoint", detail: "response body exceeded the 64 KiB cap" });
-        return;
-      }
-      const bodyStart = headerEnd + 4;
-      if (buffer.length < bodyStart + length) return;
-
-      if (code !== 200) {
-        finish({ kind: "endpoint", detail: `endpoint answered HTTP ${code}` });
-        return;
-      }
-
-      let body: unknown;
-      try {
-        body = JSON.parse(buffer.subarray(bodyStart, bodyStart + length).toString("utf8"));
-      } catch {
-        finish({ kind: "endpoint", detail: "endpoint body was not JSON" });
-        return;
-      }
-      if (body === null || typeof body !== "object" || Array.isArray(body)) {
-        finish({ kind: "endpoint", detail: "endpoint JSON was not an object" });
-        return;
-      }
-
-      const record = body as Record<string, unknown>;
-      const seenIp = typeof record.ip === "string" ? record.ip : null;
-      const seenCountry =
-        typeof record.country_code === "string" ? record.country_code.toUpperCase() : null;
-
-      if (record.success !== true) {
-        finish({
-          kind: "mismatch",
-          ip: seenIp,
-          country: seenCountry,
-          detail: "endpoint did not confirm success",
-        });
-        return;
-      }
-      if (seenIp !== input.ip) {
-        finish({
-          kind: "mismatch",
-          ip: seenIp,
-          country: seenCountry,
-          detail: `endpoint saw ip ${seenIp ?? "?"}, expected ${input.ip}`,
-        });
-        return;
-      }
-      if (input.country !== "any" && seenCountry !== input.country.toUpperCase()) {
-        finish({
-          kind: "mismatch",
-          ip: seenIp,
-          country: seenCountry,
-          detail: `endpoint saw ${seenCountry ?? "?"}, expected ${input.country}`,
-        });
-        return;
-      }
-      finish({ kind: "ok", ip: seenIp, country: seenCountry });
-    };
-
-    stream.on("data", (chunk: Buffer) => {
-      buffer = Buffer.concat([buffer, chunk]);
-      parse();
-    });
-    // A stream that closes before the endpoint answers is the tunnel dying, not a
-    // wrong exit result the endpoint produced.
-    const closed = (): void =>
-      finish({ kind: "tunnel", detail: "tunnel closed before the probe answered" });
-    stream.on("end", closed);
-    stream.on("close", closed);
-    stream.on("error", (error: Error) =>
-      finish({ kind: "tunnel", detail: `tunnel read: ${errorDetail(error)}` }),
-    );
-
-    try {
-      stream.write(request);
-    } catch (error) {
-      finish({ kind: "tunnel", detail: `tunnel write: ${errorDetail(error)}` });
-    }
+  const result = await probeEchoEndpoint({
+    endpoint: input.endpoint,
+    timeoutMs: input.timeoutMs,
+    dial: input.dial,
   });
+  if (result.kind !== "ok") return result;
+  const seenIp = result.ip ?? null;
+  const seenCountry = result.country ?? null;
+  if (seenIp !== input.ip) {
+    return {
+      kind: "mismatch",
+      ip: seenIp,
+      country: seenCountry,
+      detail: `endpoint saw ip ${seenIp ?? "?"}, expected ${input.ip}`,
+    };
+  }
+  if (input.country !== "any" && seenCountry !== input.country.toUpperCase()) {
+    return {
+      kind: "mismatch",
+      ip: seenIp,
+      country: seenCountry,
+      detail: `endpoint saw ${seenCountry ?? "?"}, expected ${input.country}`,
+    };
+  }
+  return { kind: "ok", ip: seenIp, country: seenCountry };
 }
 
 /** How long to wait for the account frames that size a freshly opened exit's bucket. */
@@ -758,9 +630,7 @@ export class TreeBuilder {
     this.ledger = options.ledger ?? new IpLedger();
     this.supply = options.supply ?? new SupplyTracker();
     this.instanceId = treeSequence++;
-    this.probeEndpoint = parseProbeEndpoint(
-      process.env.EXIT_PROBE_URL ?? DEFAULT_EXIT_PROBE_URL,
-    );
+    this.probeEndpoint = parseProbeEndpoint(process.env.EXIT_PROBE_URL ?? ECHO_DEFAULT_URL);
   }
 
   get tree(): TreeNode[] {
@@ -917,7 +787,7 @@ export class TreeBuilder {
       ip: node.ip,
       country: this.options.country,
       endpoint: this.probeEndpoint,
-      timeoutMs: PROBE_TIMEOUT_MS,
+      timeoutMs: ECHO_PROBE_TIMEOUT_MS,
       dial: (target) =>
         dialThrough(this.lineage(node.id), target, undefined, this.options.proxy),
     };

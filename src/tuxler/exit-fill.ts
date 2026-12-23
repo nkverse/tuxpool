@@ -11,10 +11,14 @@
  * verdicts and log lines are credential-free.
  */
 import net from "node:net";
-import type { Duplex } from "node:stream";
 
 import type { ExitRecord, ProxyCandidateRecord } from "../pool/protocol.ts";
 import type { ProbeEndpoint, ProbeResult } from "../tree.ts";
+import {
+  ECHO_DEFAULT_URL,
+  ECHO_PROBE_TIMEOUT_MS,
+  probeEchoEndpoint,
+} from "./echo.ts";
 import {
   connectViaProxy,
   formatProxyKey,
@@ -53,9 +57,12 @@ export const EXIT_FILL_DEFAULT_TIME_BOX_MS = 5 * 60_000;
 /** Eight probes in flight at once, matching the sweep default. */
 export const EXIT_FILL_DEFAULT_CONCURRENCY = 8;
 /** Default IP echo endpoint; `EXIT_PROBE_URL` overrides it, as for Tuxler probes. */
-export const EXIT_FILL_DEFAULT_ECHO_URL = "http://ipwho.is/";
+export const EXIT_FILL_DEFAULT_ECHO_URL = ECHO_DEFAULT_URL;
 /** Per-probe timeout for held P2P liveness, matching the Tuxler probe timeout. */
-export const P2P_PROBE_TIMEOUT_MS = 5_000;
+export const P2P_PROBE_TIMEOUT_MS = ECHO_PROBE_TIMEOUT_MS;
+
+/** The one country exit-fill qualifies and echoes for. */
+export const EXIT_FILL_COUNTRY = "US";
 
 /** The exposed exit-fill candidate and verdict endpoints of Pool proxy memory. */
 export interface ExitFillCandidateClient {
@@ -67,7 +74,8 @@ export interface ExitFillCandidateClient {
 }
 
 export interface ExitFillEchoInput {
-  candidate: SweepCandidate;
+  /** Present for a qualification probe; absent for a held P2P liveness probe. */
+  candidate?: SweepCandidate;
   proxy: ProxyConfig;
   endpoint: ProbeEndpoint | null;
   timeoutMs: number;
@@ -117,7 +125,6 @@ export interface ExitFillPassOptions {
   now?: () => number;
   signal: AbortSignal;
   onQualified: (qualified: ExitFillQualified) => Promise<boolean> | boolean;
-  onVerdict?: (report: ProxyVerdictReport) => Promise<void> | void;
   log?: (line: string) => void;
 }
 
@@ -146,9 +153,6 @@ function errorDetail(error: unknown, proxy: ProxyConfig): string {
   return redactSecrets(error instanceof Error ? error.message : String(error), proxy);
 }
 
-const HTTP_MAX_HEADER_BYTES = 16 * 1024;
-const HTTP_MAX_BODY_BYTES = 64 * 1024;
-
 /**
  * The default echo: connect through the candidate proxy to the existing IP echo
  * endpoint and read its JSON `{ success, ip, country_code }` answer. It returns
@@ -158,149 +162,18 @@ export async function defaultExitFillEcho(
   input: ExitFillEchoInput,
 ): Promise<ProbeResult> {
   const endpoint = input.endpoint;
-  if (endpoint === null) {
-    return {
-      kind: "endpoint",
-      detail: "EXIT_PROBE_URL must be an http:// URL; https:// needs a TLS client",
-    };
-  }
-  if (input.signal?.aborted === true) {
-    return { kind: "tunnel", detail: "connect aborted" };
-  }
-  let stream: Duplex;
-  try {
-    stream = await connectViaProxy(
-      input.proxy,
-      { host: endpoint.host, port: endpoint.port },
-      Math.min(input.timeoutMs, SWEEP_DEFAULT_CONNECT_TIMEOUT_MS),
-      input.signal,
-    );
-  } catch (error) {
-    return { kind: "tunnel", detail: `dial: ${errorDetail(error, input.proxy)}` };
-  }
-
-  const request =
-    `GET ${endpoint.path} HTTP/1.1\r\n` +
-    `Host: ${endpoint.host}\r\n` +
-    `Connection: close\r\n` +
-    `User-Agent: tuxpool-exit-probe\r\n\r\n`;
-
-  return new Promise<ProbeResult>((resolve) => {
-    let settled = false;
-    let buffer = Buffer.alloc(0);
-    const finish = (result: ProbeResult): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      input.signal?.removeEventListener("abort", onAbort);
-      stream.destroy();
-      resolve(result);
-    };
-    const onAbort = (): void => finish({ kind: "timeout", detail: "connect aborted" });
-    input.signal?.addEventListener("abort", onAbort, { once: true });
-    const timer = setTimeout(
-      () => finish({ kind: "timeout", detail: "timeout" }),
-      Math.max(1, input.timeoutMs),
-    );
-
-    const parse = (): void => {
-      const headerEnd = buffer.indexOf("\r\n\r\n");
-      if (headerEnd === -1) {
-        if (buffer.length > HTTP_MAX_HEADER_BYTES) {
-          finish({ kind: "endpoint", detail: "response headers too large" });
-        }
-        return;
-      }
-      const header = buffer.subarray(0, headerEnd).toString("latin1");
-      const lines = header.split("\r\n");
-      const status = /^HTTP\/\d\.\d\s+(\d{3})/.exec(lines[0] ?? "");
-      if (status === null) {
-        finish({ kind: "endpoint", detail: "bad HTTP status line" });
-        return;
-      }
-      const code = Number(status[1]);
-      const lengthLine = lines
-        .slice(1)
-        .find((line: string) => line.toLowerCase().startsWith("content-length:"));
-      if (lengthLine === undefined) {
-        finish({ kind: "endpoint", detail: "response had no Content-Length" });
-        return;
-      }
-      const length = Number(lengthLine.slice(lengthLine.indexOf(":") + 1).trim());
-      if (!Number.isInteger(length) || length < 0) {
-        finish({ kind: "endpoint", detail: "response had a bad Content-Length" });
-        return;
-      }
-      if (length > HTTP_MAX_BODY_BYTES) {
-        finish({ kind: "endpoint", detail: "response body exceeded the 64 KiB cap" });
-        return;
-      }
-      const bodyStart = headerEnd + 4;
-      if (buffer.length < bodyStart + length) return;
-      if (code !== 200) {
-        finish({ kind: "endpoint", detail: `endpoint answered HTTP ${code}` });
-        return;
-      }
-      let body: unknown;
-      try {
-        body = JSON.parse(buffer.subarray(bodyStart, bodyStart + length).toString("utf8"));
-      } catch {
-        finish({ kind: "endpoint", detail: "endpoint body was not JSON" });
-        return;
-      }
-      if (body === null || typeof body !== "object" || Array.isArray(body)) {
-        finish({ kind: "endpoint", detail: "endpoint JSON was not an object" });
-        return;
-      }
-      const record = body as Record<string, unknown>;
-      const seenIp = typeof record.ip === "string" ? record.ip.trim() : null;
-      const seenCountry =
-        typeof record.country_code === "string"
-          ? record.country_code.trim().toUpperCase()
-          : null;
-      if (record.success !== true) {
-        finish({
-          kind: "mismatch",
-          ip: seenIp,
-          country: seenCountry,
-          detail: "endpoint did not confirm success",
-        });
-        return;
-      }
-      if (seenIp === null || net.isIP(seenIp) === 0) {
-        finish({
-          kind: "mismatch",
-          ip: seenIp,
-          country: seenCountry,
-          detail: "endpoint did not name a valid echoed IP",
-        });
-        return;
-      }
-      finish({ kind: "ok", ip: seenIp, country: seenCountry });
-    };
-
-    stream.on("data", (chunk: Buffer) => {
-      buffer = Buffer.concat([buffer, chunk]);
-      parse();
-    });
-    const closed = (): void =>
-      finish({ kind: "tunnel", detail: "tunnel closed before the echo answered" });
-    stream.on("end", closed);
-    stream.on("close", closed);
-    stream.on("error", (error: Error) =>
-      finish({
-        kind: "tunnel",
-        detail: `tunnel read: ${errorDetail(error, input.proxy)}`,
-      }),
-    );
-    try {
-      stream.write(request);
-    } catch (error) {
-      finish({
-        kind: "tunnel",
-        detail: `tunnel write: ${errorDetail(error, input.proxy)}`,
-      });
-    }
+  return probeEchoEndpoint({
+    endpoint,
+    timeoutMs: input.timeoutMs,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+    redact: (text) => redactSecrets(text, input.proxy),
+    dial: (target) =>
+      connectViaProxy(
+        input.proxy,
+        target,
+        Math.min(input.timeoutMs, SWEEP_DEFAULT_CONNECT_TIMEOUT_MS),
+        input.signal,
+      ),
   });
 }
 
@@ -316,34 +189,65 @@ export interface P2pProbeInput {
   signal?: AbortSignal;
 }
 
-function p2pProbeCandidate(record: P2pProbeInput["record"], proxy: ProxyConfig): SweepCandidate {
-  return {
-    proxy,
-    url: formatProxyLabel(proxy),
-    proxyUrl: "",
-    protocol: proxy.protocol,
-    country: record.country ?? "US",
-    asnOrg: null,
-    outIp: null,
-    rttMs: null,
-    uptimePct: null,
-    asnClass: "consumer",
-    source: record.feed ?? "p2p-residential",
-  };
+/** The shared decoded shape of one echo result before caller-specific checks. */
+type DecodedEcho =
+  | {
+      status: "not-ok";
+      kind: ProbeResult["kind"];
+      detail: string | null;
+      ip: string | null;
+      country: string | null;
+    }
+  | { status: "invalid-ip"; ip: string | null; country: string | null }
+  | { status: "non-us"; ip: string; country: string | null }
+  | { status: "ok"; ip: string; country: string };
+
+/** Decode and redact one echo result; both qualification and liveness share it. */
+function decodeEchoResult(result: ProbeResult, proxy: ProxyConfig): DecodedEcho {
+  if (result.kind !== "ok") {
+    const detail =
+      result.detail === null || result.detail === undefined
+        ? (result.detail ?? null)
+        : redactSecrets(result.detail, proxy);
+    return {
+      status: "not-ok",
+      kind: result.kind,
+      detail,
+      ip: result.ip ?? null,
+      country: result.country ?? null,
+    };
+  }
+  const echoedIp = typeof result.ip === "string" ? result.ip.trim() : "";
+  const echoedCountry =
+    typeof result.country === "string" ? result.country.trim().toUpperCase() : "";
+  if (echoedIp === "" || net.isIP(echoedIp) === 0) {
+    return {
+      status: "invalid-ip",
+      ip: result.ip ?? null,
+      country: result.country ?? null,
+    };
+  }
+  if (echoedCountry !== EXIT_FILL_COUNTRY) {
+    return {
+      status: "non-us",
+      ip: echoedIp,
+      country: echoedCountry === "" ? null : echoedCountry,
+    };
+  }
+  return { status: "ok", ip: echoedIp, country: EXIT_FILL_COUNTRY };
 }
 
 /**
  * Probe one held P2P Exit through its upstream proxy, using the existing echo
  * path. The probe only passes when the echo reports the held exit IP and US;
- * every detail is redacted so credentials never reach logs or records.
+ * every detail is redacted so credentials never reach logs or records. Its echo
+ * input carries the proxy only; there is no synthetic SweepCandidate.
  */
 export async function probeP2pExit(input: P2pProbeInput): Promise<ProbeResult> {
   const proxy = input.proxy;
-  const candidate = p2pProbeCandidate(input.record, proxy);
   let result: ProbeResult;
   try {
     result = await input.echo({
-      candidate,
       proxy,
       endpoint: input.endpoint,
       timeoutMs: input.timeoutMs ?? P2P_PROBE_TIMEOUT_MS,
@@ -362,35 +266,42 @@ export async function probeP2pExit(input: P2pProbeInput): Promise<ProbeResult> {
         : redactSecrets(result.detail, proxy);
     return { ...result, ...(detail === undefined ? {} : { detail }) };
   }
-  const echoedIp = typeof result.ip === "string" ? result.ip.trim() : "";
-  const echoedCountry =
-    typeof result.country === "string" ? result.country.trim().toUpperCase() : "";
-  const heldIp = input.record.ip.trim();
-  if (echoedIp === "" || net.isIP(echoedIp) === 0) {
+  const decoded = decodeEchoResult(result, proxy);
+  if (decoded.status === "invalid-ip") {
     return {
       kind: "mismatch",
-      ip: result.ip ?? null,
-      country: result.country ?? null,
+      ip: decoded.ip,
+      country: decoded.country,
       detail: "the echo named no valid exit IP",
     };
   }
+  if (decoded.status === "non-us") {
+    return {
+      kind: "mismatch",
+      ip: decoded.ip,
+      country: decoded.country,
+      detail: `echoed country ${decoded.country ?? "missing"} is not US`,
+    };
+  }
+  if (decoded.status !== "ok") {
+    return {
+      kind: decoded.kind,
+      ip: decoded.ip,
+      country: decoded.country,
+      ...(decoded.detail === null ? {} : { detail: decoded.detail }),
+    };
+  }
+  const echoedIp = decoded.ip;
+  const heldIp = input.record.ip.trim();
   if (echoedIp !== heldIp) {
     return {
       kind: "mismatch",
       ip: echoedIp,
-      country: echoedCountry === "" ? null : echoedCountry,
+      country: decoded.country,
       detail: `echoed exit IP ${echoedIp} does not match held exit IP ${heldIp}`,
     };
   }
-  if (echoedCountry !== "US") {
-    return {
-      kind: "mismatch",
-      ip: echoedIp,
-      country: echoedCountry === "" ? null : echoedCountry,
-      detail: `echoed country ${echoedCountry === "" ? "missing" : echoedCountry} is not US`,
-    };
-  }
-  return { kind: "ok", ip: echoedIp, country: "US" };
+  return { kind: "ok", ip: echoedIp, country: EXIT_FILL_COUNTRY };
 }
 
 interface Rejected {
@@ -439,30 +350,24 @@ async function qualifyCandidate(
     return rejected("error", `echo failed: ${errorDetail(error, proxy)}`);
   }
   if (options.signal.aborted) return { aborted: true };
-  if (echoResult.kind !== "ok") {
+  const decoded = decodeEchoResult(echoResult, proxy);
+  if (decoded.status === "not-ok") {
     return rejected(
-      echoResult.kind === "mismatch" ? "mismatch" : "error",
-      `reachability echo ${echoResult.kind}: ${
-        echoResult.detail === null || echoResult.detail === undefined
-          ? "no detail"
-          : redactSecrets(echoResult.detail, proxy)
-      }`,
+      decoded.kind === "mismatch" ? "mismatch" : "error",
+      `reachability echo ${decoded.kind}: ${decoded.detail ?? "no detail"}`,
     );
   }
-  const echoedIp = typeof echoResult.ip === "string" ? echoResult.ip.trim() : "";
-  if (echoedIp === "" || net.isIP(echoedIp) === 0) {
+  if (decoded.status === "invalid-ip") {
     return rejected("mismatch", "the echo named no valid exit IP");
   }
-  const echoedCountry =
-    typeof echoResult.country === "string"
-      ? echoResult.country.trim().toUpperCase()
-      : "";
-  if (echoedCountry !== "US") {
+  if (decoded.status === "non-us") {
     return rejected(
       "mismatch",
-      `echoed country ${echoedCountry === "" ? "missing" : echoedCountry} is not US`,
+      `echoed country ${decoded.country ?? "missing"} is not US`,
     );
   }
+  const echoedIp = decoded.ip;
+  const echoedCountry = decoded.country;
   if (options.ownIps.has(echoedIp)) {
     return rejected(
       "mismatch",
@@ -481,7 +386,7 @@ async function qualifyCandidate(
       ip: echoedIp,
       countryIso: echoedCountry,
       lookup: options.lookup,
-      requiredCountry: "US",
+      requiredCountry: EXIT_FILL_COUNTRY,
     });
   } catch (error) {
     return rejected("error", `registry lookup failed: ${redactSecrets(String(error), proxy)}`);
@@ -533,12 +438,15 @@ function exitFillVerdictReport(
     country?: string | null;
   } = {},
 ): ProxyVerdictReport {
+  const proxy = candidate.proxy;
   return {
-    key: formatProxyKey(candidate.proxy),
+    key: formatProxyKey(proxy),
     verdict,
     protocol: candidate.protocol,
-    host: candidate.proxy.host,
-    port: candidate.proxy.port,
+    host: proxy.host,
+    port: proxy.port,
+    ...(proxy.username === undefined ? {} : { username: proxy.username }),
+    ...(proxy.password === undefined ? {} : { password: proxy.password }),
     source: candidate.source ?? null,
     country: extra.country !== undefined ? extra.country : candidate.country,
     asnOrg: extra.asnOrg !== undefined ? extra.asnOrg : candidate.asnOrg,
@@ -574,212 +482,268 @@ export async function runExitFillPass(
   };
   const reportVerdict = async (report: ProxyVerdictReport): Promise<void> => {
     try {
-      if (options.onVerdict !== undefined) await options.onVerdict(report);
-      else await options.client.reportVerdicts([report]);
+      await options.client.reportVerdicts([report]);
     } catch {
       log?.("exit-fill: verdict report failed");
     }
   };
 
-  let response: PoolProxyResponse;
+  // The pass time box is a real deadline signal, not only a loop check: a slow
+  // candidate fetch, echo or feed fetch is aborted when the box expires while a
+  // parent stop still reports as aborted rather than time-box.
+  const deadlineController = new AbortController();
+  let deadlineFired = false;
+  const timer = setTimeout(() => {
+    deadlineFired = true;
+    deadlineController.abort();
+  }, timeBoxMs);
+  const passSignal = AbortSignal.any([options.signal, deadlineController.signal]);
+  const passOptions: ExitFillPassOptions = { ...options, signal: passSignal };
+  const parentAborted = (): boolean => options.signal.aborted;
+  const raceAbort = <T>(promise: Promise<T>): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      if (passSignal.aborted) {
+        reject(new Error("exit-fill pass aborted"));
+        return;
+      }
+      const onAbort = (): void => reject(new Error("exit-fill pass aborted"));
+      passSignal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (value) => {
+          passSignal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (error: unknown) => {
+          passSignal.removeEventListener("abort", onAbort);
+          reject(error);
+        },
+      );
+    });
+
   try {
-    response = await options.client.fetchExitFillCandidates(
-      options.egressProxyKey,
-      options.signal,
-    );
-  } catch (error) {
-    if (options.signal.aborted) {
+    let response: PoolProxyResponse;
+    try {
+      response = await raceAbort(
+        options.client.fetchExitFillCandidates(options.egressProxyKey, passSignal),
+      );
+    } catch (error) {
+      if (parentAborted()) {
+        outcome.status = "aborted";
+        return outcome;
+      }
+      if (deadlineFired) {
+        outcome.status = "time-box";
+        return outcome;
+      }
+      log?.(
+        `exit-fill: pool candidates unavailable (${
+          error instanceof Error ? error.message : String(error)
+        })`,
+      );
+      outcome.status = "unavailable";
+      return outcome;
+    }
+    if (parentAborted()) {
       outcome.status = "aborted";
       return outcome;
     }
-    log?.(
-      `exit-fill: pool candidates unavailable (${
-        error instanceof Error ? error.message : String(error)
-      })`,
-    );
-    outcome.status = "unavailable";
-    return outcome;
-  }
-  if (options.signal.aborted) {
-    outcome.status = "aborted";
-    return outcome;
-  }
-
-  const coolingKeys = new Set<string>();
-  const nowAtFetch = clock();
-  for (const entry of response.cooling ?? []) {
-    if (
-      entry !== null &&
-      typeof entry === "object" &&
-      typeof entry.key === "string" &&
-      entry.cooldownUntil > nowAtFetch
-    ) {
-      coolingKeys.add(entry.key);
-    }
-  }
-  const seen = new Set<string>();
-  const excludedProxyKey = (key: string): boolean =>
-    (options.egressProxyKey !== null && key === options.egressProxyKey) ||
-    options.heldProxyKeys().has(key) ||
-    coolingKeys.has(key);
-  const memoryCandidates: SweepCandidate[] = [];
-  for (const record of response.records as ProxyCandidateRecord[]) {
-    if (record === null || typeof record !== "object") continue;
-    const key = `${record.protocol}:${record.host}:${record.port}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    if (excludedProxyKey(key)) continue;
-    memoryCandidates.push(poolRecordCandidate(record));
-  }
-  outcome.candidates = memoryCandidates.length;
-  log?.(
-    `exit-fill: candidates=${memoryCandidates.length} concurrency=${concurrency} ` +
-      `timeBoxMs=${timeBoxMs} egress=${options.egressProxyKey ?? "direct"}`,
-  );
-
-  let aborted = false;
-  let timedOut = false;
-  const probedKeys = new Set<string>();
-  const probeBatch = async (batch: readonly SweepCandidate[]): Promise<void> => {
-    if (batch.length === 0) return;
-    let cursor = 0;
-    const workers = Array.from(
-      { length: Math.min(concurrency, batch.length) },
-      async () => {
-        for (;;) {
-          if (options.signal.aborted) {
-            aborted = true;
-            return;
-          }
-          if (cursor >= batch.length) return;
-          if (clock() >= deadline) {
-            timedOut = true;
-            return;
-          }
-          const index = cursor;
-          cursor += 1;
-          const candidate = batch[index]!;
-          const key = formatProxyKey(candidate.proxy);
-          if (probedKeys.has(key)) continue;
-          if (excludedProxyKey(key)) continue;
-          probedKeys.add(key);
-          const result = await qualifyCandidate(candidate, options);
-          if ("aborted" in result) {
-            aborted = true;
-            return;
-          }
-          if (options.signal.aborted) {
-            aborted = true;
-            return;
-          }
-          outcome.probed += 1;
-          if (!result.ok) {
-            outcome.rejected += 1;
-            log?.(
-              `exit-fill ${index + 1}/${batch.length} ${candidate.url} ` +
-                `verdict=${result.verdict} detail="${oneLine(result.detail)}"`,
-            );
-            await reportVerdict(
-              exitFillVerdictReport(candidate, result.verdict, {
-                ...(result.asnOrg === null ? {} : { asnOrg: result.asnOrg }),
-                ...(result.asnClass === null ? {} : { asnClass: result.asnClass }),
-              }),
-            );
-            continue;
-          }
-          let kept = false;
-          try {
-            kept = await options.onQualified(result);
-          } catch (error) {
-            log?.(
-              `exit-fill: register ${formatProxyLabel(candidate.proxy)} failed (${errorDetail(
-                error,
-                candidate.proxy,
-              )})`,
-            );
-          }
-          if (kept) {
-            outcome.qualified += 1;
-            log?.(
-              `exit-fill ${index + 1}/${batch.length} ${candidate.url} ` +
-                `qualified ip=${result.echoedIp} feed=${candidate.source ?? "?"}`,
-            );
-          } else {
-            outcome.rejected += 1;
-            log?.(
-              `exit-fill ${index + 1}/${batch.length} ${candidate.url} ` +
-                `verdict=excluded detail="not kept by the slot"`,
-            );
-          }
-          await reportVerdict(
-            exitFillVerdictReport(candidate, kept ? "unbanned" : "excluded", {
-              ...(result.asnOrg === null ? {} : { asnOrg: result.asnOrg }),
-              asnClass: result.asnClass,
-              country: kept ? "US" : candidate.country,
-            }),
-          );
-        }
-      },
-    );
-    await Promise.all(workers);
-  };
-
-  // Memory candidates always run to exhaustion (or the pass deadline) before
-  // the feed fallback is fetched: no feed work may jump ahead of memory.
-  if (memoryCandidates.length > 0) {
-    if (clock() >= deadline) {
+    if (deadlineFired) {
       outcome.status = "time-box";
       return outcome;
     }
-    await probeBatch(memoryCandidates);
-  }
 
-  const canFetchFeeds =
-    !aborted && !timedOut && !options.signal.aborted && clock() < deadline;
-  if (canFetchFeeds) {
-    const feeds = options.feeds ?? resolveSweepFeeds({ env: process.env });
-    if (feeds.length > 0) {
-      const remaining = deadline - clock();
-      if (remaining <= 0) {
-        timedOut = true;
-      } else {
-        const fetched = await fetchSweepFeeds(feeds, {
-          ...(options.feedFetch === undefined ? {} : { fetchImpl: options.feedFetch }),
-          timeoutMs: Math.min(
-            SWEEP_FEED_FETCH_TIMEOUT_MS,
-            Math.max(1, Math.floor(remaining)),
-          ),
-          ...(log === undefined ? {} : { log }),
-          signal: options.signal,
-        });
-        if (options.signal.aborted) {
-          aborted = true;
-        } else {
-          const usableFeed = fetched.candidates.filter((candidate) => {
+    const coolingKeys = new Set<string>();
+    const nowAtFetch = clock();
+    for (const entry of response.cooling ?? []) {
+      if (
+        entry !== null &&
+        typeof entry === "object" &&
+        typeof entry.key === "string" &&
+        entry.cooldownUntil > nowAtFetch
+      ) {
+        coolingKeys.add(entry.key);
+      }
+    }
+    // Pool-side role exclusions (active Lease, running Slot egress, own egress)
+    // are credential-free keys in the additive response; feed fallback skips
+    // them before probing rather than waiting for registration to refuse.
+    const excludedKeys = new Set<string>();
+    for (const key of response.excluded ?? []) {
+      if (typeof key === "string" && key !== "") excludedKeys.add(key);
+    }
+    const seen = new Set<string>();
+    const excludedProxyKey = (key: string): boolean =>
+      (options.egressProxyKey !== null && key === options.egressProxyKey) ||
+      options.heldProxyKeys().has(key) ||
+      coolingKeys.has(key) ||
+      excludedKeys.has(key);
+    const memoryCandidates: SweepCandidate[] = [];
+    for (const record of response.records as ProxyCandidateRecord[]) {
+      if (record === null || typeof record !== "object") continue;
+      const key = `${record.protocol}:${record.host}:${record.port}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (excludedProxyKey(key)) continue;
+      memoryCandidates.push(poolRecordCandidate(record));
+    }
+    outcome.candidates = memoryCandidates.length;
+    log?.(
+      `exit-fill: candidates=${memoryCandidates.length} concurrency=${concurrency} ` +
+        `timeBoxMs=${timeBoxMs} egress=${options.egressProxyKey ?? "direct"}`,
+    );
+
+    let aborted = false;
+    let timedOut = false;
+    const noteAbort = (): void => {
+      if (parentAborted()) aborted = true;
+      else if (deadlineFired || passSignal.aborted) timedOut = true;
+    };
+    const probedKeys = new Set<string>();
+    const probeBatch = async (batch: readonly SweepCandidate[]): Promise<void> => {
+      if (batch.length === 0) return;
+      let cursor = 0;
+      const workers = Array.from(
+        { length: Math.min(concurrency, batch.length) },
+        async () => {
+          for (;;) {
+            if (passSignal.aborted) {
+              noteAbort();
+              return;
+            }
+            if (cursor >= batch.length) return;
+            if (clock() >= deadline) {
+              timedOut = true;
+              return;
+            }
+            const index = cursor;
+            cursor += 1;
+            const candidate = batch[index]!;
             const key = formatProxyKey(candidate.proxy);
-            return (
-              !seen.has(key) && !probedKeys.has(key) && !excludedProxyKey(key)
+            if (probedKeys.has(key)) continue;
+            if (excludedProxyKey(key)) continue;
+            probedKeys.add(key);
+            const result = await qualifyCandidate(candidate, passOptions);
+            if ("aborted" in result) {
+              noteAbort();
+              return;
+            }
+            if (passSignal.aborted) {
+              noteAbort();
+              return;
+            }
+            outcome.probed += 1;
+            if (!result.ok) {
+              outcome.rejected += 1;
+              log?.(
+                `exit-fill ${index + 1}/${batch.length} ${candidate.url} ` +
+                  `verdict=${result.verdict} detail="${oneLine(result.detail)}"`,
+              );
+              await reportVerdict(
+                exitFillVerdictReport(candidate, result.verdict, {
+                  ...(result.asnOrg === null ? {} : { asnOrg: result.asnOrg }),
+                  ...(result.asnClass === null ? {} : { asnClass: result.asnClass }),
+                }),
+              );
+              continue;
+            }
+            let kept = false;
+            try {
+              kept = await options.onQualified(result);
+            } catch (error) {
+              log?.(
+                `exit-fill: register ${formatProxyLabel(candidate.proxy)} failed (${errorDetail(
+                  error,
+                  candidate.proxy,
+                )})`,
+              );
+            }
+            if (kept) {
+              outcome.qualified += 1;
+              log?.(
+                `exit-fill ${index + 1}/${batch.length} ${candidate.url} ` +
+                  `qualified ip=${result.echoedIp} feed=${candidate.source ?? "?"}`,
+              );
+            } else {
+              outcome.rejected += 1;
+              log?.(
+                `exit-fill ${index + 1}/${batch.length} ${candidate.url} ` +
+                  `verdict=excluded detail="not kept by the slot"`,
+              );
+            }
+            await reportVerdict(
+              exitFillVerdictReport(candidate, kept ? "unbanned" : "excluded", {
+                ...(result.asnOrg === null ? {} : { asnOrg: result.asnOrg }),
+                asnClass: result.asnClass,
+                country: kept ? EXIT_FILL_COUNTRY : candidate.country,
+              }),
             );
-          });
-          // No fixed Exit cap: rank and interleave every remaining feed candidate.
-          const rankedFeed = rankSweepCandidates(usableFeed, usableFeed.length);
-          outcome.candidates += rankedFeed.length;
-          if (rankedFeed.length > 0) {
-            log?.(`exit-fill: feed candidates=${rankedFeed.length}`);
           }
-          if (clock() >= deadline) {
+        },
+      );
+      await Promise.all(workers);
+    };
+
+    // Memory candidates always run to exhaustion (or the pass deadline) before
+    // the feed fallback is fetched: no feed work may jump ahead of memory.
+    if (memoryCandidates.length > 0) {
+      if (clock() >= deadline) {
+        outcome.status = "time-box";
+        return outcome;
+      }
+      await probeBatch(memoryCandidates);
+    }
+
+    const canFetchFeeds =
+      !aborted && !timedOut && !passSignal.aborted && clock() < deadline;
+    if (canFetchFeeds) {
+      const feeds = options.feeds ?? resolveSweepFeeds({ env: process.env });
+      if (feeds.length > 0) {
+        const remaining = deadline - clock();
+        if (remaining <= 0) {
+          timedOut = true;
+        } else {
+          const fetched = await fetchSweepFeeds(feeds, {
+            ...(options.feedFetch === undefined ? {} : { fetchImpl: options.feedFetch }),
+            timeoutMs: Math.min(
+              SWEEP_FEED_FETCH_TIMEOUT_MS,
+              Math.max(1, Math.floor(remaining)),
+            ),
+            ...(log === undefined ? {} : { log }),
+            signal: passSignal,
+          });
+          if (parentAborted()) {
+            aborted = true;
+          } else if (deadlineFired) {
             timedOut = true;
           } else {
-            await probeBatch(rankedFeed);
+            const usableFeed = fetched.candidates.filter((candidate) => {
+              const key = formatProxyKey(candidate.proxy);
+              return (
+                !seen.has(key) && !probedKeys.has(key) && !excludedProxyKey(key)
+              );
+            });
+            // No fixed Exit cap: rank and interleave every remaining feed candidate.
+            const rankedFeed = rankSweepCandidates(usableFeed, usableFeed.length);
+            outcome.candidates += rankedFeed.length;
+            if (rankedFeed.length > 0) {
+              log?.(`exit-fill: feed candidates=${rankedFeed.length}`);
+            }
+            if (clock() >= deadline) {
+              timedOut = true;
+            } else {
+              await probeBatch(rankedFeed);
+            }
           }
         }
       }
     }
-  }
 
-  if (options.signal.aborted || aborted) outcome.status = "aborted";
-  else if (timedOut) outcome.status = "time-box";
-  return outcome;
+    if (parentAborted() || aborted) outcome.status = "aborted";
+    else if (timedOut || deadlineFired) outcome.status = "time-box";
+    return outcome;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Build the P2P ExitRecord a qualifying candidate registers. Credentials omitted. */
@@ -806,10 +770,10 @@ export function buildExitFillRecord(input: {
     host: proxy.host,
     bucket: input.bucket,
     live: true,
-    requestedCountry: "US",
-    relayCountryIso: "US",
-    registryCountry: input.qualified.registryCountry || "US",
-    probedCountry: "US",
+    requestedCountry: EXIT_FILL_COUNTRY,
+    relayCountryIso: EXIT_FILL_COUNTRY,
+    registryCountry: input.qualified.registryCountry || EXIT_FILL_COUNTRY,
+    probedCountry: EXIT_FILL_COUNTRY,
     probedIp: input.qualified.echoedIp,
     probeOk: true,
     lastProbeAt: input.now,
