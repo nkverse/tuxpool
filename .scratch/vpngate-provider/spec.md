@@ -266,7 +266,7 @@ today's behavior rather than blocking the Pool.
   is not registered.
 - The runner reports a VPN Gate inventory summary to the Pool in its report/heartbeat:
   online US node count from the latest successful fetch, last successful refresh time,
-  active US exit tunnel count, and egress node/status. A report older than 15 minutes is
+  active US exit tunnel count, and egress node/status. A report older than 5 minutes is
   stale for scale-up decisions.
 
 ### Identity, schema, and snapshot
