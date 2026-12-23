@@ -4,7 +4,7 @@
 
 **Blocked by:** 04 (Runner exit-fill from Pool memory to leasable P2P Exits on the Slot Gateway)
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] With empty or exhausted Pool memory, the exit-fill pass fetches the five feeds, ranks and interleaves them with the existing sweep rules, qualifies passing US consumer residential candidates, and registers them as `p2p-residential` Exits with the feed name as secondary attribution.
 - [ ] With memory candidates available, memory candidates are probed before any feed candidate, and feeds are fetched only when memory yields nothing or budget remains.

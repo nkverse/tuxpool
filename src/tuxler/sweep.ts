@@ -84,7 +84,7 @@ export const SWEEP_FEED_REGISTRY: readonly SweepFeed[] = [
 export const SWEEP_DEFAULT_LIMIT = 150;
 export const SWEEP_DEFAULT_CONCURRENCY = 8;
 export const SWEEP_DEFAULT_TIME_BOX_MS = 6 * 60_000;
-const SWEEP_FEED_FETCH_TIMEOUT_MS = 30_000;
+export const SWEEP_FEED_FETCH_TIMEOUT_MS = 30_000;
 export const SWEEP_DEFAULT_VERDICT_TIMEOUT_MS = 12_000;
 export const SWEEP_DEFAULT_STAGE_TIMEOUT_MS = 25_000;
 export const SWEEP_DEFAULT_MAX_PROBE_MS = 30_000;
@@ -444,6 +444,8 @@ export interface FetchSweepFeedsOptions {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   log?: (line: string) => void;
+  /** Optional external abort, e.g. an exit-fill pass stopping. */
+  signal?: AbortSignal;
   /** Test seam: defaults to a real timeout. */
   fetch?: typeof fetch;
 }
@@ -462,9 +464,13 @@ export async function fetchSweepFeeds(
   const reports = await Promise.all(
     feeds.map(async (feed): Promise<FetchedSweepFeed> => {
       try {
+        const timeoutSignal = AbortSignal.timeout(timeoutMs);
         const response = await fetchImpl(feed.url, {
           headers: { accept: "application/json, text/plain" },
-          signal: AbortSignal.timeout(timeoutMs),
+          signal:
+            options.signal === undefined
+              ? timeoutSignal
+              : AbortSignal.any([timeoutSignal, options.signal]),
         });
         if (!response.ok) {
           const error = `HTTP ${response.status}`;

@@ -11,17 +11,20 @@ import {
   EXIT_FILL_DEFAULT_CONCURRENCY,
   EXIT_FILL_DEFAULT_TIME_BOX_MS,
   EXIT_FILL_TIME_BOX_MS_ENV,
+  buildExitFillRecord,
   defaultExitFillEcho,
   runExitFillPass,
   type ExitFillCandidateClient,
   type ExitFillEchoFn,
   type ExitFillPassOptions,
+  type ExitFillQualified,
 } from "./tuxler/exit-fill.ts";
 import {
   httpPoolProxyClient,
   type PoolProxyResponse,
   type ProxyVerdictReport,
   type SweepCandidate,
+  type SweepFeed,
 } from "./tuxler/sweep.ts";
 import type { AsnLookup } from "./tuxler/validate.ts";
 import type { ProxyCandidateRecord } from "./pool/protocol.ts";
@@ -53,7 +56,10 @@ function candidateRecord(
   };
 }
 
-function candidateClient(records: ProxyCandidateRecord[]): {
+function candidateClient(
+  records: ProxyCandidateRecord[],
+  cooling: PoolProxyResponse["cooling"] = [],
+): {
   client: ExitFillCandidateClient;
   verdicts: ProxyVerdictReport[];
   egressRequests: Array<string | null>;
@@ -66,7 +72,7 @@ function candidateClient(records: ProxyCandidateRecord[]): {
     client: {
       async fetchExitFillCandidates(egressKey): Promise<PoolProxyResponse> {
         egressRequests.push(egressKey);
-        return { records, cooling: [] };
+        return { records, cooling };
       },
       async reportVerdicts(reports) {
         verdicts.push(...reports);
@@ -245,6 +251,7 @@ function passInput(
     ownIps: new Set(["203.0.113.9"]),
     heldTuxlerIps: () => new Set(),
     heldProxyKeys: () => new Set(),
+    feeds: [],
     endpoint: parseProbeEndpoint("http://127.0.0.1/"),
     timeoutMs: 1_000,
     signal: controller.signal,
@@ -316,5 +323,389 @@ test("an exit-fill pass stops starting probes at its time box and settles in-fli
   assert.equal(active, 0, "in-flight probes settled before returning");
   assert.ok(started.length >= 1 && started.length < records.length);
   assert.ok(outcome.qualified < records.length);
+  assert.equal(maxActive, 1);
+});
+
+const echoIpForCandidate = (candidate: SweepCandidate): string =>
+  `198.51.100.${Number(candidate.proxy.host.split(".").at(-1))}`;
+
+test("empty Pool memory falls back to ranked 2:1 interleaved feeds and registers feed-attributed P2P Exits", async () => {
+  const feeds: SweepFeed[] = [
+    { name: "stormsia", url: "https://stormsia.example/list.json" },
+    { name: "monosans", url: "https://monosans.example/list.txt", defaultProtocol: "socks5" },
+  ];
+  const seenFeedUrls: string[] = [];
+  const logs: string[] = [];
+  const probes: string[] = [];
+  const qualifiedList: ExitFillQualified[] = [];
+  const fake = candidateClient([]);
+  const feedFetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    seenFeedUrls.push(url);
+    if (url.includes("stormsia")) {
+      return new Response(
+        JSON.stringify([
+          {
+            protocol: "socks5",
+            ip: "192.0.2.40",
+            port: 1040,
+            asn: 14061,
+            asn_org: "DigitalOcean hosting",
+          },
+          {
+            protocol: "socks5",
+            ip: "192.0.2.41",
+            port: 1041,
+            username: "feed-one-user",
+            password: "feed-one-pass",
+            asn: 7922,
+            asn_org: "Comcast",
+          },
+          { protocol: "http", ip: "192.0.2.42", port: 1042, asn: 7922, asn_org: "Comcast" },
+          { protocol: "socks5", ip: "192.0.2.43", port: 1043, asn: 7922, asn_org: "Comcast" },
+        ]),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(
+      "# operator list\n" +
+        "socks5://mono-user:mono-pass@192.0.2.41:1041\n" +
+        "http://mono-user2:mono-pass2@192.0.2.44:1044\n",
+      { status: 200, headers: { "content-type": "text/plain" } },
+    );
+  }) as typeof fetch;
+  const lookup: AsnLookup = async (ip) =>
+    ip.endsWith(".40")
+      ? { asn: 14061, prefix: "192.0.2.0/24", country: "US", name: "DigitalOcean, LLC" }
+      : lookupUsConsumer(ip);
+  const outcome = await runExitFillPass(
+    passInput(fake.client, {
+      feeds,
+      feedFetch,
+      lookup,
+      log: (line) => logs.push(line),
+      echo: async (input) => {
+        probes.push(`${input.candidate.protocol}:${input.candidate.proxy.host}:${input.candidate.proxy.port}`);
+        return { kind: "ok", ip: echoIpForCandidate(input.candidate), country: "US" };
+      },
+      onQualified: async (qualified) => {
+        qualifiedList.push(qualified);
+        return true;
+      },
+    }),
+  );
+  assert.deepEqual(seenFeedUrls, feeds.map((feed) => feed.url));
+  assert.equal(outcome.candidates, 5, "duplicates across feeds collapsed");
+  assert.equal(outcome.probed, 5);
+  assert.equal(outcome.qualified, 4);
+  assert.equal(outcome.rejected, 1);
+  assert.deepEqual(probes, [
+    "socks5:192.0.2.41:1041",
+    "socks5:192.0.2.43:1043",
+    "http:192.0.2.42:1042",
+    "socks5:192.0.2.40:1040",
+    "http:192.0.2.44:1044",
+  ], "consumer ASNs rank first, then the 2:1 SOCKS5/HTTP interleave, hosting last");
+  const byPort = new Map(qualifiedList.map((entry) => [entry.candidate.proxy.port, entry]));
+  assert.equal(byPort.get(1041)?.candidate.source, "stormsia", "duplicate keeps first feed");
+  assert.equal(byPort.get(1044)?.candidate.source, "monosans");
+  assert.equal(byPort.has(1040), false, "hosting ASN rejected");
+  const record = buildExitFillRecord({
+    qualified: byPort.get(1044)!,
+    slot: "local",
+    bucket: "203.0.113.9",
+    probeExpiresAt: 2_000,
+    now: 1_000,
+  });
+  assert.equal(record.source, "p2p-residential");
+  assert.equal(record.feed, "monosans");
+  const verdictsByPort = new Map(fake.verdicts.map((verdict) => [verdict.port, verdict]));
+  assert.equal(verdictsByPort.get(1044)?.source, "monosans");
+  assert.equal(verdictsByPort.get(1044)?.exitSource, "p2p-residential");
+  assert.equal(verdictsByPort.get(1040)?.verdict, "banned");
+  const serialized = JSON.stringify({
+    records: qualifiedList.map((qualified) =>
+      buildExitFillRecord({
+        qualified,
+        slot: "local",
+        bucket: "203.0.113.9",
+        probeExpiresAt: 2_000,
+        now: 1_000,
+      }),
+    ),
+    verdicts: fake.verdicts,
+    logs,
+  });
+  for (const secret of [
+    "feed-one-user",
+    "feed-one-pass",
+    "mono-user",
+    "mono-pass",
+    "mono-user2",
+    "mono-pass2",
+  ]) {
+    assert.equal(serialized.includes(secret), false, `${secret} never leaked`);
+  }
+  assert.equal(probes.some((line) => line.includes("mono-")), false);
+});
+
+test("memory candidates are probed before any feed candidate and feeds load only after memory is exhausted", async () => {
+  const records = [
+    candidateRecord("socks5", 51),
+    candidateRecord("socks5", 52),
+  ];
+  const fake = candidateClient(records, [
+    { key: "http:192.0.2.56:10056", cooldownUntil: Date.now() + 60_000 },
+  ]);
+  const events: string[] = [];
+  const feeds: SweepFeed[] = [{ name: "stormsia", url: "https://stormsia.example/list.txt" }];
+  const feedFetch = (async () => {
+    events.push("feed-fetch");
+    return new Response(
+      [
+        "socks5://192.0.2.51:10051", // duplicate of an already probed memory key
+        "http://192.0.2.54:10054", // already held by this Slot
+        "socks5://192.0.2.55:10055", // the Runner's own egress proxy key
+        "http://192.0.2.56:10056", // cooling in Pool memory
+        "socks5://192.0.2.53:10053",
+      ].join("\n") + "\n",
+      { status: 200 },
+    );
+  }) as typeof fetch;
+  const outcome = await runExitFillPass(
+    passInput(fake.client, {
+      feeds,
+      feedFetch,
+      egressProxyKey: "socks5:192.0.2.55:10055",
+      heldProxyKeys: () => new Set(["http:192.0.2.54:10054"]),
+      echo: async (input) => {
+        events.push(`probe-start:${input.candidate.url}`);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        events.push(`probe-end:${input.candidate.url}`);
+        return { kind: "ok", ip: echoIpForCandidate(input.candidate), country: "US" };
+      },
+    }),
+  );
+  assert.equal(outcome.candidates, 3, "only the one new feed candidate survives exclusions");
+  assert.equal(outcome.qualified, 3);
+  assert.equal(outcome.probed, 3);
+  const fetchAt = events.indexOf("feed-fetch");
+  assert.ok(fetchAt > 0);
+  for (const port of [10051, 10052]) {
+    const endAt = events.indexOf(
+      `probe-end:socks5://192.0.2.${port - 10_000}:${port}`,
+    );
+    assert.ok(endAt >= 0 && endAt < fetchAt, "all memory probes finished before feed fetch");
+  }
+  assert.ok(
+    events.indexOf("probe-start:socks5://192.0.2.53:10053") > fetchAt,
+    "feed probes start only after the fetch",
+  );
+  assert.equal(events.some((event) => event.includes("192.0.2.54")), false);
+  assert.equal(events.some((event) => event.includes("192.0.2.55")), false);
+  assert.equal(events.some((event) => event.includes("192.0.2.56")), false);
+  assert.equal(
+    events.filter(
+      (event) => event.startsWith("probe-start:") && event.includes("192.0.2.51"),
+    ).length,
+    1,
+    "a memory duplicate is not probed again from the feed",
+  );
+});
+
+test("feeds are not fetched when memory candidates consume the pass time box", async () => {
+  const records = Array.from({ length: 5 }, (_, index) =>
+    candidateRecord("socks5", 51 + index),
+  );
+  const fake = candidateClient(records);
+  let fetched = false;
+  const feeds: SweepFeed[] = [{ name: "stormsia", url: "https://stormsia.example/list.txt" }];
+  const outcome = await runExitFillPass(
+    passInput(fake.client, {
+      feeds,
+      feedFetch: (async () => {
+        fetched = true;
+        return new Response("", { status: 200 });
+      }) as typeof fetch,
+      concurrency: 1,
+      timeBoxMs: 70,
+      echo: async (input) => {
+        await new Promise((resolve) => setTimeout(resolve, 45));
+        return { kind: "ok", ip: echoIpForCandidate(input.candidate), country: "US" };
+      },
+    }),
+  );
+  assert.equal(outcome.status, "time-box");
+  assert.equal(fetched, false, "no budget remains for feed fallback");
+  assert.ok(outcome.probed < records.length);
+});
+
+test("exit-fill resolves operator sweep feed overrides from the environment", async () => {
+  const previousSingle = process.env.TUXLER_SWEEP_FEED;
+  const previousExtra = process.env.TUXLER_SWEEP_EXTRA_FEEDS;
+  process.env.TUXLER_SWEEP_FEED = "https://override.example/list.txt";
+  process.env.TUXLER_SWEEP_EXTRA_FEEDS = "https://extra.example/list.txt";
+  const seen: string[] = [];
+  const qualifiedList: ExitFillQualified[] = [];
+  const logs: string[] = [];
+  const fake = candidateClient([]);
+  try {
+    const outcome = await runExitFillPass(
+      passInput(fake.client, {
+        feeds: undefined,
+        feedFetch: (async (input: string | URL | Request) => {
+          const url = String(input);
+          seen.push(url);
+          if (url === "https://override.example/list.txt") {
+            return new Response(
+              "socks5://operator-user:operator-secret@192.0.2.61:1061\n",
+              { status: 200 },
+            );
+          }
+          return new Response("malformed", { status: 200 });
+        }) as typeof fetch,
+        log: (line) => logs.push(line),
+        echo: async (input) => ({
+          kind: "ok",
+          ip: echoIpForCandidate(input.candidate),
+          country: "US",
+        }),
+        onQualified: async (qualified) => {
+          qualifiedList.push(qualified);
+          return true;
+        },
+      }),
+    );
+    assert.deepEqual(seen, [
+      "https://override.example/list.txt",
+      "https://extra.example/list.txt",
+    ], "single and extra operator overrides replace the built-in registry");
+    assert.equal(outcome.qualified, 1);
+    assert.equal(qualifiedList[0]?.candidate.source, "override.example");
+    assert.equal(logs.join("\n").includes("operator-secret"), false);
+    assert.equal(logs.join("\n").includes("operator-user"), false);
+  } finally {
+    if (previousSingle === undefined) delete process.env.TUXLER_SWEEP_FEED;
+    else process.env.TUXLER_SWEEP_FEED = previousSingle;
+    if (previousExtra === undefined) delete process.env.TUXLER_SWEEP_EXTRA_FEEDS;
+    else process.env.TUXLER_SWEEP_EXTRA_FEEDS = previousExtra;
+  }
+});
+
+test("dead, slow or malformed feeds do not fail the pass when another feed qualifies", async () => {
+  const feeds: SweepFeed[] = [
+    { name: "dead", url: "https://dead.example/list" },
+    { name: "http-error", url: "https://error.example/list" },
+    { name: "malformed", url: "https://malformed.example/list" },
+    { name: "slow", url: "https://slow.example/list" },
+    { name: "good", url: "https://feed-owner:feed-secret@good.example/list" },
+  ];
+  const logs: string[] = [];
+  const qualifiedList: ExitFillQualified[] = [];
+  const fake = candidateClient([]);
+  const outcome = await runExitFillPass(
+    passInput(fake.client, {
+      feeds,
+      feedFetch: (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes("dead")) throw new Error("ECONNREFUSED secret-token");
+        if (url.includes("error")) return new Response("nope", { status: 503 });
+        if (url.includes("malformed")) {
+          return new Response("<html><table></table></html>", { status: 200 });
+        }
+        if (url.includes("slow")) {
+          const error = new Error("timed out");
+          error.name = "TimeoutError";
+          throw error;
+        }
+        return new Response(
+          "socks5://good-user:good-pass@192.0.2.62:1062\n",
+          { status: 200 },
+        );
+      }) as typeof fetch,
+      log: (line) => logs.push(line),
+      echo: async (input) => ({
+        kind: "ok",
+        ip: echoIpForCandidate(input.candidate),
+        country: "US",
+      }),
+      onQualified: async (qualified) => {
+        qualifiedList.push(qualified);
+        return true;
+      },
+    }),
+  );
+  assert.equal(outcome.status, "completed");
+  assert.equal(outcome.qualified, 1);
+  assert.equal(qualifiedList[0]?.candidate.source, "good");
+  assert.equal(fake.verdicts.some((verdict) => verdict.source === "good"), true);
+  const serialized = JSON.stringify({ verdicts: fake.verdicts, logs });
+  for (const secret of [
+    "secret-token",
+    "feed-owner",
+    "feed-secret",
+    "good-user",
+    "good-pass",
+  ]) {
+    assert.equal(serialized.includes(secret), false, `${secret} stayed out of verdicts and logs`);
+  }
+});
+
+test("feed candidates share concurrency 8 and the no-fixed-cap pass budget", async () => {
+  const feeds: SweepFeed[] = [{ name: "stormsia", url: "https://stormsia.example/list.txt" }];
+  const lines = Array.from({ length: 20 }, (_, index) => {
+    const scheme = index % 2 === 0 ? "socks5" : "http";
+    return `${scheme}://192.0.2.${70 + index}:${10_070 + index}`;
+  }).join("\n");
+  const fake = candidateClient([]);
+  let active = 0;
+  let maxActive = 0;
+  const outcome = await runExitFillPass(
+    passInput(fake.client, {
+      feeds,
+      feedFetch: (async () => new Response(lines, { status: 200 })) as typeof fetch,
+      echo: async (input) => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        active -= 1;
+        return { kind: "ok", ip: echoIpForCandidate(input.candidate), country: "US" };
+      },
+    }),
+  );
+  assert.equal(outcome.status, "completed");
+  assert.equal(outcome.candidates, 20);
+  assert.equal(outcome.qualified, 20, "feed candidates have no fixed cap");
+  assert.equal(maxActive, 8);
+});
+
+test("feed candidates stop starting probes at the shared pass time box", async () => {
+  const feeds: SweepFeed[] = [{ name: "stormsia", url: "https://stormsia.example/list.txt" }];
+  const lines = Array.from({ length: 10 }, (_, index) =>
+    `socks5://192.0.2.${120 + index}:${10_120 + index}`,
+  ).join("\n");
+  const fake = candidateClient([]);
+  let active = 0;
+  let maxActive = 0;
+  const started: string[] = [];
+  const outcome = await runExitFillPass(
+    passInput(fake.client, {
+      feeds,
+      feedFetch: (async () => new Response(lines, { status: 200 })) as typeof fetch,
+      concurrency: 1,
+      timeBoxMs: 75,
+      echo: async (input) => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        started.push(input.candidate.url);
+        await new Promise((resolve) => setTimeout(resolve, 45));
+        active -= 1;
+        return { kind: "ok", ip: echoIpForCandidate(input.candidate), country: "US" };
+      },
+    }),
+  );
+  assert.equal(outcome.status, "time-box");
+  assert.equal(active, 0, "in-flight feed probes settled before returning");
+  assert.ok(started.length >= 1 && started.length < 10);
   assert.equal(maxActive, 1);
 });

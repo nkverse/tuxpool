@@ -1018,6 +1018,44 @@ test("duplicates across feeds collapse and ranking keeps consumer ASN first with
   assert.equal(selected.length, 5);
 });
 
+test("operator feed overrides keep their custom feed name as source attribution", async () => {
+  const feeds = resolveSweepFeeds({
+    env: { TUXLER_SWEEP_FEED: "https://my-feed.example/list.txt" },
+  });
+  assert.deepEqual(feeds, [
+    { name: "my-feed.example", url: "https://my-feed.example/list.txt" },
+  ]);
+  const { candidates, reports } = await fetchSweepFeeds(feeds, {
+    fetchImpl: (async () => new Response("socks5://192.0.2.90:1090\n", { status: 200 })) as typeof fetch,
+  });
+  assert.equal(reports[0]?.feed.name, "my-feed.example");
+  assert.equal(candidates[0]?.source, "my-feed.example");
+});
+
+test("fetchSweepFeeds passes an external abort signal through to the fetch", async () => {
+  const controller = new AbortController();
+  controller.abort();
+  let sawAbortedSignal = false;
+  const { candidates, reports } = await fetchSweepFeeds(
+    [{ name: "aborted", url: "https://aborted.example/list" }],
+    {
+      signal: controller.signal,
+      fetchImpl: (async (_input: string | URL | Request, init?: RequestInit) => {
+        sawAbortedSignal = init?.signal?.aborted === true;
+        if (sawAbortedSignal) {
+          const error = new Error("aborted");
+          error.name = "AbortError";
+          throw error;
+        }
+        return new Response("192.0.2.91:1091\n", { status: 200 });
+      }) as typeof fetch,
+    },
+  );
+  assert.equal(sawAbortedSignal, true);
+  assert.equal(candidates.length, 0);
+  assert.equal(reports[0]?.error, "timed out");
+});
+
 test("formatFeedLabel strips credentials, query and fragment before logging", () => {
   assert.equal(
     formatFeedLabel("https://secret-user:secret-pass@example.com/path/list.txt?token=secret#frag"),

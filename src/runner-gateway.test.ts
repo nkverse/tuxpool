@@ -7,6 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import http from "node:http";
 import net from "node:net";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
@@ -734,6 +735,7 @@ for (const protocol of ["socks5", "http"] as const) {
           holdMinutes: 0.1,
           tickMs: 5,
           exitFillPool: client.client,
+          exitFillFeeds: [],
           exitFillEcho: echo,
           exitFillLookup: lookupUsConsumer,
           inbox,
@@ -851,6 +853,116 @@ for (const protocol of ["socks5", "http"] as const) {
   });
 }
 
+test("empty Pool memory falls back to an injected feed and leases the feed-attributed P2P Exit without leaking credentials", async () => {
+  const relay = await refillRelay();
+  const registry = new RecordingRegistry();
+  const inbox = new CommandInbox();
+  const echoServer = await startTcpEcho();
+  const feedUser = "feed-proxy-user";
+  const feedPass = "feed-proxy-pass";
+  const upstreamProxy = await startFakeProxy({
+    protocol: "socks5",
+    requireAuth: { username: feedUser, password: feedPass },
+    forwardTo: { host: "127.0.0.1", port: echoServer.port },
+  });
+  const feedPaths: string[] = [];
+  const feedServer = http.createServer((request, response) => {
+    feedPaths.push(request.url ?? "");
+    response.writeHead(200, { "content-type": "text/plain" });
+    response.end(
+      `socks5://${feedUser}:${feedPass}@127.0.0.1:${upstreamProxy.port}\n`,
+    );
+  });
+  feedServer.listen(0, "127.0.0.1");
+  await once(feedServer, "listening");
+  const feedAddress = feedServer.address();
+  if (feedAddress === null || typeof feedAddress === "string") throw new Error("no feed port");
+  const client = exitFillClient([]);
+  const reports: RunnerReport[] = [];
+  const logs: string[] = [];
+  let holdingAddress: GatewayAddress | null = null;
+  let recorded = false;
+  const echo: ExitFillEchoFn = async () => {
+    recorded = true;
+    return { kind: "ok", ip: "198.51.100.240", country: "US" };
+  };
+  try {
+    const running = runSlot({
+      ...options(relay, {
+        holdMinutes: 0.1,
+        tickMs: 5,
+        exitFillPool: client.client,
+        exitFillFeeds: [
+          { name: "stormsia", url: `http://127.0.0.1:${feedAddress.port}/list.txt` },
+        ],
+        exitFillEcho: echo,
+        exitFillLookup: lookupUsConsumer,
+        inbox,
+        log: (line) => logs.push(line),
+        report: (report) => {
+          reports.push(report);
+          if (
+            report.gateway !== null &&
+            report.gateway !== undefined &&
+            holdingAddress === null
+          ) {
+            holdingAddress = report.gateway;
+          }
+        },
+        registry,
+      }),
+      slot: "local",
+      leaseSecret: LEASE_SECRET,
+    });
+
+    const registered = await waitUntil(() => {
+      return registry.registered.some((record) => record.source === "p2p-residential");
+    }, 4_000);
+    assert.equal(registered, true, "the feed candidate registered as a P2P Exit");
+    assert.equal(recorded, true);
+    assert.deepEqual(feedPaths, ["/list.txt"], "memory was empty so the injected feed was fetched");
+    const record = registry.registered.find((entry) => entry.source === "p2p-residential");
+    assert.ok(record !== undefined);
+    const identity = `p2p:socks5:127.0.0.1:${upstreamProxy.port}`;
+    assert.equal(record.feed, "stormsia", "the feed registry name is the secondary attribution");
+    assert.equal(record.ip, "198.51.100.240");
+    assert.equal(record.protocol, "socks5");
+    assert.equal(record.host, "127.0.0.1");
+    assert.equal(record.port, upstreamProxy.port);
+    assert.equal(
+      client.verdicts.some(
+        (verdict) => verdict.source === "stormsia" && verdict.exitSource === "p2p-residential",
+      ),
+      true,
+    );
+
+    const address = holdingAddress;
+    assert.ok(address !== null);
+    const reply = await leaseEcho(address, identity, "chatty.example.test");
+    assert.equal(reply, "hello-through-the-child");
+    assert.equal(upstreamProxy.requests.length, 1);
+    assert.deepEqual(upstreamProxy.auth[0], { username: feedUser, password: feedPass });
+
+    const serialized = JSON.stringify({
+      reports,
+      registered: registry.registered,
+      listed: await registry.list(),
+      verdicts: client.verdicts,
+    });
+    for (const secret of [feedUser, feedPass]) {
+      assert.equal(serialized.includes(secret), false, `credential ${secret} stayed out of data`);
+      assert.equal(logs.join("\n").includes(secret), false, `credential ${secret} stayed out of logs`);
+    }
+    await inbox.push(stopCommandRecord());
+    await running;
+  } finally {
+    await relay.close();
+    await upstreamProxy.close();
+    await echoServer.close();
+    await new Promise<void>((resolve) => feedServer.close(() => resolve()));
+  }
+});
+
 test("a candidate failing any qualification rule is rejected and never registered", async () => {
   const relay = await refillRelay();
   const registry = new RecordingRegistry();
@@ -932,6 +1044,7 @@ test("a candidate failing any qualification rule is rejected and never registere
         holdMinutes: 0.1,
         tickMs: 5,
         exitFillPool: client.client,
+        exitFillFeeds: [],
         exitFillEcho: echo,
         exitFillLookup: lookup,
         inbox,
@@ -1019,6 +1132,7 @@ test("stopping the Slot aborts an in-flight exit-fill pass and ends held P2P Exi
         holdMinutes: 0.1,
         tickMs: 5,
         exitFillPool: client.client,
+        exitFillFeeds: [],
         exitFillEcho: echo,
         exitFillLookup: lookupUsConsumer,
         inbox,
@@ -1082,6 +1196,7 @@ test("rotation ends held P2P Exits with their namespaced identity", async () => 
         tickMs: 40,
         bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
         exitFillPool: client.client,
+        exitFillFeeds: [],
         exitFillEcho: async () => ({
           kind: "ok",
           ip: "198.51.100.230",
