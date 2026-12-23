@@ -7773,11 +7773,7 @@ test("qualified P2P proxy memory survives a Slot Cycle and a Pool reload for the
   const snapshot = reloaded.snapshot();
   assert.equal(snapshot.exits[0]?.source, "p2p-residential");
   assert.equal(snapshot.exits[0]?.slot, "slot-b");
-  assert.equal(
-    snapshot.proxyHealth.records.find(
-      (record) => record.key === "socks5:192.0.2.80:1080",
-    )?.username,
-    undefined,
-    "snapshot memory stays credential-free",
-  );
+  const snapshotText = JSON.stringify(snapshot);
+  assert.equal(snapshotText.includes("cycle-user"), false, "snapshot memory stays credential-free");
+  assert.equal(snapshotText.includes("cycle-pass"), false, "snapshot memory stays credential-free");
 });
