@@ -156,6 +156,9 @@ The api log is `/home/cipherlogs/Repos/AI/cpaa/logs/api.log`.
 | `holdMinutes` | `"10"` | Minutes to hold the forest in one Cycle. |
 | `probeIntervalMs` | `"30000"` | Probe held exits every N ms. |
 | `rotateBelow` | `"250"` | End the Cycle when the own Bucket is dry and fewer than N exits are leasable. `250` is above the maximum forest (20 Roots × 11 exits), so the default means "rotate whenever the own Bucket is dry", whatever the tree size. A lower value (e.g. `1`) keeps holding a dry Bucket instead, which is the cadence arm §15 records. |
+| `forcedDemand` | `"0"` | Demand floor injected into the runner for the demand-driven live experiment. `0` leaves demand at zero, preserving the no-Pool behaviour; a positive value forces demand above the minimal floor. |
+| `requirePartiallySpentBucket` | `"false"` | Choose a metered bucket with `0 < used < limit` and a future relay reset instant, for the spent-bucket gate relaxation experiment. With `allowPartiallySpentBucket=true` and a high `forcedDemand`, a full demand-driven forest builds on the pre-spent bucket. |
+| `partialMinRemainingChanges` | `"1"` | Minimum remaining allowance the partially spent bucket must have; raise it when the experiment needs more than one home purchase. |
 | `cycle` | `"1"` | Cycle number in the chain; the Recycle step increments it. Leave it alone when dispatching. |
 | `maxCycles` | `"2"` | Last Cycle in the chain. A dispatch recycles itself up to this many Cycles, each on a fresh runner and a fresh egress. |
 

@@ -18,7 +18,7 @@
     "probe:api": "node --env-file-if-exists=.env.local --import tsx scripts/probe-api.mts",
     "probe:change": "node --env-file-if-exists=.env.local --import tsx scripts/probe-change.mts",
     "probe:dupes": "node --env-file-if-exists=.env.local --import tsx scripts/probe-dupes.mts",
-    "live:proof": "node --env-file-if-exists=.env.local --import tsx scripts/live-proof.mts",
+    "live:proof": "node --env-file-if-exists=.env --env-file-if-exists=.env.local --import tsx scripts/live-proof.mts",
     "pool:snapshot": "node --import tsx scripts/snapshot.mts",
     "pool:snapshot:summary": "node --import tsx scripts/snapshot-summary.mts",
     "pool:command": "node --import tsx scripts/pool-command.mts",

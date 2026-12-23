@@ -321,6 +321,77 @@ test("a bucket that already spent changes is rejected as spent, not accepted", a
   assert.match(result.detail ?? "", /used 10\/10.*runner refuses a spent bucket/);
 });
 
+test("partially-spent bucket policy accepts a metered bucket with remaining allowance", async () => {
+  const stops = { count: 0 };
+  let confirmCalls = 0;
+  const resetAt = new Date(Date.now() + 3_600_000).toISOString();
+  const result = await probeCandidateViaTuxler(candidate(), {
+    email: "e",
+    password: "p",
+    ownIp: OWN_IP,
+    verdictTimeoutMs: 500,
+    settleMs: 0,
+    bucketPolicy: "partially-spent",
+    start: async () =>
+      fakeSession(
+        [
+          snapshot({
+            frames: CLEAR_FRAMES,
+            clientIp: "192.0.2.1",
+            account: { ...FRESH_ACCOUNT, changesUsed: 3, changesLimit: 10, resetAt },
+          }),
+        ],
+        stops,
+      ),
+    confirmConnection: async () => {
+      confirmCalls += 1;
+    },
+  });
+  assert.equal(result.verdict, "unbanned");
+  assert.equal(result.ok, true);
+  assert.equal(result.observedIp, "192.0.2.1");
+  assert.equal(confirmCalls, SWEEP_DEFAULT_CONFIRM_CONNECTIONS);
+  assert.match(result.detail ?? "", /partially spent bucket used 3\/10 reset /);
+});
+
+test("partially-spent bucket policy rejects fresh and fully spent buckets", async () => {
+  for (const [changesUsed, expectedVerdict] of [
+    [0, "excluded"],
+    [8, "excluded"],
+    [10, "spent"],
+  ] as const) {
+    const stops = { count: 0 };
+    let confirmCalls = 0;
+    const resetAt = new Date(Date.now() + 3_600_000).toISOString();
+    const result = await probeCandidateViaTuxler(candidate(), {
+      email: "e",
+      password: "p",
+      ownIp: OWN_IP,
+      verdictTimeoutMs: 500,
+      settleMs: 0,
+      bucketPolicy: "partially-spent",
+      partialMinRemaining: 3,
+      start: async () =>
+        fakeSession(
+          [
+            snapshot({
+              frames: CLEAR_FRAMES,
+              clientIp: "192.0.2.1",
+              account: { ...FRESH_ACCOUNT, changesUsed, changesLimit: 10, resetAt },
+            }),
+          ],
+          stops,
+        ),
+      confirmConnection: async () => {
+        confirmCalls += 1;
+      },
+    });
+    assert.equal(result.verdict, expectedVerdict);
+    assert.equal(result.ok, false);
+    assert.equal(confirmCalls, 0);
+  }
+});
+
 test("a login without account usage figures is not accepted as fresh", async () => {
   const stops = { count: 0 };
   let confirmCalls = 0;

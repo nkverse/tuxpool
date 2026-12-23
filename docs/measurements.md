@@ -1113,3 +1113,156 @@ home and Root Buckets for the run; P2P residential exit-fill costs no Tuxler
 Changes. One Slot and one Cycle, default 5-minute exit-fill time box at
 concurrency 8, one Snapshot and one Cockpit read; observed average lifetime is
 born-to-died evidence from proxy memory, not a controlled rate measurement.
+
+## 22. Demand-driven live slot on a pre-spent bucket (2026-12-23)
+
+Acceptance experiment for demand-driven-pool tickets 08 and 09. A login-only
+sweep selected a same-day partially spent egress (`socks5://98.181.137.83:4145`,
+candidate 89/150, 0 Tuxler changes): the bucket started at `used 3/10` with
+`reset 2026-12-24T13:28:06.000Z`. The slot runner then ran locally without a
+Pool or relay connection, with the spent-bucket gate relaxation and
+demand-driven growth on, demand forced above the minimal floor, and the
+`branch=2`, `roots=3` production shape:
+
+```bash
+TUXPOOL_ALLOW_PARTIALLY_SPENT_BUCKET=true \
+TUXPOOL_DEMAND_DRIVEN_GROWTH=true \
+TUXPOOL_BRANCH_FLOOR=0 \
+TUXPOOL_FORCED_DEMAND=9 \
+EXIT_PROBE_INTERVAL_MS=15000 \
+TUXPOOL_ROTATE_BELOW=0 \
+node --import tsx scripts/runner.mts --roots 3 --branch 2 --country US --hold 4
+```
+
+Verbatim excerpt from the run log:
+
+```
+runner config: branch=2 roots=3 holdMinutes=4 refillBudget=unset rotateBelow=0 probeIntervalMs=15000 proxy=socks5://98.181.137.83:4145 allowPartiallySpentBucket=on branchFloor=0 demandDrivenGrowth=on forcedDemand=9 exitFillTimeBoxMs=unset exitFillConcurrency=unset
+egress ip 98.181.137.83 · tier unknown · used 3/10 · reset 2026-12-24T13:28:06.000Z
+bucket allowance: 7 change(s)
+root 1/1: 1 ready, 1 leasable, 1 changes
+refill: new root tree 1 ready, 1 leasable, 1 changes
+refill: new root tree 1 ready, 1 leasable, 2 changes
+refill: new root tree 1 ready, 1 leasable, 1 changes
+refill: new root tree 1 ready, 1 leasable, 1 changes
+refused [root] probe tunnel: tunnel closed before the echo answered
+refill: new root tree 0 ready, 0 leasable, 1 changes
+forest: 11 leasable, 11 unique IPs, 7 changes
+ip ledger: {"held":11,"duplicates":2,"takeovers":0}
+hold: 11 ready
+probe: 11 probed, 8 ok, 3 definitive, 0 timeout, 0 endpoint
+probe: 13 probed, 8 ok, 5 definitive, 0 timeout, 0 endpoint · 3 retired
+dead [root/2] silent: the relay did not answer the change within 30000 ms
+hold: 13 ready
+probe: 13 probed, 8 ok, 5 definitive, 0 timeout, 0 endpoint · 2 retired
+bucket-day: {"bucket":"98.181.137.83","day":"2026-12-24","changesSpent":7,"exitsAcquired":5}
+{
+  "reason": "hold-complete",
+  "egressIp": "98.181.137.83",
+  "used": 3,
+  "limit": 10,
+  "resetAt": "2026-12-24T13:28:06.000Z",
+  "uniqueIps": 13,
+  "leasable": 13,
+  "changesSpent": 23
+}
+```
+
+A post-run login-only probe through the same egress (0 changes) read the bucket
+at `10/10` with the same `RESET_INFO 2026-12-24T08:28:06-05:00`
+(`2026-12-24T13:28:06Z`) and `clientIp=98.181.137.83`.
+
+**What it shows:**
+
+- **The spent-bucket gate relaxation admits a pre-spent same-day bucket and
+  stops at its remaining allowance.** Start state `used 3/10`, allowance
+  `7 change(s)`; the home bucket spent exactly 7 changes (`3 -> 10`) and the
+  relay reset instant did not move from start to finish.
+- **Demand forced above the floor built a working forest on that bucket.** The
+  minimal floor was one root (`branchFloor=0`); with `forcedDemand=9` the slot
+  grew to `forest: 11 leasable, 11 unique IPs, 7 changes`, then held
+  `13 leasable, 13 unique IPs` with `hold-complete`.
+- **Probe-healthy leasable exits existed beyond the floor.** The hold probes
+  reported `11 probed, 8 ok, 3 definitive` and a later round `13 probed, 8 ok,
+  5 definitive`; 8 probe-healthy exits is above the 1-root floor. The
+  definitive failures and the one refused root purchase (a later refill built
+  a replacement root) are recorded in the log, as are two duplicate IPs
+  shadowed by the ledger.
+- **The experiment is safe for the gate relaxation.** A reused bucket yielded a
+  working, probe-healthy forest beyond the floor; no hosting ban or account
+  refusal appeared. Ticket 08 concludes safe, so ticket 09 may default
+  `allowPartiallySpentBucket` on after its comparison.
+
+**Cost:** 23 Tuxler changes spent across the home and root buckets (7 home,
+16 child-bucket changes), plus 0 changes for the login-only selection and
+post-run check.
+
+## 23. Demand-driven flag comparison and staged rollout (2026-12-23)
+
+Staged rollout for `demand-driven-pool` tickets 09 after ticket 08 concluded
+safe. The production Pool config was updated through `PUT /v1/config` to
+`allowPartiallySpentBucket: true`, `demandDrivenGrowth: true`, `branchFloor: 0`;
+the Worker was deployed with the config-preservation fix; and CPAA ran with
+`TUXPOOL_DYNAMIC_DEMAND=1` and `DEMAND_DRIVEN_CONCURRENCY=1`. Every stage is
+reversible by configuration alone: Pool config flags back to `false` / `0` and
+unsetting the two CPAA environment variables restores static demand, fixed
+worker concurrency, proactive shape building and the untouched-only gate.
+
+Both campaign windows used the same workload: 8 `OPEN` visits to
+`http://ipwho.is/`, a TRAFFIC campaign with `concurrencyLimit: 2`, the
+`tuxpool` provider only, US strict country, and 1-2 s dwell. Both finished with
+**5 success and 3 failed** visits (62.5% success).
+
+**Flag-off window.** Slot run `51411616457` ran with
+`allowPartiallySpentBucket=off branchFloor=0 demandDrivenGrowth=off` and built
+proactively: `forest: 13 leasable, 13 unique IPs, 22 changes` at hold start,
+with 32 exits acquired. Its runner `bucket-day` totals across six buckets were
+**43 changes spent** (`7+7+8+2+10+9`) and 32 exits acquired. Campaign
+`demand-09-off-window-ipwho` (`cmy0itlzn000as4naoc5fzzwp`) completed 5 jobs, so
+jobs per change spent was **5 / 43 = 0.116**. After the campaign completed,
+static demand (`TUXPOOL_PARALLEL=4`) kept **4 healthy, allocated leases** held
+idle (`demand: 4`, `leased: 4` at `19:25:53Z`); the post-campaign idle/expiry
+interval logged **373** `leases_expired_unused=1` counters as static demand kept
+re-asking around the hold boundary, and Pool
+`leasesEndedByDemandReduction` stayed **0**.
+
+**Flag-on window.** Slot run `51419893908` ran with
+`allowPartiallySpentBucket=on branchFloor=0 demandDrivenGrowth=on`; it built the
+minimal floor and held demand-gated:
+
+```
+runner config: branch=2 roots=10 holdMinutes=30 refillBudget=10 rotateBelow=2 probeIntervalMs=30000 proxy=socks5://72.205.0.67:4145 allowPartiallySpentBucket=on branchFloor=0 demandDrivenGrowth=on exitFillTimeBoxMs=unset exitFillConcurrency=unset
+forest: 1 leasable, 1 unique IPs, 1 changes
+bucket-day: {"bucket":"72.205.0.67","day":"2026-12-24","changesSpent":1,"exitsAcquired":1}
+```
+
+Campaign `demand-09-on-window` (`cmy0j7eah0002wb7wdb59m0jo`) completed 5 jobs,
+so jobs per change spent was **5 / 1 = 5.0**, a 43x improvement. During the
+window CPAA logged 4 lease acquisitions (`leases_acquired=1`), **0**
+`leases_expired_unused=1`, and ended 8 leases by `demand-reduced`; after the
+campaign `demand: 0`, `leased: 0`, and Pool
+`leasesEndedByDemandReduction` rose by **8**. No leases were held idle after
+completion.
+
+**Decision:** keep the redesign. Jobs per change improved from 0.116 to 5.0
+with no campaign-completion regression (5/8 success in both windows), and
+idle-expired leases fell from 4 held/idle leases and 373 expired-unused
+counters to 0. Total Tuxler cost of the comparison: 43 changes flag-off plus 1
+change flag-on = 44 changes.
+
+**Cold-start finding fixed during staging.** With dynamic demand enabled and no
+healthy tuxpool `ProxyProfile` rows, the first campaign start returned HTTP 503
+`WAITING_PROXY_REGION`: demand is computed from queued BullMQ jobs, but the
+pool-warm gate refused to enqueue until a Lease existed. The measured flag-on
+window worked around it by starting with static demand to enqueue jobs, then
+switching to dynamic demand before the worker picked them up. The underlying
+deadlock was fixed in CPAA `apps/api/src/dispatch/batchDispatch.ts`: for
+tuxpool-only unpinned jobs under `TUXPOOL_DYNAMIC_DEMAND`, a cold pool no longer
+blocks the enqueue that raises demand; pickup's bounded wait absorbs acquisition
+and probe latency. A regression test was added in
+`apps/api/test/dispatchBatch.test.ts`.
+
+Checks: tuxpool `check:issues` and targeted tests 202/202 passed (including
+`scripts/live-proof.test.ts`, `src/edge/pool-object.test.ts`,
+`src/workflow-cadence.test.ts`); CPAA `queue-contract` 34/34, `proxy-providers`
+206/206, and `api/test/dispatchBatch.test.ts` 37/37 passed.

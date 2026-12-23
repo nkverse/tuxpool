@@ -144,6 +144,8 @@ const feeds = resolveSweepFeeds({
   env: process.env,
 });
 const writeEnv = process.argv.includes("--write-env");
+const requirePartiallySpent = process.argv.includes("--require-partially-spent");
+const partialMinRemaining = positiveInt("--min-remaining-changes", 1);
 
 if (writeEnv && (process.env.GITHUB_ENV ?? "") === "") {
   console.error("--write-env requires GITHUB_ENV");
@@ -193,6 +195,8 @@ const { winner, results, candidates } = await sweepWithPool({
       maxConnectAttempts,
       connectTimeoutMs,
       excludeIps: excludedIps,
+      bucketPolicy: requirePartiallySpent ? "partially-spent" : "fresh",
+      ...(requirePartiallySpent ? { partialMinRemaining } : {}),
     }),
   log: (line) => console.log(line),
 });
@@ -216,5 +220,8 @@ if (writeEnv) {
   console.log(`selected proxy=${winner.url} (exported TUXLER_PROXY)`);
 } else {
   console.log(`winner: ${winner.url}`);
+}
+if (requirePartiallySpent) {
+  console.log("sweep: selected a partially spent bucket for the gate-relaxation experiment");
 }
 process.exit(0);

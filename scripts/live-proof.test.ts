@@ -200,7 +200,7 @@ async function run(options: {
 function baseEnv(echo: Echo): Record<string, string | undefined> {
   return {
     TUXPOOL_POOL_URL: "https://pool.example",
-    TUXPOOL_POOL_TOKEN: "consumer-token",
+    TUXPOOL_CONSUMER_TOKEN: "consumer-token",
     EXIT_PROBE_URL: echo.url,
     TUXPOOL_SUPPLY_TIMEOUT_MS: "2000",
     TUXPOOL_PROBE_TIMEOUT_MS: "2000",

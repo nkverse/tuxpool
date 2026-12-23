@@ -601,6 +601,19 @@ export interface ProbeCandidateOptions {
    * whose observed YOUR_IP is in this set is rejected as `excluded`.
    */
   excludeIps?: ReadonlySet<string>;
+  /**
+   * Which bucket state a passing login must report. `fresh` (the default)
+   * requires `changesUsed === 0`, matching the runner's default spent-bucket
+   * gate. `partially-spent` requires a metered bucket with known positive
+   * remaining allowance and a future relay reset instant, for the spent-bucket
+   * gate relaxation live experiment.
+   */
+  bucketPolicy?: "fresh" | "partially-spent";
+  /**
+   * With `bucketPolicy: "partially-spent"`, the minimum remaining allowance
+   * (`changesLimit - changesUsed`) the selected bucket must have. Defaults to 1.
+   */
+  partialMinRemaining?: number;
   /** Relay servers one login may try before giving up. */
   maxConnectAttempts?: number;
   /** Timeout for each proxy-to-relay TCP connect during the login probe. */
@@ -617,6 +630,8 @@ function judgeUnbanned(
   started: number,
   ownIp: string,
   excludeIps: ReadonlySet<string> | undefined,
+  bucketPolicy: "fresh" | "partially-spent" = "fresh",
+  partialMinRemaining = 1,
 ): CandidateResult {
   const observedIp = snapshot.clientIp!;
   if (observedIp === ownIp) {
@@ -637,6 +652,76 @@ function judgeUnbanned(
       observedIp,
       ok: false,
       detail: "account frames did not report bucket usage (no ACCOUNT_INFO)",
+      ms: Date.now() - started,
+    };
+  }
+  if (bucketPolicy === "partially-spent") {
+    const limit = snapshot.account.changesLimit;
+    const resetAt = snapshot.account.resetAt;
+    if (changesUsed === 0) {
+      return {
+        candidate,
+        verdict: "excluded",
+        observedIp,
+        ok: false,
+        detail: "bucket on this egress IP is fresh (used 0); looking for a partially spent bucket",
+        ms: Date.now() - started,
+      };
+    }
+    if (limit === null || limit < 0 || changesUsed >= limit) {
+      return {
+        candidate,
+        verdict: "spent",
+        observedIp,
+        ok: false,
+        detail: `bucket on this egress IP has no remaining allowance (used ${changesUsed}/${limit ?? "?"})`,
+        ms: Date.now() - started,
+      };
+    }
+    if (resetAt === null || !Number.isFinite(Date.parse(resetAt)) || Date.parse(resetAt) <= started) {
+      return {
+        candidate,
+        verdict: "no-verdict",
+        observedIp,
+        ok: false,
+        detail: `partially spent bucket has no future relay reset instant (reset at ${resetAt ?? "none"})`,
+        ms: Date.now() - started,
+      };
+    }
+    const remaining = limit - changesUsed;
+    if (remaining < Math.max(1, partialMinRemaining)) {
+      return {
+        candidate,
+        verdict: "excluded",
+        observedIp,
+        ok: false,
+        detail:
+          `partially spent bucket has ${remaining} change(s) remaining ` +
+          `(used ${changesUsed}/${limit}); experiment requires at least ${Math.max(1, partialMinRemaining)}`,
+        ms: Date.now() - started,
+      };
+    }
+    if (excludeIps?.has(observedIp)) {
+      return {
+        candidate,
+        verdict: "excluded",
+        observedIp,
+        ok: false,
+        detail: `egress IP ${observedIp} was already a previous bucket; skipping for a fresh egress IP`,
+        ms: Date.now() - started,
+      };
+    }
+    const detail =
+      `partially spent bucket used ${changesUsed}/${limit} reset ${resetAt}` +
+      (candidate.outIp !== null && candidate.outIp !== observedIp
+        ? `; feed out_ip ${candidate.outIp} differs from observed ${observedIp}`
+        : "");
+    return {
+      candidate,
+      verdict: "unbanned",
+      observedIp,
+      ok: true,
+      detail,
       ms: Date.now() - started,
     };
   }
@@ -683,6 +768,8 @@ async function waitForLoginVerdict(
   verdictTimeoutMs: number,
   settleMs: number,
   excludeIps: ReadonlySet<string> | undefined,
+  bucketPolicy: "fresh" | "partially-spent" | undefined,
+  partialMinRemaining: number | undefined,
 ): Promise<CandidateResult> {
   const deadline = Date.now() + verdictTimeoutMs;
   let clearSince: number | null = null;
@@ -722,7 +809,15 @@ async function waitForLoginVerdict(
     if (ready) {
       clearSince ??= Date.now();
       if (Date.now() - clearSince >= settleMs) {
-        return judgeUnbanned(candidate, snapshot, started, ownIp, excludeIps);
+        return judgeUnbanned(
+          candidate,
+          snapshot,
+          started,
+          ownIp,
+          excludeIps,
+          bucketPolicy,
+          partialMinRemaining,
+        );
       }
     } else {
       clearSince = null;
@@ -807,6 +902,8 @@ export async function probeCandidateViaTuxler(
         verdictTimeoutMs,
         settleMs,
         options.excludeIps,
+        options.bucketPolicy,
+        options.partialMinRemaining,
       );
     } finally {
       session.stop();

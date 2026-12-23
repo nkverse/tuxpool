@@ -212,7 +212,11 @@ async function noteSupply(
   // The feed credential may not read /v1/snapshot, so a proof can name a
   // separate snapshot token. Fall back to the feed token for a Pool that
   // grants both.
-  const token = env.TUXPOOL_SNAPSHOT_TOKEN ?? env.TUXPOOL_POOL_TOKEN ?? "";
+  const token =
+    env.TUXPOOL_SNAPSHOT_TOKEN ??
+    env.TUXPOOL_CONSUMER_TOKEN ??
+    env.TUXPOOL_POOL_TOKEN ??
+    "";
   let report: SupplyReport;
   try {
     report =
@@ -292,9 +296,9 @@ async function runProof(options: LiveProofOptions): Promise<number> {
   const signal = options.signal;
 
   const url = env.TUXPOOL_POOL_URL ?? "";
-  const token = env.TUXPOOL_POOL_TOKEN ?? "";
+  const token = (env.TUXPOOL_CONSUMER_TOKEN ?? env.TUXPOOL_POOL_TOKEN ?? "").trim();
   if (url === "" || token === "") {
-    err("cannot-start: set TUXPOOL_POOL_URL and TUXPOOL_POOL_TOKEN in the environment");
+    err("cannot-start: set TUXPOOL_POOL_URL and TUXPOOL_CONSUMER_TOKEN in the environment");
     return EXIT_CANNOT_START;
   }
   const echoUrl = env.EXIT_PROBE_URL ?? DEFAULT_ECHO_URL;
@@ -431,5 +435,16 @@ function isEntrypoint(): boolean {
 }
 
 if (isEntrypoint()) {
-  process.exitCode = await main();
+  const code = await main();
+  // The feed's WebSocket close handshake can outlive the proof; once stdout has
+  // flushed the evidence line, exit so a finished proof never hangs the caller.
+  process.exitCode = code;
+  await new Promise<void>((resolve) => {
+    const force = setTimeout(resolve, 250);
+    process.stdout.write("", () => {
+      clearTimeout(force);
+      resolve();
+    });
+  });
+  process.exit(code);
 }

@@ -1109,6 +1109,9 @@ export class PoolObject implements DurableObject {
         runnerMinutesCeilingMinutes: input.defaults.runnerMinutesCeilingMinutes,
         runnerMinutesReserveMinutes: input.defaults.runnerMinutesReserveMinutes,
         refillBudget: input.defaults.refillBudget,
+        allowPartiallySpentBucket: input.defaults.allowPartiallySpentBucket,
+        demandDrivenGrowth: input.defaults.demandDrivenGrowth,
+        branchFloor: input.defaults.branchFloor,
       }),
       proxies: normalizeProxySettings(input.proxies),
       // The server owns the timestamp; a client cannot backdate a write.

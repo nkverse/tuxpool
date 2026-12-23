@@ -542,7 +542,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   }
 
   log(
-    `egress ip ${bucket.clientIp ?? "?"} · tier ${bucket.tier} · used ${bucket.changesUsed ?? "?"}/${bucket.changesLimit ?? "?"}`,
+    `egress ip ${bucket.clientIp ?? "?"} · tier ${bucket.tier} · used ${bucket.changesUsed ?? "?"}/${bucket.changesLimit ?? "?"} · reset ${bucket.resetAt ?? "?"}`,
   );
 
   if (isSpent(bucket, options.allowPartiallySpentBucket ?? false)) {

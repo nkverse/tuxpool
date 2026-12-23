@@ -1362,6 +1362,37 @@ test("a failed run-evidence read is no evidence, so the slot is lost at its dead
   );
 });
 
+test("a config save preserves demand-driven rollout flags", async () => {
+  const fake = fakeContext(storedState({}));
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const current = pool.config();
+  const requested: PoolConfig = {
+    ...current,
+    defaults: {
+      ...current.defaults,
+      allowPartiallySpentBucket: true,
+      demandDrivenGrowth: true,
+      branchFloor: 1,
+    },
+  };
+  const response = await pool.fetch(
+    new Request("https://pool/config", {
+      method: "PUT",
+      headers: { "content-type": "application/json", "x-pool-role": "ui" },
+      body: JSON.stringify(requested),
+    }),
+  );
+  assert.equal(response.status, 200);
+  const saved = (await response.json()) as PoolConfig;
+  assert.equal(saved.defaults.allowPartiallySpentBucket, true);
+  assert.equal(saved.defaults.demandDrivenGrowth, true);
+  assert.equal(saved.defaults.branchFloor, 1);
+  assert.equal(pool.snapshot().config.defaults.allowPartiallySpentBucket, true);
+  assert.equal(pool.snapshot().config.defaults.demandDrivenGrowth, true);
+  assert.equal(pool.snapshot().config.defaults.branchFloor, 1);
+});
+
 test("a dispatch forwards configured demand-driven rollout flags; defaults keep them off", async () => {
   const dispatchEnv = {
     ...env,

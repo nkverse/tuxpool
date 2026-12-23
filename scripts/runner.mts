@@ -140,10 +140,18 @@ const relayOptions: RelayPublishOptions | undefined =
 let registry: PoolRegistry | undefined;
 if (poolReady) registry = new RemoteRegistry({ url: poolUrl, token: poolToken });
 
+// Demand-driven pool ticket 08 runs the same slot runner without a Pool
+// connection, so this test-only floor lets the live experiment force demand
+// above the minimal floor. Zero in production, and a real Pool snapshot can
+// only raise it.
+const forcedDemandRaw = envNumber("TUXPOOL_FORCED_DEMAND");
+const forcedDemand =
+  Number.isFinite(forcedDemandRaw) && forcedDemandRaw > 0 ? Math.floor(forcedDemandRaw) : 0;
+
 // The command channel: the cockpit's stop/rotate/drain reach the runner here and
 // are applied by the slot loop, which is the only thing that may touch the tree.
 const inbox = new CommandInbox();
-const poolState = { demand: 0, leasable: 0, leased: 0 };
+const poolState = { demand: forcedDemand, leasable: 0, leased: 0 };
 let channel: SlotChannel | undefined;
 if (poolReady) {
   channel = new SlotChannel({
@@ -155,7 +163,7 @@ if (poolReady) {
     country,
     onCommand: inbox.push,
     onSnapshot: (snapshot) => {
-      poolState.demand = snapshot.counts.demand;
+      poolState.demand = Math.max(snapshot.counts.demand, forcedDemand);
       poolState.leasable = snapshot.counts.leasable;
       poolState.leased = snapshot.counts.leased;
     },
@@ -235,6 +243,7 @@ log(
     `allowPartiallySpentBucket=${allowPartiallySpentBucket ? "on" : "off"} ` +
     `branchFloor=${Number.isFinite(branchFloor) ? branchFloor : "unset"} ` +
     `demandDrivenGrowth=${demandDrivenGrowth ? "on" : "off"} ` +
+    `forcedDemand=${forcedDemand} ` +
     `exitFillTimeBoxMs=${Number.isFinite(exitFillTimeBoxMs) && exitFillTimeBoxMs > 0 ? exitFillTimeBoxMs : "unset"} ` +
     `exitFillConcurrency=${Number.isFinite(exitFillConcurrency) && exitFillConcurrency > 0 ? exitFillConcurrency : "unset"}`,
 );
@@ -287,6 +296,7 @@ output("egress_ip", result.bucket.clientIp ?? "");
 output("unique_ips", String(result.uniqueIps));
 output("leasable", String(result.leasable));
 output("changes_spent", String(result.changesSpent));
+output("reset_at", result.bucket.resetAt ?? "");
 
 console.log(
   JSON.stringify(
@@ -294,6 +304,9 @@ console.log(
       reason: result.reason,
       egressIp: result.bucket.clientIp,
       tier: result.bucket.tier,
+      used: result.bucket.changesUsed,
+      limit: result.bucket.changesLimit,
+      resetAt: result.bucket.resetAt,
       uniqueIps: result.uniqueIps,
       leasable: result.leasable,
       changesSpent: result.changesSpent,
