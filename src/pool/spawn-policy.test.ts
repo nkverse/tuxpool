@@ -31,7 +31,7 @@ import {
 
 const CONFIG: SpawnPolicyConfig = {
   baselineConcurrentRunners: 2,
-  maxConcurrentRunners: 5,
+  maxConcurrentRunners: 8,
   runnerMinutesCeilingMinutes: 720,
   runnerMinutesReserveMinutes: 55,
 };
@@ -65,7 +65,7 @@ test("zero usable inventory inside the baseline of two is approved", () => {
   assert.equal(decision.reason, "inventory-below-demand");
   assert.equal(decision.concurrentRunners, 0);
   assert.equal(decision.baselineConcurrentRunners, 2);
-  assert.equal(decision.maxConcurrentRunners, 5);
+  assert.equal(decision.maxConcurrentRunners, 8);
   assert.equal(decision.inventory, 0);
   assert.equal(decision.demand, 3);
 });
@@ -111,16 +111,16 @@ test("beyond the baseline, duplicate-prone yield refuses by its own name", () =>
   assert.equal(decision.reason, "duplicate-prone-yield");
 });
 
-test("at the hard maximum of five concurrent runners every spawn is refused", () => {
+test("at the configured ceiling of eight concurrent runners every spawn is refused", () => {
   const decision = decideSpawn(
-    input({ concurrentRunners: 5, inventory: 0, demand: 9, freshYield: healthyYield() }),
+    input({ concurrentRunners: 8, inventory: 0, demand: 9, freshYield: healthyYield() }),
   );
   assert.equal(decision.outcome, "refused");
   assert.equal(decision.reason, "concurrency-cap-reached");
-  assert.equal(decision.maxConcurrentRunners, 5);
+  assert.equal(decision.maxConcurrentRunners, 8);
 });
 
-test("a configured maximum below five caps scaling there", () => {
+test("a configured total slot ceiling below eight caps scaling there", () => {
   const decision = decideSpawn(
     input({
       concurrentRunners: 3,
@@ -195,16 +195,18 @@ test("the backstop never overrides a yield refusal: concurrency and yield stay p
   assert.equal(decision.reason, "yield-too-low");
 });
 
-test("the effective config fills provisional defaults and clamps the maximum to five", () => {
+test("the effective config fills provisional defaults and clamps to the total-slot range", () => {
   const base = { country: "US", roots: 10, branch: 10, holdMinutes: 30, maxCycles: 500 };
   assert.deepEqual(spawnPolicyConfig(base), {
     baselineConcurrentRunners: 2,
-    maxConcurrentRunners: 5,
+    maxConcurrentRunners: 8,
     runnerMinutesCeilingMinutes: 720,
     runnerMinutesReserveMinutes: 55,
   });
-  assert.equal(spawnPolicyConfig({ ...base, maxConcurrentRunners: 9 }).maxConcurrentRunners, 5);
-  assert.deepEqual(spawnPolicyConfig({ ...base, maxConcurrentRunners: 1 }), {
+  assert.equal(spawnPolicyConfig({ ...base, maxTotalSlots: 9 }).maxConcurrentRunners, 9);
+  assert.equal(spawnPolicyConfig({ ...base, maxTotalSlots: 99 }).maxConcurrentRunners, 50);
+  assert.equal(spawnPolicyConfig(base, 12).maxConcurrentRunners, 12);
+  assert.deepEqual(spawnPolicyConfig({ ...base, maxTotalSlots: 1 }), {
     baselineConcurrentRunners: 1,
     maxConcurrentRunners: 1,
     runnerMinutesCeilingMinutes: 720,

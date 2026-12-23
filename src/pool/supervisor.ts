@@ -12,7 +12,7 @@ import {
   validatePoolConfig,
   type PoolConfig,
 } from "./config.ts";
-import type { FreshYieldView } from "./protocol.ts";
+import type { EffectivePoolDefaults, FreshYieldView, SettingSource } from "./protocol.ts";
 import {
   decideSpawn,
   effectiveRunnerMinutesReserve,
@@ -42,6 +42,8 @@ export interface SupervisorSnapshot {
   slots: Array<{ slot: string; desired: DesiredState }>;
   /** Present only when the snapshot carried the pool's spawn facts. */
   spawn?: SupervisorSpawnState;
+  /** Effective settings with provenance, when the snapshot carried them. */
+  effectiveDefaults?: EffectivePoolDefaults;
 }
 
 /** One `gh run list` row; only the title and status matter. */
@@ -119,6 +121,7 @@ export function parseSupervisorSnapshot(value: unknown): SupervisorSnapshot {
     return entry;
   });
   const spawn = readSpawnState(document, entries);
+  const effectiveDefaults = readEffectiveDefaults(document.effectiveDefaults);
   return {
     config: config as PoolConfig,
     slots: entries.map((entry) => ({
@@ -126,7 +129,42 @@ export function parseSupervisorSnapshot(value: unknown): SupervisorSnapshot {
       desired: entry.desired as DesiredState,
     })),
     ...(spawn === undefined ? {} : { spawn }),
+    ...(effectiveDefaults === undefined ? {} : { effectiveDefaults }),
   };
+}
+
+function readSettingSource(value: unknown): SettingSource | null {
+  return value === "config" || value === "environment" || value === "default" ? value : null;
+}
+
+function readEffectiveSetting<T>(
+  value: unknown,
+  read: (raw: unknown) => T | null,
+): { value: T; source: SettingSource } | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const readValue = read(record.value);
+  const source = readSettingSource(record.source);
+  return readValue === null || source === null ? null : { value: readValue, source };
+}
+
+/** Read the effective settings block; an older or malformed block is ignored. */
+function readEffectiveDefaults(value: unknown): EffectivePoolDefaults | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const autoSpawnEnabled = readEffectiveSetting(record.autoSpawnEnabled, (raw) =>
+    typeof raw === "boolean" ? raw : null,
+  );
+  const maxTotalSlots = readEffectiveSetting(record.maxTotalSlots, (raw) =>
+    typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= 50 ? raw : null,
+  );
+  const vpnTunnelCap = readEffectiveSetting(record.vpnTunnelCap, (raw) =>
+    typeof raw === "number" && Number.isInteger(raw) && raw >= 2 && raw <= 64 ? raw : null,
+  );
+  if (autoSpawnEnabled === null || maxTotalSlots === null || vpnTunnelCap === null) {
+    return undefined;
+  }
+  return { autoSpawnEnabled, maxTotalSlots, vpnTunnelCap };
 }
 
 /** A finite stored/report count, floored; null when not one. */
@@ -294,7 +332,7 @@ export function planSupervisor(
  * candidate through the pool's spawn policy against the snapshot's current
  * spawn state. Approvals update the hypothetical concurrency and reserved
  * minutes as they accumulate, so one manual run can never approve past the
- * hard maximum, breach the ceiling on derived reserves, or spawn
+ * configured total slot ceiling, breach the ceiling on derived reserves, or spawn
  * speculatively. A snapshot without spawn state fails closed: the manual
  * path dispatches nothing rather than guessing. The pool re-decides
  * authoritatively when it receives each start, so this gate is the manual
@@ -315,7 +353,10 @@ export function planManualSupervisor(
       ],
     };
   }
-  const config = spawnPolicyConfig(snapshot.config.defaults);
+  const config = spawnPolicyConfig(
+    snapshot.config.defaults,
+    snapshot.effectiveDefaults?.maxTotalSlots.value,
+  );
   let concurrentRunners = spawn.concurrentRunners;
   let reservedMinutes = spawn.reservedMinutes;
   const dispatches: SupervisorDispatch[] = [];

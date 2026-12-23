@@ -240,3 +240,62 @@ test("the runner reads and echoes exit-fill budget env overrides and injects the
     "the exit-fill budget echo is emitted before the slot starts",
   );
 });
+
+test("the slot workflow passes the effective settings and tunnel cap to the runner", () => {
+  const text = readFileSync(workflow, "utf8");
+  const env = runStep(text);
+  for (const [input, envName, fallback] of [
+    ["autoSpawnEnabled", "TUXPOOL_AUTO_SPAWN_ENABLED", "true"],
+    ["maxTotalSlots", "TUXPOOL_AUTO_SPAWN_MAX_SLOTS", "8"],
+    ["vpnTunnelCap", "TUXPOOL_VPN_TUNNEL_CAP", "32"],
+  ] as const) {
+    assert.match(
+      text,
+      new RegExp(`${input}:[\\s\\S]*?default:\\s*"${fallback}"`),
+      `slot.yml must define ${input} with the default ${fallback}`,
+    );
+    assert.match(
+      env,
+      new RegExp(`^\\s*${envName}:\\s*\\$\\{\\{\\s*inputs\\.${input}\\s*\\}\\}\\s*$`, "m"),
+      `slot.yml must hand inputs.${input} to the runner as ${envName}`,
+    );
+  }
+  for (const [input, envName] of [
+    ["autoSpawnEnabledSource", "TUXPOOL_AUTO_SPAWN_ENABLED_SOURCE"],
+    ["maxTotalSlotsSource", "TUXPOOL_AUTO_SPAWN_MAX_SLOTS_SOURCE"],
+    ["vpnTunnelCapSource", "TUXPOOL_VPN_TUNNEL_CAP_SOURCE"],
+  ] as const) {
+    assert.match(
+      text,
+      new RegExp(`${input}:`),
+      `slot.yml must accept the ${input} dispatch input`,
+    );
+    assert.match(
+      env,
+      new RegExp(`^\\s*${envName}:\\s*\\$\\{\\{\\s*inputs\\.${input}\\s*\\}\\}\\s*$`, "m"),
+      `slot.yml must hand inputs.${input} to the runner as ${envName}`,
+    );
+  }
+});
+
+test("the runner reads, echoes and passes the effective settings from the environment", () => {
+  const script = readFileSync(join(here, "..", "scripts", "runner.mts"), "utf8");
+  for (const envName of [
+    "TUXPOOL_AUTO_SPAWN_ENABLED",
+    "TUXPOOL_AUTO_SPAWN_MAX_SLOTS",
+    "TUXPOOL_VPN_TUNNEL_CAP",
+  ]) {
+    assert.ok(script.includes(envName), `scripts/runner.mts must read ${envName}`);
+  }
+  assert.ok(script.includes("autoSpawnEnabled=${"), "the runner config echo must report autoSpawnEnabled");
+  assert.ok(script.includes("maxTotalSlots=${"), "the runner config echo must report maxTotalSlots");
+  assert.ok(script.includes("vpnTunnelCap=${"), "the runner config echo must report vpnTunnelCap");
+  assert.ok(
+    script.includes("vpnTunnelCapSource="),
+    "the runner config echo must report the effective source",
+  );
+  assert.ok(
+    script.indexOf("runner config:") < script.indexOf("await runSlot("),
+    "the effective settings echo is emitted before the slot starts",
+  );
+});

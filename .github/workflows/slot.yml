@@ -67,6 +67,30 @@ on:
         description: Children built with the minimal startup root (0 or 1)
         required: true
         default: "0"
+      autoSpawnEnabled:
+        description: Effective auto-spawn enabled setting
+        required: true
+        default: "true"
+      maxTotalSlots:
+        description: Effective maximum total slots
+        required: true
+        default: "8"
+      vpnTunnelCap:
+        description: Effective per-slot VPN tunnel cap
+        required: true
+        default: "32"
+      autoSpawnEnabledSource:
+        description: Source of the effective auto-spawn setting
+        required: true
+        default: "default"
+      maxTotalSlotsSource:
+        description: Source of the effective maximum total slots setting
+        required: true
+        default: "default"
+      vpnTunnelCapSource:
+        description: Source of the effective VPN tunnel cap setting
+        required: true
+        default: "default"
 
 run-name: "tuxpool slot ${{ inputs.slot }} c${{ inputs.cycle }}"
 
@@ -150,6 +174,12 @@ jobs:
           TUXPOOL_ALLOW_PARTIALLY_SPENT_BUCKET: ${{ inputs.allowPartiallySpentBucket }}
           TUXPOOL_DEMAND_DRIVEN_GROWTH: ${{ inputs.demandDrivenGrowth }}
           TUXPOOL_BRANCH_FLOOR: ${{ inputs.branchFloor }}
+          TUXPOOL_AUTO_SPAWN_ENABLED: ${{ inputs.autoSpawnEnabled }}
+          TUXPOOL_AUTO_SPAWN_MAX_SLOTS: ${{ inputs.maxTotalSlots }}
+          TUXPOOL_VPN_TUNNEL_CAP: ${{ inputs.vpnTunnelCap }}
+          TUXPOOL_AUTO_SPAWN_ENABLED_SOURCE: ${{ inputs.autoSpawnEnabledSource }}
+          TUXPOOL_AUTO_SPAWN_MAX_SLOTS_SOURCE: ${{ inputs.maxTotalSlotsSource }}
+          TUXPOOL_VPN_TUNNEL_CAP_SOURCE: ${{ inputs.vpnTunnelCapSource }}
         run: |
           if [ -f "$RUNNER_TEMP/tuxpool_relay_key" ]; then
             export TUXPOOL_RELAY_KEY_PATH="$RUNNER_TEMP/tuxpool_relay_key"

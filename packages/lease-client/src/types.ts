@@ -250,8 +250,12 @@ interface PoolDefaults {
   branch: number;
   holdMinutes: number;
   maxCycles: number;
-  /** Hard concurrent-runner ceiling, at or below five; absent means five. */
-  maxConcurrentRunners?: number;
+  /** Auto-spawn enabled; absent means true. */
+  autoSpawnEnabled?: boolean;
+  /** Total slot ceiling, valid range 1..50; absent means 8. */
+  maxTotalSlots?: number;
+  /** Per-slot VPN tunnel cap, valid range 2..64; absent means 32. */
+  vpnTunnelCap?: number;
   /** Daily runner-minutes backstop ceiling; absent means 720. */
   runnerMinutesCeilingMinutes?: number;
   /** Per-cycle runner-minutes reserve; absent means 55. */
@@ -323,6 +327,19 @@ interface ProxyHealthSummary {
   bySource?: Partial<Record<ExitSource, ExitSourceSummary>>;
 }
 
+type SettingSource = "config" | "environment" | "default";
+
+interface EffectiveSetting<T> {
+  value: T;
+  source: SettingSource;
+}
+
+interface EffectivePoolDefaults {
+  autoSpawnEnabled: EffectiveSetting<boolean>;
+  maxTotalSlots: EffectiveSetting<number>;
+  vpnTunnelCap: EffectiveSetting<number>;
+}
+
 interface PoolConfig {
   /** Ordered inventory; the supervisor fills exactly these slots. */
   slots: string[];
@@ -346,6 +363,8 @@ interface PoolSnapshot {
   commands: CommandRecord[];
   /** Effective pool config: defaults until the operator stores one. */
   config: PoolConfig;
+  /** Effective settings with provenance; absent on older snapshots. */
+  effectiveDefaults?: EffectivePoolDefaults;
   /** Credential-free proxy health counts and records. */
   proxyHealth: ProxyHealthSummary;
   /** `owner/repo` the slot workflow runs in; empty when the worker is unconfigured. */

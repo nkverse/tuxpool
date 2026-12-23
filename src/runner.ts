@@ -241,6 +241,12 @@ export interface SlotOptions {
    */
   refillBudget?: number;
   /**
+   * Effective per-slot VPN tunnel cap from the Pool config, environment override
+   * or default (32). The tunnel supervisor enforces it with one tunnel reserved
+   * for VPN Gate egress; `TUXPOOL_VPN_TUNNEL_CAP` supplies it in the script.
+   */
+  vpnTunnelCap?: number;
+  /**
    * Pool proxy-memory client for the background exit-fill pass. The script
    * injects the authenticated HTTP client; tests inject a fake. Absent means
    * this Slot runs no exit fill.

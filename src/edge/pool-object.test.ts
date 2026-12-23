@@ -1438,6 +1438,202 @@ test("a dispatch forwards configured demand-driven rollout flags; defaults keep 
   }
 });
 
+test("environment overrides change effective settings and dispatch inputs with sources", async () => {
+  const overrideEnv = {
+    ...env,
+    GITHUB_DISPATCH_TOKEN: "dispatch-token",
+    GITHUB_API_BASE: "https://github.test",
+    TUXPOOL_AUTO_SPAWN_ENABLED: "false",
+    TUXPOOL_AUTO_SPAWN_MAX_SLOTS: "2",
+    TUXPOOL_VPN_TUNNEL_CAP: "16",
+  };
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-b"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
+      slots: { "slot-b": lostSlot("slot-b") },
+      desired: { "slot-b": { state: "running", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, overrideEnv as never);
+  await settle();
+  const snapshot = pool.snapshot();
+  assert.deepEqual(snapshot.effectiveDefaults, {
+    autoSpawnEnabled: { value: false, source: "environment" },
+    maxTotalSlots: { value: 2, source: "environment" },
+    vpnTunnelCap: { value: 16, source: "environment" },
+  });
+  assert.equal(snapshot.config.defaults.autoSpawnEnabled, true, "stored config is untouched");
+  assert.equal(snapshot.config.defaults.maxTotalSlots, 8);
+  assert.equal(snapshot.config.defaults.vpnTunnelCap, 32);
+
+  let inputs: Record<string, string> | undefined;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { inputs?: Record<string, string> };
+    inputs = body.inputs;
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+  try {
+    await pool.alarm();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.equal(inputs?.autoSpawnEnabled, "false");
+  assert.equal(inputs?.maxTotalSlots, "2");
+  assert.equal(inputs?.vpnTunnelCap, "16");
+  assert.equal(inputs?.autoSpawnEnabledSource, "environment");
+  assert.equal(inputs?.maxTotalSlotsSource, "environment");
+  assert.equal(inputs?.vpnTunnelCapSource, "environment");
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-b");
+  assert.equal(slot?.spawnDecision?.outcome, "approved");
+  assert.equal(slot?.spawnDecision?.maxConcurrentRunners, 2);
+});
+
+test("the effective total slot ceiling refuses a spawn at the environment ceiling", async () => {
+  const overrideEnv = {
+    ...env,
+    GITHUB_DISPATCH_TOKEN: "dispatch-token",
+    GITHUB_API_BASE: "https://github.test",
+    TUXPOOL_AUTO_SPAWN_MAX_SLOTS: "2",
+  };
+  const observations = [
+    ...Array.from({ length: 8 }, () => ({ at: NOW, outcome: "fresh" as const })),
+    ...Array.from({ length: 2 }, () => ({ at: NOW, outcome: "duplicate" as const })),
+  ];
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-a", "slot-b", "slot-c"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
+      slots: {
+        "slot-a": holdingSlot("slot-a"),
+        "slot-b": holdingSlot("slot-b"),
+        "slot-c": lostSlot("slot-c"),
+      },
+      desired: {
+        "slot-a": { state: "running", updatedAt: NOW },
+        "slot-b": { state: "running", updatedAt: NOW },
+        "slot-c": { state: "running", updatedAt: NOW },
+      },
+      rootYieldObservations: observations,
+    }),
+    [runnerSocketFor("slot-a"), runnerSocketFor("slot-b")],
+  );
+  const pool = new PoolObject(fake.ctx, overrideEnv as never);
+  await settle();
+  const stub = stubDispatchFetch();
+  try {
+    await pool.alarm();
+  } finally {
+    stub.restore();
+  }
+  assert.deepEqual(stub.calls, []);
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-c");
+  assert.equal(slot?.spawnDecision?.outcome, "refused");
+  assert.equal(slot?.spawnDecision?.reason, "concurrency-cap-reached");
+  assert.equal(slot?.spawnDecision?.maxConcurrentRunners, 2);
+});
+
+test("a fresh pool reports effective default sources and dispatches the default tunnel cap", async () => {
+  const freshEnv = {
+    ...env,
+    GITHUB_DISPATCH_TOKEN: "dispatch-token",
+    GITHUB_API_BASE: "https://github.test",
+  };
+  const fake = fakeContext(
+    storedState({
+      slots: { "slot-a": lostSlot("slot-a") },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, freshEnv as never);
+  await settle();
+  assert.deepEqual(pool.snapshot().effectiveDefaults, {
+    autoSpawnEnabled: { value: true, source: "default" },
+    maxTotalSlots: { value: 8, source: "default" },
+    vpnTunnelCap: { value: 32, source: "default" },
+  });
+
+  let inputs: Record<string, string> | undefined;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { inputs?: Record<string, string> };
+    inputs = body.inputs;
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+  try {
+    await pool.alarm();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.equal(inputs?.vpnTunnelCap, "32");
+  assert.equal(inputs?.vpnTunnelCapSource, "default");
+  assert.equal(inputs?.autoSpawnEnabledSource, "default");
+  assert.equal(inputs?.maxTotalSlotsSource, "default");
+});
+
+test("a legacy stored config loads the new defaults with a default source", async () => {
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-a"],
+        defaults: { country: "DE", roots: 10, branch: 10, holdMinutes: 30, maxCycles: 500 },
+        updatedAt: 7,
+      },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const snapshot = pool.snapshot();
+  assert.equal(snapshot.config.defaults.autoSpawnEnabled, true);
+  assert.equal(snapshot.config.defaults.maxTotalSlots, 8);
+  assert.equal(snapshot.config.defaults.vpnTunnelCap, 32);
+  assert.deepEqual(snapshot.effectiveDefaults, {
+    autoSpawnEnabled: { value: true, source: "default" },
+    maxTotalSlots: { value: 8, source: "default" },
+    vpnTunnelCap: { value: 32, source: "default" },
+  });
+});
+
+test("saving the new defaults stores them and reports config as their source", async () => {
+  const fake = fakeContext(storedState({}));
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const current = pool.config();
+  const requested: PoolConfig = {
+    ...current,
+    defaults: {
+      ...current.defaults,
+      autoSpawnEnabled: false,
+      maxTotalSlots: 12,
+      vpnTunnelCap: 48,
+    },
+  };
+  const response = await pool.fetch(
+    new Request("https://pool/config", {
+      method: "PUT",
+      headers: { "content-type": "application/json", "x-pool-role": "ui" },
+      body: JSON.stringify(requested),
+    }),
+  );
+  assert.equal(response.status, 200);
+  const saved = (await response.json()) as PoolConfig;
+  assert.equal(saved.defaults.autoSpawnEnabled, false);
+  assert.equal(saved.defaults.maxTotalSlots, 12);
+  assert.equal(saved.defaults.vpnTunnelCap, 48);
+  assert.deepEqual(pool.snapshot().effectiveDefaults, {
+    autoSpawnEnabled: { value: false, source: "config" },
+    maxTotalSlots: { value: 12, source: "config" },
+    vpnTunnelCap: { value: 48, source: "config" },
+  });
+});
+
 test("a hung dispatch times out and the same pass still dispatches the next slot", async (t) => {
   const dispatchEnv = {
     ...env,
@@ -1675,7 +1871,7 @@ test("a baseline spawn at zero inventory is approved, decided in the snapshot, a
   assert.equal(slot?.spawnDecision?.reason, "inventory-below-demand");
   assert.equal(slot?.spawnDecision?.concurrentRunners, 0);
   assert.equal(slot?.spawnDecision?.baselineConcurrentRunners, 2);
-  assert.equal(slot?.spawnDecision?.maxConcurrentRunners, 5);
+  assert.equal(slot?.spawnDecision?.maxConcurrentRunners, 8);
   assert.equal(slot?.spawnDecision?.inventory, 0);
   assert.equal(slot?.spawnDecision?.demand, 0);
   assert.equal(slot?.spawnDecision?.freshYield?.healthy, false);
@@ -1685,8 +1881,14 @@ test("a baseline spawn at zero inventory is approved, decided in the snapshot, a
     ceilingMinutes: 720,
     headroomMinutes: 665,
   });
-  assert.equal(pool.snapshot().config.defaults.maxConcurrentRunners, 5);
-  assert.equal(pool.snapshot().config.defaults.runnerMinutesCeilingMinutes, 720);
+  assert.equal(pool.snapshot().config.defaults.maxTotalSlots, 8);
+  assert.equal(pool.snapshot().config.defaults.autoSpawnEnabled, true);
+  assert.equal(pool.snapshot().config.defaults.vpnTunnelCap, 32);
+  assert.deepEqual(pool.snapshot().effectiveDefaults, {
+    autoSpawnEnabled: { value: true, source: "config" },
+    maxTotalSlots: { value: 8, source: "config" },
+    vpnTunnelCap: { value: 32, source: "config" },
+  });
 });
 
 test("inventory above demand refuses the replacement as speculative and dispatches nothing", async () => {
@@ -1893,18 +2095,54 @@ test("roots registering fresh and duplicate feed the yield signal the decision s
   assert.equal(slot?.spawnDecision?.outcome, "approved");
 });
 
-test("at five concurrent runners the next spawn is refused at the hard cap", async () => {
-  const names = ["slot-a", "slot-b", "slot-c", "slot-d", "slot-e", "slot-f"];
+test("seven concurrent runners approve the eighth under the default total ceiling", async () => {
+  const names = ["slot-a", "slot-b", "slot-c", "slot-d", "slot-e", "slot-f", "slot-g", "slot-h"];
+  const observations = [
+    ...Array.from({ length: 8 }, () => ({ at: NOW, outcome: "fresh" as const })),
+    ...Array.from({ length: 2 }, () => ({ at: NOW, outcome: "duplicate" as const })),
+  ];
   const fake = fakeContext(
     storedState({
       config: { slots: names, defaults: defaultPoolConfig(0).defaults, updatedAt: 1 },
       slots: Object.fromEntries([
-        ...names.slice(0, 5).map((slot) => [slot, holdingSlot(slot)]),
-        ["slot-f", lostSlot("slot-f")],
+        ...names.slice(0, 7).map((slot) => [slot, holdingSlot(slot)]),
+        ["slot-h", lostSlot("slot-h")],
+      ]),
+      desired: Object.fromEntries(names.map((slot) => [slot, { state: "running", updatedAt: NOW }])),
+      rootYieldObservations: observations,
+    }),
+    names.slice(0, 7).map(runnerSocketFor),
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  await settle();
+
+  const stub = stubDispatchFetch();
+  try {
+    await pool.alarm();
+  } finally {
+    stub.restore();
+  }
+
+  assert.equal(stub.calls.length, 1, "the eighth slot dispatches under the default ceiling");
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-h");
+  assert.equal(slot?.spawnDecision?.outcome, "approved");
+  assert.equal(slot?.spawnDecision?.reason, "fresh-yield-healthy");
+  assert.equal(slot?.spawnDecision?.concurrentRunners, 7);
+  assert.equal(slot?.spawnDecision?.maxConcurrentRunners, 8);
+});
+
+test("at eight concurrent runners the next spawn is refused at the total ceiling", async () => {
+  const names = ["slot-a", "slot-b", "slot-c", "slot-d", "slot-e", "slot-f", "slot-g", "slot-h", "slot-i"];
+  const fake = fakeContext(
+    storedState({
+      config: { slots: names, defaults: defaultPoolConfig(0).defaults, updatedAt: 1 },
+      slots: Object.fromEntries([
+        ...names.slice(0, 8).map((slot) => [slot, holdingSlot(slot)]),
+        ["slot-i", lostSlot("slot-i")],
       ]),
       desired: Object.fromEntries(names.map((slot) => [slot, { state: "running", updatedAt: NOW }])),
     }),
-    names.slice(0, 5).map(runnerSocketFor),
+    names.slice(0, 8).map(runnerSocketFor),
   );
   const pool = new PoolObject(fake.ctx, dispatchEnv as never);
   await settle();
@@ -1917,10 +2155,40 @@ test("at five concurrent runners the next spawn is refused at the hard cap", asy
   }
 
   assert.deepEqual(stub.calls, []);
-  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-f");
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-i");
   assert.equal(slot?.spawnDecision?.outcome, "refused");
   assert.equal(slot?.spawnDecision?.reason, "concurrency-cap-reached");
-  assert.equal(slot?.spawnDecision?.concurrentRunners, 5);
+  assert.equal(slot?.spawnDecision?.concurrentRunners, 8);
+  assert.equal(slot?.spawnDecision?.maxConcurrentRunners, 8);
+});
+
+test("ordinary Tuxler dispatch still refuses low fresh yield under the new ceiling", async () => {
+  const names = ["slot-a", "slot-b", "slot-c", "slot-d", "slot-e", "slot-f", "slot-g", "slot-h"];
+  const fake = fakeContext(
+    storedState({
+      config: { slots: names, defaults: defaultPoolConfig(0).defaults, updatedAt: 1 },
+      slots: Object.fromEntries([
+        ...names.slice(0, 7).map((slot) => [slot, holdingSlot(slot)]),
+        ["slot-h", lostSlot("slot-h")],
+      ]),
+      desired: Object.fromEntries(names.map((slot) => [slot, { state: "running", updatedAt: NOW }])),
+    }),
+    names.slice(0, 7).map(runnerSocketFor),
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  await settle();
+
+  const stub = stubDispatchFetch();
+  try {
+    await pool.alarm();
+  } finally {
+    stub.restore();
+  }
+
+  assert.deepEqual(stub.calls, []);
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-h");
+  assert.equal(slot?.spawnDecision?.outcome, "refused");
+  assert.equal(slot?.spawnDecision?.reason, "yield-too-low");
 });
 
 test("a reserve that would breach the ceiling paces the spawn with the backstop reason", async () => {

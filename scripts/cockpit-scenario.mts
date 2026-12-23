@@ -2522,6 +2522,17 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     "the Defaults panel did not render the Hold minutes row",
     20_000,
   );
+  for (const testId of [
+    "config-default-auto-spawn-enabled",
+    "config-default-max-total-slots",
+    "config-default-vpn-tunnel-cap",
+  ]) {
+    await browserWait(
+      `[data-testid="${testId}-edit"]`,
+      `the Defaults panel did not render the ${testId} row`,
+      20_000,
+    );
+  }
   if (production) {
     await ab(["screenshot", ACCEPTANCE_DESKTOP_SCREENSHOT]);
     assertScreenshotHasPixels(ACCEPTANCE_DESKTOP_SCREENSHOT);
@@ -2777,6 +2788,125 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       10_000,
     );
     stamp("config typing survives inventory changes and row-scoped saves", configStart);
+
+    // Ticket 02: the three new defaults validate, save and show named refusals.
+    const newSettingsStart = Date.now();
+    await ab(["find", "testid", "config-default-max-total-slots-edit", "click"]);
+    await browserWait(
+      '[data-testid="config-default-max-total-slots"]',
+      "the Max total slots row did not open for editing",
+      10_000,
+    );
+    await fillInput('[data-testid="config-default-max-total-slots"]', "12");
+    await ab(["focus", '[data-testid="config-default-max-total-slots"]']);
+    await ab(["press", "Enter"]);
+    await ab(["find", "testid", "config-default-max-total-slots-save", "click"]);
+    await browserWait(
+      '[data-testid="config-default-max-total-slots-edit"]',
+      "saving a valid Max total slots did not close its row",
+      20_000,
+    );
+    await ab(["find", "testid", "config-default-max-total-slots-edit", "click"]);
+    await browserWait(
+      '[data-testid="config-default-max-total-slots"]',
+      "the Max total slots row did not reopen after its save",
+      10_000,
+    );
+    assert.equal(
+      (
+        await ab(["get", "value", '[data-testid="config-default-max-total-slots"]'])
+      ).trim(),
+      "12",
+      "the saved Max total slots value did not survive",
+    );
+    await ab(["find", "testid", "config-default-max-total-slots-cancel", "click"]);
+    await browserWait(
+      '[data-testid="config-default-max-total-slots-edit"]',
+      "the Max total slots row did not collapse on Cancel",
+      10_000,
+    );
+
+    await ab(["find", "testid", "config-default-vpn-tunnel-cap-edit", "click"]);
+    await browserWait(
+      '[data-testid="config-default-vpn-tunnel-cap"]',
+      "the VPN tunnel cap row did not open for editing",
+      10_000,
+    );
+    await fillInput('[data-testid="config-default-vpn-tunnel-cap"]', "65");
+    await ab(["focus", '[data-testid="config-default-vpn-tunnel-cap"]']);
+    await ab(["press", "Enter"]);
+    await ab(["find", "testid", "config-default-vpn-tunnel-cap-save", "click"]);
+    await browserWait(
+      '[data-testid="config-error"]',
+      "an out-of-range VPN tunnel cap did not show validation feedback",
+      10_000,
+    );
+    const capError = await browserText('[data-testid="config-error"]');
+    assert.ok(
+      capError.includes("defaults.vpnTunnelCap must be an integer between 2 and 64"),
+      `the VPN tunnel cap refusal did not name its range: ${capError}`,
+    );
+    await ab(["find", "testid", "config-default-vpn-tunnel-cap-cancel", "click"]);
+    await browserWaitFn(
+      `document.querySelector('[data-testid="config-error"]') === null`,
+      10_000,
+      "cancelling the invalid VPN tunnel cap did not clear its banner",
+    );
+    await ab(["find", "testid", "config-default-vpn-tunnel-cap-edit", "click"]);
+    await browserWait(
+      '[data-testid="config-default-vpn-tunnel-cap"]',
+      "the VPN tunnel cap row did not reopen for its valid save",
+      10_000,
+    );
+    await fillInput('[data-testid="config-default-vpn-tunnel-cap"]', "16");
+    await ab(["focus", '[data-testid="config-default-vpn-tunnel-cap"]']);
+    await ab(["press", "Enter"]);
+    await ab(["find", "testid", "config-default-vpn-tunnel-cap-save", "click"]);
+    await browserWait(
+      '[data-testid="config-default-vpn-tunnel-cap-edit"]',
+      "saving a valid VPN tunnel cap did not close its row",
+      20_000,
+    );
+
+    await ab(["find", "testid", "config-default-auto-spawn-enabled-edit", "click"]);
+    await browserWait(
+      '[data-testid="config-default-auto-spawn-enabled"] input',
+      "the Auto-spawn enabled row did not open for editing",
+      10_000,
+    );
+    await ab([
+      "eval",
+      "document.querySelector('[data-testid=\"config-default-auto-spawn-enabled\"] input').click()",
+    ]);
+    await browserWaitFn(
+      `document.querySelector('[data-testid="config-default-auto-spawn-enabled"] input')?.checked === false`,
+      10_000,
+      "the Auto-spawn switch did not turn off",
+    );
+    await ab(["find", "testid", "config-default-auto-spawn-enabled-save", "click"]);
+    await browserWait(
+      '[data-testid="config-default-auto-spawn-enabled-edit"]',
+      "saving Auto-spawn enabled did not close its row",
+      20_000,
+    );
+    await ab(["find", "testid", "config-default-auto-spawn-enabled-edit", "click"]);
+    await browserWait(
+      '[data-testid="config-default-auto-spawn-enabled"] input',
+      "the Auto-spawn enabled row did not reopen after its save",
+      10_000,
+    );
+    await browserWaitFn(
+      `document.querySelector('[data-testid="config-default-auto-spawn-enabled"] input')?.checked === false`,
+      10_000,
+      "the saved Auto-spawn disabled state did not survive",
+    );
+    await ab(["find", "testid", "config-default-auto-spawn-enabled-cancel", "click"]);
+    await browserWait(
+      '[data-testid="config-default-auto-spawn-enabled-edit"]',
+      "the Auto-spawn enabled row did not collapse on Cancel",
+      10_000,
+    );
+    stamp("new config defaults validate, save and keep their values", newSettingsStart);
 
     // Permanent removal: the dialog and toast describe Runner stop and workflow
     // cancellation, the row disappears from Config and Slots, and add-slot can

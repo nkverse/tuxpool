@@ -8,11 +8,15 @@
  */
 
 import {
+  DEFAULT_AUTO_SPAWN_ENABLED,
+  DEFAULT_MAX_TOTAL_SLOTS,
   DEFAULT_PROXY_SETTINGS,
   DEFAULT_REFILL_BUDGET,
   DEFAULT_RUNNER_MINUTES_CEILING,
   DEFAULT_RUNNER_MINUTES_RESERVE,
-  HARD_MAX_CONCURRENT_RUNNERS,
+  DEFAULT_VPN_TUNNEL_CAP,
+  MAX_TOTAL_SLOTS_MAX,
+  MAX_TOTAL_SLOTS_MIN,
   PROXY_COOLDOWN_MS_MAX,
   PROXY_KNOWN_GOOD_TTL_MS_MAX,
   PROXY_MAX_RECORDS_MAX,
@@ -22,18 +26,25 @@ import {
   REFILL_BUDGET_MAX,
   RUNNER_MINUTES_CEILING_MAX,
   RUNNER_MINUTES_RESERVE_MAX,
+  VPN_TUNNEL_CAP_MAX,
+  VPN_TUNNEL_CAP_MIN,
+  type EffectivePoolDefaults,
+  type EffectiveSetting,
   type PoolConfig,
   type PoolDefaults,
   type ProxySettings,
+  type SettingSource,
 } from "@tuxpool/protocol";
 import { DAILY_ROOT_CHANGES, MAX_BRANCH } from "../limits.ts";
 
 export type { PoolConfig, PoolDefaults, ProxySettings };
 export {
+  DEFAULT_MAX_TOTAL_SLOTS,
   DEFAULT_REFILL_BUDGET,
   DEFAULT_RUNNER_MINUTES_CEILING,
   DEFAULT_RUNNER_MINUTES_RESERVE,
-  HARD_MAX_CONCURRENT_RUNNERS,
+  MAX_TOTAL_SLOTS_MAX,
+  MAX_TOTAL_SLOTS_MIN,
 };
 
 const SLOT_NAME_PATTERN = /^slot-[a-z0-9-]{1,24}$/;
@@ -52,7 +63,9 @@ export function defaultPoolConfig(updatedAt = 0): PoolConfig {
       branch: 2,
       holdMinutes: 30,
       maxCycles: 500,
-      maxConcurrentRunners: HARD_MAX_CONCURRENT_RUNNERS,
+      autoSpawnEnabled: DEFAULT_AUTO_SPAWN_ENABLED,
+      maxTotalSlots: DEFAULT_MAX_TOTAL_SLOTS,
+      vpnTunnelCap: DEFAULT_VPN_TUNNEL_CAP,
       runnerMinutesCeilingMinutes: DEFAULT_RUNNER_MINUTES_CEILING,
       runnerMinutesReserveMinutes: DEFAULT_RUNNER_MINUTES_RESERVE,
       refillBudget: DEFAULT_REFILL_BUDGET,
@@ -118,7 +131,9 @@ export function withProxyDefaults(config: PoolConfig): PoolConfig {
 export function withSpawnDefaults(defaults: PoolDefaults): PoolDefaults {
   return {
     ...defaults,
-    maxConcurrentRunners: defaults.maxConcurrentRunners ?? HARD_MAX_CONCURRENT_RUNNERS,
+    autoSpawnEnabled: defaults.autoSpawnEnabled ?? DEFAULT_AUTO_SPAWN_ENABLED,
+    maxTotalSlots: defaults.maxTotalSlots ?? DEFAULT_MAX_TOTAL_SLOTS,
+    vpnTunnelCap: defaults.vpnTunnelCap ?? DEFAULT_VPN_TUNNEL_CAP,
     runnerMinutesCeilingMinutes:
       defaults.runnerMinutesCeilingMinutes ?? DEFAULT_RUNNER_MINUTES_CEILING,
     runnerMinutesReserveMinutes:
@@ -150,6 +165,7 @@ const LEGACY_DEFAULTS: PoolDefaults = {
 /** Raise a stored legacy default document to the baseline; touch nothing else. */
 export function migrateLegacyDefaultPoolConfig(config: PoolConfig): PoolConfig {
   const defaults = config.defaults;
+  const rawDefaults = defaults as unknown as Record<string, unknown>;
   const isLegacyDefault =
     config.slots.length === LEGACY_DEFAULT_SLOTS.length &&
     config.slots.every((slot, index) => slot === LEGACY_DEFAULT_SLOTS[index]) &&
@@ -158,7 +174,10 @@ export function migrateLegacyDefaultPoolConfig(config: PoolConfig): PoolConfig {
     defaults.branch === LEGACY_DEFAULTS.branch &&
     defaults.holdMinutes === LEGACY_DEFAULTS.holdMinutes &&
     defaults.maxCycles === LEGACY_DEFAULTS.maxCycles &&
-    defaults.maxConcurrentRunners === undefined &&
+    rawDefaults.maxConcurrentRunners === undefined &&
+    defaults.autoSpawnEnabled === undefined &&
+    defaults.maxTotalSlots === undefined &&
+    defaults.vpnTunnelCap === undefined &&
     defaults.runnerMinutesCeilingMinutes === undefined &&
     defaults.runnerMinutesReserveMinutes === undefined &&
     defaults.refillBudget === undefined &&
@@ -209,7 +228,21 @@ export function validatePoolConfig(value: unknown): string | null {
     rangeError("defaults.branch", fields.branch, 1, MAX_BRANCH) ??
     rangeError("defaults.holdMinutes", fields.holdMinutes, 1, 180) ??
     rangeError("defaults.maxCycles", fields.maxCycles, 1, 500) ??
-    maxConcurrentError(fields.maxConcurrentRunners) ??
+    booleanError("defaults.autoSpawnEnabled", fields.autoSpawnEnabled) ??
+    rangeError(
+      "defaults.maxTotalSlots",
+      fields.maxTotalSlots,
+      MAX_TOTAL_SLOTS_MIN,
+      MAX_TOTAL_SLOTS_MAX,
+      true,
+    ) ??
+    rangeError(
+      "defaults.vpnTunnelCap",
+      fields.vpnTunnelCap,
+      VPN_TUNNEL_CAP_MIN,
+      VPN_TUNNEL_CAP_MAX,
+      true,
+    ) ??
     rangeError(
       "defaults.runnerMinutesCeilingMinutes",
       fields.runnerMinutesCeilingMinutes,
@@ -230,18 +263,6 @@ export function validatePoolConfig(value: unknown): string | null {
     rangeError("defaults.branchFloor", fields.branchFloor, 0, 1, true) ??
     validateProxySettings(config.proxies)
   );
-}
-
-/**
- * The hard-portion refusal for the concurrent-runner maximum: above five is
- * not a range slip but the owner's hard ceiling, so it is named as such.
- */
-function maxConcurrentError(value: unknown): string | null {
-  if (value === undefined) return null;
-  if (typeof value === "number" && Number.isInteger(value) && value > HARD_MAX_CONCURRENT_RUNNERS) {
-    return `defaults.maxConcurrentRunners must be no more than the hard maximum of ${HARD_MAX_CONCURRENT_RUNNERS} concurrent runners`;
-  }
-  return rangeError("defaults.maxConcurrentRunners", value, 1, HARD_MAX_CONCURRENT_RUNNERS, true);
 }
 
 /** One message for a country code, or `null` when it is `any`/a two-letter code. */
@@ -275,12 +296,83 @@ export function validateStartParams(value: unknown): string | null {
   );
 }
 
+/** Environment override variables for the three effective pool settings. */
+export interface PoolSettingsEnv {
+  TUXPOOL_AUTO_SPAWN_ENABLED?: string;
+  TUXPOOL_AUTO_SPAWN_MAX_SLOTS?: string;
+  TUXPOOL_VPN_TUNNEL_CAP?: string;
+}
+
+function readEnvBoolean(raw: string | undefined): boolean | undefined {
+  if (raw === undefined) return undefined;
+  const value = raw.trim().toLowerCase();
+  if (value === "true" || value === "1") return true;
+  if (value === "false" || value === "0") return false;
+  return undefined;
+}
+
+function readEnvInteger(raw: string | undefined, min: number, max: number): number | undefined {
+  if (raw === undefined || raw.trim() === "") return undefined;
+  const value = Number(raw);
+  return Number.isInteger(value) && value >= min && value <= max ? value : undefined;
+}
+
+function effectiveSetting<T>(
+  envValue: T | undefined,
+  configuredValue: T | undefined,
+  fallback: T,
+  baseSource: SettingSource,
+): EffectiveSetting<T> {
+  if (envValue !== undefined) return { value: envValue, source: "environment" };
+  if (configuredValue !== undefined) return { value: configuredValue, source: baseSource };
+  return { value: fallback, source: "default" };
+}
+
+/**
+ * Resolve the effective auto-spawn, total-slot ceiling and tunnel-cap settings:
+ * a valid environment override wins, then the stored config, then the default.
+ * A missing stored config or a legacy document without a field reports the
+ * default source rather than config.
+ */
+export function resolveEffectiveDefaults(
+  config: PoolConfig | null,
+  env: PoolSettingsEnv = {},
+): EffectivePoolDefaults {
+  const defaults = config?.defaults;
+  const baseSource: SettingSource = config === null ? "default" : "config";
+  return {
+    autoSpawnEnabled: effectiveSetting(
+      readEnvBoolean(env.TUXPOOL_AUTO_SPAWN_ENABLED),
+      defaults?.autoSpawnEnabled,
+      DEFAULT_AUTO_SPAWN_ENABLED,
+      baseSource,
+    ),
+    maxTotalSlots: effectiveSetting(
+      readEnvInteger(env.TUXPOOL_AUTO_SPAWN_MAX_SLOTS, MAX_TOTAL_SLOTS_MIN, MAX_TOTAL_SLOTS_MAX),
+      defaults?.maxTotalSlots,
+      DEFAULT_MAX_TOTAL_SLOTS,
+      baseSource,
+    ),
+    vpnTunnelCap: effectiveSetting(
+      readEnvInteger(env.TUXPOOL_VPN_TUNNEL_CAP, VPN_TUNNEL_CAP_MIN, VPN_TUNNEL_CAP_MAX),
+      defaults?.vpnTunnelCap,
+      DEFAULT_VPN_TUNNEL_CAP,
+      baseSource,
+    ),
+  };
+}
+
 /** The workflow inputs a start should send, with config defaults filling any gap. */
 export function buildDispatchInputs(
   slot: string,
   arg: string | null,
   params: { roots?: number; branch?: number; holdMinutes?: number; maxCycles?: number } | null,
   defaults: PoolDefaults,
+  effective: EffectivePoolDefaults = resolveEffectiveDefaults({
+    slots: [],
+    defaults,
+    updatedAt: 0,
+  }),
 ): Record<string, string> {
   return {
     slot: slot.replace(/^slot-/, ""),
@@ -293,6 +385,12 @@ export function buildDispatchInputs(
     allowPartiallySpentBucket: String(defaults.allowPartiallySpentBucket ?? false),
     demandDrivenGrowth: String(defaults.demandDrivenGrowth ?? false),
     branchFloor: String(defaults.branchFloor ?? 0),
+    autoSpawnEnabled: String(effective.autoSpawnEnabled.value),
+    maxTotalSlots: String(effective.maxTotalSlots.value),
+    vpnTunnelCap: String(effective.vpnTunnelCap.value),
+    autoSpawnEnabledSource: effective.autoSpawnEnabled.source,
+    maxTotalSlotsSource: effective.maxTotalSlots.source,
+    vpnTunnelCapSource: effective.vpnTunnelCap.source,
   };
 }
 
