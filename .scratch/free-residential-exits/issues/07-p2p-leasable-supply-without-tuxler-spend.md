@@ -4,7 +4,7 @@
 
 **Blocked by:** 04 (Runner exit-fill from Pool memory to leasable P2P Exits on the Slot Gateway)
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] With mixed Tuxler and P2P residential Exits, Snapshot leasable count, Cockpit supply totals, demand-gated growth, and the Runner rotation and shape gate all count both sources as leasable supply.
 - [ ] Lease allocation selects from both sources equally under the existing country and Demand filters with no source preference, and Consumers cannot request or filter by source.
