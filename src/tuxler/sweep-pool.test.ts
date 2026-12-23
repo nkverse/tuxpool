@@ -4,6 +4,7 @@ import test from "node:test";
 import type { ProxyCandidateRecord } from "@tuxpool/protocol";
 import { formatProxyLabel, formatProxyUrl, type ProxyConfig } from "./proxy";
 import {
+  fetchPoolSnapshotExclusions,
   httpPoolProxyClient,
   orderSweepCandidates,
   proxyVerdictReport,
@@ -266,7 +267,7 @@ test("httpPoolProxyClient authenticates both endpoints and keeps tokens out of e
   });
 });
 
-test("sweepExclusionsFromSnapshot reads running slot buckets and active P2P lease proxy keys", () => {
+test("sweepExclusionsFromSnapshot reads running slot buckets and active proxy lease keys including vpngate", () => {
   const exclusions = sweepExclusionsFromSnapshot(
     {
       slots: [
@@ -277,12 +278,66 @@ test("sweepExclusionsFromSnapshot reads running slot buckets and active P2P leas
         { exit: "p2p:socks5:192.0.2.14:1080", expiresAt: NOW + 60_000 },
         { exit: "p2p:http:192.0.2.15:3128", expiresAt: NOW - 1 },
         { exit: "198.51.100.1:30001", expiresAt: NOW + 60_000 },
+        { exit: "vpngate:leased-vpngate.opengw.net", expiresAt: NOW + 60_000 },
+        { exit: "vpngate:expired-vpngate.opengw.net", expiresAt: NOW - 1 },
       ],
     },
     NOW,
   );
   assert.deepEqual([...exclusions.excludeIps], ["203.0.113.9"]);
-  assert.deepEqual([...exclusions.excludeKeys], ["socks5:192.0.2.14:1080"]);
+  assert.deepEqual([...exclusions.excludeKeys].sort(), [
+    "socks5:192.0.2.14:1080",
+    "vpngate:leased-vpngate.opengw.net",
+  ]);
+});
+
+test("fetchPoolSnapshotExclusions reads the snapshot best-effort and keeps credentials out of logs", async () => {
+  const requests: Array<{ url: string; auth: string | null }> = [];
+  const logs: string[] = [];
+  const exclusions = await fetchPoolSnapshotExclusions({
+    poolUrl: "https://pool.example/",
+    poolToken: "pool-secret-token",
+    fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+      requests.push({
+        url: String(input),
+        auth: new Headers(init?.headers).get("authorization"),
+      });
+      return new Response(
+        JSON.stringify({
+          slots: [{ desired: "running", bucket: "203.0.113.9" }],
+          leases: [
+            { exit: "vpngate:leased-vpngate.opengw.net", expiresAt: NOW + 60_000 },
+            { exit: "p2p:socks5:192.0.2.14:1080", expiresAt: NOW + 60_000 },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch,
+    now: () => NOW,
+    log: (line) => logs.push(line),
+  });
+  assert.deepEqual(requests, [
+    { url: "https://pool.example/v1/snapshot", auth: "Bearer pool-secret-token" },
+  ]);
+  assert.deepEqual([...exclusions.excludeIps], ["203.0.113.9"]);
+  assert.deepEqual([...exclusions.excludeKeys].sort(), [
+    "socks5:192.0.2.14:1080",
+    "vpngate:leased-vpngate.opengw.net",
+  ]);
+  assert.equal(logs.join("\n").includes("pool-secret-token"), false);
+
+  const failing = await fetchPoolSnapshotExclusions({
+    poolUrl: "https://pool.example",
+    poolToken: "pool-secret-token",
+    fetchImpl: (async () => {
+      throw new Error("snapshot unavailable pool-secret-token");
+    }) as typeof fetch,
+    now: () => NOW,
+    log: (line) => logs.push(line),
+  });
+  assert.equal(failing.excludeIps.size, 0);
+  assert.equal(failing.excludeKeys.size, 0);
+  assert.equal(logs.join("\n").includes("pool-secret-token"), false);
 });
 
 test("sweepWithPool excludes active-lease proxy keys from feed candidates too", async () => {

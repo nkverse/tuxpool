@@ -391,6 +391,8 @@ export interface TreeReport {
   failures: Record<string, number>;
   /** True when the relay answered this egress with `BANNED_IP_HOSTING`. */
   hostingBanned: boolean;
+  /** True when a root login through this egress was refused as `login-rejected`. */
+  loginRejected: boolean;
   byDepth: Array<{ depth: number; nodes: number; ready: number }>;
   exits: Array<{
     id: string;
@@ -620,6 +622,7 @@ export class TreeBuilder {
   private readonly probeEndpoint: ProbeEndpoint | null;
   private sequence = 0;
   private hostingBanned = false;
+  private loginRejected = false;
 
   constructor(options: TreeOptions) {
     this.options = {
@@ -875,6 +878,13 @@ export class TreeBuilder {
       return session;
     } catch (error) {
       node.lastError = `login:${(error as Error).message}`;
+      if (
+        node.parent === null &&
+        error instanceof TuxlerSessionError &&
+        error.reason === "login-rejected"
+      ) {
+        this.loginRejected = true;
+      }
       this.fail("login");
       this.emit(node.id, "dead", node.lastError);
       return null;
@@ -1281,6 +1291,13 @@ export class TreeBuilder {
       }
       node.status = "dead";
       node.lastError = `login:${(error as Error).message}`;
+      if (
+        parent === null &&
+        error instanceof TuxlerSessionError &&
+        error.reason === "login-rejected"
+      ) {
+        this.loginRejected = true;
+      }
       this.fail("login");
       if (parent !== null) {
         // A failed child login is the only honest test of "can this exit tunnel".
@@ -1386,6 +1403,7 @@ export class TreeBuilder {
       changesSpent: nodes.reduce((total, node) => total + node.changesSpent, 0),
       failures: { ...this.failures },
       hostingBanned: this.hostingBanned,
+      loginRejected: this.loginRejected,
       byDepth,
       exits: readyExits.map((node) => ({
         id: node.id,

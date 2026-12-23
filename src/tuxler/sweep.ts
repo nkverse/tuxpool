@@ -29,7 +29,7 @@
  */
 import net from "node:net";
 import {
-  p2pProxyKeyFromExitIdentity,
+  proxyKeyFromExitIdentity,
   type ProxyCandidateRecord,
 } from "@tuxpool/protocol";
 import {
@@ -1312,14 +1312,14 @@ export interface OrderSweepCandidatesInput {
 export interface SnapshotSweepExclusions {
   /** Previous bucket egress IPs of running Slots. */
   excludeIps: Set<string>;
-  /** Proxy keys of active P2P consumer Leases. */
+  /** Proxy keys of active P2P or VPN Gate consumer Leases. */
   excludeKeys: Set<string>;
 }
 
 /**
  * Read the sweep exclusions from a Pool snapshot: running Slot bucket IPs plus
- * the credential-free proxy keys of every active P2P Lease. Stopped Slots and
- * expired or Tuxler Leases contribute nothing.
+ * the credential-free proxy keys of every active P2P or VPN Gate Lease. Stopped
+ * Slots and expired or Tuxler Leases contribute nothing.
  */
 export function sweepExclusionsFromSnapshot(
   body: unknown,
@@ -1347,10 +1347,67 @@ export function sweepExclusionsFromSnapshot(
     const lease = raw as Record<string, unknown>;
     if (typeof lease.exit !== "string") continue;
     if (typeof lease.expiresAt !== "number" || lease.expiresAt <= now) continue;
-    const key = p2pProxyKeyFromExitIdentity(lease.exit);
+    const key = proxyKeyFromExitIdentity(lease.exit);
     if (key !== null) excludeKeys.add(key);
   }
   return { excludeIps, excludeKeys };
+}
+
+export interface FetchPoolSnapshotExclusionsOptions {
+  poolUrl?: string;
+  poolToken?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  now?: () => number;
+  log?: (line: string) => void;
+}
+
+/**
+ * Read the Pool snapshot's egress exclusions best-effort. Missing Pool env, an
+ * unreadable snapshot or a failed request leaves both sets empty. The Pool token
+ * never appears in logs or thrown messages.
+ */
+export async function fetchPoolSnapshotExclusions(
+  options: FetchPoolSnapshotExclusionsOptions = {},
+): Promise<SnapshotSweepExclusions> {
+  const empty: SnapshotSweepExclusions = {
+    excludeIps: new Set<string>(),
+    excludeKeys: new Set<string>(),
+  };
+  const poolUrl = (options.poolUrl ?? "").trim();
+  const poolToken = (options.poolToken ?? "").trim();
+  if (poolUrl === "" || poolToken === "") return empty;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const log = options.log ?? (() => {});
+  try {
+    const response = await fetchImpl(`${poolUrl.replace(/\/+$/, "")}/v1/snapshot`, {
+      headers: { authorization: `Bearer ${poolToken}` },
+      signal: AbortSignal.timeout(options.timeoutMs ?? 10_000),
+    });
+    if (!response.ok) {
+      log(`sweep: pool snapshot unavailable (HTTP ${response.status})`);
+      return empty;
+    }
+    const exclusions = sweepExclusionsFromSnapshot(
+      await response.json(),
+      (options.now ?? Date.now)(),
+    );
+    if (exclusions.excludeIps.size > 0) {
+      log(
+        `sweep: excluding previous bucket egress IP(s)=${[...exclusions.excludeIps].sort().join(",")}`,
+      );
+    }
+    if (exclusions.excludeKeys.size > 0) {
+      log(
+        `sweep: excluding active lease proxy key(s)=${[...exclusions.excludeKeys].sort().join(",")}`,
+      );
+    }
+    return exclusions;
+  } catch (error) {
+    const raw = error instanceof Error ? error.message : String(error);
+    log(`sweep: pool snapshot unavailable (${raw.split(poolToken).join("[redacted]")})`);
+    return empty;
+  }
 }
 
 /**

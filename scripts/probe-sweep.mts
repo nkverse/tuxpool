@@ -35,55 +35,29 @@ import {
   SWEEP_DEFAULT_TIME_BOX_MS,
   SWEEP_DEFAULT_VERDICT_TIMEOUT_MS,
   fetchOwnEgressIp,
+  fetchPoolSnapshotExclusions,
   httpPoolProxyClient,
   probeCandidateViaTuxler,
   resolveSweepFeeds,
-  sweepExclusionsFromSnapshot,
   sweepWithPool,
 } from "../src/tuxler/sweep.ts";
 
 /**
- * Previous bucket egress IPs of running slots plus active P2P Lease proxy keys
- * read from the Pool snapshot. Re-sweeping a previous bucket repeats a spent or
- * failed bucket, and picking an actively leased proxy would use a consumer's
- * exit as Tuxler login egress. Best effort: a missing or unreadable snapshot
- * leaves both sets empty.
+ * Previous bucket egress IPs of running slots plus active P2P or VPN Gate Lease
+ * proxy keys read from the Pool snapshot. Re-sweeping a previous bucket repeats
+ * a spent or failed bucket, and picking an actively leased proxy would use a
+ * consumer's exit as Tuxler login egress. Best effort: a missing or unreadable
+ * snapshot leaves both sets empty.
  */
 async function fetchSweepExclusions(): Promise<{
   excludeIps: Set<string>;
   excludeKeys: Set<string>;
 }> {
-  const empty = { excludeIps: new Set<string>(), excludeKeys: new Set<string>() };
-  const poolUrl = process.env.TUXPOOL_POOL_URL;
-  const poolToken = process.env.TUXPOOL_POOL_TOKEN;
-  if (!poolUrl || !poolToken) return empty;
-  try {
-    const response = await fetch(`${poolUrl.replace(/\/+$/, "")}/v1/snapshot`, {
-      headers: { authorization: `Bearer ${poolToken}` },
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!response.ok) {
-      console.log(`sweep: pool snapshot unavailable (HTTP ${response.status})`);
-      return empty;
-    }
-    const exclusions = sweepExclusionsFromSnapshot(await response.json());
-    if (exclusions.excludeIps.size > 0) {
-      console.log(
-        `sweep: excluding previous bucket egress IP(s)=${[...exclusions.excludeIps].sort().join(",")}`,
-      );
-    }
-    if (exclusions.excludeKeys.size > 0) {
-      console.log(
-        `sweep: excluding active lease proxy key(s)=${[...exclusions.excludeKeys].sort().join(",")}`,
-      );
-    }
-    return exclusions;
-  } catch (error) {
-    console.log(
-      `sweep: pool snapshot unavailable (${error instanceof Error ? error.message : String(error)})`,
-    );
-    return empty;
-  }
+  return fetchPoolSnapshotExclusions({
+    poolUrl: process.env.TUXPOOL_POOL_URL,
+    poolToken: process.env.TUXPOOL_POOL_TOKEN,
+    log: (line) => console.log(line),
+  });
 }
 
 function arg(name: string, fallback: string): string {

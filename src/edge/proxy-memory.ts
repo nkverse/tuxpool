@@ -758,6 +758,7 @@ export function proxyCandidatesForExitFill(
 const PROXY_FAILURE_OUTCOMES = new Set([
   "hosting-banned",
   "login-rejected",
+  "egress-tunnel-lost",
   "bucket-unreadable",
   "root-login-failed",
   "root-login-failure",

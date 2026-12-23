@@ -255,20 +255,28 @@ export function parseVpnGateCsv(csv: string): VpnGateNode[] {
 }
 
 /**
+ * Rank nodes by score descending, ping ascending, uptime descending and
+ * hostname ascending. Quality is ordering only; no node is filtered by score.
+ */
+export function rankVpnGateNodes(nodes: readonly VpnGateNode[]): VpnGateNode[] {
+  return [...nodes].sort((left, right) => {
+    if (left.score !== right.score) return right.score - left.score;
+    if (left.ping !== right.ping) return left.ping - right.ping;
+    if (left.uptime !== right.uptime) return right.uptime - left.uptime;
+    if (left.hostname < right.hostname) return -1;
+    if (left.hostname > right.hostname) return 1;
+    return 0;
+  });
+}
+
+/**
  * Rank US nodes by score descending, ping ascending, uptime descending and
  * hostname ascending. Quality is ordering only; no node is filtered by score.
  */
 export function rankUsVpnGateNodes(nodes: readonly VpnGateNode[]): VpnGateNode[] {
-  return nodes
-    .filter((node) => node.countryCode.toUpperCase() === "US")
-    .sort((left, right) => {
-      if (left.score !== right.score) return right.score - left.score;
-      if (left.ping !== right.ping) return left.ping - right.ping;
-      if (left.uptime !== right.uptime) return right.uptime - left.uptime;
-      if (left.hostname < right.hostname) return -1;
-      if (left.hostname > right.hostname) return 1;
-      return 0;
-    });
+  return rankVpnGateNodes(
+    nodes.filter((node) => node.countryCode.toUpperCase() === "US"),
+  );
 }
 
 /** Fetch the VPN Gate list through an injected fetch seam and retain the last good list. */

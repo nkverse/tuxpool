@@ -755,3 +755,28 @@ test("release frees capacity and cleans that tunnel", async () => {
     await h.close();
   }
 });
+
+test("a tunnel-down listener added after acquisition observes a dead ready tunnel", async () => {
+  const h = await setupHarness();
+  try {
+    const supervisor = h.makeSupervisor({ cap: 2 });
+    const result = await supervisor.acquireEgress(h.node("egress.vpngate.net"));
+    assert.equal(result.status, "ready");
+    if (result.status !== "ready") return;
+    await waitFor(() => findSpawn(h.log(), "openvpn") !== undefined);
+    const observed: Array<{ identity: string; detail: string }> = [];
+    const unsubscribe = supervisor.addTunnelDownListener((health, detail) => {
+      observed.push({ identity: health.identity, detail });
+    });
+    const openvpn = childForProgram(h, "openvpn");
+    assert.ok(openvpn !== undefined);
+    openvpn.child.kill("SIGKILL");
+    await waitFor(() => observed.length === 1);
+    assert.equal(observed[0]?.identity, "vpngate:egress.vpngate.net");
+    assert.match(observed[0]?.detail ?? "", /openvpn/);
+    assert.equal(supervisor.health("vpngate:egress.vpngate.net")?.state, "dead");
+    unsubscribe();
+  } finally {
+    await h.close();
+  }
+});

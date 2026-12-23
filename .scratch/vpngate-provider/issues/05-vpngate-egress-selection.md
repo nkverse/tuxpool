@@ -4,7 +4,7 @@
 
 **Blocked by:** 01 (VPN Gate exit source and identity contract), 03 (VPN Gate provider list client and ranking), 04 (VPN tunnel supervisor runtime)
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 **Checks:** `npm test`
 
