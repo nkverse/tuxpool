@@ -7454,6 +7454,171 @@ test("Slot removal and runner disconnect end held P2P Exits with lease-lost whil
   }
 });
 
+test("mixed Tuxler and P2P residential Exits count as leasable and allocate equally under demand without a source filter", async () => {
+  const consumer = consumerSocket("consumer-mixed-leasable");
+  const runner = runnerSocket("slot-a");
+  const gateway = { host: "127.0.0.1", port: 41_000 };
+  const fake = leaseFixture(consumer, runner, {}, { gateway, holdUntil: NOW + MINUTE });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const tuxler = await pool.fetch(
+    registerRequest(liveRecord({ ip: "198.51.100.80", port: 30_080, slot: "slot-a" })),
+  );
+  assert.equal(tuxler.status, 200);
+  const p2p = await pool.fetch(
+    registerRequest(p2pRecord("192.0.2.80", "198.51.100.81")),
+  );
+  assert.equal(p2p.status, 200);
+
+  const before = pool.snapshot();
+  assert.equal(before.counts.exits, 2);
+  assert.equal(before.counts.uniqueIps, 2);
+  assert.equal(before.counts.leasable, 2, "both sources count in Snapshot leasable");
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    // A source field is not part of consumer demand; it must not narrow supply.
+    JSON.stringify({ type: "demand", parallel: 2, country: "US", source: "tuxler" }),
+  );
+  const leases = sentLeases(consumer);
+  assert.equal(leases.length, 2, "both sources are offered under the same demand");
+  assert.deepEqual(
+    leases.map((lease) => lease.source).sort(),
+    ["p2p-residential", "tuxler"],
+  );
+  const after = pool.snapshot();
+  assert.equal(after.counts.leased, 2);
+  assert.equal(after.counts.leasable, 0);
+});
+
+test("country-filtered demand accepts a Tuxler Exit and a P2P Exit through the same filter", async () => {
+  const consumer = consumerSocket("consumer-mixed-country");
+  const runner = runnerSocket("slot-a");
+  const gateway = { host: "127.0.0.1", port: 41_000 };
+  const fake = leaseFixture(
+    consumer,
+    runner,
+    {},
+    { gateway, holdUntil: NOW + MINUTE, country: "any" },
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const tuxler = await pool.fetch(
+    registerRequest(liveRecord({ ip: "198.51.100.82", port: 30_082, slot: "slot-a" })),
+  );
+  assert.equal(tuxler.status, 200);
+  const p2p = await pool.fetch(
+    registerRequest(
+      p2pRecord("192.0.2.82", "198.51.100.83", {
+        country: "Germany",
+        requestedCountry: "DE",
+        relayCountryIso: "DE",
+        registryCountry: "DE",
+        probedCountry: "DE",
+      }),
+    ),
+  );
+  assert.equal(p2p.status, 200);
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1, country: "DE" }),
+  );
+  assert.deepEqual(sentLeases(consumer).map((lease) => lease.source), ["p2p-residential"]);
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 0, country: "DE" }),
+  );
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1, country: "US" }),
+  );
+  assert.deepEqual(
+    sentLeases(consumer).map((lease) => lease.source),
+    ["p2p-residential", "tuxler"],
+    "each source passes the same country and demand filters",
+  );
+});
+
+test("P2P register, lease and loss leave Tuxler changesSpent and allowance unchanged", async () => {
+  const consumer = consumerSocket("consumer-p2p-accounting");
+  const runner = runnerSocket("slot-a");
+  const gateway = { host: "127.0.0.1", port: 41_000 };
+  const fake = leaseFixture(
+    consumer,
+    runner,
+    {},
+    { gateway, holdUntil: NOW + MINUTE, changesSpent: 4, allowance: 6 },
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const slotAccounting = () => {
+    const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
+    return { changesSpent: slot?.changesSpent, allowance: slot?.allowance };
+  };
+  assert.deepEqual(slotAccounting(), { changesSpent: 4, allowance: 6 });
+
+  const registered = await pool.fetch(
+    registerRequest(p2pRecord("192.0.2.90", "198.51.100.90")),
+  );
+  assert.equal(registered.status, 200);
+  assert.deepEqual(slotAccounting(), { changesSpent: 4, allowance: 6 });
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  const [lease] = sentLeases(consumer);
+  assert.equal(lease?.source, "p2p-residential");
+  assert.deepEqual(slotAccounting(), { changesSpent: 4, allowance: 6 });
+
+  const removed = await pool.unregister(
+    "198.51.100.90",
+    1080,
+    "slot-a",
+    "p2p:socks5:192.0.2.90:1080",
+  );
+  assert.equal(removed, true);
+  assert.deepEqual(sentLosses(consumer), [{ id: lease?.id, reason: "unregistered" }]);
+  assert.deepEqual(slotAccounting(), { changesSpent: 4, allowance: 6 });
+});
+
+test("registering a P2P residential Exit is not a Tuxler root fresh-yield observation", async () => {
+  const consumer = consumerSocket("consumer-p2p-yield");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {});
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const p2p = await pool.fetch(
+    registerRequest(p2pRecord("192.0.2.91", "198.51.100.91", { depth: 0, via: [] })),
+  );
+  assert.equal(p2p.status, 200);
+  assert.deepEqual(fake.state().recentRootIps, [], "a P2P Exit is not a Tuxler root IP");
+  assert.deepEqual(
+    fake.state().rootYieldObservations,
+    [],
+    "a P2P Exit is not a Tuxler root yield observation",
+  );
+
+  // The same residential IP can still be a fresh Tuxler root in its own source.
+  const tuxler = await pool.fetch(
+    registerRequest(liveRecord({ ip: "198.51.100.91", port: 30_091, slot: "slot-a" })),
+  );
+  assert.equal(tuxler.status, 200);
+  const observations = fake.state().rootYieldObservations as Array<{
+    outcome?: string;
+  }>;
+  assert.equal(observations.at(-1)?.outcome, "fresh");
+  assert.ok(
+    (fake.state().recentRootIps as Array<{ ip?: string }>).some(
+      (entry) => entry.ip === "198.51.100.91",
+    ),
+  );
+});
+
 test("a P2P probe-failure unregister ends its Lease as dead while the proxy memory record remains", async () => {
   const consumer = consumerSocket("consumer-p2p-dead");
   const runner = runnerSocket("slot-a");

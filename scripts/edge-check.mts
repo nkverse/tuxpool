@@ -2265,11 +2265,20 @@ async function main(): Promise<void> {
       host: "proxy.example.test",
       port: p2pRecord.port,
     });
+    assert.ok(
+      sourceSnapshot.counts.leasable >= 2,
+      "mixed Tuxler and P2P live Exits both count as leasable supply",
+    );
+    const sourceSlotView = sourceSnapshot.slots.find((slot) => slot.slot === sourceSlot);
+    assert.equal(sourceSlotView?.changesSpent, 1, "P2P registration leaves changesSpent unchanged");
+    assert.equal(sourceSlotView?.allowance, 50, "P2P registration leaves allowance unchanged");
     ok("Snapshot Exits carry source, a legacy record defaults to tuxler, and P2P feed attribution is credential-free");
 
     const sourceConsumer = await consumerSocket();
     await waitFor(sourceConsumer.state, (m) => m.type === "hello", "source consumer hello");
-    sourceConsumer.ws.send(JSON.stringify({ type: "demand", parallel: 2, country: "US" }));
+    sourceConsumer.ws.send(
+      JSON.stringify({ type: "demand", parallel: 2, country: "US", source: "tuxler" }),
+    );
     const sourceLeases = await waitForLeases(sourceConsumer.state, 2, "source-labeled Leases");
     const sourceSnapshotWithLeases = await waitForSnapshot(
       (snapshot) =>
@@ -2315,6 +2324,19 @@ async function main(): Promise<void> {
       });
       assert.equal(verifiedTuxler?.lease, tuxlerMessage.id);
     }
+    const sourceSlotAfterLeases = sourceSnapshotWithLeases.slots.find(
+      (slot) => slot.slot === sourceSlot,
+    );
+    assert.equal(
+      sourceSlotAfterLeases?.changesSpent,
+      1,
+      "leasing a P2P Exit leaves Tuxler changesSpent unchanged",
+    );
+    assert.equal(
+      sourceSlotAfterLeases?.allowance,
+      50,
+      "leasing a P2P Exit leaves Tuxler allowance unchanged",
+    );
     ok("active Leases carry source and a namespaced P2P identity never collides with Tuxler in tokens or Lease keys");
 
     const removed = await api<{ removed: boolean }>("/v1/unregister", {
@@ -2333,6 +2355,19 @@ async function main(): Promise<void> {
         (record) => exitIdentity(record) === `${tuxlerRecord.ip}:${tuxlerRecord.port}`,
       ),
       "unregistering the P2P identity leaves the Tuxler Exit intact",
+    );
+    const sourceSlotAfterRemoval = afterP2pRemoval.slots.find(
+      (slot) => slot.slot === sourceSlot,
+    );
+    assert.equal(
+      sourceSlotAfterRemoval?.changesSpent,
+      1,
+      "losing a P2P Exit leaves Tuxler changesSpent unchanged",
+    );
+    assert.equal(
+      sourceSlotAfterRemoval?.allowance,
+      50,
+      "losing a P2P Exit leaves Tuxler allowance unchanged",
     );
     ok("unregister accepts a namespaced P2P identity and leaves the Tuxler ip:port record");
     sourceConsumer.ws.close();

@@ -1245,6 +1245,204 @@ test("rotation ends held P2P Exits with their namespaced identity", async () => 
   }
 });
 
+test("held P2P exits count in Runner reports, final result and demand-gated growth without touching Tuxler accounting", async () => {
+  const relay = await refillRelay();
+  const registry = new RecordingRegistry();
+  const inbox = new CommandInbox();
+  const reports: RunnerReport[] = [];
+  const client = exitFillClient([
+    exitFillRecord("socks5", "127.0.0.1", 24_001, {
+      username: "held-p2p-user",
+      password: "held-p2p-pass",
+    }),
+  ]);
+  const p2pRegistered = { value: false };
+  const register = registry.register.bind(registry);
+  registry.register = async (record: ExitRecord, now?: number) => {
+    const result = await register(record, now);
+    if (record.source === "p2p-residential") p2pRegistered.value = true;
+    return result;
+  };
+  const poolState = { demand: 0, leasable: 0, leased: 0 };
+  try {
+    const running = runSlot({
+      ...options(relay, {
+        roots: 1,
+        branch: 1,
+        branchFloor: 0,
+        demandDrivenGrowth: true,
+        holdMinutes: 0.1,
+        tickMs: 10,
+        probeIntervalMs: 0,
+        poolState,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 10 }),
+        exitFillPool: client.client,
+        exitFillEcho: async () => ({
+          kind: "ok",
+          ip: "198.51.100.200",
+          country: "US",
+        }),
+        exitFillLookup: lookupUsConsumer,
+        inbox,
+        log: () => {},
+        report: (report) => {
+          reports.push(report);
+          // Mirror the Pool snapshot's supply view from this Slot's report.
+          poolState.leasable = report.leasable;
+          if (p2pRegistered.value) poolState.demand = 2;
+        },
+      }),
+      slot: "local",
+      registry,
+    });
+
+    const sawP2pSupply = await waitUntil(
+      () =>
+        reports.some(
+          (report) =>
+            report.phase === "holding" &&
+            report.leasable === 2 &&
+            report.uniqueIps === 2 &&
+            report.changesSpent === 1,
+        ),
+      3_000,
+    );
+    const stopped = inbox.push(stopCommandRecord());
+    const result = await running;
+    assert.equal(await stopped, "stopped");
+    assert.equal(
+      sawP2pSupply,
+      true,
+      "a holding report counted the held P2P Exit as leasable supply",
+    );
+    assert.equal(
+      relay.stats().changeRequests,
+      1,
+      "demand met by the held P2P Exit bought no extra Tuxler exit",
+    );
+    assert.equal(result.reason, "stop-requested");
+    assert.equal(result.leasable, 2, "the final SlotResult counts both sources");
+    assert.equal(result.uniqueIps, 2, "the final SlotResult counts both source IPs");
+    assert.equal(result.changesSpent, 1, "only the Tuxler root spent a Change");
+    assert.equal(result.bucketDays.length, 1, "only the Tuxler home bucket has a day counter");
+    assert.equal(result.bucketDays[0]?.bucket, "203.0.113.9");
+    assert.equal(result.bucketDays[0]?.changesSpent, 1);
+    assert.equal(result.bucketDays[0]?.exitsAcquired, 1);
+    assert.ok(
+      reports.every(
+        (report) =>
+          report.changesSpent === 1 &&
+          report.allowance === 9 &&
+          JSON.stringify(report.bucketDays) === JSON.stringify(result.bucketDays),
+      ),
+      "P2P fill and registration leave changesSpent, allowance and bucketDays unchanged",
+    );
+    assert.equal(reports.at(-1)?.leasable, 2, "the final report carries both sources");
+    assert.equal(reports.at(-1)?.uniqueIps, 2);
+    assert.equal(
+      registry.unregistered.some((entry) => entry.identity === "p2p:socks5:127.0.0.1:24001"),
+      true,
+      "stopping the Slot ends the held P2P Exit",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("the Runner rotation shape gate counts held P2P Exits as leasable supply", async () => {
+  const relay = await refillRelay();
+  const registry = new RecordingRegistry();
+  const lines: string[] = [];
+  const client = exitFillClient([
+    exitFillRecord("socks5", "127.0.0.1", 24_002, {
+      username: "rotate-p2p-user",
+      password: "rotate-p2p-pass",
+    }),
+  ]);
+  try {
+    const result = await runSlot({
+      ...options(relay, {
+        roots: 1,
+        branch: 1,
+        rotateBelow: 3,
+        holdMinutes: 0.03,
+        tickMs: 40,
+        probeIntervalMs: 60_000,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+        exitFillPool: client.client,
+        exitFillEcho: async () => ({
+          kind: "ok",
+          ip: "198.51.100.201",
+          country: "US",
+        }),
+        exitFillLookup: lookupUsConsumer,
+        log: (line) => lines.push(line),
+      }),
+      slot: "local",
+      registry,
+    });
+
+    assert.equal(
+      result.reason,
+      "hold-complete",
+      "two Tuxler exits plus one P2P exit meet the rotation shape gate of three",
+    );
+    assert.equal(lines.some((line) => line.startsWith("rotate:")), false);
+    assert.equal(result.leasable, 3, "both Tuxler and P2P supply count");
+    assert.equal(result.uniqueIps, 3);
+    assert.equal(result.changesSpent, 2, "the Tuxler root and child spent the only Changes");
+    assert.equal(
+      result.bucketDays.reduce((total, counter) => total + counter.changesSpent, 0),
+      2,
+      "P2P supply adds no bucket-day spend",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("exit-fill never bypasses the spent-bucket gate or changes Tuxler accounting", async () => {
+  const relay = await refillRelay();
+  const registry = new RecordingRegistry();
+  const client = exitFillClient([
+    exitFillRecord("socks5", "127.0.0.1", 24_003, {
+      username: "spent-p2p-user",
+      password: "spent-p2p-pass",
+    }),
+  ]);
+  try {
+    const result = await runSlot({
+      ...options(relay, {
+        holdMinutes: 0.02,
+        tickMs: 5,
+        probeIntervalMs: 0,
+        bucketReader: async () => ({ ...idleBucket(), changesUsed: 1, changesLimit: 10 }),
+        exitFillPool: client.client,
+        exitFillEcho: async () => ({
+          kind: "ok",
+          ip: "198.51.100.202",
+          country: "US",
+        }),
+        exitFillLookup: lookupUsConsumer,
+        log: () => {},
+      }),
+      slot: "local",
+      registry,
+    });
+
+    assert.equal(result.reason, "egress-ip-reused");
+    assert.equal(result.recycle, true);
+    assert.equal(relay.stats().changeRequests, 0, "a spent bucket spends no Tuxler Change");
+    assert.equal(client.egressKeys.length, 0, "exit-fill never ran for a spent bucket");
+    assert.equal(registry.registered.length, 0, "no P2P Exit registered");
+    assert.equal(result.leasable, 0);
+    assert.equal(result.changesSpent, 0);
+    assert.deepEqual(result.bucketDays, []);
+  } finally {
+    await relay.close();
+  }
+});
+
 test("a P2P Exit survives one probe failure then dies, ends dead, leaves the dial map and refills while holding", async () => {
   const relay = await refillRelay();
   const registry = new RecordingRegistry();

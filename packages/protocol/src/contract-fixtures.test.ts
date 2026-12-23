@@ -26,6 +26,13 @@ const fixtures = JSON.parse(
   readFileSync(new URL("./fixtures/contract.json", import.meta.url), "utf8"),
 ) as ContractFixtures;
 
+test("the consumer demand fixture has no source field, so a consumer cannot filter by source", () => {
+  const message: ClientMessage = fixtures.demand;
+  assert.equal(message.type, "demand");
+  assert.deepEqual(Object.keys(message).sort(), ["country", "parallel", "type"]);
+  assert.equal("source" in message, false);
+});
+
 test("the rich runner-report fixture carries supply, spawn and quota fields", () => {
   const message: ClientMessage = fixtures.runnerReport;
   assert.equal(message.type, "report");

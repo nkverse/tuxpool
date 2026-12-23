@@ -179,6 +179,63 @@ test("an Exit whose proxy key is excluded is not leased or counted, and clears w
   );
 });
 
+test("allocation tie-break is source-neutral and never orders by the P2P identity prefix", () => {
+  const slots = [slot({ slot: "slot-a" })];
+  const p2pLowerIp = exit({
+    ip: "198.51.100.1",
+    port: 1080,
+    slot: "slot-a",
+    source: "p2p-residential",
+    protocol: "socks5",
+    host: "192.0.2.10",
+    firstSeen: NOW,
+  });
+  const tuxlerHigherIp = exit({
+    ip: "198.51.100.2",
+    port: 30_001,
+    slot: "slot-a",
+    firstSeen: NOW,
+  });
+  const first = allocateLeases({
+    leases: [],
+    exits: [tuxlerHigherIp, p2pLowerIp],
+    slots,
+    demands: [demand("consumer-1", 1)],
+    reserved: [],
+    now: NOW,
+  });
+  assert.deepEqual(
+    keys(first),
+    ["p2p:socks5:192.0.2.10:1080"],
+    "the lower exit IP wins the tie whether its source is Tuxler or P2P",
+  );
+
+  const tuxlerLowerIp = exit({
+    ip: "198.51.100.1",
+    port: 30_001,
+    slot: "slot-a",
+    firstSeen: NOW,
+  });
+  const p2pHigherIp = exit({
+    ip: "198.51.100.2",
+    port: 1080,
+    slot: "slot-a",
+    source: "p2p-residential",
+    protocol: "socks5",
+    host: "192.0.2.10",
+    firstSeen: NOW,
+  });
+  const second = allocateLeases({
+    leases: [],
+    exits: [p2pHigherIp, tuxlerLowerIp],
+    slots,
+    demands: [demand("consumer-1", 1)],
+    reserved: [],
+    now: NOW,
+  });
+  assert.deepEqual(keys(second), ["198.51.100.1:30001"]);
+});
+
 test("a demand of three receives at most three Leases from five live Exits", () => {
   const exits = Array.from({ length: 5 }, (_, index) =>
     exit({ ip: `198.51.100.${index + 1}`, port: 30_000 + index, slot: "slot-a" }),

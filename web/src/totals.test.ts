@@ -123,6 +123,88 @@ test("source lifetime rows show both sources' live counts and average observed l
   );
 });
 
+test("mixed Tuxler and P2P Exits supply the headline leasable total while changes stay Tuxler-only", () => {
+  const base = snapshot();
+  const totals = computeTotals(
+    snapshot({
+      exits: [
+        {
+          ip: "198.51.100.1",
+          relayHost: "server1.ipsharkk.com",
+          port: 30_001,
+          depth: 0,
+          via: [],
+          country: "United States",
+          city: null,
+          slot: "slot-a",
+          source: "tuxler",
+          bucket: "203.0.113.9",
+          live: true,
+          firstSeen: 1,
+          lastSeen: 1,
+        },
+        {
+          ip: "198.51.100.2",
+          relayHost: null,
+          port: 1080,
+          depth: 0,
+          via: [],
+          country: "United States",
+          city: null,
+          slot: "slot-a",
+          source: "p2p-residential",
+          feed: "stormsia",
+          protocol: "socks5",
+          host: "192.0.2.10",
+          bucket: "203.0.113.9",
+          live: true,
+          firstSeen: 2,
+          lastSeen: 2,
+        },
+      ],
+      slots: [
+        {
+          slot: "slot-a",
+          desired: "running",
+          bucket: "203.0.113.9",
+          country: "US",
+          connected: true,
+          leasable: 2,
+          uniqueIps: 2,
+          changesSpent: 3,
+          allowance: 7,
+          runId: null,
+          gateway: { host: "127.0.0.1", port: 41_000 },
+          holdUntil: null,
+          connectedAt: 1,
+          lastSeen: 1,
+          runtime: "holding",
+          runtimeLabel: "holding",
+          runtimeTone: "success",
+          runtimeSince: 1,
+          runtimeDeadlineMs: null,
+          runtimeDeadlineAt: null,
+          actions: [],
+        },
+      ],
+      counts: {
+        ...base.counts,
+        exits: 2,
+        uniqueIps: 2,
+        leasable: 2,
+        slots: 1,
+        connectedSlots: 1,
+      },
+    }),
+  );
+
+  assert.equal(totals.exits, 2);
+  assert.equal(totals.uniqueIps, 2);
+  assert.equal(totals.leasable, 2, "both sources count in the Cockpit supply total");
+  assert.equal(totals.changesSpent, 3, "changes spent stay Tuxler-only");
+  assert.equal(totals.allowanceLeft, 7);
+});
+
 test("a partial bySource fills the missing source with zero defaults", () => {
   const totals = computeTotals(
     snapshot({
