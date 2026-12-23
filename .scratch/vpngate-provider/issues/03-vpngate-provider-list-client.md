@@ -4,11 +4,17 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Checks:** `npm test`
 
-- [ ] A valid CSV with preamble and header yields deduplicated nodes carrying hostname, address, score, ping, speed, country and decoded OpenVPN configuration; malformed rows and undecodable configs are dropped without discarding valid rows.
-- [ ] A failed or malformed fetch returns the last good list when one exists and an empty list when none exists, with the outcome observable to the caller.
-- [ ] US ranking follows score descending, ping ascending, uptime descending, hostname ascending, and every tie-break is covered by fixtures.
-- [ ] The provider tests run without network access through the injected fetch seam.
+- [x] A valid CSV with preamble and header yields deduplicated nodes carrying hostname, address, score, ping, speed, country and decoded OpenVPN configuration; malformed rows and undecodable configs are dropped without discarding valid rows.
+- [x] A failed or malformed fetch returns the last good list when one exists and an empty list when none exists, with the outcome observable to the caller.
+- [x] US ranking follows score descending, ping ascending, uptime descending, hostname ascending, and every tie-break is covered by fixtures.
+- [x] The provider tests run without network access through the injected fetch seam.
+
+## Comments
+
+- Branch: `vpngate/03-vpngate-provider-list-client`
+- Commit: `77b7d898` (provider client, CSV parsing, ranking and tests)
+- Checks: `npm test` passed, `npm run lint` passed, `npm run check:issues` passed.
