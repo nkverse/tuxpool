@@ -28,6 +28,7 @@ function exit(over: Partial<ExitRecord> = {}): ExitRecord {
     slot: "slot-0",
     bucket: "203.0.113.9",
     live: true,
+    source: "tuxler",
     firstSeen: 1_000,
     lastSeen: 1_000,
     ...over,
@@ -194,6 +195,28 @@ test("unregister posts ip, port and slot and decodes the removed flag", async ()
     port: 30_000,
     slot: "slot-2",
     now: 9_000,
+  });
+});
+
+test("unregister sends an optional namespaced identity when provided", async () => {
+  const server = createServer(() => json({ removed: true }));
+  const registry = registryOn(server);
+
+  assert.equal(
+    await registry.unregister(
+      "7.7.7.7",
+      30_000,
+      "slot-2",
+      undefined,
+      "p2p:socks5:proxy.example.test:30000",
+    ),
+    true,
+  );
+  assert.deepEqual(server.calls[0].body, {
+    ip: "7.7.7.7",
+    port: 30_000,
+    slot: "slot-2",
+    identity: "p2p:socks5:proxy.example.test:30000",
   });
 });
 

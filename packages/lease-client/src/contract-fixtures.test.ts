@@ -142,6 +142,43 @@ test("the lease fixture is yielded unchanged with a session for its gateway", as
   }
 });
 
+test("a Lease with an additive source and feed is yielded with them preserved", async () => {
+  const { client, socket } = await connectWithFixtureDemand();
+  try {
+    if (fixtures.lease.type !== "lease") throw new Error("lease fixture shape");
+    socket.receive({
+      type: "lease",
+      lease: {
+        ...fixtures.lease.lease,
+        source: "p2p-residential",
+        feed: "stormsia",
+      },
+    });
+    const result = await client.next(50);
+    assert.equal(result.kind, "lease");
+    if (result.kind !== "lease") return;
+    assert.equal(result.lease.source, "p2p-residential");
+    assert.equal(result.lease.feed, "stormsia");
+    assert.equal(result.session.lease.source, "p2p-residential");
+  } finally {
+    client.close();
+  }
+});
+
+test("a legacy Lease without source still decodes and stays unchanged", async () => {
+  const { client, socket } = await connectWithFixtureDemand();
+  try {
+    socket.receive(fixtures.lease);
+    const result = await client.next(50);
+    assert.equal(result.kind, "lease");
+    if (result.kind !== "lease") return;
+    assert.equal("source" in result.lease, false);
+    assert.equal("feed" in result.lease, false);
+  } finally {
+    client.close();
+  }
+});
+
 test("the lease-lost fixture is yielded as the terminal loss for that lease", async () => {
   const { client, socket } = await connectWithFixtureDemand();
   try {

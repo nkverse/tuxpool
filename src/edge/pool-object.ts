@@ -76,6 +76,7 @@ import type {
   LeaseLostReason,
   LeaseView,
   PoolSnapshot,
+  ProxyProtocol,
   RunnerMinutesQuotaView,
   RunnerReport,
   RuntimeState,
@@ -90,11 +91,15 @@ import {
   LEASE_TOKEN_VERSION,
   PROTOCOL_VERSION,
   SNAPSHOT_SCHEMA,
+  exitIdentity,
+  isExitSource,
+  isProxyProtocol,
   isRuntimeState,
   normaliseDeadlineScale,
   runtimeDeadlineMs,
   runtimePresentation,
   signLeaseToken,
+  type ExitSource,
 } from "../pool/protocol.ts";
 import {
   MAX_CONSUMER_PARALLEL,
@@ -102,7 +107,6 @@ import {
   allocateLeases,
   clampParallel,
   countLeasable,
-  exitKey,
   readMaxConsumerParallel,
   surplusLeaseIds,
   type LeaseAssignment,
@@ -351,8 +355,7 @@ const emptyState = (): StoredState => ({
 /** Hard bound on the recent-IP history; the window prunes by age first. */
 const MAX_RECENT_ROOT_IPS = 500;
 
-const recordKey = (record: Pick<ExitRecord, "ip" | "port">): string =>
-  `${record.ip}:${record.port}`;
+const recordKey = (record: ExitRecord): string => exitIdentity(record);
 
 const json = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), {
@@ -1074,19 +1077,40 @@ export class PoolObject implements DurableObject {
   }
 
   private async handleUnregister(body: unknown): Promise<Response> {
-    const input = (body ?? {}) as { ip?: unknown; port?: unknown; slot?: unknown };
+    const input = (body ?? {}) as {
+      ip?: unknown;
+      port?: unknown;
+      slot?: unknown;
+      identity?: unknown;
+    };
     if (typeof input.ip !== "string" || input.ip === "") return fail("ip required");
     if (typeof input.port !== "number" || !Number.isInteger(input.port)) {
       return fail("port required");
     }
     if (typeof input.slot !== "string" || input.slot === "") return fail("slot required");
-    const removed = await this.unregister(input.ip, input.port, input.slot);
+    if (
+      input.identity !== undefined &&
+      (typeof input.identity !== "string" || input.identity === "")
+    ) {
+      return fail("identity must be a non-empty string");
+    }
+    const removed = await this.unregister(
+      input.ip,
+      input.port,
+      input.slot,
+      input.identity as string | undefined,
+    );
     return json({ removed });
   }
 
   /** Only the slot holding the exit may remove it, so a loser cannot delete a win. */
-  async unregister(ip: string, port: number, slot: string): Promise<boolean> {
-    const key = `${ip}:${port}`;
+  async unregister(
+    ip: string,
+    port: number,
+    slot: string,
+    identity?: string,
+  ): Promise<boolean> {
+    const key = identity ?? `${ip}:${port}`;
     const record = this.state.exits[key];
     if (record === undefined || record.slot !== slot) return false;
     delete this.state.exits[key];
@@ -2276,7 +2300,7 @@ export class PoolObject implements DurableObject {
       now,
     });
 
-    const reserved = assignments.map((assignment) => exitKey(assignment.exit));
+    const reserved = assignments.map((assignment) => exitIdentity(assignment.exit));
     for (const key of reserved) this.reservedExits.add(key);
 
     const ready: Array<{ lease: Lease; stored: StoredLease; socket: WebSocket }> = [];
@@ -2286,7 +2310,7 @@ export class PoolObject implements DurableObject {
         if (demand === undefined) continue;
         const id = crypto.randomUUID();
         const expiresAt = assignment.expiresAt;
-        const exit = exitKey(assignment.exit);
+        const exit = exitIdentity(assignment.exit);
         let password: string;
         try {
           password = await signLeaseToken(secret, {
@@ -2320,6 +2344,8 @@ export class PoolObject implements DurableObject {
           this.reservedExits.delete(exit);
           continue;
         }
+        const source: ExitSource = assignment.exit.source ?? "tuxler";
+        const feed = assignment.exit.feed ?? null;
         const lease: Lease = {
           id,
           slot: assignment.exit.slot,
@@ -2328,6 +2354,8 @@ export class PoolObject implements DurableObject {
           username: id,
           password,
           country: assignment.exit.country,
+          source,
+          ...(feed === null ? {} : { feed }),
           issuedAt: now,
           expiresAt,
         };
@@ -3043,6 +3071,8 @@ function toLeaseView(lease: StoredLease): LeaseView {
     gateway: lease.gateway,
     username: lease.username,
     country: lease.country,
+    source: lease.source ?? "tuxler",
+    ...(lease.feed === undefined || lease.feed === null ? {} : { feed: lease.feed }),
     issuedAt: lease.issuedAt,
     expiresAt: lease.expiresAt,
     consumer: lease.consumer,
@@ -3082,6 +3112,8 @@ function readStoredLease(value: unknown): StoredLease | null {
       ? record.issuedExpiresAt
       : record.expiresAt;
   const country = typeof record.country === "string" ? record.country : null;
+  const source: ExitSource = isExitSource(record.source) ? record.source : "tuxler";
+  const feed = typeof record.feed === "string" && record.feed !== "" ? record.feed : null;
   return {
     id,
     slot,
@@ -3091,6 +3123,8 @@ function readStoredLease(value: unknown): StoredLease | null {
     username: id,
     password,
     country,
+    source,
+    ...(feed === null ? {} : { feed }),
     issuedAt: record.issuedAt,
     expiresAt: record.expiresAt,
     issuedExpiresAt,
@@ -3296,6 +3330,15 @@ function readStoredConfig(value: unknown): PoolConfig | null {
   });
 }
 
+/** A feed or host token that is safe to publish: no credentials, whitespace or URL shape. */
+function credentialFreeToken(value: unknown, max = 120): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (trimmed === "" || trimmed.length > max) return null;
+  if (/[\s/@\\]/.test(trimmed)) return null;
+  return trimmed;
+}
+
 /** Validate a record at the boundary; storage must never hold a malformed exit. */
 function parseRecord(value: unknown): ExitRecord | Response {
   if (value === null || typeof value !== "object") return fail("record required");
@@ -3308,27 +3351,14 @@ function parseRecord(value: unknown): ExitRecord | Response {
     return fail("record.port must be a positive integer");
   }
   if (typeof slot !== "string" || slot === "") return fail("record.slot required");
-  // A consumer dials `(relayHost, port)`; `ip` is only the egress identity, so a
-  // record without a host could never be leased and must be refused, not stored.
-  const relayHost = record.relayHost;
-  if (typeof relayHost !== "string" || relayHost.trim() === "") {
-    return fail("record.relayHost required");
+  if (record.source !== undefined && !isExitSource(record.source)) {
+    return fail("record.source must be tuxler or p2p-residential");
   }
-  const depth = record.depth;
-  if (typeof depth !== "number" || !Number.isInteger(depth) || depth < 0) {
-    return fail("record.depth must be a non-negative integer");
-  }
-  // A root is dialled directly; a child is only reachable through its parent, so
-  // its record must carry the chain. Without it the address is not dialable.
-  const via = depth === 0 ? [] : readVia(record.via);
-  if (via === null) return fail("record.via required for a child exit");
+  const source: ExitSource = record.source === undefined ? "tuxler" : record.source;
   const firstSeen = typeof record.firstSeen === "number" ? record.firstSeen : Date.now();
-  return {
+  const base = {
     ip,
-    relayHost,
     port,
-    depth,
-    via,
     country: typeof record.country === "string" ? record.country : null,
     city: typeof record.city === "string" ? record.city : null,
     slot,
@@ -3350,22 +3380,101 @@ function parseRecord(value: unknown): ExitRecord | Response {
     firstSeen,
     lastSeen: typeof record.lastSeen === "number" ? record.lastSeen : firstSeen,
   };
+  if (source === "p2p-residential") {
+    const protocol = record.protocol;
+    if (!isProxyProtocol(protocol)) {
+      return fail("record.protocol must be socks5 or http for a p2p-residential exit");
+    }
+    const host = credentialFreeToken(record.host);
+    if (host === null) {
+      return fail("record.host must be a credential-free host for a p2p-residential exit");
+    }
+    let feed: string | null = null;
+    if (record.feed !== undefined && record.feed !== null) {
+      feed = credentialFreeToken(record.feed, 64);
+      if (feed === null) return fail("record.feed must be a credential-free name");
+    }
+    const depth =
+      record.depth === undefined || record.depth === null
+        ? null
+        : typeof record.depth === "number" && Number.isInteger(record.depth) && record.depth >= 0
+          ? record.depth
+          : null;
+    if (record.depth !== undefined && record.depth !== null && depth === null) {
+      return fail("record.depth must be a non-negative integer");
+    }
+    const relayHost = credentialFreeToken(record.relayHost, 255);
+    const via = Array.isArray(record.via) ? readVia(record.via) : [];
+    if (via === null) return fail("record.via malformed for a p2p-residential exit");
+    return {
+      ...base,
+      source,
+      feed,
+      protocol,
+      host,
+      relayHost,
+      depth,
+      via,
+    };
+  }
+  // A consumer dials `(relayHost, port)`; `ip` is only the egress identity, so a
+  // record without a host could never be leased and must be refused, not stored.
+  const relayHost = record.relayHost;
+  if (typeof relayHost !== "string" || relayHost.trim() === "") {
+    return fail("record.relayHost required");
+  }
+  const depth = record.depth;
+  if (typeof depth !== "number" || !Number.isInteger(depth) || depth < 0) {
+    return fail("record.depth must be a non-negative integer");
+  }
+  // A root is dialled directly; a child is only reachable through its parent, so
+  // its record must carry the chain. Without it the address is not dialable.
+  const via = depth === 0 ? [] : readVia(record.via);
+  if (via === null) return fail("record.via required for a child exit");
+  return {
+    ...base,
+    source,
+    relayHost,
+    depth,
+    via,
+  };
 }
 
 /** Fill the addressing and probe fields an older stored record never had. */
 function normaliseStoredRecord(record: Partial<ExitRecord>): ExitRecord {
+  const source: ExitSource = isExitSource(record.source) ? record.source : "tuxler";
   const relayHost = storedRelayHost(record.relayHost);
   const depth = storedDepth(record.depth);
   const via = storedVia(record.via);
+  const port = record.port ?? 0;
+  const p2p =
+    source === "p2p-residential"
+      ? {
+          feed:
+            typeof record.feed === "string" && credentialFreeToken(record.feed, 64) !== null
+              ? credentialFreeToken(record.feed, 64)
+              : null,
+          protocol: isProxyProtocol(record.protocol) ? record.protocol : undefined,
+          host: credentialFreeToken(record.host, 255),
+        }
+      : null;
   return {
     ip: record.ip ?? "",
     relayHost,
-    port: record.port ?? 0,
+    port,
     depth,
     via,
     country: record.country ?? null,
     city: record.city ?? null,
     slot: record.slot ?? "",
+    source,
+    ...(p2p === null
+      ? {}
+      : {
+          feed: p2p.feed,
+          ...(p2p.protocol === undefined ? {} : { protocol: p2p.protocol as ProxyProtocol }),
+          host: p2p.host,
+        }),
     bucket: record.bucket ?? null,
     live: record.live === true,
     requestedCountry: record.requestedCountry ?? null,
@@ -3375,8 +3484,18 @@ function normaliseStoredRecord(record: Partial<ExitRecord>): ExitRecord {
     probedIp: record.probedIp ?? null,
     // A record written before the relay host existed cannot be dialled, so its
     // probe evidence is stale by construction: it loads unverified and stays
-    // out of the live list until it is registered again with addressing.
-    probeOk: isDialable({ relayHost, depth, via }) && record.probeOk === true,
+    // out of the live list until it is registered again with addressing. A P2P
+    // Exit is dialable from its own protocol and host instead.
+    probeOk:
+      isDialable({
+        source,
+        relayHost,
+        depth,
+        via,
+        port,
+        protocol: p2p?.protocol,
+        host: p2p?.host,
+      }) && record.probeOk === true,
     lastProbeAt: typeof record.lastProbeAt === "number" ? record.lastProbeAt : null,
     probeExpiresAt:
       typeof record.probeExpiresAt === "number" ? record.probeExpiresAt : null,
@@ -3631,7 +3750,20 @@ function storedVia(value: RelayHop[] | null | undefined): RelayHop[] | null {
  * residential egress identity; `(relayHost, port)` is the address, `depth` says
  * whether it is a root or a child, and a child also needs its parent chain.
  */
-function isDialable(record: Pick<ExitRecord, "relayHost" | "depth" | "via">): boolean {
+function isDialable(
+  record: Pick<
+    ExitRecord,
+    "source" | "relayHost" | "depth" | "via" | "port" | "protocol" | "host"
+  >,
+): boolean {
+  if (record.source === "p2p-residential") {
+    return (
+      isProxyProtocol(record.protocol) &&
+      credentialFreeToken(record.host, 255) !== null &&
+      typeof record.port === "number" &&
+      record.port > 0
+    );
+  }
   const host = storedRelayHost(record.relayHost);
   const depth = storedDepth(record.depth);
   if (host === null || depth === null) return false;
@@ -3645,7 +3777,18 @@ function isDialable(record: Pick<ExitRecord, "relayHost" | "depth" | "via">): bo
  * has not expired.
  */
 function isEffectivelyLive(
-  record: Pick<ExitRecord, "probeOk" | "probeExpiresAt" | "relayHost" | "depth" | "via">,
+  record: Pick<
+    ExitRecord,
+    | "source"
+    | "probeOk"
+    | "probeExpiresAt"
+    | "relayHost"
+    | "depth"
+    | "via"
+    | "port"
+    | "protocol"
+    | "host"
+  >,
   now: number,
 ): boolean {
   return (

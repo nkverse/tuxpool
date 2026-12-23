@@ -26,7 +26,7 @@ export const PROTOCOL_VERSION = 1;
  * release can prove the live object is running the code just deployed, instead
  * of an old instance kept alive by its sockets.
  */
-export const SNAPSHOT_SCHEMA = 8;
+export const SNAPSHOT_SCHEMA = 9;
 
 export type { RuntimeState, SlotIntent } from "./deadlines.ts";
 export {
@@ -67,6 +67,82 @@ export interface GatewayAddress {
   port: number;
 }
 
+/** Where an Exit came from. Consumers see it read-only. */
+export type ExitSource = "tuxler" | "p2p-residential";
+
+/** The upstream dial protocol of a `p2p-residential` Exit. */
+export type ProxyProtocol = "socks5" | "http";
+
+export function isExitSource(value: unknown): value is ExitSource {
+  return value === "tuxler" || value === "p2p-residential";
+}
+
+export function isProxyProtocol(value: unknown): value is ProxyProtocol {
+  return value === "socks5" || value === "http";
+}
+
+/** A parsed, credential-free Exit identity. */
+export interface ParsedExitIdentity {
+  source: ExitSource;
+  /** Null for a Tuxler `ip:port` identity; the upstream protocol for P2P. */
+  protocol: ProxyProtocol | null;
+  host: string;
+  port: number;
+}
+
+function validIdentityHost(host: string): boolean {
+  return host !== "" && !/[\s/@]/.test(host) && /^[A-Za-z0-9._:-]+$/.test(host);
+}
+
+function readIdentityPort(text: string): number | null {
+  if (!/^\d+$/.test(text)) return null;
+  const port = Number(text);
+  return Number.isInteger(port) && port >= 1 && port <= 65_535 ? port : null;
+}
+
+/**
+ * The credential-free identity used everywhere an Exit key is needed. A Tuxler
+ * Exit keeps `ip:port`; a P2P residential Exit is namespaced as
+ * `p2p:<protocol>:<host>:<port>` so it can never collide with a Tuxler key.
+ */
+export function exitIdentity(
+  record: Pick<ExitRecord, "ip" | "port" | "source" | "protocol" | "host">,
+): string {
+  if (record.source === "p2p-residential") {
+    const protocol = isProxyProtocol(record.protocol) ? record.protocol : "socks5";
+    const host = record.host !== null && record.host !== undefined && record.host.trim() !== ""
+      ? record.host.trim()
+      : record.ip;
+    return `p2p:${protocol}:${host}:${record.port}`;
+  }
+  return `${record.ip}:${record.port}`;
+}
+
+/** Parse a credential-free Exit identity; malformed or credential-bearing text is rejected. */
+export function parseExitIdentity(identity: string): ParsedExitIdentity | null {
+  if (typeof identity !== "string" || identity === "" || /[\s/@]/.test(identity)) return null;
+  if (identity.startsWith("p2p:")) {
+    const rest = identity.slice("p2p:".length);
+    const first = rest.indexOf(":");
+    const last = rest.lastIndexOf(":");
+    if (first <= 0 || last <= first) return null;
+    const protocol = rest.slice(0, first);
+    if (!isProxyProtocol(protocol)) return null;
+    const host = rest.slice(first + 1, last);
+    if (!validIdentityHost(host)) return null;
+    const port = readIdentityPort(rest.slice(last + 1));
+    if (port === null) return null;
+    return { source: "p2p-residential", protocol, host, port };
+  }
+  const last = identity.lastIndexOf(":");
+  if (last <= 0) return null;
+  const host = identity.slice(0, last);
+  if (!validIdentityHost(host)) return null;
+  const port = readIdentityPort(identity.slice(last + 1));
+  if (port === null) return null;
+  return { source: "tuxler", protocol: null, host, port };
+}
+
 /**
  * One Exit reserved for one consumer until release, loss, or expiry. The Pool
  * never re-points an active Lease at a different Exit.
@@ -88,6 +164,10 @@ export interface Lease {
   password: string;
   /** The Exit's country, or null when the Slot did not say. */
   country: string | null;
+  /** The Exit's source label, read-only for consumers. */
+  source: ExitSource;
+  /** The free-feed name for a P2P Exit, secondary attribution only. */
+  feed?: string | null;
   issuedAt: number;
   /** The earlier of the Exit's rotation deadline and the lease ceiling. */
   expiresAt: number;
@@ -95,7 +175,8 @@ export interface Lease {
 
 /**
  * A Lease as the snapshot publishes it: no credential, plus its consumer and the
- * private registry key `ip:port` the cockpit joins its rows on.
+ * private credential-free Exit identity (`ip:port` or `p2p:<protocol>:<host>:<port>`)
+ * the cockpit joins its rows on.
  */
 export type LeaseView = Omit<Lease, "password"> & { consumer: string; exit: string };
 
@@ -142,6 +223,14 @@ export interface ExitRecord {
   city: string | null;
   /** The slot (or runner) that holds it, e.g. `slot-3`. */
   slot: string;
+  /** Where the Exit came from; legacy records without it load as `tuxler`. */
+  source: ExitSource;
+  /** Free-feed registry name for a P2P Exit; never holds credentials. */
+  feed?: string | null;
+  /** Upstream proxy protocol for a P2P Exit. */
+  protocol?: ProxyProtocol;
+  /** Upstream proxy host for a P2P Exit; the identity never includes credentials. */
+  host?: string | null;
   /** The runner's own egress IP — its bucket. */
   bucket: string | null;
   /**
@@ -320,8 +409,11 @@ export type ProxyVerdict =
 export interface ProxyRecordView {
   /** Credential-free identity: `protocol:host:port`. */
   key: string;
+  /** Feed or verdict attribution; not the Exit source vocabulary. */
   source: string | null;
-  protocol: "socks5" | "http";
+  /** The Exit source this proxy was observed as, or null when never registered as one. */
+  exitSource: ExitSource | null;
+  protocol: ProxyProtocol;
   host: string;
   port: number;
   country: string | null;

@@ -7,7 +7,13 @@
  * it is live, its Slot is connected, reported a Gateway, is not draining, and
  * has hold time left, no active Lease holds it, and its country matches.
  */
-import type { ExitRecord, GatewayAddress, LeaseView, SlotView } from "../pool/protocol.ts";
+import {
+  exitIdentity,
+  type ExitRecord,
+  type GatewayAddress,
+  type LeaseView,
+  type SlotView,
+} from "../pool/protocol.ts";
 
 /** The most work one consumer may ask the Pool to run in parallel, by default. */
 export const MAX_CONSUMER_PARALLEL = 64;
@@ -104,7 +110,7 @@ export function countLeasable(input: LeasableInput): number {
   const used = new Set(
     input.leases.filter((lease) => lease.expiresAt > now).map((lease) => lease.exit),
   );
-  return offerableExits(input).filter((record) => !used.has(exitKey(record))).length;
+  return offerableExits(input).filter((record) => !used.has(exitIdentity(record))).length;
 }
 
 /**
@@ -155,8 +161,7 @@ export function allocateLeases(input: LeaseAllocationInput): LeaseAssignment[] {
   const exits = offerableExits(input, slots).sort(
     (left, right) =>
       left.firstSeen - right.firstSeen ||
-      left.ip.localeCompare(right.ip) ||
-      left.port - right.port,
+      exitIdentity(left).localeCompare(exitIdentity(right)),
   );
 
   const pending = input.demands
@@ -175,14 +180,14 @@ export function allocateLeases(input: LeaseAllocationInput): LeaseAssignment[] {
       if (entry.remaining <= 0) continue;
       const record = exits.find(
         (candidate) =>
-          !used.has(exitKey(candidate)) &&
+          !used.has(exitIdentity(candidate)) &&
           countryMatches(candidate, entry.country) &&
-          !(input.suppressedExits?.get(entry.consumer)?.has(exitKey(candidate)) ?? false),
+          !(input.suppressedExits?.get(entry.consumer)?.has(exitIdentity(candidate)) ?? false),
       );
       if (record === undefined) continue;
       const slot = slots.get(record.slot);
       if (slot === undefined || slot.gateway === null) continue;
-      used.add(exitKey(record));
+      used.add(exitIdentity(record));
       entry.remaining -= 1;
       assignments.push({
         consumer: entry.consumer,
@@ -194,11 +199,6 @@ export function allocateLeases(input: LeaseAllocationInput): LeaseAssignment[] {
     }
   }
   return assignments;
-}
-
-/** The registry key for an Exit; one Lease per key. */
-export function exitKey(record: Pick<ExitRecord, "ip" | "port">): string {
-  return `${record.ip}:${record.port}`;
 }
 
 /** Every Exit the allocator would consider now, without the per-Lease filter. */

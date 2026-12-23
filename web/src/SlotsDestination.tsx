@@ -18,6 +18,7 @@ export function SlotsDestination({
   return (
     <SlotTable
       slots={snapshot.slots}
+      exits={snapshot.exits}
       configSlots={snapshot.config.slots}
       repo={snapshot.repo}
       now={snapshot.now}

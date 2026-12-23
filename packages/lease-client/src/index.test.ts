@@ -183,6 +183,7 @@ function lease(over: Partial<Lease> = {}): Lease {
     username: "lease-1",
     password: "signed-token",
     country: "US",
+    source: "tuxler",
     issuedAt: 1_000,
     expiresAt: 61_000,
     ...over,

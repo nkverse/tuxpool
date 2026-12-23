@@ -5,13 +5,16 @@
  * only inside the Durable Object's stored record and are returned only to the
  * authenticated sweep endpoint; snapshots, summaries and logs never see them.
  */
-import type {
-  ProxyCandidateRecord,
-  ProxyHealthSummary,
-  ProxyRecordView,
-  ProxySettings,
-  ProxyStatus,
-  ProxyVerdict,
+import {
+  isExitSource,
+  type ExitSource,
+  type ProxyCandidateRecord,
+  type ProxyHealthSummary,
+  type ProxyProtocol,
+  type ProxyRecordView,
+  type ProxySettings,
+  type ProxyStatus,
+  type ProxyVerdict,
 } from "@tuxpool/protocol";
 
 const PROXY_VERDICTS: readonly ProxyVerdict[] = [
@@ -27,8 +30,11 @@ const PROXY_VERDICTS: readonly ProxyVerdict[] = [
 
 export interface StoredProxyRecord {
   key: string;
+  /** Feed or verdict attribution; not the Exit source vocabulary. */
   source: string | null;
-  protocol: "socks5" | "http";
+  /** The Exit source this proxy was observed as, or null. */
+  exitSource: ExitSource | null;
+  protocol: ProxyProtocol;
   host: string;
   port: number;
   username?: string;
@@ -47,13 +53,14 @@ export interface StoredProxyRecord {
 
 export interface ProxyVerdictInput {
   key: string;
-  protocol: "socks5" | "http";
+  protocol: ProxyProtocol;
   host: string;
   port: number;
   verdict: ProxyVerdict;
   username?: string;
   password?: string;
   source?: string | null;
+  exitSource?: ExitSource | null;
   country?: string | null;
   asnOrg?: string | null;
   asnClass?: "consumer" | "hosting" | "unclassifiable" | null;
@@ -75,7 +82,7 @@ function validHost(host: string): boolean {
   return host !== "" && !/[\s/@]/.test(host) && /^[A-Za-z0-9.:-]+$/.test(host);
 }
 
-function parseProtocol(value: unknown): "socks5" | "http" | null {
+function parseProtocol(value: unknown): ProxyProtocol | null {
   if (typeof value !== "string") return null;
   const lower = value.trim().toLowerCase();
   if (lower === "socks5" || lower === "socks5h") return "socks5";
@@ -85,7 +92,7 @@ function parseProtocol(value: unknown): "socks5" | "http" | null {
 
 /** Build the credential-free key `protocol:host:port`. */
 function makeProxyKey(
-  protocol: "socks5" | "http",
+  protocol: ProxyProtocol,
   host: string,
   port: number,
 ): string {
@@ -95,7 +102,7 @@ function makeProxyKey(
 /** Parse a credential-free key, rejecting any credential-looking text. */
 export function parseProxyKey(
   key: string,
-): { protocol: "socks5" | "http"; host: string; port: number } | null {
+): { protocol: ProxyProtocol; host: string; port: number } | null {
   const trimmed = key.trim();
   if (trimmed === "" || trimmed.includes("@") || trimmed.includes("/")) return null;
   const first = trimmed.indexOf(":");
@@ -156,6 +163,7 @@ export function parseProxyVerdict(value: unknown): ProxyVerdictInput | null {
     ...(username === null ? {} : { username }),
     ...(password === null ? {} : { password }),
     source: boundedString(raw.source),
+    ...(isExitSource(raw.exitSource) ? { exitSource: raw.exitSource } : {}),
     country: boundedString(raw.country, 64),
     asnOrg: boundedString(raw.asnOrg),
     asnClass: readAsnClass(raw.asnClass),
@@ -207,6 +215,7 @@ export function applyProxyVerdict(
   const record: StoredProxyRecord = existing ?? {
     key: input.key,
     source: null,
+    exitSource: null,
     protocol: input.protocol,
     host: input.host,
     port: input.port,
@@ -224,6 +233,7 @@ export function applyProxyVerdict(
   if (input.username !== undefined) record.username = input.username;
   if (input.password !== undefined) record.password = input.password;
   if (input.source !== undefined && input.source !== null) record.source = input.source;
+  if (input.exitSource !== undefined) record.exitSource = input.exitSource;
   if (input.country !== undefined) record.country = input.country;
   if (input.asnOrg !== undefined) record.asnOrg = input.asnOrg;
   if (input.asnClass !== undefined) record.asnClass = input.asnClass;
@@ -298,6 +308,7 @@ function toView(
   return {
     key: record.key,
     source: record.source,
+    exitSource: record.exitSource,
     protocol: record.protocol,
     host: record.host,
     port: record.port,
@@ -449,6 +460,7 @@ export function applyRunnerProxyOutcome(
   const record: StoredProxyRecord = existing ?? {
     key: makeProxyKey(parts.protocol, parts.host, parts.port),
     source: "runner",
+    exitSource: null,
     protocol: parts.protocol,
     host: parts.host,
     port: parts.port,
@@ -485,6 +497,7 @@ function readStoredRecord(value: unknown): StoredProxyRecord | null {
   const record: StoredProxyRecord = {
     key: key!,
     source: boundedString(raw.source),
+    exitSource: isExitSource(raw.exitSource) ? raw.exitSource : null,
     protocol: parts.protocol,
     host: parts.host,
     port: parts.port,

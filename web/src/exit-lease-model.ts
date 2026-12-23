@@ -1,9 +1,10 @@
 /**
  * The cockpit's join between a Lease and the Exit row it holds.
  *
- * The snapshot publishes active Leases only, keyed by the private registry key
- * `ip:port`, which is the same address the Exits table uses for a row. A row
- * therefore finds its holder in one lookup instead of scanning the feed.
+ * The snapshot publishes active Leases only, keyed by the private credential-free
+ * Exit identity (`ip:port` or `p2p:<protocol>:<host>:<port>`), which is the same
+ * address the Exits table uses for a row. A row therefore finds its holder in one
+ * lookup instead of scanning the feed.
  */
 import type { LeaseView } from "@tuxpool/protocol";
 

@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { ExitRecord, SlotView } from "../pool/protocol.ts";
+import { exitIdentity, type ExitRecord, type SlotView } from "../pool/protocol.ts";
 import {
   MAX_CONSUMER_PARALLEL,
   MAX_CONSUMER_PARALLEL_CEILING,
@@ -34,6 +34,7 @@ function exit(over: Partial<ExitRecord> & Pick<ExitRecord, "ip" | "slot">): Exit
     city: null,
     bucket: "203.0.113.9",
     live: true,
+    source: "tuxler",
     firstSeen: NOW,
     lastSeen: NOW,
     ...over,
@@ -75,7 +76,56 @@ function demand(
 }
 
 const keys = (assignments: LeaseAssignment[]): string[] =>
-  assignments.map((assignment) => `${assignment.exit.ip}:${assignment.exit.port}`);
+  assignments.map((assignment) => exitIdentity(assignment.exit));
+
+test("P2P residential identities are namespaced and never collide with a Tuxler ip:port", () => {
+  const tuxler = exit({
+    ip: "198.51.100.1",
+    port: 30_001,
+    slot: "slot-a",
+    firstSeen: 1,
+  });
+  const p2p = exit({
+    ip: "198.51.100.1",
+    port: 30_001,
+    slot: "slot-a",
+    source: "p2p-residential",
+    protocol: "socks5",
+    host: "198.51.100.1",
+    feed: "stormsia",
+    firstSeen: 2,
+  });
+  const slots = [slot({ slot: "slot-a" })];
+  const assignments = allocateLeases({
+    leases: [],
+    exits: [tuxler, p2p],
+    slots,
+    demands: [demand("consumer-1", 2)],
+    reserved: [],
+    now: NOW,
+  });
+  assert.deepEqual(keys(assignments).sort(), [
+    "198.51.100.1:30001",
+    "p2p:socks5:198.51.100.1:30001",
+  ]);
+  assert.equal(countLeasable({ leases: [], exits: [tuxler, p2p], slots, now: NOW }), 2);
+
+  const heldP2p = allocateLeases({
+    leases: [
+      {
+        consumer: "consumer-1",
+        exit: "p2p:socks5:198.51.100.1:30001",
+        expiresAt: NOW + 60_000,
+      },
+    ],
+    exits: [tuxler, p2p],
+    slots,
+    demands: [demand("consumer-2", 2)],
+    reserved: [],
+    now: NOW,
+  });
+  assert.deepEqual(keys(heldP2p), ["198.51.100.1:30001"], "holding the P2P key leaves the Tuxler key free");
+});
 
 test("a demand of three receives at most three Leases from five live Exits", () => {
   const exits = Array.from({ length: 5 }, (_, index) =>

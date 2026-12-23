@@ -989,6 +989,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
         country: exit.country,
         city: exit.city,
         slot: slotName,
+        source: "tuxler",
         bucket: bucket.clientIp,
         live: exit.probeOk,
         requestedCountry: options.country ?? "US",

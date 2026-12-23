@@ -47,6 +47,7 @@ import type {
 } from "@astryxdesign/core/Table";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { Timestamp } from "@astryxdesign/core/Timestamp";
+import { Token } from "@astryxdesign/core/Token";
 import { useMediaQuery } from "@astryxdesign/core/hooks";
 import {
   ChevronDownIcon,
@@ -56,10 +57,16 @@ import {
 
 import type {
   CommandRecord,
+  ExitRecord,
   PoolDefaults,
   SlotView,
 } from "@tuxpool/protocol";
 import { SlotControls } from "./SlotControls.tsx";
+import {
+  exitAddress,
+  exitSourceDisplay,
+  exitsHeldBySlot,
+} from "./exit-source-model.ts";
 import {
   ALLOWANCE_HELP,
   ALLOWANCE_LABEL,
@@ -76,6 +83,8 @@ import type { PoolTotals } from "./totals.ts";
 interface SlotTableProps {
   /** Runtime slots from the snapshot; config-only slots are added below. */
   slots: SlotView[];
+  /** Snapshot Exits, so the Slot Inspector can show the Exits it holds. */
+  exits: ExitRecord[];
   /** The configured inventory, so a fresh pool is not an empty screen. */
   configSlots: string[];
   /** `owner/repo` from the snapshot; empty when the workflow is unconfigured. */
@@ -206,6 +215,7 @@ function PoolSummary({
 /** Dense slot inventory: what each slot is doing, asked for and spending. */
 export function SlotTable({
   slots,
+  exits,
   configSlots,
   repo,
   now,
@@ -521,6 +531,8 @@ export function SlotTable({
     activeSlot === null
       ? null
       : (rows.find(row => row.slot === activeSlot) ?? null);
+  const heldExits =
+    activeRow === null ? [] : exitsHeldBySlot(exits, activeRow.slot);
 
 
   function closeInspector() {
@@ -582,6 +594,49 @@ export function SlotTable({
                 {`This spends one change from ${activeRow.slot}'s bucket.`}
               </Text>
             </VStack>
+          </VStack>
+        </Section>
+
+        <Divider />
+
+        <Section variant="transparent" padding={4}>
+          <VStack gap={3}>
+            <Heading level={3}>Held exits</Heading>
+            {heldExits.length === 0 ? (
+              <Text type="supporting" color="secondary" data-testid="slot-exits-empty">
+                No held exits
+              </Text>
+            ) : (
+              <VStack gap={2} data-testid="slot-exits">
+                {heldExits.map(exit => {
+                  const address = exitAddress(exit);
+                  const sourceView = exitSourceDisplay(exit);
+                  return (
+                    <VStack key={address} gap={0.5} data-testid={`slot-exit-${address}`}>
+                      <Text hasTabularNumbers wordBreak="break-all">
+                        {address}
+                      </Text>
+                      <HStack
+                        gap={1}
+                        vAlign="center"
+                        wrap="wrap"
+                        data-testid={`slot-exit-source-${address}`}>
+                        <Token
+                          label={sourceView.label}
+                          size="sm"
+                          color={sourceView.source === "p2p-residential" ? "blue" : "gray"}
+                        />
+                        {sourceView.secondary === null ? null : (
+                          <Text type="supporting" color="secondary">
+                            {sourceView.secondary}
+                          </Text>
+                        )}
+                      </HStack>
+                    </VStack>
+                  );
+                })}
+              </VStack>
+            )}
           </VStack>
         </Section>
 

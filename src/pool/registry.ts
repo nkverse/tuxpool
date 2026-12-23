@@ -15,7 +15,7 @@
  * above it knows which one is behind the interface.
  */
 
-import type { ExitRecord } from "@tuxpool/protocol";
+import { exitIdentity, type ExitRecord } from "@tuxpool/protocol";
 
 export type { ExitRecord };
 
@@ -37,12 +37,18 @@ export interface PoolRegistry {
    * Remove one held exit. Only the slot holding it may remove it, so a runner
    * that lost a duplicate cannot delete the winner. Returns whether it removed.
    */
-  unregister(ip: string, port: number, slot: string, now?: number): Promise<boolean>;
+  unregister(
+    ip: string,
+    port: number,
+    slot: string,
+    now?: number,
+    identity?: string,
+  ): Promise<boolean>;
   list(): Promise<ExitRecord[]>;
 }
 
-function recordKey(record: Pick<ExitRecord, "ip" | "port">): string {
-  return `${record.ip}:${record.port}`;
+function recordKey(record: ExitRecord): string {
+  return exitIdentity(record);
 }
 
 /**
@@ -62,18 +68,24 @@ export interface ReconcileResult {
   evicted: ExitRecord[];
 }
 
-/** Group by IP and keep exactly one live-or-oldest record per address. */
+/**
+ * Group by source and IP and keep exactly one live-or-oldest record per
+ * address. The source namespaces the group so a P2P Exit never evicts a Tuxler
+ * Exit on the same IP.
+ */
 export function reconcile(records: readonly ExitRecord[]): ReconcileResult {
-  const byIp = new Map<string, ExitRecord[]>();
+  const byAddress = new Map<string, ExitRecord[]>();
   for (const record of records) {
-    const group = byIp.get(record.ip);
-    if (group === undefined) byIp.set(record.ip, [record]);
+    const source = record.source ?? "tuxler";
+    const key = `${source}:${record.ip}`;
+    const group = byAddress.get(key);
+    if (group === undefined) byAddress.set(key, [record]);
     else group.push(record);
   }
 
   const keep: ExitRecord[] = [];
   const evicted: ExitRecord[] = [];
-  for (const group of byIp.values()) {
+  for (const group of byAddress.values()) {
     if (group.length === 1) {
       keep.push(group[0]);
       continue;
@@ -127,8 +139,14 @@ export class MemoryRegistry implements PoolRegistry {
     return dropped;
   }
 
-  async unregister(ip: string, port: number, slot: string): Promise<boolean> {
-    const key = `${ip}:${port}`;
+  async unregister(
+    ip: string,
+    port: number,
+    slot: string,
+    _now?: number,
+    identity?: string,
+  ): Promise<boolean> {
+    const key = identity ?? `${ip}:${port}`;
     const record = this.records.get(key);
     if (record === undefined || record.slot !== slot) return false;
     this.records.delete(key);
