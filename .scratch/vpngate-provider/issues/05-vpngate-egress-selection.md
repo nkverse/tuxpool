@@ -4,12 +4,18 @@
 
 **Blocked by:** 01 (VPN Gate exit source and identity contract), 03 (VPN Gate provider list client and ranking), 04 (VPN tunnel supervisor runtime)
 
-**Status:** claimed
+**Status:** resolved
 
 **Checks:** `npm test`
 
-- [ ] Egress candidates are tried in the order non-US VPN Gate, US VPN Gate, existing sweep feeds; a rejected candidate allows the next candidate, and missing VPN Gate privileges, fetch failure or no passing candidate degrades to the sweep feeds without stopping startup.
-- [ ] A VPN Gate candidate that passes login, no-ban settle, own-IP exclusion, fresh-bucket and confirm-connection checks is selected with zero Changes; a candidate failing any one check is rejected with its named verdict.
-- [ ] Pool snapshot exclusions keep the runner from reusing a running Slot's previous bucket egress IP or an active Lease identity, and the reported VPN Gate egress identity is refused as a Lease or exit-fill candidate while the Slot runs.
-- [ ] A tunnel drop or Tuxler login rejection after selection ends the cycle with a named reason and does not select a new egress in that cycle.
-- [ ] A production-style slot run selects and cleans up its egress without relying on the separate pre-run sweep step, and manual probe selection retains its existing behaviour.
+- [x] Egress candidates are tried in the order non-US VPN Gate, US VPN Gate, existing sweep feeds; a rejected candidate allows the next candidate, and missing VPN Gate privileges, fetch failure or no passing candidate degrades to the sweep feeds without stopping startup.
+- [x] A VPN Gate candidate that passes login, no-ban settle, own-IP exclusion, fresh-bucket and confirm-connection checks is selected with zero Changes; a candidate failing any one check is rejected with its named verdict.
+- [x] Pool snapshot exclusions keep the runner from reusing a running Slot's previous bucket egress IP or an active Lease identity, and the reported VPN Gate egress identity is refused as a Lease or exit-fill candidate while the Slot runs.
+- [x] A tunnel drop or Tuxler login rejection after selection ends the cycle with a named reason and does not select a new egress in that cycle.
+- [x] A production-style slot run selects and cleans up its egress without relying on the separate pre-run sweep step, and manual probe selection retains its existing behaviour.
+
+## Comments
+
+- Branch: `vpngate/05-vpngate-egress-selection`
+- Commit: `29eae9a4` (runner-owned egress selection, fixed-cycle egress, supervisor cleanup, snapshot exclusions, production workflow and tests)
+- Checks: `npm test` passed (1285 tests), `npm run lint` passed, `npm run check:issues` passed.
