@@ -37,7 +37,7 @@ rewritten whole on every persist (`:146-148`). One instance named `pool`
 | Atom | Field | Written by | Lifetime / invariant |
 |---|---|---|---|
 | Slot inventory | `config.slots` | `applyConfig` `:355` from `PUT /v1/config` | Forever. Ordered, names match `/^slot-[a-z0-9-]{1,24}$/`, max 50 (`src/pool/config.ts:27-28,57-65`). |
-| Start defaults | `config.defaults` | `applyConfig` `:355` | Forever. Ranges enforced by `validatePoolConfig` (`src/pool/config.ts:73-81`). |
+| Start defaults | `config.defaults` | `applyConfig` `:355` | Forever. Ranges enforced by `validatePoolConfig` (`src/pool/config.ts`). Includes `autoSpawnEnabled` (default true), `maxTotalSlots` (default 8, range 1..50) and `vpnTunnelCap` (default 32, range 2..64); legacy documents without them resolve the defaults. Environment overrides (`TUXPOOL_AUTO_SPAWN_ENABLED`, `TUXPOOL_AUTO_SPAWN_MAX_SLOTS`, `TUXPOOL_VPN_TUNNEL_CAP`) are not stored: the snapshot publishes the effective values and their source (`config`, `environment` or `default`) in `effectiveDefaults`, and dispatch inputs carry the effective tunnel cap. |
 | Config timestamp | `config.updatedAt` | `handleConfig` `:329` | Server-owned; a client cannot backdate. Not currently compared on write; see §6. |
 | Intent | `desired[slot] {state, updatedAt}` | `setDesired` `:490-492` only, from start/stop/config add/remove | **Never pruned, never written by a runner event** (`:70-71`). Absent entry means running (`:835-836`). |
 

@@ -33,7 +33,9 @@ const DEFAULTS = {
   branch: 10,
   holdMinutes: 30,
   maxCycles: 500,
-  maxConcurrentRunners: 5,
+  autoSpawnEnabled: true,
+  maxTotalSlots: 8,
+  vpnTunnelCap: 32,
   runnerMinutesCeilingMinutes: 720,
   runnerMinutesReserveMinutes: 55,
   refillBudget: 10,
@@ -167,7 +169,9 @@ test("a legacy config draft fills the spawn caps with their defaults", () => {
     branch: 10,
     holdMinutes: 30,
     maxCycles: 500,
-    maxConcurrentRunners: 5,
+    autoSpawnEnabled: true,
+    maxTotalSlots: 8,
+    vpnTunnelCap: 32,
     runnerMinutesCeilingMinutes: 720,
     runnerMinutesReserveMinutes: 55,
     refillBudget: 10,
@@ -176,12 +180,20 @@ test("a legacy config draft fills the spawn caps with their defaults", () => {
 
 test("spawn caps above their bounds are refused with the server's exact words", () => {
   assert.equal(
-    defaultsError({ ...DEFAULTS, maxConcurrentRunners: 6 }),
-    "defaults.maxConcurrentRunners must be no more than the hard maximum of 5 concurrent runners",
+    spawnCapFieldError("maxTotalSlots", 0),
+    "defaults.maxTotalSlots must be an integer between 1 and 50",
   );
   assert.equal(
-    spawnCapFieldError("maxConcurrentRunners", 0),
-    "defaults.maxConcurrentRunners must be an integer between 1 and 5",
+    spawnCapFieldError("maxTotalSlots", 51),
+    "defaults.maxTotalSlots must be an integer between 1 and 50",
+  );
+  assert.equal(
+    spawnCapFieldError("vpnTunnelCap", 1),
+    "defaults.vpnTunnelCap must be an integer between 2 and 64",
+  );
+  assert.equal(
+    spawnCapFieldError("vpnTunnelCap", 65),
+    "defaults.vpnTunnelCap must be an integer between 2 and 64",
   );
   assert.equal(
     spawnCapFieldError("runnerMinutesCeilingMinutes", 10081),
@@ -196,8 +208,13 @@ test("spawn caps above their bounds are refused with the server's exact words", 
     "defaults.refillBudget must be an integer between 1 and 50",
   );
   assert.equal(spawnCapFieldError("refillBudget", null), "defaults.refillBudget must be an integer between 1 and 50");
-  assert.equal(spawnCapFieldError("maxConcurrentRunners", 5), null);
+  assert.equal(spawnCapFieldError("maxTotalSlots", 50), null);
+  assert.equal(spawnCapFieldError("vpnTunnelCap", 2), null);
   assert.equal(defaultsError({ ...DEFAULTS, runnerMinutesCeilingMinutes: 720 }), null);
+  assert.equal(
+    defaultsError({ ...DEFAULTS, autoSpawnEnabled: "yes" as never }),
+    "defaults.autoSpawnEnabled must be a boolean",
+  );
 });
 
 test("a missing or fractional default is refused before it reaches the server", () => {

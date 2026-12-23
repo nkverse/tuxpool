@@ -15,6 +15,7 @@ import {
   defaultPoolConfig,
   migrateLegacyDefaultPoolConfig,
   normalizeProxySettings,
+  resolveEffectiveDefaults,
   validatePoolConfig,
   validateStartParams,
   type PoolConfig,
@@ -47,7 +48,9 @@ test("the default pool is the two-slot baseline with the documented start defaul
     branch: 2,
     holdMinutes: 30,
     maxCycles: 500,
-    maxConcurrentRunners: 5,
+    autoSpawnEnabled: true,
+    maxTotalSlots: 8,
+    vpnTunnelCap: 32,
     runnerMinutesCeilingMinutes: 720,
     runnerMinutesReserveMinutes: 55,
     refillBudget: 10,
@@ -58,12 +61,14 @@ test("the default pool is the two-slot baseline with the documented start defaul
   assert.equal(defaults.updatedAt, 0);
 });
 
-test("spawn caps are operator-configurable inside their hard bounds", () => {
+test("spawn caps are operator-configurable inside their bounds", () => {
   assert.equal(
     validatePoolConfig(
       config({
         defaults: {
-          maxConcurrentRunners: 5,
+          autoSpawnEnabled: true,
+          maxTotalSlots: 8,
+          vpnTunnelCap: 32,
           runnerMinutesCeilingMinutes: 720,
           runnerMinutesReserveMinutes: 55,
           refillBudget: 10,
@@ -72,13 +77,29 @@ test("spawn caps are operator-configurable inside their hard bounds", () => {
     ),
     null,
   );
+  assert.equal(validatePoolConfig(config({ defaults: { maxTotalSlots: 1 } })), null);
+  assert.equal(validatePoolConfig(config({ defaults: { maxTotalSlots: 50 } })), null);
   assert.equal(
-    validatePoolConfig(config({ defaults: { maxConcurrentRunners: 6 } })),
-    "defaults.maxConcurrentRunners must be no more than the hard maximum of 5 concurrent runners",
+    validatePoolConfig(config({ defaults: { maxTotalSlots: 0 } })),
+    "defaults.maxTotalSlots must be an integer between 1 and 50",
   );
   assert.equal(
-    validatePoolConfig(config({ defaults: { maxConcurrentRunners: 0 } })),
-    "defaults.maxConcurrentRunners must be an integer between 1 and 5",
+    validatePoolConfig(config({ defaults: { maxTotalSlots: 51 } })),
+    "defaults.maxTotalSlots must be an integer between 1 and 50",
+  );
+  assert.equal(validatePoolConfig(config({ defaults: { vpnTunnelCap: 2 } })), null);
+  assert.equal(validatePoolConfig(config({ defaults: { vpnTunnelCap: 64 } })), null);
+  assert.equal(
+    validatePoolConfig(config({ defaults: { vpnTunnelCap: 1 } })),
+    "defaults.vpnTunnelCap must be an integer between 2 and 64",
+  );
+  assert.equal(
+    validatePoolConfig(config({ defaults: { vpnTunnelCap: 65 } })),
+    "defaults.vpnTunnelCap must be an integer between 2 and 64",
+  );
+  assert.equal(
+    validatePoolConfig(config({ defaults: { autoSpawnEnabled: "yes" as never } })),
+    "defaults.autoSpawnEnabled must be a boolean",
   );
   assert.equal(
     validatePoolConfig(config({ defaults: { runnerMinutesCeilingMinutes: 0 } })),
@@ -147,7 +168,9 @@ test("a one-slot document carrying spawn caps is operator-set and untouched", ()
       branch: 10,
       holdMinutes: 30,
       maxCycles: 500,
-      maxConcurrentRunners: 5,
+      autoSpawnEnabled: true,
+      maxTotalSlots: 8,
+      vpnTunnelCap: 32,
       runnerMinutesCeilingMinutes: 720,
       runnerMinutesReserveMinutes: 55,
       refillBudget: 10,
@@ -346,6 +369,12 @@ test("dispatch inputs fall back to the config defaults", () => {
     allowPartiallySpentBucket: "false",
     demandDrivenGrowth: "false",
     branchFloor: "0",
+    autoSpawnEnabled: "true",
+    maxTotalSlots: "8",
+    vpnTunnelCap: "32",
+    autoSpawnEnabledSource: "default",
+    maxTotalSlotsSource: "default",
+    vpnTunnelCapSource: "default",
   });
   assert.deepEqual(buildDispatchInputs("slot-4", null, {}, defaults), {
     slot: "4",
@@ -358,6 +387,12 @@ test("dispatch inputs fall back to the config defaults", () => {
     allowPartiallySpentBucket: "false",
     demandDrivenGrowth: "false",
     branchFloor: "0",
+    autoSpawnEnabled: "true",
+    maxTotalSlots: "8",
+    vpnTunnelCap: "32",
+    autoSpawnEnabledSource: "default",
+    maxTotalSlotsSource: "default",
+    vpnTunnelCapSource: "default",
   });
 });
 
@@ -382,6 +417,12 @@ test("dispatch inputs prefer command values over the config defaults", () => {
       allowPartiallySpentBucket: "false",
       demandDrivenGrowth: "false",
       branchFloor: "0",
+      autoSpawnEnabled: "true",
+      maxTotalSlots: "8",
+      vpnTunnelCap: "32",
+      autoSpawnEnabledSource: "config",
+      maxTotalSlotsSource: "config",
+      vpnTunnelCapSource: "config",
     },
   );
   assert.deepEqual(
@@ -397,6 +438,12 @@ test("dispatch inputs prefer command values over the config defaults", () => {
       allowPartiallySpentBucket: "false",
       demandDrivenGrowth: "false",
       branchFloor: "0",
+      autoSpawnEnabled: "true",
+      maxTotalSlots: "8",
+      vpnTunnelCap: "32",
+      autoSpawnEnabledSource: "config",
+      maxTotalSlotsSource: "config",
+      vpnTunnelCapSource: "config",
     },
   );
   assert.deepEqual(
@@ -412,6 +459,12 @@ test("dispatch inputs prefer command values over the config defaults", () => {
       allowPartiallySpentBucket: "false",
       demandDrivenGrowth: "false",
       branchFloor: "0",
+      autoSpawnEnabled: "true",
+      maxTotalSlots: "8",
+      vpnTunnelCap: "32",
+      autoSpawnEnabledSource: "config",
+      maxTotalSlotsSource: "config",
+      vpnTunnelCapSource: "config",
     },
     "a start with no arguments sends exactly the documented defaults",
   );
@@ -439,6 +492,12 @@ test("dispatch inputs forward configured rollout flags and validate their ranges
     allowPartiallySpentBucket: "true",
     demandDrivenGrowth: "true",
     branchFloor: "1",
+    autoSpawnEnabled: "true",
+    maxTotalSlots: "8",
+    vpnTunnelCap: "32",
+    autoSpawnEnabledSource: "default",
+    maxTotalSlotsSource: "default",
+    vpnTunnelCapSource: "default",
   });
   const poolDefaults = defaultPoolConfig(0).defaults;
   assert.equal(poolDefaults.allowPartiallySpentBucket, false);
@@ -457,6 +516,114 @@ test("dispatch inputs forward configured rollout flags and validate their ranges
     validatePoolConfig({ ...base, defaults: { ...base.defaults, branchFloor: 2 } }),
     "defaults.branchFloor must be an integer between 0 and 1",
   );
+});
+
+test("declared slot inventory stays bounded by the existing slot limit", () => {
+  const slots = Array.from({ length: MAX_SLOTS + 1 }, (_, index) => `slot-${index}`);
+  assert.equal(
+    validatePoolConfig(config({ slots, defaults: { maxTotalSlots: 50 } })),
+    "slots must hold at most 50 entries",
+  );
+});
+
+test("a legacy stored config resolves the new settings from defaults", () => {
+  const legacy = {
+    slots: ["slot-0"],
+    defaults: { country: "US", roots: 10, branch: 10, holdMinutes: 30, maxCycles: 500 },
+    updatedAt: 7,
+  };
+  const effective = resolveEffectiveDefaults(legacy as PoolConfig);
+  assert.deepEqual(effective, {
+    autoSpawnEnabled: { value: true, source: "default" },
+    maxTotalSlots: { value: 8, source: "default" },
+    vpnTunnelCap: { value: 32, source: "default" },
+  });
+});
+
+test("a fresh pool resolves the new settings from defaults", () => {
+  assert.deepEqual(resolveEffectiveDefaults(null), {
+    autoSpawnEnabled: { value: true, source: "default" },
+    maxTotalSlots: { value: 8, source: "default" },
+    vpnTunnelCap: { value: 32, source: "default" },
+  });
+});
+
+test("effective settings report config and environment sources", () => {
+  const configured = config({
+    defaults: { autoSpawnEnabled: false, maxTotalSlots: 12, vpnTunnelCap: 48 },
+  });
+  assert.deepEqual(resolveEffectiveDefaults(configured), {
+    autoSpawnEnabled: { value: false, source: "config" },
+    maxTotalSlots: { value: 12, source: "config" },
+    vpnTunnelCap: { value: 48, source: "config" },
+  });
+  assert.deepEqual(
+    resolveEffectiveDefaults(configured, {
+      TUXPOOL_AUTO_SPAWN_ENABLED: "true",
+      TUXPOOL_AUTO_SPAWN_MAX_SLOTS: "6",
+      TUXPOOL_VPN_TUNNEL_CAP: "20",
+    }),
+    {
+      autoSpawnEnabled: { value: true, source: "environment" },
+      maxTotalSlots: { value: 6, source: "environment" },
+      vpnTunnelCap: { value: 20, source: "environment" },
+    },
+  );
+  assert.deepEqual(
+    resolveEffectiveDefaults(configured, {
+      TUXPOOL_AUTO_SPAWN_ENABLED: "maybe",
+      TUXPOOL_AUTO_SPAWN_MAX_SLOTS: "51",
+      TUXPOOL_VPN_TUNNEL_CAP: "1",
+    }),
+    {
+      autoSpawnEnabled: { value: false, source: "config" },
+      maxTotalSlots: { value: 12, source: "config" },
+      vpnTunnelCap: { value: 48, source: "config" },
+    },
+    "malformed or out-of-range environment overrides fall back to config",
+  );
+  assert.deepEqual(
+    resolveEffectiveDefaults(null, {
+      TUXPOOL_AUTO_SPAWN_ENABLED: "false",
+      TUXPOOL_AUTO_SPAWN_MAX_SLOTS: "4",
+      TUXPOOL_VPN_TUNNEL_CAP: "16",
+    }),
+    {
+      autoSpawnEnabled: { value: false, source: "environment" },
+      maxTotalSlots: { value: 4, source: "environment" },
+      vpnTunnelCap: { value: 16, source: "environment" },
+    },
+  );
+});
+
+test("dispatch inputs carry effective settings and their source", () => {
+  const defaults = defaultPoolConfig(0).defaults;
+  const effective = resolveEffectiveDefaults(
+    { slots: ["slot-0"], defaults, updatedAt: 0 },
+    {
+      TUXPOOL_AUTO_SPAWN_ENABLED: "false",
+      TUXPOOL_AUTO_SPAWN_MAX_SLOTS: "5",
+      TUXPOOL_VPN_TUNNEL_CAP: "16",
+    },
+  );
+  assert.deepEqual(buildDispatchInputs("slot-0", null, null, defaults, effective), {
+    slot: "0",
+    country: "US",
+    roots: "10",
+    branch: "2",
+    holdMinutes: "30",
+    maxCycles: "500",
+    refillBudget: "10",
+    allowPartiallySpentBucket: "false",
+    demandDrivenGrowth: "false",
+    branchFloor: "0",
+    autoSpawnEnabled: "false",
+    maxTotalSlots: "5",
+    vpnTunnelCap: "16",
+    autoSpawnEnabledSource: "environment",
+    maxTotalSlotsSource: "environment",
+    vpnTunnelCapSource: "environment",
+  });
 });
 
 test("the default config carries the documented proxies block", () => {

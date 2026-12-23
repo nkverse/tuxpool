@@ -200,9 +200,9 @@ function manualSnapshot(
   return { ...snapshot(slots, over), spawn };
 }
 
-test("the manual path refuses at the hard maximum of five concurrent runners", () => {
+test("the manual path refuses at the configured total slot ceiling", () => {
   const plan = planManualSupervisor(
-    manualSnapshot([{ slot: "slot-0" }], spawnState({ concurrentRunners: 5 }), {
+    manualSnapshot([{ slot: "slot-0" }], spawnState({ concurrentRunners: 8 }), {
       slots: ["slot-0"],
     }),
     noRuns,
@@ -211,12 +211,12 @@ test("the manual path refuses at the hard maximum of five concurrent runners", (
   assert.deepEqual(plan.skipped, [{ slot: "slot-0", reason: "concurrency-cap-reached" }]);
 });
 
-test("the manual path never counts past five when approving several slots in one run", () => {
+test("the manual path never counts past the ceiling when approving several slots in one run", () => {
   const plan = planManualSupervisor(
     manualSnapshot(
       [{ slot: "slot-0" }, { slot: "slot-1" }],
       spawnState({
-        concurrentRunners: 4,
+        concurrentRunners: 7,
         demand: 9,
         freshYield: { recentRoots: 10, freshIps: 8, duplicateIps: 2, healthy: true, lastFreshAt: 1 },
       }),
@@ -227,9 +227,31 @@ test("the manual path never counts past five when approving several slots in one
   assert.deepEqual(
     plan.dispatches.map((dispatch) => dispatch.slot),
     ["slot-0"],
-    "the second approval would be the sixth concurrent runner",
+    "the second approval would be the ninth concurrent runner",
   );
   assert.deepEqual(plan.skipped, [{ slot: "slot-1", reason: "concurrency-cap-reached" }]);
+});
+
+test("the manual path observes the snapshot's effective total slot ceiling", () => {
+  const snapshotWithEffective: SupervisorSnapshot = {
+    ...manualSnapshot(
+      [{ slot: "slot-0" }],
+      spawnState({
+        concurrentRunners: 2,
+        demand: 9,
+        freshYield: { recentRoots: 10, freshIps: 8, duplicateIps: 2, healthy: true, lastFreshAt: 1 },
+      }),
+      { slots: ["slot-0"] },
+    ),
+    effectiveDefaults: {
+      autoSpawnEnabled: { value: true, source: "default" },
+      maxTotalSlots: { value: 2, source: "environment" },
+      vpnTunnelCap: { value: 32, source: "default" },
+    },
+  };
+  const plan = planManualSupervisor(snapshotWithEffective, noRuns);
+  assert.deepEqual(plan.dispatches, []);
+  assert.deepEqual(plan.skipped, [{ slot: "slot-0", reason: "concurrency-cap-reached" }]);
 });
 
 test("the manual path refuses a speculative spawn above demand", () => {

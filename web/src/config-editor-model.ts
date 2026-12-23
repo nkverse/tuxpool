@@ -10,11 +10,15 @@
  */
 
 import {
+  DEFAULT_AUTO_SPAWN_ENABLED,
+  DEFAULT_MAX_TOTAL_SLOTS,
   DEFAULT_PROXY_SETTINGS,
   DEFAULT_REFILL_BUDGET,
   DEFAULT_RUNNER_MINUTES_CEILING,
   DEFAULT_RUNNER_MINUTES_RESERVE,
-  HARD_MAX_CONCURRENT_RUNNERS,
+  DEFAULT_VPN_TUNNEL_CAP,
+  MAX_TOTAL_SLOTS_MAX,
+  MAX_TOTAL_SLOTS_MIN,
   PROXY_COOLDOWN_MS_MAX,
   PROXY_KNOWN_GOOD_TTL_MS_MAX,
   PROXY_MAX_RECORDS_MAX,
@@ -24,6 +28,8 @@ import {
   REFILL_BUDGET_MAX,
   RUNNER_MINUTES_CEILING_MAX,
   RUNNER_MINUTES_RESERVE_MAX,
+  VPN_TUNNEL_CAP_MAX,
+  VPN_TUNNEL_CAP_MIN,
   type PoolConfig,
   type ProxySettings,
 } from "@tuxpool/protocol";
@@ -40,7 +46,9 @@ export interface DefaultsDraft {
   branch: number | null;
   holdMinutes: number | null;
   maxCycles: number | null;
-  maxConcurrentRunners: number | null;
+  autoSpawnEnabled: boolean;
+  maxTotalSlots: number | null;
+  vpnTunnelCap: number | null;
   runnerMinutesCeilingMinutes: number | null;
   runnerMinutesReserveMinutes: number | null;
   refillBudget: number | null;
@@ -48,20 +56,23 @@ export interface DefaultsDraft {
 
 /** The spawn-policy caps the editor owns beyond the start defaults. */
 export type SpawnCapField =
-  | "maxConcurrentRunners"
+  | "maxTotalSlots"
+  | "vpnTunnelCap"
   | "runnerMinutesCeilingMinutes"
   | "runnerMinutesReserveMinutes"
   | "refillBudget";
 
 const SPAWN_CAP_FIELDS: readonly SpawnCapField[] = [
-  "maxConcurrentRunners",
+  "maxTotalSlots",
+  "vpnTunnelCap",
   "runnerMinutesCeilingMinutes",
   "runnerMinutesReserveMinutes",
   "refillBudget",
 ];
 
 const SPAWN_CAP_BOUNDS: Record<SpawnCapField, { min: number; max: number }> = {
-  maxConcurrentRunners: { min: 1, max: HARD_MAX_CONCURRENT_RUNNERS },
+  maxTotalSlots: { min: MAX_TOTAL_SLOTS_MIN, max: MAX_TOTAL_SLOTS_MAX },
+  vpnTunnelCap: { min: VPN_TUNNEL_CAP_MIN, max: VPN_TUNNEL_CAP_MAX },
   runnerMinutesCeilingMinutes: { min: 1, max: RUNNER_MINUTES_CEILING_MAX },
   runnerMinutesReserveMinutes: { min: 1, max: RUNNER_MINUTES_RESERVE_MAX },
   refillBudget: { min: 1, max: REFILL_BUDGET_MAX },
@@ -73,19 +84,8 @@ export function spawnCapBoundsText(field: SpawnCapField): string {
   return `${min}–${max}`;
 }
 
-/**
- * One spawn cap's refusal in the server's own words, or `null` when storable.
- * Above five concurrent runners is the hard ceiling, named as such.
- */
+/** One spawn cap's refusal in the server's own words, or `null` when storable. */
 export function spawnCapFieldError(field: SpawnCapField, value: number | null): string | null {
-  if (
-    field === "maxConcurrentRunners" &&
-    typeof value === "number" &&
-    Number.isInteger(value) &&
-    value > SPAWN_CAP_BOUNDS.maxConcurrentRunners.max
-  ) {
-    return `defaults.maxConcurrentRunners must be no more than the hard maximum of ${HARD_MAX_CONCURRENT_RUNNERS} concurrent runners`;
-  }
   const { min, max } = SPAWN_CAP_BOUNDS[field];
   return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max
     ? null
@@ -190,7 +190,9 @@ export function configWrite(
       branch: defaults.branch,
       holdMinutes: defaults.holdMinutes,
       maxCycles: defaults.maxCycles,
-      maxConcurrentRunners: defaults.maxConcurrentRunners,
+      autoSpawnEnabled: defaults.autoSpawnEnabled,
+      maxTotalSlots: defaults.maxTotalSlots,
+      vpnTunnelCap: defaults.vpnTunnelCap,
       runnerMinutesCeilingMinutes: defaults.runnerMinutesCeilingMinutes,
       runnerMinutesReserveMinutes: defaults.runnerMinutesReserveMinutes,
       refillBudget: defaults.refillBudget,
@@ -212,6 +214,9 @@ export function configWrite(
  * is answered immediately instead of on the round trip.
  */
 export function defaultsError(defaults: DefaultsDraft): string | null {
+  if (typeof defaults.autoSpawnEnabled !== "boolean") {
+    return "defaults.autoSpawnEnabled must be a boolean";
+  }
   return boundsError("defaults", defaults) ?? spawnCapsError(defaults);
 }
 
@@ -289,8 +294,9 @@ export function defaultsDraft(config: PoolConfig): DefaultsDraft {
     branch: config.defaults.branch,
     holdMinutes: config.defaults.holdMinutes,
     maxCycles: config.defaults.maxCycles,
-    maxConcurrentRunners:
-      config.defaults.maxConcurrentRunners ?? HARD_MAX_CONCURRENT_RUNNERS,
+    autoSpawnEnabled: config.defaults.autoSpawnEnabled ?? DEFAULT_AUTO_SPAWN_ENABLED,
+    maxTotalSlots: config.defaults.maxTotalSlots ?? DEFAULT_MAX_TOTAL_SLOTS,
+    vpnTunnelCap: config.defaults.vpnTunnelCap ?? DEFAULT_VPN_TUNNEL_CAP,
     runnerMinutesCeilingMinutes:
       config.defaults.runnerMinutesCeilingMinutes ?? DEFAULT_RUNNER_MINUTES_CEILING,
     runnerMinutesReserveMinutes:

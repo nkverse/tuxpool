@@ -1461,7 +1461,12 @@ async function main(): Promise<void> {
       assert.deepEqual(initial, defaultDoc);
       const freshSnapshot = await api<PoolSnapshot>("/v1/snapshot");
       assert.deepEqual(freshSnapshot.config.defaults, defaultDoc.defaults);
-      ok("a pool with no stored config reports the documented start defaults");
+      assert.deepEqual(freshSnapshot.effectiveDefaults, {
+        autoSpawnEnabled: { value: true, source: "default" },
+        maxTotalSlots: { value: 8, source: "default" },
+        vpnTunnelCap: { value: 32, source: "default" },
+      });
+      ok("a pool with no stored config reports the documented start defaults and effective sources");
     } else {
       console.log("  --  defaults check skipped: this pool already has a config");
     }
@@ -1483,10 +1488,9 @@ async function main(): Promise<void> {
     assert.deepEqual(await readConfig(), stored);
     ok("PUT stores the complete document and GET reads it back");
     assert.deepEqual(stored.proxies, defaultDoc.proxies);
-    assert.equal(
-      stored.defaults.maxConcurrentRunners,
-      defaultDoc.defaults.maxConcurrentRunners,
-    );
+    assert.equal(stored.defaults.autoSpawnEnabled, defaultDoc.defaults.autoSpawnEnabled);
+    assert.equal(stored.defaults.maxTotalSlots, defaultDoc.defaults.maxTotalSlots);
+    assert.equal(stored.defaults.vpnTunnelCap, defaultDoc.defaults.vpnTunnelCap);
     ok("an older config document without optional blocks loads with defaults");
 
     // Each invalid field is refused with one stable message and changes nothing.

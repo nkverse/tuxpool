@@ -10,9 +10,11 @@
  * facts in and store the decision for the cockpit.
  */
 import {
+  DEFAULT_MAX_TOTAL_SLOTS,
   DEFAULT_RUNNER_MINUTES_CEILING,
   DEFAULT_RUNNER_MINUTES_RESERVE,
-  HARD_MAX_CONCURRENT_RUNNERS,
+  MAX_TOTAL_SLOTS_MAX,
+  MAX_TOTAL_SLOTS_MIN,
 } from "./config.ts";
 import type {
   FreshYieldView,
@@ -88,12 +90,17 @@ export interface SpawnPolicyInput {
   reserveMinutes?: number;
 }
 
-/** Effective caps for a pool document; the maximum can never pass the hard five. */
-export function spawnPolicyConfig(defaults: PoolDefaults): SpawnPolicyConfig {
-  const max = Math.min(
-    HARD_MAX_CONCURRENT_RUNNERS,
-    Math.max(1, defaults.maxConcurrentRunners ?? HARD_MAX_CONCURRENT_RUNNERS),
-  );
+/**
+ * Effective caps for a pool document. The concurrency ceiling is the configured
+ * total slot ceiling (environment override passed in when present), clamped to
+ * the declared-inventory limit's 1..50 range.
+ */
+export function spawnPolicyConfig(
+  defaults: PoolDefaults,
+  effectiveMaxTotalSlots?: number,
+): SpawnPolicyConfig {
+  const configured = effectiveMaxTotalSlots ?? defaults.maxTotalSlots ?? DEFAULT_MAX_TOTAL_SLOTS;
+  const max = Math.min(MAX_TOTAL_SLOTS_MAX, Math.max(MAX_TOTAL_SLOTS_MIN, configured));
   return {
     baselineConcurrentRunners: Math.min(BASELINE_CONCURRENT_RUNNERS, max),
     maxConcurrentRunners: max,

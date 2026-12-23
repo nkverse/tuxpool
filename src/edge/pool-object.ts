@@ -21,6 +21,7 @@ import {
   defaultPoolConfig,
   migrateLegacyDefaultPoolConfig,
   normalizeProxySettings,
+  resolveEffectiveDefaults,
   validateCountry,
   validatePoolConfig,
   validateStartParams,
@@ -76,6 +77,7 @@ import type {
   CommandAction,
   CommandRecord,
   CommandRequest,
+  EffectivePoolDefaults,
   GatewayAddress,
   GatewayNullReason,
   Lease,
@@ -175,6 +177,12 @@ export interface PoolEnv {
   SLOT_AWAITING_TIMEOUT_MS?: string;
   /** Most Leases one consumer may hold at once; default 64, clamped to 1..1000. */
   MAX_CONSUMER_PARALLEL?: string;
+  /** Environment override for auto-spawn enabled; valid boolean wins over config. */
+  TUXPOOL_AUTO_SPAWN_ENABLED?: string;
+  /** Environment override for the total slot ceiling; valid 1..50 wins over config. */
+  TUXPOOL_AUTO_SPAWN_MAX_SLOTS?: string;
+  /** Environment override for the per-slot VPN tunnel cap; valid 2..64 wins over config. */
+  TUXPOOL_VPN_TUNNEL_CAP?: string;
 }
 
 /** What the operator asked for; kept apart from the runtime view so it outlives it. */
@@ -997,10 +1005,19 @@ export class PoolObject implements DurableObject {
     if (stored === null) return defaultPoolConfig(0);
     return {
       slots: [...stored.slots],
-      defaults: { ...stored.defaults },
+      defaults: withSpawnDefaults(stored.defaults),
       proxies: normalizeProxySettings(stored.proxies),
       updatedAt: stored.updatedAt,
     };
+  }
+
+  /**
+   * The effective auto-spawn, total-slot and tunnel-cap settings with their
+   * source. Resolution reads the raw stored config so a legacy document that
+   * never carried a field still reports the default source.
+   */
+  effectiveDefaults(): EffectivePoolDefaults {
+    return resolveEffectiveDefaults(this.state.config, this.env);
   }
 
   /** Prioritized proxy records for the authenticated sweep, credentials included. */
@@ -1120,7 +1137,9 @@ export class PoolObject implements DurableObject {
         branch: input.defaults.branch,
         holdMinutes: input.defaults.holdMinutes,
         maxCycles: input.defaults.maxCycles,
-        maxConcurrentRunners: input.defaults.maxConcurrentRunners,
+        autoSpawnEnabled: input.defaults.autoSpawnEnabled,
+        maxTotalSlots: input.defaults.maxTotalSlots,
+        vpnTunnelCap: input.defaults.vpnTunnelCap,
         runnerMinutesCeilingMinutes: input.defaults.runnerMinutesCeilingMinutes,
         runnerMinutesReserveMinutes: input.defaults.runnerMinutesReserveMinutes,
         refillBudget: input.defaults.refillBudget,
@@ -1759,7 +1778,8 @@ export class PoolObject implements DurableObject {
     // reserves runner-minutes and reaches GitHub.
     const now = Date.now();
     this.state.spawnLedger = rollRunnerMinutesLedger(this.state.spawnLedger, now);
-    const policy = spawnPolicyConfig(this.config().defaults);
+    const effective = this.effectiveDefaults();
+    const policy = spawnPolicyConfig(this.config().defaults, effective.maxTotalSlots.value);
     // The reserve derives from this dispatch's own hold (build window +
     // hold + setup, floored at the configured reserve), so a long hold
     // reserves what its cycle can burn instead of the fixed default.
@@ -1822,6 +1842,7 @@ export class PoolObject implements DurableObject {
       command.arg,
       command.params,
       this.config().defaults,
+      effective,
     );
     const apiBase = (this.env.GITHUB_API_BASE ?? "https://api.github.com").replace(/\/+$/, "");
     try {
@@ -2904,6 +2925,7 @@ export class PoolObject implements DurableObject {
       },
       commands: this.state.commands.map(toWireCommand),
       config: this.config(),
+      effectiveDefaults: this.effectiveDefaults(),
       proxyHealth: proxyHealthSummary(
         this.state.proxies,
         normalizeProxySettings(this.config().proxies),
@@ -3589,11 +3611,12 @@ function readStoredConfig(value: unknown): PoolConfig | null {
   // spawn-cap marker) raises to the two-slot baseline on load; the
   // constructor's persist then stores it, so the raise happens once.
   const migrated = migrateLegacyDefaultPoolConfig(config);
-  // A document written before the spawn caps existed loads with them filled.
+  // Keep raw defaults in storage so a field a legacy document never carried
+  // still resolves with the default source; config() fills the outward copy.
   return withProxyDefaults({
     ...migrated,
     slots: [...migrated.slots],
-    defaults: withSpawnDefaults(migrated.defaults),
+    defaults: { ...migrated.defaults },
   });
 }
 

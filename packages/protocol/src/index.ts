@@ -453,10 +453,17 @@ export interface PoolCounts {
 }
 
 /**
- * The spawn caps, single-sourced: the pool config and the cockpit editor both
- * read these bounds and defaults instead of mirroring literals.
+ * The spawn caps and effective settings, single-sourced: the pool config and
+ * the cockpit editor both read these bounds and defaults instead of mirroring
+ * literals.
  */
-export const HARD_MAX_CONCURRENT_RUNNERS = 5;
+export const DEFAULT_AUTO_SPAWN_ENABLED = true;
+export const DEFAULT_MAX_TOTAL_SLOTS = 8;
+export const MAX_TOTAL_SLOTS_MIN = 1;
+export const MAX_TOTAL_SLOTS_MAX = 50;
+export const DEFAULT_VPN_TUNNEL_CAP = 32;
+export const VPN_TUNNEL_CAP_MIN = 2;
+export const VPN_TUNNEL_CAP_MAX = 64;
 export const DEFAULT_RUNNER_MINUTES_CEILING = 720;
 export const DEFAULT_RUNNER_MINUTES_RESERVE = 55;
 export const DEFAULT_REFILL_BUDGET = 10;
@@ -568,11 +575,22 @@ export interface PoolDefaults {
   holdMinutes: number;
   maxCycles: number;
   /**
-   * Hard concurrent-runner ceiling the spawn policy dispatches against,
-   * operator-configurable at or below five. Optional so a document written
-   * before the field existed still loads; absent means five.
+   * Auto-spawn enabled; operator-configurable. Optional so a document written
+   * before the field existed still loads; absent means true.
    */
-  maxConcurrentRunners?: number;
+  autoSpawnEnabled?: boolean;
+  /**
+   * Total slot ceiling the spawn policy dispatches against: declared slots plus
+   * live auto slots. Optional so a document written before the field existed
+   * still loads; absent means 8. Valid range is 1..50.
+   */
+  maxTotalSlots?: number;
+  /**
+   * Per-slot VPN tunnel cap, one tunnel reserved for VPN Gate egress. Optional
+   * so a document written before the field existed still loads; absent means
+   * 32. Valid range is 2..64.
+   */
+  vpnTunnelCap?: number;
   /** Daily runner-minutes backstop ceiling; absent means the provisional 720. */
   runnerMinutesCeilingMinutes?: number;
   /**
@@ -609,6 +627,22 @@ export interface PoolConfig {
   updatedAt: number;
 }
 
+/** Where an effective setting came from: stored config, environment or default. */
+export type SettingSource = "config" | "environment" | "default";
+
+/** One effective setting value with provenance. */
+export interface EffectiveSetting<T> {
+  value: T;
+  source: SettingSource;
+}
+
+/** Effective PoolConfig defaults, environment overrides applied. */
+export interface EffectivePoolDefaults {
+  autoSpawnEnabled: EffectiveSetting<boolean>;
+  maxTotalSlots: EffectiveSetting<number>;
+  vpnTunnelCap: EffectiveSetting<number>;
+}
+
 export interface PoolSnapshot {
   version: typeof PROTOCOL_VERSION;
   /** The Durable Object's snapshot contract; see `SNAPSHOT_SCHEMA`. */
@@ -623,6 +657,12 @@ export interface PoolSnapshot {
   commands: CommandRecord[];
   /** Effective pool config: defaults until the operator stores one. */
   config: PoolConfig;
+  /**
+   * Effective auto-spawn, total-slot and tunnel-cap settings with their source
+   * (stored config, environment override or built-in default). Optional so
+   * snapshots written before the field existed still load.
+   */
+  effectiveDefaults?: EffectivePoolDefaults;
   /** Credential-free proxy health counts and records. */
   proxyHealth: ProxyHealthSummary;
   /** `owner/repo` the slot workflow runs in; empty when the worker is unconfigured. */
