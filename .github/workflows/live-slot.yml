@@ -99,7 +99,9 @@ jobs:
 
       - name: Check VPN Gate tunnel egress
         if: inputs.egressMode == 'vpngate'
-        run: node --import tsx scripts/probe-vpngate-tunnel.mts --nodes 5
+        env:
+          TUXPOOL_VPN_DEBUG: "1"
+        run: node --import tsx scripts/probe-vpngate-tunnel.mts --nodes 2
 
       - name: Select egress proxy
         if: inputs.egressMode != 'vpngate'

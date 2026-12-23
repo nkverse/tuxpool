@@ -205,6 +205,8 @@ export interface VpnTunnelSupervisorOptions {
   syncCommand?: VpnTunnelSyncCommand;
   /** Observes a formerly ready tunnel whose OpenVPN or microsocks child died. */
   onTunnelDown?: (health: VpnTunnelHealth, detail: string) => void;
+  /** Logs child stdout/stderr lines for live diagnostics; defaults to env `TUXPOOL_VPN_DEBUG=1`. */
+  debug?: boolean;
 }
 
 interface CommandResult {
@@ -463,6 +465,7 @@ export class VpnTunnelSupervisor {
   ) => Promise<VpnTunnelHostForwarder>;
   private readonly syncCommand: VpnTunnelSyncCommand;
   private readonly onSignalExit: (signal: VpnTunnelSignal) => void;
+  private readonly debug: boolean;
   private readonly tunnelDownListeners = new Set<
     (health: VpnTunnelHealth, detail: string) => void
   >();
@@ -515,6 +518,8 @@ export class VpnTunnelSupervisor {
       ((signal) => {
         process.exit(128 + SIGNAL_NUMBERS[signal]);
       });
+    this.debug =
+      options.debug ?? (process.env.TUXPOOL_VPN_DEBUG === "1");
     if (options.onTunnelDown !== undefined) {
       this.tunnelDownListeners.add(options.onTunnelDown);
     }
@@ -1374,7 +1379,7 @@ export class VpnTunnelSupervisor {
   ): RunningChild {
     let child: ChildProcess;
     try {
-      child = this.spawn(command, args, { stdio: ["ignore", "ignore", "pipe"] });
+      child = this.spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
     } catch (error) {
       throw new TunnelFailure(
         label === "openvpn" ? "openvpn-failed" : "microsocks-failed",
@@ -1396,9 +1401,19 @@ export class VpnTunnelSupervisor {
     started.catch(() => {});
     const running: RunningChild = { child, exited, started, exitInfo: null };
     let stderr = "";
-    child.stderr?.on("data", (chunk: Buffer | string) => {
-      if (stderr.length < MAX_CAPTURE_CHARS) stderr += chunk.toString();
-    });
+    const onOutput = (source: "stdout" | "stderr", chunk: Buffer | string): void => {
+      const text = chunk.toString();
+      if (source === "stderr" && stderr.length < MAX_CAPTURE_CHARS) stderr += text;
+      if (!this.debug) return;
+      for (const line of text.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (trimmed !== "") {
+          this.log(`vpngate: ${label} ${record.identity} ${source}: ${clampDetail(trimmed)}`);
+        }
+      }
+    };
+    child.stdout?.on("data", (chunk: Buffer | string) => onOutput("stdout", chunk));
+    child.stderr?.on("data", (chunk: Buffer | string) => onOutput("stderr", chunk));
     const finish = (exit: ChildExit): void => {
       if (running.exitInfo !== null) return;
       const full: ChildExit = {
