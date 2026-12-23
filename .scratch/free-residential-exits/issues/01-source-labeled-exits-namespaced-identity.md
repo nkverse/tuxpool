@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] Snapshot exits and active Leases carry `source`; legacy stored state without `source` loads as `tuxler`; the Snapshot schema version is bumped and older Snapshot and lease-client fixtures are tolerated.
 - [ ] A `p2p-residential` Exit identity is namespaced as `p2p:<protocol>:<host>:<port>` with credentials omitted, parses back to its protocol, host, and port, and never collides with a Tuxler `ip:port` identity in lease tokens, routes, or dialer maps.
