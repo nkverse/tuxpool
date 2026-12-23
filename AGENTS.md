@@ -6,7 +6,8 @@ Issue tracker, triage labels and domain docs: see the Agent skills section in th
 
 - Node version is pinned in `.nvmrc`.
 - Create agent worktrees with `npm run worktree:new -- --ticket <name>` under
-  `.worktrees/`; never put worktrees on `/tmp` (small tmpfs).
+  `.worktrees/`; never put worktrees on `/tmp` (small tmpfs). Pass optional
+  `--branch <slug>/NN-<ticket>` for spec ticket branches (default `ticket/<name>`).
 - Before implementing a spec with tickets, read `docs/agents/spec-contracts.md`.
 - Live evidence is dispatched through `.github/workflows/live-slot.yml`; see
   `docs/agents/live-runs.md`. Never copy it to a temporary workflow or push it to `main`.
