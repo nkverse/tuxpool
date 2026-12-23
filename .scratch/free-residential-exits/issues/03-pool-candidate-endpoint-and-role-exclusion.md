@@ -4,11 +4,17 @@
 
 **Blocked by:** 01 (Source-labeled Exits, namespaced P2P identity, and read-only Cockpit labels)
 
-**Status:** claimed
+**Status:** resolved
 
-- [ ] The authenticated candidate endpoint returns only US consumer-ASN records that are not cooling, not a running Slot's Tuxler egress, not the requesting Runner's own egress, and not under an active Lease; unauthenticated callers are refused.
-- [ ] Credentials appear only in the authenticated candidate response and never in the Snapshot, Cockpit, Leases, logs, or error messages.
-- [ ] A free proxy used as a running Slot's Tuxler egress is not offered for lease or exit-fill, and a proxy under an active consumer Lease is not selected for sweep use or Runner Tuxler egress; both exclusions clear after the Slot ends or rotates or the Lease ends or expires respectively.
-- [ ] A non-US free proxy is still selectable as Tuxler login egress.
-- [ ] The sweep login pass rule, pacing, and Bucket spending behavior are unchanged.
-- [ ] `npm test`, `npm run lint`, `npm run verify:worker`, and `npm run check:issues` pass.
+- [x] The authenticated candidate endpoint returns only US consumer-ASN records that are not cooling, not a running Slot's Tuxler egress, not the requesting Runner's own egress, and not under an active Lease; unauthenticated callers are refused.
+- [x] Credentials appear only in the authenticated candidate response and never in the Snapshot, Cockpit, Leases, logs, or error messages.
+- [x] A free proxy used as a running Slot's Tuxler egress is not offered for lease or exit-fill, and a proxy under an active consumer Lease is not selected for sweep use or Runner Tuxler egress; both exclusions clear after the Slot ends or rotates or the Lease ends or expires respectively.
+- [x] A non-US free proxy is still selectable as Tuxler login egress.
+- [x] The sweep login pass rule, pacing, and Bucket spending behavior are unchanged.
+- [x] `npm test`, `npm run lint`, `npm run verify:worker`, and `npm run check:issues` pass.
+
+## Comments
+
+- Branch: `free-residential-exits/03-pool-candidate-endpoint-and-role-exclusion`.
+- Commit: `01b5e764`.
+- Checks passed: `npm run check:issues`, `npm run lint`, `npm test`, `npm run web:build`, `npm run verify:worker`, `npm run preflight`.
