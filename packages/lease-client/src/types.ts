@@ -296,6 +296,15 @@ interface ProxyRecordView {
   status: ProxyStatus;
 }
 
+interface ExitSourceSummary {
+  /** Exits of this source currently held in the Pool. */
+  live: number;
+  /** Mean observed lifetime in ms from born to died; null when no samples exist. */
+  averageLifetimeMs: number | null;
+  /** Completed lifetime samples recorded in proxy health memory. */
+  lifetimeSamples: number;
+}
+
 interface ProxyHealthSummary {
   counts: {
     knownGood: number;
@@ -304,6 +313,8 @@ interface ProxyHealthSummary {
   };
   total: number;
   records: ProxyRecordView[];
+  /** Per-source live Exit counts and observed lifetime evidence (additive). */
+  bySource?: Partial<Record<ExitSource, ExitSourceSummary>>;
 }
 
 interface PoolConfig {

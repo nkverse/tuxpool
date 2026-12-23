@@ -435,6 +435,16 @@ export interface ProxyCandidateRecord extends ProxyRecordView {
   password?: string;
 }
 
+/** Observed lifetime evidence for one Exit source. */
+export interface ExitSourceSummary {
+  /** Exits of this source currently held in the Pool. */
+  live: number;
+  /** Mean observed lifetime in ms from born to died; null when no samples exist. */
+  averageLifetimeMs: number | null;
+  /** Completed lifetime samples recorded in proxy health memory. */
+  lifetimeSamples: number;
+}
+
 export interface ProxyHealthSummary {
   counts: {
     knownGood: number;
@@ -443,6 +453,11 @@ export interface ProxyHealthSummary {
   };
   total: number;
   records: ProxyRecordView[];
+  /**
+   * Per-source live Exit counts and observed lifetime evidence. Optional so
+   * older snapshots without it still load; the server always emits both sources.
+   */
+  bySource?: Partial<Record<ExitSource, ExitSourceSummary>>;
 }
 
 export interface PoolDefaults {
