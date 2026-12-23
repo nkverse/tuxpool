@@ -3224,6 +3224,107 @@ test("a report carries the gateway onto the slot and into the snapshot", async (
   );
 });
 
+test("a report carries VPN Gate tunnel health into the snapshot as fresh", async () => {
+  const runner = runnerSocket("slot-a");
+  const fake = fakeContext(
+    storedState({
+      slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-slot-a" }) },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const refreshedAt = Date.now();
+
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", {
+        tunnelHealth: {
+          egressNode: "vpngate:egress.opengw.net",
+          activeUsExitTunnels: 2,
+          lastRefreshAt: refreshedAt,
+          onlineUsNodes: 7,
+        },
+      }),
+    }),
+  );
+
+  assert.deepEqual(pool.snapshot().slots.find((slot) => slot.slot === "slot-a")?.tunnelHealth, {
+    egressNode: "vpngate:egress.opengw.net",
+    activeUsExitTunnels: 2,
+    lastRefreshAt: refreshedAt,
+    onlineUsNodes: 7,
+    stale: false,
+  });
+});
+
+test("a legacy stored slot view loads default tunnel health and an old report reads stale", async () => {
+  const legacy = new PoolObject(
+    fakeContext(
+      storedState({
+        slots: { "slot-legacy": storedView("slot-legacy") },
+        desired: { "slot-legacy": { state: "running", updatedAt: NOW } },
+      }),
+    ).ctx,
+    env as never,
+  );
+  await settle();
+  assert.deepEqual(
+    legacy.snapshot().slots.find((slot) => slot.slot === "slot-legacy")?.tunnelHealth,
+    {
+      egressNode: null,
+      activeUsExitTunnels: 0,
+      lastRefreshAt: null,
+      onlineUsNodes: 0,
+      stale: true,
+    },
+    "an older stored view loads defaults and never reads as fresh",
+  );
+
+  const oldHealth = {
+    egressNode: "vpngate:old.opengw.net",
+    activeUsExitTunnels: 3,
+    lastRefreshAt: NOW - 6 * MINUTE,
+    onlineUsNodes: 9,
+  };
+  const staleReport = new PoolObject(
+    fakeContext(
+      storedState({
+        slots: {
+          "slot-old": storedView("slot-old", {
+            lastSeen: NOW - 6 * MINUTE,
+            tunnelHealth: oldHealth,
+          }),
+          "slot-old-refresh": storedView("slot-old-refresh", {
+            lastSeen: NOW,
+            tunnelHealth: oldHealth,
+          }),
+        },
+        desired: {
+          "slot-old": { state: "running", updatedAt: NOW },
+          "slot-old-refresh": { state: "running", updatedAt: NOW },
+        },
+      }),
+    ).ctx,
+    env as never,
+  );
+  await settle();
+  const snapshot = staleReport.snapshot();
+  assert.deepEqual(
+    snapshot.slots.find((slot) => slot.slot === "slot-old")?.tunnelHealth,
+    { ...oldHealth, stale: true },
+    "a report older than five minutes is stale for scale-up",
+  );
+  assert.deepEqual(
+    snapshot.slots.find((slot) => slot.slot === "slot-old-refresh")?.tunnelHealth,
+    { ...oldHealth, stale: true },
+    "an old VPN Gate refresh is stale even when the socket reported recently",
+  );
+});
+
 test("a report without a gateway is accepted and leaves the address empty", async () => {
   const runner = runnerSocket("slot-a");
   const fake = fakeContext(
@@ -7067,6 +7168,53 @@ test("a VPN Gate Exit registers on its hostname identity, ignores local tunnel p
   assert.equal(snapshot.exits[0]?.port, 41_099);
   assert.equal(exitIdentity(snapshot.exits[0]!), "vpngate:public-vpn-1.opengw.net");
   assert.equal(snapshot.leases[0]?.exit, "vpngate:public-vpn-1.opengw.net");
+});
+
+test("a dead VPN Gate tunnel unregister records lifetime death and ends its Lease with lease-lost", async () => {
+  const consumer = consumerSocket("consumer-vpngate-death");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {});
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+
+  const record = vpngateRecord("dead-vpngate.opengw.net", "198.51.100.129", 41_006, {
+    firstSeen: NOW - 2_000,
+    lastSeen: NOW,
+  });
+  const registered = await pool.fetch(registerRequest(record));
+  assert.equal(registered.status, 200);
+  const [lease] = sentLeases(consumer);
+  assert.equal(lease?.source, "vpngate");
+  assert.equal(lease?.exitIp, "198.51.100.129");
+
+  const removed = await pool.unregister({
+    ip: "198.51.100.129",
+    port: 41_006,
+    slot: "slot-a",
+    identity: "vpngate:dead-vpngate.opengw.net",
+    probe: {
+      probeFailure: "the VPN Gate tunnel died",
+      probeOk: false,
+      lastProbeAt: Date.now(),
+      probeExpiresAt: Date.now(),
+    },
+  });
+  assert.equal(removed, true);
+  const snapshot = pool.snapshot();
+  assert.equal(snapshot.exits.some((exit) => exit.source === "vpngate"), false);
+  assert.equal(snapshot.leases.length, 0, "the dead exit's Lease is gone");
+  assert.deepEqual(
+    sentLosses(consumer).find((loss) => loss.id === lease?.id),
+    { id: lease?.id, reason: "dead" },
+    "the consumer heard lease-lost for the dead tunnel",
+  );
+  const summary = snapshot.proxyHealth.bySource?.vpngate;
+  assert.equal(summary?.live, 0);
+  assert.equal(summary?.lifetimeSamples, 1, "the death recorded one lifetime sample");
 });
 
 test("VPN Gate registration refuses malformed hostname identities and protocols", async () => {

@@ -2442,6 +2442,7 @@ async function main(): Promise<void> {
       runId: "run-vpngate",
     });
     await waitFor(vpngateRunner.state, (m) => m.type === "hello", "vpngate runner hello");
+    const vpngateReportAt = Date.now();
     vpngateRunner.ws.send(
       JSON.stringify({
         type: "report",
@@ -2456,16 +2457,70 @@ async function main(): Promise<void> {
           allowance: 50,
           runId: "run-vpngate",
           gateway: vpngateGateway,
+          tunnelHealth: {
+            egressNode: "vpngate:edge-egress.opengw.net",
+            activeUsExitTunnels: 2,
+            lastRefreshAt: vpngateReportAt,
+            onlineUsNodes: 6,
+          },
         },
       }),
     );
-    await waitForSnapshot(
+    const healthSnapshot = await waitForSnapshot(
       (snapshot) =>
         snapshot.slots.some(
-          (slot) => slot.slot === vpngateSlot && slot.gateway !== null,
+          (slot) =>
+            slot.slot === vpngateSlot &&
+            slot.gateway !== null &&
+            slot.tunnelHealth?.onlineUsNodes === 6 &&
+            slot.tunnelHealth?.stale === false,
         ),
-      "the VPN Gate runner to report its Gateway",
+      "the VPN Gate runner to report its Gateway and tunnel health",
     );
+    const healthView = healthSnapshot.slots.find((slot) => slot.slot === vpngateSlot)
+      ?.tunnelHealth;
+    assert.deepEqual(healthView, {
+      egressNode: "vpngate:edge-egress.opengw.net",
+      activeUsExitTunnels: 2,
+      lastRefreshAt: vpngateReportAt,
+      onlineUsNodes: 6,
+      stale: false,
+    });
+    vpngateRunner.ws.send(
+      JSON.stringify({
+        type: "report",
+        report: {
+          slot: vpngateSlot,
+          bucket: "203.0.113.9",
+          country: "US",
+          phase: "holding",
+          leasable: 4,
+          uniqueIps: 4,
+          changesSpent: 0,
+          allowance: 50,
+          runId: "run-vpngate",
+          gateway: vpngateGateway,
+          tunnelHealth: {
+            egressNode: "vpngate:edge-egress.opengw.net",
+            activeUsExitTunnels: 2,
+            lastRefreshAt: Date.now() - 6 * 60_000,
+            onlineUsNodes: 6,
+          },
+        },
+      }),
+    );
+    const staleHealth = await waitForSnapshot(
+      (snapshot) =>
+        snapshot.slots.some(
+          (slot) => slot.slot === vpngateSlot && slot.tunnelHealth?.stale === true,
+        ),
+      "an old VPN Gate inventory report to read stale",
+    );
+    assert.equal(
+      staleHealth.slots.find((slot) => slot.slot === vpngateSlot)?.tunnelHealth?.stale,
+      true,
+    );
+    ok("Snapshot exposes VPN Gate tunnel health and marks an old report stale");
 
     const vpngateNow = Date.now();
     const vpngateHost = `edge-node-${octet()}-${octet()}.opengw.net`;

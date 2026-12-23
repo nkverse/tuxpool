@@ -148,6 +148,17 @@ type RuntimeState =
   | "stopped"
   | "lost";
 
+interface SlotTunnelHealth {
+  egressNode: string | null;
+  activeUsExitTunnels: number;
+  lastRefreshAt: number | null;
+  onlineUsNodes: number;
+}
+
+interface SlotTunnelHealthView extends SlotTunnelHealth {
+  stale: boolean;
+}
+
 interface SlotView {
   slot: string;
   /** Durable operator intent, independent of any runner. */
@@ -197,6 +208,8 @@ interface SlotView {
   spawnDecision?: SpawnDecisionView | null;
   /** Runner-minutes quota state a runner reported, or `null`. */
   runnerMinutes?: RunnerMinutesQuotaView | null;
+  /** VPN Gate tunnel health and inventory summary; optional for older snapshots. */
+  tunnelHealth?: SlotTunnelHealthView;
   connectedAt: number | null;
   lastSeen: number;
   /** What the slot is actually doing now; independent of `desired`. */
@@ -534,6 +547,8 @@ interface RunnerReport {
   spawnDecision?: SpawnDecisionView;
   /** Runner-minutes quota backstop state (ticket 01, additive). */
   runnerMinutes?: RunnerMinutesQuotaView;
+  /** VPN Gate inventory summary and tunnel health from the latest refresh. */
+  tunnelHealth?: SlotTunnelHealth;
   /**
    * Current consumer demand and pool-wide leasable exits from the latest pool
    * snapshot the runner received, plus whether demand exceeds the pool's

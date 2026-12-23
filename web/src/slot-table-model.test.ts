@@ -459,6 +459,48 @@ test("the row names runner-minutes consumed, reserved, ceiling and headroom", ()
   );
 });
 
+test("the row formats VPN Gate tunnel health and inventory, with safe defaults", () => {
+  const row = slotRowModel(
+    slot({
+      tunnelHealth: {
+        egressNode: "vpngate:egress.opengw.net",
+        activeUsExitTunnels: 3,
+        lastRefreshAt: NOW - 90_000,
+        onlineUsNodes: 12,
+        stale: false,
+      },
+    }),
+    NOW,
+  );
+  assert.equal(row.egressNodeLabel, "vpngate:egress.opengw.net");
+  assert.equal(row.exitTunnelsLabel, "3");
+  assert.equal(row.lastRefreshLabel, "1m ago");
+  assert.equal(row.onlineUsLabel, "12");
+
+  const fallback = slotRowModel(
+    slot({
+      tunnelHealth: {
+        egressNode: "socks5:proxy.example.test:1080",
+        activeUsExitTunnels: 0,
+        lastRefreshAt: null,
+        onlineUsNodes: 0,
+        stale: true,
+      },
+    }),
+    NOW,
+  );
+  assert.equal(fallback.egressNodeLabel, "socks5:proxy.example.test:1080");
+  assert.equal(fallback.exitTunnelsLabel, "0");
+  assert.equal(fallback.lastRefreshLabel, "—");
+  assert.equal(fallback.onlineUsLabel, "0");
+
+  const legacy = slotRowModel(slot({}), NOW);
+  assert.equal(legacy.egressNodeLabel, "—");
+  assert.equal(legacy.exitTunnelsLabel, "—");
+  assert.equal(legacy.lastRefreshLabel, "—");
+  assert.equal(legacy.onlineUsLabel, "—");
+});
+
 test("formatAge is compact and never negative", () => {
   assert.equal(formatAge(0), "0s");
   assert.equal(formatAge(45_000), "45s");

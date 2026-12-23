@@ -699,6 +699,26 @@ export function SlotTable({
                 ) : null}
               </VStack>
             </MetadataListItem>
+            <MetadataListItem label="Egress node">
+              <Text data-testid="slot-detail-egress-node">
+                {activeRow.egressNodeLabel}
+              </Text>
+            </MetadataListItem>
+            <MetadataListItem label="US exit tunnels">
+              <Text hasTabularNumbers data-testid="slot-detail-exit-tunnels">
+                {activeRow.exitTunnelsLabel}
+              </Text>
+            </MetadataListItem>
+            <MetadataListItem label="Last refresh">
+              <Text data-testid="slot-detail-last-refresh">
+                {activeRow.lastRefreshLabel}
+              </Text>
+            </MetadataListItem>
+            <MetadataListItem label="Online US nodes">
+              <Text hasTabularNumbers data-testid="slot-detail-online-us">
+                {activeRow.onlineUsLabel}
+              </Text>
+            </MetadataListItem>
             <MetadataListItem label="Gateway">
               <Text data-testid="slot-detail-gateway">{activeRow.gatewayLabel}</Text>
             </MetadataListItem>
