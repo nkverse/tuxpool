@@ -5620,6 +5620,7 @@ test("an old config without a proxies block loads with defaults in the snapshot"
     bySource: {
       tuxler: { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
       "p2p-residential": { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
+      vpngate: { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
     },
   });
 });
@@ -5758,6 +5759,7 @@ test("older runner reports and malformed proxy fields are still accepted without
     bySource: {
       tuxler: { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
       "p2p-residential": { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
+      vpngate: { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
     },
   });
   await pool.webSocketMessage(
@@ -6752,6 +6754,236 @@ test("P2P validation refuses missing protocol, credential-bearing host or feed, 
   assert.equal(pool.snapshot().exits[0]?.source, "tuxler");
 });
 
+test("a VPN Gate Exit registers on its hostname identity, ignores local tunnel port changes and leases with source vpngate", async () => {
+  const consumer = consumerSocket("consumer-vpngate");
+  const runner = runnerSocket("slot-a");
+  const gateway = { host: "127.0.0.1", port: 41_000 };
+  const fake = leaseFixture(consumer, runner, {}, { gateway, holdUntil: NOW + MINUTE });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+
+  const first = await pool.fetch(
+    registerRequest(vpngateRecord("public-vpn-1.opengw.net", "198.51.100.120", 41_001)),
+  );
+  assert.equal(first.status, 200);
+  let snapshot = pool.snapshot();
+  const exit = snapshot.exits.find((record) => record.ip === "198.51.100.120");
+  assert.equal(exit?.source, "vpngate");
+  assert.equal(exit?.protocol, "socks5");
+  assert.equal(exit?.host, "public-vpn-1.opengw.net");
+  assert.equal(exit?.port, 41_001);
+  assert.equal(exit?.live, true);
+  assert.equal(exit !== undefined ? exitIdentity(exit) : "", "vpngate:public-vpn-1.opengw.net");
+  const lease = snapshot.leases[0];
+  assert.equal(lease?.source, "vpngate");
+  assert.equal(lease?.exit, "vpngate:public-vpn-1.opengw.net");
+  assert.equal(lease?.exitIp, "198.51.100.120");
+  assert.equal(sentLeases(consumer)[0]?.source, "vpngate");
+  const claims = await verifyLeaseToken(env.LEASE_SECRET, sentLeases(consumer)[0]?.password ?? "", {
+    slot: "slot-a",
+    exits: new Set(["vpngate:public-vpn-1.opengw.net"]),
+    username: sentLeases(consumer)[0]?.username ?? "",
+  });
+  assert.equal(claims?.lease, lease?.id);
+
+  const moved = await pool.fetch(
+    registerRequest(vpngateRecord("public-vpn-1.opengw.net", "198.51.100.120", 41_099)),
+  );
+  assert.equal(moved.status, 200);
+  snapshot = pool.snapshot();
+  assert.equal(snapshot.exits.length, 1, "a local tunnel port change keeps one Exit");
+  assert.equal(snapshot.exits[0]?.port, 41_099);
+  assert.equal(exitIdentity(snapshot.exits[0]!), "vpngate:public-vpn-1.opengw.net");
+  assert.equal(snapshot.leases[0]?.exit, "vpngate:public-vpn-1.opengw.net");
+});
+
+test("VPN Gate registration refuses malformed hostname identities and protocols", async () => {
+  const consumer = consumerSocket("consumer-vpngate-invalid");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {});
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const base = vpngateRecord("public-vpn-1.opengw.net", "198.51.100.121", 41_001);
+  const refused: Array<Record<string, unknown>> = [
+    { ...base, host: undefined },
+    { ...base, host: "" },
+    { ...base, host: "bad host" },
+    { ...base, host: "user@node.example.test" },
+    { ...base, host: "node.example.test:1080" },
+    { ...base, protocol: undefined },
+    { ...base, protocol: "http" },
+  ];
+  for (const record of refused) {
+    const response = await pool.fetch(registerRequest(record));
+    assert.equal(response.status, 400, `must refuse ${JSON.stringify(record)}`);
+  }
+  assert.deepEqual(pool.snapshot().exits, []);
+});
+
+test("a VPN Gate Exit duplicates Tuxler, P2P and another VPN Gate record on the echoed IP", async () => {
+  const fake = fakeContext(storedState());
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const tuxler = liveRecord({
+    ip: "198.51.100.122",
+    port: 30_122,
+    slot: "slot-a",
+    firstSeen: NOW - 5_000,
+  });
+  assert.equal((await pool.fetch(registerRequest(tuxler))).status, 200);
+
+  const duplicate = await pool.fetch(
+    registerRequest(
+      vpngateRecord("duplicate-vpngate.opengw.net", "198.51.100.122", 41_001),
+    ),
+  );
+  assert.equal(duplicate.status, 200);
+  const duplicateBody = (await duplicate.json()) as RegisterResult;
+  assert.equal(duplicateBody.status, "shadowed");
+  assert.equal(duplicateBody.evicted[0]?.source, "vpngate");
+  assert.deepEqual(
+    pool.snapshot().exits.map((record) => record.source),
+    ["tuxler"],
+  );
+
+  const p2pIp = "198.51.100.123";
+  assert.equal(
+    (
+      await pool.fetch(
+        registerRequest(p2pRecord("192.0.2.123", p2pIp, { firstSeen: NOW - 4_000 })),
+      )
+    ).status,
+    200,
+  );
+  const vpnGateOverP2p = await pool.fetch(
+    registerRequest(vpngateRecord("p2p-duplicate.opengw.net", p2pIp, 41_002)),
+  );
+  const vpnGateOverP2pBody = (await vpnGateOverP2p.json()) as RegisterResult;
+  assert.equal(vpnGateOverP2pBody.status, "shadowed", "P2P held IP rejects a VPN Gate duplicate");
+
+  const vpngateIp = "198.51.100.124";
+  assert.equal(
+    (
+      await pool.fetch(
+        registerRequest(
+          vpngateRecord("first-vpngate.opengw.net", vpngateIp, 41_003, {
+            firstSeen: NOW - 3_000,
+          }),
+        ),
+      )
+    ).status,
+    200,
+  );
+  const secondVpnGate = await pool.fetch(
+    registerRequest(vpngateRecord("second-vpngate.opengw.net", vpngateIp, 41_004)),
+  );
+  const secondBody = (await secondVpnGate.json()) as RegisterResult;
+  assert.equal(secondBody.status, "shadowed", "another VPN Gate Exit on the IP is a duplicate");
+  assert.equal(
+    pool.snapshot().exits.some((record) => record.host === "second-vpngate.opengw.net"),
+    false,
+  );
+});
+
+test("VPN Gate lifetime, verdicts and summaries use vpngate while proxy candidates never offer it", async () => {
+  const consumer = consumerSocket("consumer-vpngate-memory");
+  const runner = runnerSocket("slot-a");
+  const gateway = { host: "127.0.0.1", port: 41_000 };
+  const fake = leaseFixture(consumer, runner, {}, { gateway, holdUntil: NOW + MINUTE });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const bornAt = Date.now() - 5_000;
+  const node = vpngateRecord("memory-vpngate.opengw.net", "198.51.100.125", 41_005, {
+    firstSeen: bornAt,
+    lastSeen: bornAt,
+  });
+  assert.equal((await pool.fetch(registerRequest(node))).status, 200);
+
+  await pool.fetch(
+    proxyVerdictRequest({
+      verdicts: [
+        proxyKeyBody("vpngate:memory-vpngate.opengw.net", {
+          exitSource: "vpngate",
+          country: "US",
+          asnClass: "consumer",
+          verdict: "unbanned",
+        }),
+      ],
+    }),
+  );
+  const snapshot = pool.snapshot();
+  assert.equal(snapshot.proxyHealth.bySource?.vpngate?.live, 1);
+  const memory = snapshot.proxyHealth.records.find(
+    (record) => record.key === "vpngate:memory-vpngate.opengw.net",
+  );
+  assert.equal(memory?.exitSource, "vpngate");
+  assert.equal(memory?.lastVerdict, "unbanned");
+  assert.equal(memory?.status, "known-good");
+
+  const sweep = await pool.fetch(new Request("https://pool/proxy-candidates"));
+  const sweepBody = (await sweep.json()) as { records: Array<{ key: string }> };
+  assert.equal(
+    sweepBody.records.some((record) => record.key.startsWith("vpngate:")),
+    false,
+  );
+  const exitFill = await exitFillCandidates(pool);
+  assert.equal(
+    exitFill.records.some((record) => record.key.startsWith("vpngate:")),
+    false,
+  );
+
+  await pool.unregister({
+    ip: "198.51.100.125",
+    port: 41_005,
+    slot: "slot-a",
+    identity: "vpngate:memory-vpngate.opengw.net",
+  });
+  const after = pool.snapshot().proxyHealth.bySource?.vpngate;
+  assert.equal(after?.live, 0);
+  assert.equal(after?.lifetimeSamples, 1);
+  assert.equal(typeof after?.averageLifetimeMs, "number");
+});
+
+test("a VPN Gate node reported as running egress is not leasable or registered as an Exit", async () => {
+  const consumer = consumerSocket("consumer-vpngate-egress");
+  const runner = runnerSocket("slot-a");
+  const gateway = { host: "127.0.0.1", port: 41_000 };
+  const fake = leaseFixture(consumer, runner, {}, { gateway, holdUntil: NOW + MINUTE });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const node = vpngateRecord("egress-vpngate.opengw.net", "198.51.100.126", 41_006, {
+    live: false,
+  });
+  assert.equal((await pool.fetch(registerRequest(node))).status, 200);
+  assert.equal(pool.snapshot().counts.leasable, 1);
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  const [lease] = sentLeases(consumer);
+  assert.equal(lease?.source, "vpngate");
+
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", {
+        gateway,
+        holdUntil: NOW + MINUTE,
+        egressProxyKey: "vpngate:egress-vpngate.opengw.net",
+      }),
+    }),
+  );
+  const exhaustion = await pool.fetch(
+    registerRequest(vpngateRecord("egress-vpngate.opengw.net", "198.51.100.127", 41_007)),
+  );
+  assert.equal(exhaustion.status, 409, "a running egress node cannot register as another Exit");
+});
+
 test("per-source live counts and lifetime evidence update on birth and death, and survive a reload", async () => {
   const fake = fakeContext(storedState());
   const pool = new PoolObject(fake.ctx, env as never);
@@ -6794,6 +7026,7 @@ test("per-source live counts and lifetime evidence update on birth and death, an
   assert.deepEqual(summary, {
     tuxler: { live: 1, averageLifetimeMs: null, lifetimeSamples: 0 },
     "p2p-residential": { live: 1, averageLifetimeMs: null, lifetimeSamples: 0 },
+    vpngate: { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
   });
   const p2pProxy = (fake.state().proxies as Record<string, Record<string, unknown>>)[
     "socks5:lifetime.example.test:1080"
@@ -6835,11 +7068,13 @@ test("legacy stored state without lifetime fields loads empty evidence defaults"
   assert.deepEqual(bySource, {
     tuxler: { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
     "p2p-residential": { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
+    vpngate: { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
   });
   const stored = fake.state();
   assert.deepEqual(stored.exitLifetimes, {
     tuxler: { sumMs: 0, samples: 0 },
     "p2p-residential": { sumMs: 0, samples: 0 },
+    vpngate: { sumMs: 0, samples: 0 },
   });
 });
 
@@ -6941,6 +7176,37 @@ function p2pRecord(
     protocol: "socks5",
     host: proxyHost,
     feed: "stormsia",
+    country: "United States",
+    city: null,
+    bucket: "203.0.113.9",
+    live: true,
+    requestedCountry: "US",
+    relayCountryIso: "US",
+    registryCountry: "US",
+    probedCountry: "US",
+    probedIp: exitIp,
+    probeOk: true,
+    lastProbeAt: NOW,
+    probeExpiresAt: NOW + MINUTE,
+    firstSeen: NOW,
+    lastSeen: NOW,
+    ...over,
+  };
+}
+
+function vpngateRecord(
+  host: string,
+  exitIp: string,
+  port: number,
+  over: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    ip: exitIp,
+    port,
+    slot: "slot-a",
+    source: "vpngate",
+    protocol: "socks5",
+    host,
     country: "United States",
     city: null,
     bucket: "203.0.113.9",

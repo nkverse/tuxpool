@@ -25,6 +25,7 @@ export interface SourceLifetimeRow {
 const EXIT_SOURCE_LABELS: Record<ExitSource, string> = {
   tuxler: "Tuxler",
   "p2p-residential": "P2P residential",
+  vpngate: "VPN Gate",
 };
 
 function count(value: unknown): number {
@@ -71,7 +72,7 @@ function formatAverageLifetime(ms: number | null): string {
   return minutes === 0 ? `${hours}h` : `${hours}h ${minutes}m`;
 }
 
-/** One compact row per Exit source in the fixed Tuxler then P2P order. */
+/** One compact row per Exit source in the canonical EXIT_SOURCES order. */
 export function sourceLifetimeRows(
   snapshot: Pick<PoolSnapshot, "proxyHealth"> | { proxyHealth?: unknown },
 ): SourceLifetimeRow[] {

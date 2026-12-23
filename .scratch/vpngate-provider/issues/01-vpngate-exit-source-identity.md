@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 **Checks:** `npm test`, `npm run verify:worker`, `npm run e2e:browser`
 

@@ -57,8 +57,9 @@ export interface LeaseAllocationInput {
    */
   suppressedExits?: ReadonlyMap<string, ReadonlySet<string>>;
   /**
-   * Credential-free proxy keys (`protocol:host:port`) that must not be leased,
-   * for example a free proxy currently serving as a running Slot's Tuxler egress.
+   * Credential-free proxy keys (`protocol:host:port` or `vpngate:<HostName>`)
+   * that must not be leased, for example a free proxy or VPN Gate node
+   * currently serving as a running Slot's Tuxler egress.
    */
   excludedProxyKeys?: ReadonlySet<string>;
   /** The Lease ceiling; the Slot's hold deadline may end a Lease sooner. */
@@ -239,7 +240,7 @@ function offerableExits(
 /**
  * Whether the allocator may offer this Exit at all: it is live, its Slot is
  * connected and published a Gateway, is not draining, still has hold time, and
- * a P2P Exit's proxy key is not excluded as a running Slot egress.
+ * a P2P or VPN Gate Exit's proxy key is not excluded as a running Slot egress.
  */
 function isOfferable(
   record: ExitRecord,

@@ -23,6 +23,7 @@ function snapshot(overrides: Record<string, unknown> = {}): PoolSnapshot {
       { source: "tuxler", slot: "slot-0" },
       { source: "p2p-residential", slot: "slot-0" },
       { source: "p2p-residential", slot: "slot-1" },
+      { source: "vpngate", slot: "slot-1" },
     ],
     slots: [
       {
@@ -50,6 +51,7 @@ function snapshot(overrides: Record<string, unknown> = {}): PoolSnapshot {
       bySource: {
         tuxler: { live: 1, averageLifetimeMs: 185_455, lifetimeSamples: 36 },
         "p2p-residential": { live: 2, averageLifetimeMs: null, lifetimeSamples: 0 },
+        vpngate: { live: 1, averageLifetimeMs: 45_000, lifetimeSamples: 1 },
       },
     },
     ...overrides,
@@ -80,6 +82,7 @@ test("sourceRows counts exits and leases and reads proxyHealth.bySource", () => 
   assert.deepEqual(sourceRows(snapshot()), [
     ["tuxler", "1", "1", "1", "185.5 s", "36"],
     ["p2p-residential", "2", "0", "2", "no samples", "0"],
+    ["vpngate", "1", "0", "1", "45.0 s", "1"],
   ]);
 });
 
@@ -92,6 +95,7 @@ test("sourceRows tolerates an old snapshot without bySource", () => {
   assert.deepEqual(rows, [
     ["tuxler", "1", "1", "-", "no samples", "-"],
     ["p2p-residential", "2", "0", "-", "no samples", "-"],
+    ["vpngate", "1", "0", "-", "no samples", "-"],
   ]);
 });
 
@@ -101,6 +105,7 @@ test("formatSnapshot includes per-source stats, slots and leases with source", (
   assert.match(output, /Exits by source/);
   assert.match(output, /tuxler\s+1\s+1\s+1\s+185\.5 s\s+36/);
   assert.match(output, /p2p-residential\s+2\s+0\s+2\s+no samples\s+0/);
+  assert.match(output, /vpngate\s+1\s+0\s+1\s+45\.0 s\s+1/);
   assert.match(output, /Slots/);
   assert.match(output, /slot-0\s+yes\s+2\s+203\.0\.113\.1:1080\s+1234567890/);
   assert.match(output, /Leases/);

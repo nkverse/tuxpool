@@ -100,7 +100,9 @@ import {
   exitIdentity,
   exitProxyKey,
   isExitSource,
-  p2pProxyKeyFromExitIdentity,
+  isValidVpngateHost,
+  parseExitIdentity,
+  proxyKeyFromExitIdentity,
   isProxyProtocol,
   isRuntimeState,
   normaliseDeadlineScale,
@@ -754,18 +756,28 @@ export class PoolObject implements DurableObject {
 
   // --- registry -----------------------------------------------------------
 
-  /** A refresh of the same held P2P Exit by its owning slot may pass role checks. */
-  private isP2pRefresh(record: ExitRecord): boolean {
+  /** A refresh of the same held proxy Exit by its owning slot may pass role checks. */
+  private isProxyExitRefresh(record: ExitRecord): boolean {
     const existing = this.state.exits[recordKey(record)];
-    return (
-      existing !== undefined &&
-      existing.source === "p2p-residential" &&
-      existing.slot === record.slot &&
-      existing.ip === record.ip &&
-      existing.port === record.port &&
-      existing.host === record.host &&
-      existing.protocol === record.protocol
-    );
+    if (
+      existing === undefined ||
+      existing.source !== record.source ||
+      existing.slot !== record.slot ||
+      existing.ip !== record.ip
+    ) {
+      return false;
+    }
+    if (record.source === "p2p-residential") {
+      return (
+        existing.port === record.port &&
+        existing.host === record.host &&
+        existing.protocol === record.protocol
+      );
+    }
+    // A VPN Gate identity is its hostname, so a moved local tunnel port is still
+    // the same node's refresh.
+    if (record.source === "vpngate") return existing.host === record.host;
+    return false;
   }
 
   private async handleRegister(body: unknown): Promise<Response> {
@@ -778,7 +790,10 @@ export class PoolObject implements DurableObject {
     // fact about the slot's request, not a refresh of an existing exit.
     const refusal = countryRefusal(record, this.state.slots[record.slot]?.country ?? null);
     if (refusal !== null) return fail(`register refused: ${refusal}`);
-    if (record.source === "p2p-residential" && !this.isP2pRefresh(record)) {
+    if (
+      (record.source === "p2p-residential" || record.source === "vpngate") &&
+      !this.isProxyExitRefresh(record)
+    ) {
       const proxyKey = exitProxyKey(record);
       if (proxyKey !== null) {
         const exclusions = this.proxyRoleExclusions(Date.now());
@@ -997,7 +1012,7 @@ export class PoolObject implements DurableObject {
         this.state.proxies,
         settings,
         now,
-        this.activeLeasedP2pProxyKeys(now),
+        this.activeLeasedProxyKeys(now),
       ),
     );
   }
@@ -1015,12 +1030,12 @@ export class PoolObject implements DurableObject {
     return keys;
   }
 
-  /** Credential-free proxy keys under an active P2P consumer Lease. */
-  private activeLeasedP2pProxyKeys(now: number): Set<string> {
+  /** Credential-free proxy keys under an active P2P or VPN Gate consumer Lease. */
+  private activeLeasedProxyKeys(now: number): Set<string> {
     const keys = new Set<string>();
     for (const lease of this.state.leases) {
       if (lease.expiresAt <= now) continue;
-      const key = p2pProxyKeyFromExitIdentity(lease.exit);
+      const key = proxyKeyFromExitIdentity(lease.exit);
       if (key !== null) keys.add(key);
     }
     return keys;
@@ -1033,7 +1048,7 @@ export class PoolObject implements DurableObject {
   } {
     return {
       runningEgress: this.runningEgressProxyKeys(),
-      leased: this.activeLeasedP2pProxyKeys(now),
+      leased: this.activeLeasedProxyKeys(now),
     };
   }
 
@@ -1047,9 +1062,9 @@ export class PoolObject implements DurableObject {
     const excludeKeys = new Set<string>();
     const egressParam = url.searchParams.get("egress");
     if (egressParam !== null && egressParam.trim() !== "") {
-      const parsed = parseProxyKey(egressParam);
-      if (parsed === null) return fail("egress must be a credential-free proxy key");
-      excludeKeys.add(`${parsed.protocol}:${parsed.host}:${parsed.port}`);
+      const key = readEgressProxyKey(egressParam);
+      if (key === null) return fail("egress must be a credential-free proxy key");
+      excludeKeys.add(key);
     } else {
       const slotParam = url.searchParams.get("slot");
       if (slotParam !== null && slotParam.trim() !== "") {
@@ -2274,10 +2289,13 @@ export class PoolObject implements DurableObject {
           view.uniqueIps = 0;
           view.egressProxyKey = null;
           view.lastSeen = now;
-          // P2P Exits are Slot-held: a lost Runner socket ends them with the
-          // Slot, and their Leases are lost below as `slot-gone`.
+          // P2P and VPN Gate Exits are Slot-held: a lost Runner socket ends them
+          // with the Slot, and their Leases are lost below as `slot-gone`.
           for (const [key, record] of Object.entries(this.state.exits)) {
-            if (record.slot !== attachment.slot || record.source !== "p2p-residential") {
+            if (
+              record.slot !== attachment.slot ||
+              (record.source !== "p2p-residential" && record.source !== "vpngate")
+            ) {
               continue;
             }
             delete this.state.exits[key];
@@ -3601,7 +3619,7 @@ function parseRecord(value: unknown): ExitRecord | Response {
   }
   if (typeof slot !== "string" || slot === "") return fail("record.slot required");
   if (record.source !== undefined && !isExitSource(record.source)) {
-    return fail("record.source must be tuxler or p2p-residential");
+    return fail("record.source must be tuxler, p2p-residential or vpngate");
   }
   const source: ExitSource = record.source === undefined ? "tuxler" : record.source;
   const firstSeen = typeof record.firstSeen === "number" ? record.firstSeen : Date.now();
@@ -3629,6 +3647,21 @@ function parseRecord(value: unknown): ExitRecord | Response {
     firstSeen,
     lastSeen: typeof record.lastSeen === "number" ? record.lastSeen : firstSeen,
   };
+  if (source === "vpngate") {
+    if (record.protocol !== "socks5") {
+      return fail("record.protocol must be socks5 for a vpngate exit");
+    }
+    const host = credentialFreeToken(record.host, 255);
+    if (host === null || !isValidVpngateHost(host)) {
+      return fail("record.host must be a VPN Gate hostname for a vpngate exit");
+    }
+    return {
+      ...base,
+      source,
+      protocol: "socks5",
+      host,
+    };
+  }
   if (source === "p2p-residential") {
     const protocol = record.protocol;
     if (!isProxyProtocol(protocol)) {
@@ -3707,15 +3740,27 @@ function normaliseStoredRecord(record: Partial<ExitRecord>): ExitRecord {
   const depth = storedDepth(record.depth);
   const via = storedVia(record.via);
   const port = record.port ?? 0;
-  const p2p =
-    source === "p2p-residential"
+  const proxy =
+    source === "p2p-residential" || source === "vpngate"
       ? {
           feed:
-            typeof record.feed === "string" && credentialFreeToken(record.feed, 64) !== null
+            source === "p2p-residential" &&
+            typeof record.feed === "string" &&
+            credentialFreeToken(record.feed, 64) !== null
               ? credentialFreeToken(record.feed, 64)
               : null,
-          protocol: isProxyProtocol(record.protocol) ? record.protocol : undefined,
-          host: credentialFreeToken(record.host, 255),
+          protocol:
+            source === "vpngate"
+              ? ("socks5" as const)
+              : isProxyProtocol(record.protocol)
+                ? record.protocol
+                : undefined,
+          host:
+            source === "vpngate"
+              ? typeof record.host === "string" && isValidVpngateHost(record.host.trim())
+                ? record.host.trim()
+                : null
+              : credentialFreeToken(record.host, 255),
         }
       : null;
   return {
@@ -3728,12 +3773,12 @@ function normaliseStoredRecord(record: Partial<ExitRecord>): ExitRecord {
     city: record.city ?? null,
     slot: record.slot ?? "",
     source,
-    ...(p2p === null
+    ...(proxy === null
       ? {}
       : {
-          feed: p2p.feed,
-          ...(p2p.protocol === undefined ? {} : { protocol: p2p.protocol as ProxyProtocol }),
-          host: p2p.host,
+          feed: proxy.feed,
+          ...(proxy.protocol === undefined ? {} : { protocol: proxy.protocol as ProxyProtocol }),
+          host: proxy.host,
         }),
     bucket: record.bucket ?? null,
     live: record.live === true,
@@ -3753,8 +3798,8 @@ function normaliseStoredRecord(record: Partial<ExitRecord>): ExitRecord {
         depth,
         via,
         port,
-        protocol: p2p?.protocol,
-        host: p2p?.host,
+        protocol: proxy?.protocol,
+        host: proxy?.host,
       }) && record.probeOk === true,
     lastProbeAt: typeof record.lastProbeAt === "number" ? record.lastProbeAt : null,
     probeExpiresAt:
@@ -4016,10 +4061,16 @@ function isDialable(
     "source" | "relayHost" | "depth" | "via" | "port" | "protocol" | "host"
   >,
 ): boolean {
-  if (record.source === "p2p-residential") {
+  if (record.source === "p2p-residential" || record.source === "vpngate") {
+    const host = typeof record.host === "string" ? record.host.trim() : "";
+    const validHost =
+      record.source === "vpngate"
+        ? isValidVpngateHost(host)
+        : credentialFreeToken(record.host, 255) !== null;
     return (
       isProxyProtocol(record.protocol) &&
-      credentialFreeToken(record.host, 255) !== null &&
+      (record.source !== "vpngate" || record.protocol === "socks5") &&
+      validHost &&
       typeof record.port === "number" &&
       record.port > 0
     );
@@ -4068,8 +4119,13 @@ function applyLiveness(record: ExitRecord, now: number): ExitRecord {
 /** A credential-free proxy key from a report or stored view, or null when absent/malformed. */
 function readEgressProxyKey(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  const parts = parseProxyKey(value);
-  return parts === null ? null : `${parts.protocol}:${parts.host}:${parts.port}`;
+  const trimmed = value.trim();
+  if (trimmed === "") return null;
+  const parts = parseProxyKey(trimmed);
+  if (parts !== null) return `${parts.protocol}:${parts.host}:${parts.port}`;
+  const parsed = parseExitIdentity(trimmed);
+  if (parsed !== null && parsed.source === "vpngate") return `vpngate:${parsed.host}`;
+  return null;
 }
 
 /** Upper-case a country claim; absent or blank is no claim at all. */

@@ -207,12 +207,12 @@ function validateSnapshotSources(snapshot: Record<string, unknown>): void {
   for (const [index, exit] of exits.entries()) {
     if (!isRecord(exit)) fail("snapshot sources", `exits[${index}] is not an object`);
     if (!isExitSource(exit.source)) {
-      fail("snapshot sources", `exits[${index}].source is not tuxler or p2p-residential`);
+      fail("snapshot sources", `exits[${index}].source is not a known Exit source`);
     }
     if (exit.feed !== undefined && exit.feed !== null && typeof exit.feed !== "string") {
       fail("snapshot sources", `exits[${index}].feed is not a string or null`);
     }
-    if (exit.source === "p2p-residential") {
+    if (exit.source === "p2p-residential" || exit.source === "vpngate") {
       if (!isProxyProtocol(exit.protocol)) {
         fail("snapshot sources", `exits[${index}].protocol is not socks5 or http`);
       }
@@ -225,7 +225,7 @@ function validateSnapshotSources(snapshot: Record<string, unknown>): void {
   for (const [index, lease] of leases.entries()) {
     if (!isRecord(lease)) fail("snapshot sources", `leases[${index}] is not an object`);
     if (!isExitSource(lease.source)) {
-      fail("snapshot sources", `leases[${index}].source is not tuxler or p2p-residential`);
+      fail("snapshot sources", `leases[${index}].source is not a known Exit source`);
     }
     if (lease.feed !== undefined && lease.feed !== null && typeof lease.feed !== "string") {
       fail("snapshot sources", `leases[${index}].feed is not a string or null`);
@@ -517,7 +517,7 @@ async function main(): Promise<void> {
   validateSnapshotSources(snapshot);
   ok("Snapshot exits and leases carry valid source labels and feed shapes");
   validateSnapshotBySource(snapshot);
-  ok("Snapshot proxyHealth.bySource covers tuxler and p2p-residential with lifetime stats");
+  ok("Snapshot proxyHealth.bySource covers every Exit source with lifetime stats");
   validateSnapshotCredentials(snapshot);
   ok("Snapshot exits and proxyHealth expose no credentials and leases omit password");
 
