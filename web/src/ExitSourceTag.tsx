@@ -6,9 +6,9 @@ import type { ExitRecord } from "@tuxpool/protocol";
 import { exitSourceDisplay } from "./exit-source-model.ts";
 
 /**
- * The one read-only Exit source tag: the tuxler or p2p-residential label plus
- * the P2P feed name as secondary text. Shared by the Exits table, the Exits
- * Inspector and the Slot Inspector.
+ * The one read-only Exit source tag: the tuxler, p2p-residential or vpngate
+ * label plus the P2P feed name as secondary text. Shared by the Exits table,
+ * the Exits Inspector and the Slot Inspector.
  */
 export function ExitSourceTag({
   exit,
@@ -25,7 +25,13 @@ export function ExitSourceTag({
       <Token
         label={view.label}
         size="sm"
-        color={view.source === "p2p-residential" ? "blue" : "gray"}
+        color={
+          view.source === "p2p-residential"
+            ? "blue"
+            : view.source === "vpngate"
+              ? "purple"
+              : "gray"
+        }
       />
       {view.secondary === null ? null : (
         <Text

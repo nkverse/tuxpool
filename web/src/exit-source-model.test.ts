@@ -69,6 +69,37 @@ test("a P2P residential Exit displays its tag with the feed name as secondary te
   );
 });
 
+test("a VPN Gate Exit displays the vpngate tag with no feed text", () => {
+  assert.deepEqual(
+    exitSourceDisplay(
+      exit({
+        source: "vpngate",
+        protocol: "socks5",
+        host: "node1.example.test",
+        ip: "198.51.100.30",
+        port: 41_001,
+      }),
+    ),
+    {
+      source: "vpngate",
+      label: "vpngate",
+      secondary: null,
+    },
+  );
+  assert.equal(
+    exitIdentity(
+      exit({
+        source: "vpngate",
+        protocol: "socks5",
+        host: "node1.example.test",
+        ip: "198.51.100.30",
+        port: 41_001,
+      }),
+    ),
+    "vpngate:node1.example.test",
+  );
+});
+
 test("a legacy Exit missing source falls back to tuxler", () => {
   const legacy = {
     ip: "198.51.100.20",

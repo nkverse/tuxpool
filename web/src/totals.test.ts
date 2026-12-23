@@ -50,7 +50,7 @@ function snapshot(over: Partial<PoolSnapshot> = {}): PoolSnapshot {
   };
 }
 
-test("source lifetime rows default both sources for an older snapshot without bySource", () => {
+test("source lifetime rows default all sources for an older snapshot without bySource", () => {
   const totals = computeTotals(snapshot());
   assert.deepEqual(
     totals.sourceLifetimes.map((row) => ({
@@ -75,11 +75,18 @@ test("source lifetime rows default both sources for an older snapshot without by
         lifetimeSamples: 0,
         averageLabel: "no samples",
       },
+      {
+        source: "vpngate",
+        live: 0,
+        averageLifetimeMs: null,
+        lifetimeSamples: 0,
+        averageLabel: "no samples",
+      },
     ],
   );
 });
 
-test("source lifetime rows show both sources' live counts and average observed lifetime", () => {
+test("source lifetime rows show all sources' live counts and average observed lifetime", () => {
   const totals = computeTotals(
     snapshot({
       proxyHealth: {
@@ -89,6 +96,7 @@ test("source lifetime rows show both sources' live counts and average observed l
         bySource: {
           tuxler: { live: 4, averageLifetimeMs: 125_000, lifetimeSamples: 3 },
           "p2p-residential": { live: 2, averageLifetimeMs: 3_600_000, lifetimeSamples: 2 },
+          vpngate: { live: 1, averageLifetimeMs: 45_000, lifetimeSamples: 1 },
         },
       },
     }),
@@ -118,6 +126,14 @@ test("source lifetime rows show both sources' live counts and average observed l
         averageLifetimeMs: 3_600_000,
         lifetimeSamples: 2,
         averageLabel: "1h",
+      },
+      {
+        source: "vpngate",
+        label: "VPN Gate",
+        live: 1,
+        averageLifetimeMs: 45_000,
+        lifetimeSamples: 1,
+        averageLabel: "45s",
       },
     ],
   );
@@ -223,6 +239,7 @@ test("a partial bySource fills the missing source with zero defaults", () => {
     [
       ["tuxler", 1, "no samples"],
       ["p2p-residential", 0, "no samples"],
+      ["vpngate", 0, "no samples"],
     ],
   );
 });

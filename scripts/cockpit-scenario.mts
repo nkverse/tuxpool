@@ -260,6 +260,31 @@ const P2P_ADDRESS = exitIdentity({
   protocol: "socks5",
   host: P2P_EXIT.host,
 });
+// A VPN Gate Exit is live and identified by its node hostname, independent of
+// its local tunnel port; its firstSeen is later than the root so the seeded
+// consumer Lease still lands on the root Exit.
+const VPN_EXIT = {
+  ip: "198.51.100.13",
+  port: 41_001,
+  source: "vpngate",
+  protocol: "socks5",
+  host: "public-vpn-1.opengw.net",
+  country: "US",
+  city: "Ashburn",
+  bucket: "203.0.113.7",
+  live: true,
+  requestedCountry: "US",
+  relayCountryIso: "US",
+  registryCountry: "US",
+  probedCountry: "US",
+  probeOk: true,
+};
+const VPN_ADDRESS = exitIdentity({
+  ...VPN_EXIT,
+  source: "vpngate",
+  protocol: "socks5",
+  host: VPN_EXIT.host,
+});
 // A synthetic Exit whose address is long enough that its signed token cannot
 // fit the SOCKS5 password field. The Pool counts the refusal instead of
 // issuing it, and the cockpit must expose that count.
@@ -810,6 +835,16 @@ async function seedPool(): Promise<void> {
       lastSeen: seededAt + 2,
     },
   });
+  await api("/v1/register", {
+    record: {
+      ...VPN_EXIT,
+      slot: SLOT,
+      firstSeen: seededAt + 3,
+      lastSeen: seededAt + 3,
+      lastProbeAt: seededAt + 3,
+      probeExpiresAt: seededAt + 3 + 2 * 60_000,
+    },
+  });
 
   // The socket report and the HTTP register reach the same Durable Object; wait
   // until the snapshot the browser will read already has the seeded rows.
@@ -830,19 +865,26 @@ async function seedPool(): Promise<void> {
         entry.source === "p2p-residential" &&
         entry.feed === P2P_EXIT.feed,
     );
+    const vpn = snapshot.exits.find(
+      entry =>
+        entry.ip === VPN_EXIT.ip &&
+        entry.port === VPN_EXIT.port &&
+        entry.source === "vpngate",
+    );
     if (
       slot?.connected === true &&
       slot.runtime === "holding" &&
       exit !== undefined &&
       child !== undefined &&
-      p2p !== undefined
+      p2p !== undefined &&
+      vpn !== undefined
     ) {
       return;
     }
     await delay(200);
   }
   throw new Error(
-    `seeded slot ${SLOT} and exits ${EXIT.ip}:${EXIT.port}, ${CHILD_EXIT.ip}:${CHILD_EXIT.port}, ${P2P_ADDRESS} did not appear`,
+    `seeded slot ${SLOT} and exits ${EXIT.ip}:${EXIT.port}, ${CHILD_EXIT.ip}:${CHILD_EXIT.port}, ${P2P_ADDRESS}, ${VPN_ADDRESS} did not appear`,
   );
 }
 
@@ -1075,14 +1117,23 @@ async function sourceTagTexts(prefix: string): Promise<SourceTagText[]> {
 function assertValidSourceTag(tag: SourceTagText, context: string): void {
   const text = tag.text.trim();
   assert.ok(
-    text.startsWith("tuxler") || text.startsWith("p2p-residential"),
-    `${context} ${tag.testId} is not a tuxler or p2p-residential source tag: ${JSON.stringify(text)}`,
+    text.startsWith("tuxler") ||
+      text.startsWith("p2p-residential") ||
+      text.startsWith("vpngate"),
+    `${context} ${tag.testId} is not a known source tag: ${JSON.stringify(text)}`,
   );
   if (text.startsWith("p2p-residential")) {
     const feed = text.slice("p2p-residential".length).trim();
     assert.ok(
       feed !== "",
       `${context} ${tag.testId} is a P2P source tag without feed attribution: ${JSON.stringify(text)}`,
+    );
+  }
+  if (text.startsWith("vpngate")) {
+    assert.equal(
+      text,
+      "vpngate",
+      `${context} ${tag.testId} is not a plain vpngate source tag: ${JSON.stringify(text)}`,
     );
   }
 }
@@ -1096,6 +1147,7 @@ async function assertSourceSummaryRows(): Promise<void> {
   for (const [source, label] of [
     ["tuxler", "Tuxler"],
     ["p2p-residential", "P2P residential"],
+    ["vpngate", "VPN Gate"],
   ] as const) {
     await browserWait(
       `[data-testid="totals-source-${source}"]`,
@@ -1194,11 +1246,13 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   const rootAddress = `${EXIT.ip}:${EXIT.port}`;
   const childAddress = `${CHILD_EXIT.ip}:${CHILD_EXIT.port}`;
   const p2pAddress = P2P_ADDRESS;
+  const vpnAddress = VPN_ADDRESS;
   const rootLeaseCell = `[data-testid="exit-lease-${rootAddress}"]`;
   const childLeaseCell = `[data-testid="exit-lease-${childAddress}"]`;
   const rootRowId = `exit-row-${rootAddress}`;
   const childRowId = `exit-row-${childAddress}`;
   const p2pRowId = `exit-row-${p2pAddress}`;
+  const vpnRowId = `exit-row-${vpnAddress}`;
   const heldLease = consumerLease;
   const heldToken = consumerLeaseToken;
 
@@ -1495,6 +1549,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     for (const [source, expected] of [
       ["tuxler", ["Tuxler", "live 1", "no samples", "0 samples"]],
       ["p2p-residential", ["P2P residential", "live 0", "no samples", "0 samples"]],
+      ["vpngate", ["VPN Gate", "live 1", "no samples", "0 samples"]],
     ] as const) {
       await browserWait(
         `[data-testid="totals-source-${source}"]`,
@@ -1583,6 +1638,22 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       p2pSource.includes("stormsia"),
       `the P2P feed attribution is missing: ${JSON.stringify(p2pSource)}`,
     );
+    await browserWait(
+      `[data-testid="exit-row-${vpnAddress}"]`,
+      `exit table did not render the seeded VPN Gate row ${vpnAddress}`,
+      20_000,
+    );
+    const vpnRow = await browserText(`[data-testid="exit-row-${vpnAddress}"]`);
+    assert.ok(
+      vpnRow.includes(vpnAddress) && vpnRow.includes("leasable"),
+      `the VPN Gate row does not show its live identity: ${vpnRow.replace(/\s+/g, " ")}`,
+    );
+    const vpnSource = (await browserText(`[data-testid="exit-source-${vpnAddress}"]`)).trim();
+    assert.equal(
+      vpnSource,
+      "vpngate",
+      `the VPN Gate exit source tag is missing: ${JSON.stringify(vpnSource)}`,
+    );
     const sourceFilterCount = JSON.parse(
       JSON.parse(
         await ab([
@@ -1660,7 +1731,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       "the leased total does not match the snapshot's one Lease",
     );
     assert.ok(
-      (await browserText('[data-testid="exit-count"]')).includes("3 exits"),
+      (await browserText('[data-testid="exit-count"]')).includes("4 exits"),
       "the existing exit total stopped counting rows while a Lease is shown",
     );
 
@@ -1749,7 +1820,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     await closeColumnPicker();
     assert.equal(
       (await ab(["get", "count", '[data-testid^="exit-row-"]'])).trim(),
-      "3",
+      "4",
       "hiding every toggleable column emptied the exits table",
     );
     assert.equal(
@@ -1807,7 +1878,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     // the sort, restoring the list's own slot/address order.
     await clickExitHeader();
     await waitForRowOrder(
-      [p2pRowId, childRowId, rootRowId],
+      [vpnRowId, p2pRowId, childRowId, rootRowId],
       "sorting by Exit did not reverse the rows while a Lease is shown",
     );
     assert.ok(
@@ -1816,7 +1887,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     );
     await clickExitHeader();
     await waitForRowOrder(
-      [rootRowId, childRowId, p2pRowId],
+      [rootRowId, childRowId, p2pRowId, vpnRowId],
       "clearing the Exit sort did not restore the default order",
     );
 
@@ -1892,7 +1963,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       '[data-testid="exit-search"] input, input[data-testid="exit-search"]';
     await fillInput(searchSelector, childAddress);
     await browserWaitFn(
-      `document.querySelector('[data-testid="exit-count"]')?.textContent?.includes('1 of 3') === true`,
+      `document.querySelector('[data-testid="exit-count"]')?.textContent?.includes('1 of 4') === true`,
       10_000,
       "the exit search did not narrow the count to the matching exit",
     );
@@ -1914,7 +1985,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     );
     await ab(["find", "testid", "clear-exit-filters", "click"]);
     await browserWaitFn(
-      `document.querySelector('[data-testid="exit-count"]')?.textContent?.trim() === '3 exits'`,
+      `document.querySelector('[data-testid="exit-count"]')?.textContent?.trim() === '4 exits'`,
       10_000,
       "Clear filters did not reset the exit search",
     );
@@ -2044,6 +2115,18 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     assert.ok(
       p2pHeld.includes("p2p-residential") && p2pHeld.includes("stormsia"),
       `the slot inspector P2P exit source is incomplete: ${JSON.stringify(p2pHeld)}`,
+    );
+    assert.ok(
+      heldText.includes("vpngate"),
+      `the slot inspector is missing the VPN Gate source tag: ${heldText.replace(/\s+/g, " ")}`,
+    );
+    const vpnHeld = (
+      await browserText(`[data-testid="slot-exit-source-${vpnAddress}"]`)
+    ).trim();
+    assert.equal(
+      vpnHeld,
+      "vpngate",
+      `the slot inspector VPN Gate exit source is incomplete: ${JSON.stringify(vpnHeld)}`,
     );
   }
   stamp("open slot inspector", inspectorStart);

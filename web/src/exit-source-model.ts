@@ -15,7 +15,7 @@ import {
 
 export interface ExitSourceDisplay {
   source: ExitSource;
-  /** The tag text: `tuxler` or `p2p-residential`. */
+  /** The tag text: `tuxler`, `p2p-residential` or `vpngate`. */
   label: ExitSource;
   /** The free-feed name for a P2P Exit, secondary attribution only. */
   secondary: string | null;
@@ -27,6 +27,9 @@ export function exitSourceDisplay(
   const source: ExitSource = isExitSource(exit.source) ? exit.source : "tuxler";
   if (source === "tuxler") {
     return { source, label: "tuxler", secondary: null };
+  }
+  if (source === "vpngate") {
+    return { source, label: "vpngate", secondary: null };
   }
   const feed =
     typeof exit.feed === "string" && exit.feed.trim() !== "" ? exit.feed.trim() : null;

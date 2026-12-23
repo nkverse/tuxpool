@@ -388,18 +388,20 @@ test("proxy records carry an additive exit source beside the feed attribution", 
   assert.equal("password" in (summary.records[0] ?? {}), false);
 });
 
-test("per-source lifetime evidence defaults both sources and averages completed samples", () => {
+test("per-source lifetime evidence defaults all sources and averages completed samples", () => {
   const evidence = emptyExitLifetimeEvidence();
   const liveExits = [{ source: "tuxler" as const }, { source: "tuxler" as const }];
   let summary = exitSourceSummaries(evidence, liveExits);
   assert.deepEqual(summary, {
     tuxler: { live: 2, averageLifetimeMs: null, lifetimeSamples: 0 },
     "p2p-residential": { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
+    vpngate: { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
   });
 
   recordExitLifetime(evidence, "tuxler", 1_000, 3_000);
   recordExitLifetime(evidence, "tuxler", 2_000, 1_500);
   recordExitLifetime(evidence, "p2p-residential", 5_000, 11_000);
+  recordExitLifetime(evidence, "vpngate", 10_000, 16_000);
   summary = exitSourceSummaries(evidence, liveExits);
   assert.deepEqual(summary.tuxler, {
     live: 2,
@@ -411,6 +413,11 @@ test("per-source lifetime evidence defaults both sources and averages completed 
     averageLifetimeMs: 6_000,
     lifetimeSamples: 1,
   });
+  assert.deepEqual(summary.vpngate, {
+    live: 0,
+    averageLifetimeMs: 6_000,
+    lifetimeSamples: 1,
+  });
 
   const reported = proxyHealthSummary({}, SETTINGS, NOW, summary);
   assert.deepEqual(reported.bySource, summary);
@@ -418,6 +425,7 @@ test("per-source lifetime evidence defaults both sources and averages completed 
   assert.deepEqual(defaults.bySource, {
     tuxler: { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
     "p2p-residential": { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
+    vpngate: { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
   });
 });
 
@@ -469,6 +477,7 @@ test("stored lifetime evidence fills zero defaults for legacy or malformed state
     {
       tuxler: { sumMs: 5_000, samples: 2 },
       "p2p-residential": { sumMs: 0, samples: 0 },
+      vpngate: { sumMs: 0, samples: 0 },
     },
   );
 });
@@ -496,6 +505,57 @@ test("P2P stored proxy records persist bornAt and diedAt beside exitSource", () 
   const loaded = readStoredProxyRecords(records);
   assert.equal(loaded["socks5:192.0.2.10:1080"]?.bornAt, bornAt);
   assert.equal(loaded["socks5:192.0.2.10:1080"]?.diedAt, NOW);
+});
+
+test("VPN Gate lifetime and verdicts stay keyed by hostname identity and never become dialable candidates", () => {
+  const records: Record<string, StoredProxyRecord> = {};
+  const node = {
+    source: "vpngate" as const,
+    protocol: "socks5" as const,
+    host: "public-vpn-1.opengw.net",
+    port: 41_001,
+    ip: "203.0.113.60",
+    country: "US",
+    firstSeen: NOW - 10_000,
+  };
+  const bornKey = noteProxyExitBorn(records, node, NOW - 10_000, NOW - 10_000);
+  assert.equal(bornKey, "vpngate:public-vpn-1.opengw.net");
+  assert.equal(records[bornKey!]?.exitSource, "vpngate");
+  assert.equal(records[bornKey!]?.bornAt, NOW - 10_000);
+
+  noteProxyExitBorn(records, { ...node, port: 41_002 }, NOW - 5_000, NOW - 5_000);
+  assert.deepEqual(Object.keys(records), [bornKey]);
+  assert.equal(records[bornKey!]?.bornAt, NOW - 5_000, "a port change keeps the same memory key");
+
+  const parsed = parseProxyVerdict({
+    key: "vpngate:public-vpn-1.opengw.net",
+    verdict: "unbanned",
+    country: "US",
+    asnClass: "consumer",
+  });
+  assert.ok(parsed !== null);
+  assert.equal(parsed.key, "vpngate:public-vpn-1.opengw.net");
+  assert.equal(parsed.exitSource, "vpngate");
+  applyProxyVerdict(records, parsed, SETTINGS, NOW);
+  assert.equal(proxyStatus(records[bornKey!]!, SETTINGS, NOW), "known-good");
+
+  const sweep = proxyCandidatesForSweep(records, SETTINGS, NOW);
+  assert.deepEqual(sweep.records, []);
+  assert.deepEqual(sweep.cooling, []);
+  const exitFill = proxyCandidatesForExitFill(records, SETTINGS, NOW);
+  assert.deepEqual(exitFill.records, []);
+  assert.deepEqual(exitFill.cooling, []);
+
+  const summary = proxyHealthSummary(records, SETTINGS, NOW);
+  assert.equal(summary.records[0]?.key, "vpngate:public-vpn-1.opengw.net");
+  assert.equal(summary.records[0]?.exitSource, "vpngate");
+  assert.equal(summary.records[0]?.lastVerdict, "unbanned");
+
+  noteProxyExitDied(records, node, NOW);
+  assert.equal(records[bornKey!]?.diedAt, NOW);
+  const loaded = readStoredProxyRecords(records);
+  assert.equal(loaded[bornKey!]?.exitSource, "vpngate");
+  assert.equal(loaded[bornKey!]?.diedAt, NOW);
 });
 
 test("runner proxy outcomes map success, failure, hard and neutral without touching neutral health", () => {

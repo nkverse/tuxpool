@@ -35,7 +35,7 @@ interface GatewayAddress {
 }
 
 /** Where an Exit came from. Consumers see it read-only. */
-type ExitSource = "tuxler" | "p2p-residential";
+type ExitSource = "tuxler" | "p2p-residential" | "vpngate";
 
 /** The upstream dial protocol of a `p2p-residential` Exit. */
 type ProxyProtocol = "socks5" | "http";

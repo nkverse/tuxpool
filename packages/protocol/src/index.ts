@@ -68,16 +68,16 @@ export interface GatewayAddress {
 }
 
 /** Where an Exit came from. Consumers see it read-only. */
-export type ExitSource = "tuxler" | "p2p-residential";
+export type ExitSource = "tuxler" | "p2p-residential" | "vpngate";
 
 /** The canonical Exit source list, in the order the Cockpit shows it. */
-export const EXIT_SOURCES: readonly ExitSource[] = ["tuxler", "p2p-residential"];
+export const EXIT_SOURCES: readonly ExitSource[] = ["tuxler", "p2p-residential", "vpngate"];
 
-/** The upstream dial protocol of a `p2p-residential` Exit. */
+/** The upstream dial protocol of a `p2p-residential` or `vpngate` Exit. */
 export type ProxyProtocol = "socks5" | "http";
 
 export function isExitSource(value: unknown): value is ExitSource {
-  return value === "tuxler" || value === "p2p-residential";
+  return value === "tuxler" || value === "p2p-residential" || value === "vpngate";
 }
 
 export function isProxyProtocol(value: unknown): value is ProxyProtocol {
@@ -92,13 +92,22 @@ export function isValidProxyHost(host: string): boolean {
   return host !== "" && !/[\s/@\\]/.test(host) && /^[A-Za-z0-9._:-]+$/.test(host);
 }
 
+/** A VPN Gate HostName is a DNS-style node hostname, never a host:port pair. */
+export function isValidVpngateHost(host: string): boolean {
+  return isValidProxyHost(host) && !host.includes(":");
+}
+
 /** A parsed, credential-free Exit identity. */
 export interface ParsedExitIdentity {
   source: ExitSource;
-  /** Null for a Tuxler `ip:port` identity; the upstream protocol for P2P. */
+  /**
+   * Null for a Tuxler `ip:port` identity and a VPN Gate hostname identity;
+   * the upstream protocol for P2P.
+   */
   protocol: ProxyProtocol | null;
   host: string;
-  port: number;
+  /** Null for a VPN Gate identity: its local tunnel port is never identity. */
+  port: number | null;
 }
 
 function readIdentityPort(text: string): number | null {
@@ -108,14 +117,19 @@ function readIdentityPort(text: string): number | null {
 }
 
 /**
- * The credential-free proxy key `protocol:host:port` for a P2P Exit, or null
- * for a Tuxler Exit and a malformed P2P record. This is the key proxy memory,
- * sweep candidates and Runner egress reports use, so role exclusion can compare
- * a free proxy across all three.
+ * The credential-free proxy key for a P2P Exit (`protocol:host:port`) or a
+ * VPN Gate Exit (`vpngate:<HostName>`), or null for a Tuxler Exit and a
+ * malformed proxy record. This is the key proxy memory, sweep candidates and
+ * Runner egress reports use, so role exclusion can compare a free proxy across
+ * all sources without a local tunnel port ever changing a node's identity.
  */
 export function exitProxyKey(
   record: Pick<ExitRecord, "source" | "protocol" | "host" | "port">,
 ): string | null {
+  if (record.source === "vpngate") {
+    const host = typeof record.host === "string" ? record.host.trim() : "";
+    return isValidVpngateHost(host) ? `vpngate:${host}` : null;
+  }
   if (record.source !== "p2p-residential") return null;
   if (!isProxyProtocol(record.protocol)) return null;
   const host = typeof record.host === "string" ? record.host.trim() : "";
@@ -127,7 +141,8 @@ export function exitProxyKey(
 /**
  * The credential-free identity used everywhere an Exit key is needed. A Tuxler
  * Exit keeps `ip:port`; a P2P residential Exit is namespaced as
- * `p2p:<protocol>:<host>:<port>` so it can never collide with a Tuxler key.
+ * `p2p:<protocol>:<host>:<port>` so it can never collide with a Tuxler key; a
+ * VPN Gate Exit is `vpngate:<HostName>`, independent of its local tunnel port.
  * A malformed P2P record uses `unknown` for its protocol rather than
  * fabricating `socks5`; the boundary rejects such records before storage.
  */
@@ -144,13 +159,42 @@ export function exitIdentity(
         : record.ip;
     return `p2p:${protocol}:${host}:${record.port}`;
   }
+  if (record.source === "vpngate") {
+    const key = exitProxyKey(record);
+    if (key !== null) return key;
+    const host =
+      typeof record.host === "string" && record.host.trim() !== ""
+        ? record.host.trim()
+        : record.ip;
+    return `vpngate:${host}`;
+  }
   return `${record.ip}:${record.port}`;
+}
+
+/**
+ * Strip a P2P or VPN Gate Exit identity back to its credential-free proxy key,
+ * or null for a Tuxler identity or malformed text.
+ */
+export function proxyKeyFromExitIdentity(identity: string): string | null {
+  const parsed = parseExitIdentity(identity);
+  if (parsed === null) return null;
+  if (parsed.source === "p2p-residential") {
+    if (parsed.protocol === null || parsed.port === null) return null;
+    return `${parsed.protocol}:${parsed.host}:${parsed.port}`;
+  }
+  if (parsed.source === "vpngate") return `vpngate:${parsed.host}`;
+  return null;
 }
 
 /** Strip a P2P Exit identity back to its credential-free proxy key, or null. */
 export function p2pProxyKeyFromExitIdentity(identity: string): string | null {
   const parsed = parseExitIdentity(identity);
-  if (parsed === null || parsed.source !== "p2p-residential" || parsed.protocol === null) {
+  if (
+    parsed === null ||
+    parsed.source !== "p2p-residential" ||
+    parsed.protocol === null ||
+    parsed.port === null
+  ) {
     return null;
   }
   return `${parsed.protocol}:${parsed.host}:${parsed.port}`;
@@ -171,6 +215,11 @@ export function parseExitIdentity(identity: string): ParsedExitIdentity | null {
     const port = readIdentityPort(rest.slice(last + 1));
     if (port === null) return null;
     return { source: "p2p-residential", protocol, host, port };
+  }
+  if (identity.startsWith("vpngate:")) {
+    const host = identity.slice("vpngate:".length);
+    if (!isValidVpngateHost(host)) return null;
+    return { source: "vpngate", protocol: null, host, port: null };
   }
   const last = identity.lastIndexOf(":");
   if (last <= 0) return null;
@@ -213,8 +262,8 @@ export interface Lease {
 
 /**
  * A Lease as the snapshot publishes it: no credential, plus its consumer and the
- * private credential-free Exit identity (`ip:port` or `p2p:<protocol>:<host>:<port>`)
- * the cockpit joins its rows on.
+ * private credential-free Exit identity (`ip:port`, `p2p:<protocol>:<host>:<port>`
+ * or `vpngate:<HostName>`) the cockpit joins its rows on.
  */
 export type LeaseView = Omit<Lease, "password"> & { consumer: string; exit: string };
 
@@ -265,9 +314,12 @@ export interface ExitRecord {
   source: ExitSource;
   /** Free-feed registry name for a P2P Exit; never holds credentials. */
   feed?: string | null;
-  /** Upstream proxy protocol for a P2P Exit. */
+  /** Upstream proxy protocol for a P2P Exit, or `socks5` for a VPN Gate local dial. */
   protocol?: ProxyProtocol;
-  /** Upstream proxy host for a P2P Exit; the identity never includes credentials. */
+  /**
+   * Upstream proxy host for a P2P Exit or the VPN Gate HostName for a vpngate
+   * Exit; the identity never includes credentials.
+   */
   host?: string | null;
   /** The runner's own egress IP — its bucket. */
   bucket: string | null;
@@ -305,9 +357,9 @@ export interface SlotView {
   /** The runner's own egress IP — its bucket. */
   bucket: string | null;
   /**
-   * The credential-free proxy key `protocol:host:port` currently used as this
-   * running Slot's Tuxler egress, or null when none is reported. Optional so
-   * snapshots written before the field existed still load.
+   * The credential-free proxy key `protocol:host:port` or `vpngate:<HostName>`
+   * currently used as this running Slot's Tuxler egress, or null when none is
+   * reported. Optional so snapshots written before the field existed still load.
    */
   egressProxyKey?: string | null;
   country: string | null;
@@ -503,7 +555,7 @@ export interface ProxyHealthSummary {
   records: ProxyRecordView[];
   /**
    * Per-source live Exit counts and observed lifetime evidence. Optional so
-   * older snapshots without it still load; the server always emits both sources.
+   * older snapshots without it still load; the server always emits every source.
    */
   bySource?: Partial<Record<ExitSource, ExitSourceSummary>>;
 }

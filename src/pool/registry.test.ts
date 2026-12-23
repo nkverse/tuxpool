@@ -144,6 +144,50 @@ test("a live P2P Exit shadows a dead Tuxler Exit on the same IP across sources",
   assert.deepEqual((await registry.list()).map((record) => record.source), ["p2p-residential"]);
 });
 
+test("a VPN Gate Exit duplicates Tuxler, P2P and another VPN Gate record on the same IP", async () => {
+  const registry = new MemoryRegistry();
+  const tuxler = exit({ ip: "9.9.9.9", port: 30_000, slot: "slot-0", firstSeen: 100 });
+  const vpnGate = exit({
+    ip: "9.9.9.9",
+    port: 41_001,
+    slot: "slot-1",
+    source: "vpngate",
+    protocol: "socks5",
+    host: "node-a.example.test",
+    firstSeen: 200,
+  });
+  await registry.register(tuxler, 100);
+  const first = await registry.register(vpnGate, 200);
+  assert.equal(first.status, "shadowed", "the older live Tuxler Exit outranks the VPN Gate newcomer");
+  assert.equal(first.evicted[0]?.source, "vpngate");
+
+  const otherVpnGate = exit({
+    ip: "9.9.9.9",
+    port: 41_002,
+    slot: "slot-2",
+    source: "vpngate",
+    protocol: "socks5",
+    host: "node-b.example.test",
+    firstSeen: 300,
+  });
+  const second = await registry.register(otherVpnGate, 300);
+  assert.equal(second.status, "shadowed");
+  assert.deepEqual((await registry.list()).map((record) => record.source), ["tuxler"]);
+
+  await registry.unregister({
+    ip: "9.9.9.9",
+    port: 30_000,
+    slot: "slot-0",
+    identity: "9.9.9.9:30000",
+  });
+  const surviving = await registry.register(otherVpnGate, 400);
+  assert.equal(surviving.status, "kept");
+  assert.deepEqual(
+    (await registry.list()).map((record) => [record.source, record.host]),
+    [["vpngate", "node-b.example.test"]],
+  );
+});
+
 test("unregister accepts an optional P2P identity while keeping the ip/port form", async () => {
   const registry = new MemoryRegistry();
   const p2p = exit({
