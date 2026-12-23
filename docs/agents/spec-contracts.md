@@ -98,6 +98,8 @@ A ticket is ready for an agent when all of these hold:
 - The comment records the evidence: branch, commit, check results.
 - A check that was expected but could not run is reported as a failure to run, never as a
   pass.
+- Domain docs are updated when persisted state or domain vocabulary changes (`GLOSSARY.md`,
+  `docs/state-map.md`).
 
 ## Checks
 
