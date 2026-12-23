@@ -503,7 +503,7 @@ All three live tickets are `ready-for-human`; none has been run as of this brief
 | `web/src/ExitTable.tsx` | Cockpit lease column and count |
 | `scripts/edge-check.mts` | Worker and Durable Object lease seam |
 | `deploy/gateway-relay/` | Cloud-init template, runbook, Router unit and environment example |
-| `.scratch/gateway-endpoint/spec.md` | The spec that moved the receiver to the Gateway relay |
+| `.scratch/gateway-endpoint/spec.md` | The spec that moved the receiver to the Gateway relay (removed from the tree; available in git history) |
 | `.scratch/slot-gateway/spec.md` | The earlier spec, kept as history; ADR 0003 records the supersession |
 
 On the `cpaa` side:

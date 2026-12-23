@@ -6,8 +6,9 @@
   the receiver host) and the `v1` colocation assumption in `.scratch/slot-gateway/spec.md` under
   "The Gateway is per Slot, not global". Both are kept as history; this ADR records the
   supersession.
-- **Related:** `.scratch/gateway-endpoint/spec.md` D1, D2, D10 and D12; ADR 0001 (the pool exists
-  over Tuxler); ADR 0002 (one authoritative state machine).
+- **Related:** `.scratch/gateway-endpoint/spec.md` D1, D2, D10 and D12 (the spec was removed
+  from the tree; it is available in git history prior to the cleanup commit); ADR 0001 (the pool
+  exists over Tuxler); ADR 0002 (one authoritative state machine).
 
 ## Context
 
