@@ -4,7 +4,7 @@
 
 **Blocked by:** 01 (Source-labeled Exits, namespaced P2P identity, and read-only Cockpit labels), 02 (Per-source Exit lifetime evidence in proxy memory, Snapshot, and Cockpit), 03 (Pool candidate endpoint and two-way egress versus lease exclusion), 04 (Runner exit-fill from Pool memory to leasable P2P Exits on the Slot Gateway), 05 (Feed fallback discovery for exit-fill), 06 (Liveness death and refill for P2P Exits), 07 (P2P Exits count as leasable supply without touching Tuxler accounting)
 
-**Status:** ready-for-human
+**Status:** claimed
 
 - [ ] The Worker and Cockpit are deployed with all prior tickets and `npm run prod:check` passes against the deployed environment.
 - [ ] The production Snapshot and Cockpit show source labels and per-source live counts and average lifetimes with sample counts, with no credentials exposed.
