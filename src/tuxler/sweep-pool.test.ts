@@ -8,6 +8,7 @@ import {
   orderSweepCandidates,
   proxyVerdictReport,
   sweepCandidates,
+  sweepExclusionsFromSnapshot,
   sweepWithPool,
   type CandidateResult,
   type PoolProxyClient,
@@ -43,6 +44,7 @@ function poolRecord(
   return {
     key: `socks5:${host}:1080`,
     source: "stormsia",
+    exitSource: null,
     protocol: "socks5",
     host,
     port: 1080,
@@ -118,6 +120,29 @@ test("orderSweepCandidates skips cooling candidates and excluded previous bucket
   assert.deepEqual(
     ordered.map((entry) => entry.proxy.host),
     ["192.0.2.12"],
+  );
+});
+
+test("orderSweepCandidates skips active-lease proxy keys in both Pool and feed candidates and keeps non-US selectable", () => {
+  const feed = [
+    candidate("192.0.2.10"),
+    candidate("192.0.2.11", 1080, { country: "DE" }),
+    candidate("192.0.2.12"),
+  ];
+  const ordered = orderSweepCandidates({
+    feed,
+    pool: {
+      records: [poolRecord("192.0.2.10"), poolRecord("192.0.2.13")],
+      cooling: [],
+    },
+    excludeKeys: new Set(["socks5:192.0.2.10:1080", "socks5:192.0.2.13:1080"]),
+    limit: 10,
+    now: NOW,
+  });
+  assert.deepEqual(
+    ordered.map((entry) => entry.proxy.host),
+    ["192.0.2.11", "192.0.2.12"],
+    "the leased key is dropped from pool and feed; the non-US proxy stays selectable",
   );
 });
 
@@ -239,6 +264,55 @@ test("httpPoolProxyClient authenticates both endpoints and keeps tokens out of e
     assert.equal(error.message.includes("boom"), false);
     return true;
   });
+});
+
+test("sweepExclusionsFromSnapshot reads running slot buckets and active P2P lease proxy keys", () => {
+  const exclusions = sweepExclusionsFromSnapshot(
+    {
+      slots: [
+        { desired: "running", bucket: "203.0.113.9" },
+        { desired: "stopped", bucket: "203.0.113.10" },
+      ],
+      leases: [
+        { exit: "p2p:socks5:192.0.2.14:1080", expiresAt: NOW + 60_000 },
+        { exit: "p2p:http:192.0.2.15:3128", expiresAt: NOW - 1 },
+        { exit: "198.51.100.1:30001", expiresAt: NOW + 60_000 },
+      ],
+    },
+    NOW,
+  );
+  assert.deepEqual([...exclusions.excludeIps], ["203.0.113.9"]);
+  assert.deepEqual([...exclusions.excludeKeys], ["socks5:192.0.2.14:1080"]);
+});
+
+test("sweepWithPool excludes active-lease proxy keys from feed candidates too", async () => {
+  const feeds: SweepFeed[] = [{ name: "plain", url: "https://feed.example/list" }];
+  const probed: string[] = [];
+  const outcome = await sweepWithPool({
+    feeds,
+    excludeKeys: new Set(["socks5:192.0.2.60:1080"]),
+    fetchImpl: (async () =>
+      new Response("socks5://192.0.2.60:1080\nsocks5://192.0.2.61:1080\n", {
+        status: 200,
+      })) as typeof fetch,
+    concurrency: 1,
+    timeBoxMs: 10_000,
+    now: () => 1_000,
+    probe: async (current) => {
+      probed.push(current.url);
+      return {
+        candidate: current,
+        verdict: "unbanned",
+        observedIp: current.proxy.host,
+        ok: true,
+        detail: null,
+        ms: 5,
+      } satisfies CandidateResult;
+    },
+    log: () => {},
+  });
+  assert.deepEqual(probed, ["socks5://192.0.2.61:1080"]);
+  assert.equal(outcome.winner?.proxy.host, "192.0.2.61");
 });
 
 test("sweepWithPool combines feeds and pool memory, reports verdicts and survives a failing report", async () => {

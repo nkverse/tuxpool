@@ -54,12 +54,16 @@ import {
   XMarkIcon,
 } from "@heroicons/react/24/outline";
 
-import type {
-  CommandRecord,
-  PoolDefaults,
-  SlotView,
+import {
+  exitIdentity,
+  type CommandRecord,
+  type ExitRecord,
+  type PoolDefaults,
+  type SlotView,
 } from "@tuxpool/protocol";
 import { SlotControls } from "./SlotControls.tsx";
+import { exitsHeldBySlot } from "./exit-source-model.ts";
+import { ExitSourceTag } from "./ExitSourceTag.tsx";
 import {
   ALLOWANCE_HELP,
   ALLOWANCE_LABEL,
@@ -76,6 +80,8 @@ import type { PoolTotals } from "./totals.ts";
 interface SlotTableProps {
   /** Runtime slots from the snapshot; config-only slots are added below. */
   slots: SlotView[];
+  /** Snapshot Exits, so the Slot Inspector can show the Exits it holds. */
+  exits: ExitRecord[];
   /** The configured inventory, so a fresh pool is not an empty screen. */
   configSlots: string[];
   /** `owner/repo` from the snapshot; empty when the workflow is unconfigured. */
@@ -179,33 +185,59 @@ function PoolSummary({
   hasActiveFilter: boolean;
 }) {
   return (
-    <HStack gap={3} vAlign="center" wrap="wrap" data-testid="pool-summary">
-      {hasActiveFilter ? (
-        <HStack gap={1.5} vAlign="center">
-          <Text color="secondary">Pool-wide totals:</Text>
-        </HStack>
-      ) : null}
-      {POOL_METRICS.map(metric => {
-        const value = totals[metric.key];
-        return (
-          <HStack key={metric.key} gap={1.5} vAlign="center">
-            <Text color="secondary">{metric.label}</Text>
+    <VStack gap={1} data-testid="pool-summary">
+      <HStack gap={3} vAlign="center" wrap="wrap">
+        {hasActiveFilter ? (
+          <HStack gap={1.5} vAlign="center">
+            <Text color="secondary">Pool-wide totals:</Text>
+          </HStack>
+        ) : null}
+        {POOL_METRICS.map(metric => {
+          const value = totals[metric.key];
+          return (
+            <HStack key={metric.key} gap={1.5} vAlign="center">
+              <Text color="secondary">{metric.label}</Text>
+              <Text
+                weight="semibold"
+                hasTabularNumbers={typeof value === "number"}
+                data-testid={metric.testId}>
+                {value === null ? "unmetered" : String(value)}
+              </Text>
+            </HStack>
+          );
+        })}
+      </HStack>
+      <HStack gap={3} vAlign="center" wrap="wrap" data-testid="pool-source-summary">
+        {totals.sourceLifetimes.map(row => (
+          <HStack
+            key={row.source}
+            gap={1.5}
+            vAlign="center"
+            data-testid={`totals-source-${row.source}`}>
+            <Text color="secondary">{row.label}</Text>
             <Text
               weight="semibold"
-              hasTabularNumbers={typeof value === "number"}
-              data-testid={metric.testId}>
-              {value === null ? "unmetered" : String(value)}
+              hasTabularNumbers
+              data-testid={`totals-source-${row.source}-live`}>
+              {`live ${row.live}`}
+            </Text>
+            <Text color="secondary">
+              {`avg lifetime ${row.averageLabel}`}
+            </Text>
+            <Text color="secondary">
+              {`${row.lifetimeSamples} samples`}
             </Text>
           </HStack>
-        );
-      })}
-    </HStack>
+        ))}
+      </HStack>
+    </VStack>
   );
 }
 
 /** Dense slot inventory: what each slot is doing, asked for and spending. */
 export function SlotTable({
   slots,
+  exits,
   configSlots,
   repo,
   now,
@@ -521,6 +553,8 @@ export function SlotTable({
     activeSlot === null
       ? null
       : (rows.find(row => row.slot === activeSlot) ?? null);
+  const heldExits =
+    activeRow === null ? [] : exitsHeldBySlot(exits, activeRow.slot);
 
 
   function closeInspector() {
@@ -582,6 +616,33 @@ export function SlotTable({
                 {`This spends one change from ${activeRow.slot}'s bucket.`}
               </Text>
             </VStack>
+          </VStack>
+        </Section>
+
+        <Divider />
+
+        <Section variant="transparent" padding={4}>
+          <VStack gap={3}>
+            <Heading level={3}>Held exits</Heading>
+            {heldExits.length === 0 ? (
+              <Text type="supporting" color="secondary" data-testid="slot-exits-empty">
+                No held exits
+              </Text>
+            ) : (
+              <VStack gap={2} data-testid="slot-exits">
+                {heldExits.map(exit => {
+                  const address = exitIdentity(exit);
+                  return (
+                    <VStack key={address} gap={0.5} data-testid={`slot-exit-${address}`}>
+                      <Text hasTabularNumbers wordBreak="break-all">
+                        {address}
+                      </Text>
+                      <ExitSourceTag exit={exit} testId={`slot-exit-source-${address}`} />
+                    </VStack>
+                  );
+                })}
+              </VStack>
+            )}
           </VStack>
         </Section>
 

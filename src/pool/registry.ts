@@ -15,7 +15,7 @@
  * above it knows which one is behind the interface.
  */
 
-import type { ExitRecord } from "@tuxpool/protocol";
+import { exitIdentity, type ExitRecord } from "@tuxpool/protocol";
 
 export type { ExitRecord };
 
@@ -24,6 +24,30 @@ export interface RegisterResult {
   status: "kept" | "shadowed";
   /** Records removed as duplicates of the survivor. */
   evicted: ExitRecord[];
+}
+
+/**
+ * Liveness evidence attached to an unregister call. A definitive probe failure
+ * that retires an Exit is recorded here so the Pool ends its Leases as `dead`
+ * instead of `unregistered`.
+ */
+export interface UnregisterProbeState {
+  probeFailure?: string | null;
+  probeOk?: boolean;
+  lastProbeAt?: number | null;
+  probeExpiresAt?: number | null;
+}
+
+/** One registry removal request, bundled so each layer validates and carries one object. */
+export interface UnregisterRequest {
+  ip: string;
+  port: number;
+  slot: string;
+  /** Optional namespaced Exit identity; defaults to the Tuxler `ip:port`. */
+  identity?: string;
+  /** Liveness evidence from the probe that retired the Exit. */
+  probe?: UnregisterProbeState;
+  now?: number;
 }
 
 export interface PoolRegistry {
@@ -37,12 +61,12 @@ export interface PoolRegistry {
    * Remove one held exit. Only the slot holding it may remove it, so a runner
    * that lost a duplicate cannot delete the winner. Returns whether it removed.
    */
-  unregister(ip: string, port: number, slot: string, now?: number): Promise<boolean>;
+  unregister(request: UnregisterRequest): Promise<boolean>;
   list(): Promise<ExitRecord[]>;
 }
 
-function recordKey(record: Pick<ExitRecord, "ip" | "port">): string {
-  return `${record.ip}:${record.port}`;
+function recordKey(record: ExitRecord): string {
+  return exitIdentity(record);
 }
 
 /**
@@ -62,18 +86,22 @@ export interface ReconcileResult {
   evicted: ExitRecord[];
 }
 
-/** Group by IP and keep exactly one live-or-oldest record per address. */
+/**
+ * Group by IP and keep exactly one live-or-oldest record per address. The
+ * duplicate-IP rule is global: a Tuxler Exit and a P2P residential Exit on the
+ * same IP are duplicates even though their identity keys differ.
+ */
 export function reconcile(records: readonly ExitRecord[]): ReconcileResult {
-  const byIp = new Map<string, ExitRecord[]>();
+  const byAddress = new Map<string, ExitRecord[]>();
   for (const record of records) {
-    const group = byIp.get(record.ip);
-    if (group === undefined) byIp.set(record.ip, [record]);
+    const group = byAddress.get(record.ip);
+    if (group === undefined) byAddress.set(record.ip, [record]);
     else group.push(record);
   }
 
   const keep: ExitRecord[] = [];
   const evicted: ExitRecord[] = [];
-  for (const group of byIp.values()) {
+  for (const group of byAddress.values()) {
     if (group.length === 1) {
       keep.push(group[0]);
       continue;
@@ -127,10 +155,10 @@ export class MemoryRegistry implements PoolRegistry {
     return dropped;
   }
 
-  async unregister(ip: string, port: number, slot: string): Promise<boolean> {
-    const key = `${ip}:${port}`;
+  async unregister(request: UnregisterRequest): Promise<boolean> {
+    const key = request.identity ?? `${request.ip}:${request.port}`;
     const record = this.records.get(key);
-    if (record === undefined || record.slot !== slot) return false;
+    if (record === undefined || record.slot !== request.slot) return false;
     this.records.delete(key);
     return true;
   }

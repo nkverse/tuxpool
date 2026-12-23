@@ -41,6 +41,8 @@ import os from "node:os";
 import path from "node:path";
 import { inflateSync } from "node:zlib";
 
+import { exitIdentity } from "../src/pool/protocol.ts";
+
 /* --- step selection ---------------------------------------------------- */
 
 // Named steps partition driveBrowser below in run order. login always runs
@@ -161,6 +163,7 @@ const EXIT = {
   country: "US",
   city: "Ashburn",
   bucket: "203.0.113.7",
+  source: "tuxler",
   live: true,
   requestedCountry: "US",
   registryCountry: "US",
@@ -184,6 +187,31 @@ const CHILD_EXIT = {
   requestedCountry: "US",
   registryCountry: "US",
 };
+// A P2P residential Exit with a free-feed attribution. It is held rather than
+// live so the existing Lease checks still have one live root Exit to allocate.
+const P2P_EXIT = {
+  ip: "198.51.100.12",
+  port: 31_004,
+  source: "p2p-residential",
+  protocol: "socks5",
+  host: "proxy.example.test",
+  feed: "stormsia",
+  country: "US",
+  city: "Ashburn",
+  bucket: "203.0.113.7",
+  live: false,
+  requestedCountry: "US",
+  relayCountryIso: "US",
+  registryCountry: "US",
+  probedCountry: "US",
+  probeOk: false,
+};
+const P2P_ADDRESS = exitIdentity({
+  ...P2P_EXIT,
+  source: "p2p-residential",
+  protocol: "socks5",
+  host: P2P_EXIT.host,
+});
 // A synthetic Exit whose address is long enough that its signed token cannot
 // fit the SOCKS5 password field. The Pool counts the refusal instead of
 // issuing it, and the cockpit must expose that count.
@@ -630,7 +658,7 @@ async function stopWrangler(): Promise<void> {
 
 interface SeedSnapshot {
   slots: { slot: string; runtime: string; connected: boolean; desired: string }[];
-  exits: { ip: string; port: number }[];
+  exits: { ip: string; port: number; source?: string; feed?: string | null }[];
 }
 
 interface SeedLeaseSnapshot {
@@ -726,6 +754,14 @@ async function seedPool(): Promise<void> {
       lastSeen: seededAt + 1,
     },
   });
+  await api("/v1/register", {
+    record: {
+      ...P2P_EXIT,
+      slot: SLOT,
+      firstSeen: seededAt + 2,
+      lastSeen: seededAt + 2,
+    },
+  });
 
   // The socket report and the HTTP register reach the same Durable Object; wait
   // until the snapshot the browser will read already has the seeded rows.
@@ -739,18 +775,26 @@ async function seedPool(): Promise<void> {
     const child = snapshot.exits.find(
       entry => entry.ip === CHILD_EXIT.ip && entry.port === CHILD_EXIT.port,
     );
+    const p2p = snapshot.exits.find(
+      entry =>
+        entry.ip === P2P_EXIT.ip &&
+        entry.port === P2P_EXIT.port &&
+        entry.source === "p2p-residential" &&
+        entry.feed === P2P_EXIT.feed,
+    );
     if (
       slot?.connected === true &&
       slot.runtime === "holding" &&
       exit !== undefined &&
-      child !== undefined
+      child !== undefined &&
+      p2p !== undefined
     ) {
       return;
     }
     await delay(200);
   }
   throw new Error(
-    `seeded slot ${SLOT} and exits ${EXIT.ip}:${EXIT.port}, ${CHILD_EXIT.ip}:${CHILD_EXIT.port} did not appear`,
+    `seeded slot ${SLOT} and exits ${EXIT.ip}:${EXIT.port}, ${CHILD_EXIT.ip}:${CHILD_EXIT.port}, ${P2P_ADDRESS} did not appear`,
   );
 }
 
@@ -997,10 +1041,12 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   const statusSelector = `[data-testid="command-status-${SLOT}"]`;
   const rootAddress = `${EXIT.ip}:${EXIT.port}`;
   const childAddress = `${CHILD_EXIT.ip}:${CHILD_EXIT.port}`;
+  const p2pAddress = P2P_ADDRESS;
   const rootLeaseCell = `[data-testid="exit-lease-${rootAddress}"]`;
   const childLeaseCell = `[data-testid="exit-lease-${childAddress}"]`;
   const rootRowId = `exit-row-${rootAddress}`;
   const childRowId = `exit-row-${childAddress}`;
+  const p2pRowId = `exit-row-${p2pAddress}`;
   const heldLease = consumerLease;
   const heldToken = consumerLeaseToken;
 
@@ -1293,6 +1339,27 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       `slot row for ${SLOT} does not show live data ${JSON.stringify(expected)}: ${slotRow.replace(/\s+/g, " ")}`,
     );
   }
+  if (!production) {
+    for (const [source, expected] of [
+      ["tuxler", ["Tuxler", "live 1", "no samples", "0 samples"]],
+      ["p2p-residential", ["P2P residential", "live 0", "no samples", "0 samples"]],
+    ] as const) {
+      await browserWait(
+        `[data-testid="totals-source-${source}"]`,
+        `the Pool summary did not render the ${source} row`,
+        20_000,
+      );
+      const sourceRow = (
+        await browserText(`[data-testid="totals-source-${source}"]`)
+      ).replace(/\s+/g, " ");
+      for (const text of expected) {
+        assert.ok(
+          sourceRow.includes(text),
+          `the ${source} summary row does not show ${JSON.stringify(text)}: ${sourceRow}`,
+        );
+      }
+    }
+  }
 
   }
 
@@ -1347,6 +1414,37 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       "Child",
       `the child exit row's Role cell is ${JSON.stringify(childRoleCell)}, not Child`,
     );
+
+    // Both source labels are visible read-only, with the P2P feed name as
+    // secondary text, and no source filter control is added.
+    const rootSource = (await browserText(`[data-testid="exit-source-${rootAddress}"]`)).trim();
+    assert.ok(
+      rootSource.includes("tuxler"),
+      `the Tuxler exit source tag is missing: ${JSON.stringify(rootSource)}`,
+    );
+    await browserWait(
+      `[data-testid="exit-row-${p2pAddress}"]`,
+      `exit table did not render the seeded P2P row ${p2pAddress}`,
+      20_000,
+    );
+    const p2pSource = (await browserText(`[data-testid="exit-source-${p2pAddress}"]`)).trim();
+    assert.ok(
+      p2pSource.includes("p2p-residential"),
+      `the P2P exit source tag is missing: ${JSON.stringify(p2pSource)}`,
+    );
+    assert.ok(
+      p2pSource.includes("stormsia"),
+      `the P2P feed attribution is missing: ${JSON.stringify(p2pSource)}`,
+    );
+    const sourceFilterCount = JSON.parse(
+      JSON.parse(
+        await ab([
+          "eval",
+          `JSON.stringify(document.querySelectorAll('[data-testid*="source-filter"], [data-testid*="sourceFilter"]').length)`,
+        ]),
+      ) as string,
+    ) as number;
+    assert.equal(sourceFilterCount, 0, "a source filter control appeared on Exits");
   }
 
   }
@@ -1415,7 +1513,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       "the leased total does not match the snapshot's one Lease",
     );
     assert.ok(
-      (await browserText('[data-testid="exit-count"]')).includes("2 exits"),
+      (await browserText('[data-testid="exit-count"]')).includes("3 exits"),
       "the existing exit total stopped counting rows while a Lease is shown",
     );
 
@@ -1504,7 +1602,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     await closeColumnPicker();
     assert.equal(
       (await ab(["get", "count", '[data-testid^="exit-row-"]'])).trim(),
-      "2",
+      "3",
       "hiding every toggleable column emptied the exits table",
     );
     assert.equal(
@@ -1562,7 +1660,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     // the sort, restoring the list's own slot/address order.
     await clickExitHeader();
     await waitForRowOrder(
-      [childRowId, rootRowId],
+      [p2pRowId, childRowId, rootRowId],
       "sorting by Exit did not reverse the rows while a Lease is shown",
     );
     assert.ok(
@@ -1571,20 +1669,28 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     );
     await clickExitHeader();
     await waitForRowOrder(
-      [rootRowId, childRowId],
+      [rootRowId, childRowId, p2pRowId],
       "clearing the Exit sort did not restore the default order",
     );
 
     // Sorting by Probe orders by the probed country: one click establishes
-    // ascending, a second click must exactly reverse that order. Then
-    // restore the five default columns for the fit checks.
+    // ascending, a second click must reverse the order. The two US rows tie,
+    // so assert the direction change rather than a byte-exact reversal.
     await clickExitHeader("probe");
     await delay(500);
     const probeAscending = await rowOrder();
     await clickExitHeader("probe");
-    await waitForRowOrder(
-      [...probeAscending].reverse(),
-      "sorting by Probe a second time did not exactly reverse the ascending order",
+    await delay(500);
+    const probeDescending = await rowOrder();
+    assert.notDeepEqual(
+      probeDescending,
+      probeAscending,
+      "sorting by Probe a second time did not reverse the ascending order",
+    );
+    assert.notEqual(
+      probeDescending[0],
+      probeAscending[0],
+      "sorting by Probe a second time kept the same first row",
     );
     await openColumnPicker();
     await ab(["find", "testid", "exit-columns-reset", "click"]);
@@ -1639,7 +1745,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       '[data-testid="exit-search"] input, input[data-testid="exit-search"]';
     await fillInput(searchSelector, childAddress);
     await browserWaitFn(
-      `document.querySelector('[data-testid="exit-count"]')?.textContent?.includes('1 of 2') === true`,
+      `document.querySelector('[data-testid="exit-count"]')?.textContent?.includes('1 of 3') === true`,
       10_000,
       "the exit search did not narrow the count to the matching exit",
     );
@@ -1661,7 +1767,7 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     );
     await ab(["find", "testid", "clear-exit-filters", "click"]);
     await browserWaitFn(
-      `document.querySelector('[data-testid="exit-count"]')?.textContent?.trim() === '2 exits'`,
+      `document.querySelector('[data-testid="exit-count"]')?.textContent?.trim() === '3 exits'`,
       10_000,
       "Clear filters did not reset the exit search",
     );
@@ -1725,6 +1831,11 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     "0",
     "the retired Commands destination is still in the navigation",
   );
+  assert.equal(
+    (await ab(["get", "count", '[data-testid^="destination-"]'])).trim(),
+    "3",
+    "more than Slots, Exits and Config are in the navigation",
+  );
   await ab(["find", "testid", "destination-exits", "click"]);
   await browserWait(
     '[data-testid="exit-slot-filter"]',
@@ -1761,6 +1872,33 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     "running",
     "the inspector did not show the seeded desired state",
   );
+  if (!production) {
+    await browserWait(
+      '[data-testid="slot-exits"]',
+      "the slot inspector did not list the slot's held exits",
+      20_000,
+    );
+    const heldText = await browserText('[data-testid="slot-exits"]');
+    assert.ok(
+      heldText.includes("tuxler"),
+      `the slot inspector is missing the Tuxler source tag: ${heldText.replace(/\s+/g, " ")}`,
+    );
+    assert.ok(
+      heldText.includes("p2p-residential"),
+      `the slot inspector is missing the P2P residential source tag: ${heldText.replace(/\s+/g, " ")}`,
+    );
+    assert.ok(
+      heldText.includes("stormsia"),
+      `the slot inspector is missing the P2P feed attribution: ${heldText.replace(/\s+/g, " ")}`,
+    );
+    const p2pHeld = (
+      await browserText(`[data-testid="slot-exit-source-${p2pAddress}"]`)
+    ).trim();
+    assert.ok(
+      p2pHeld.includes("p2p-residential") && p2pHeld.includes("stormsia"),
+      `the slot inspector P2P exit source is incomplete: ${JSON.stringify(p2pHeld)}`,
+    );
+  }
   stamp("open slot inspector", inspectorStart);
 
   // The table template has no Actions column: the inspector is the only place

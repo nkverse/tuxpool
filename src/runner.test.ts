@@ -25,6 +25,7 @@ import {
   type ExitRecord,
   type PoolRegistry,
   type RegisterResult,
+  type UnregisterRequest,
 } from "./pool/registry.ts";
 import {
   MAX_BRANCH,
@@ -236,9 +237,9 @@ class RecordingRegistry implements PoolRegistry {
     return this.inner.prune(ttlMs, now);
   }
 
-  async unregister(ip: string, port: number, slot: string): Promise<boolean> {
-    this.unregistered.push({ ip, port, slot });
-    return this.inner.unregister(ip, port, slot);
+  async unregister(request: UnregisterRequest): Promise<boolean> {
+    this.unregistered.push({ ip: request.ip, port: request.port, slot: request.slot });
+    return this.inner.unregister(request);
   }
 
   async list(): Promise<ExitRecord[]> {
@@ -497,6 +498,7 @@ test("a shadowed build root is replaced by a fresh Root tree instead of ending b
       country: "US",
       city: null,
       slot: "other",
+      source: "tuxler",
       bucket: null,
       live: true,
       firstSeen: now - 60_000,
@@ -680,9 +682,9 @@ class RefillRegistry extends RecordingRegistry {
     return super.register(record, now);
   }
 
-  override async unregister(ip: string, port: number, slot: string): Promise<boolean> {
-    this.calls.push({ kind: "unregister", ip, depth: null });
-    return super.unregister(ip, port, slot);
+  override async unregister(request: UnregisterRequest): Promise<boolean> {
+    this.calls.push({ kind: "unregister", ip: request.ip, depth: null });
+    return super.unregister(request);
   }
 }
 
@@ -1041,6 +1043,7 @@ test("a shadowed refill purchase is dropped, never registered as a duplicate", a
       country: "US",
       city: null,
       slot: "other",
+      source: "tuxler",
       bucket: null,
       live: true,
       firstSeen: now - 60_000,
@@ -1131,6 +1134,7 @@ async function registerOther(registry: RefillRegistry, ips: string[]): Promise<v
       country: "US",
       city: null,
       slot: "other",
+      source: "tuxler",
       bucket: null,
       live: true,
       firstSeen: now - 60_000,
@@ -4044,6 +4048,81 @@ test("unmet demand of 1 with branch 2 buys a root-only change and stops once met
     );
     assert.equal(result.leasable, 2);
   } finally {
+    await relay.close();
+  }
+});
+
+test("live reports carry the credential-free egress proxy key and the final report clears it", async () => {
+  const relay = await FakeRelay.start({
+    changes: distinctChanges(6),
+    changesUsed: 0,
+    changesLimit: 10,
+    tunnelHosts: TUNNELS,
+  });
+  const proxyServer = net.createServer((client) => {
+    let buffer = Buffer.alloc(0);
+    const onData = (chunk: Buffer) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      const headerEnd = buffer.indexOf("\r\n\r\n");
+      if (headerEnd === -1) return;
+      client.off("data", onData);
+      const head = buffer.subarray(0, headerEnd).toString("latin1");
+      const first = head.split("\r\n")[0] ?? "";
+      const match = /^CONNECT (\S+):(\d+) HTTP\/1\.[01]$/.exec(first);
+      if (match === null) {
+        client.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+        return;
+      }
+      const upstream = net.connect(Number(match[2]), match[1]!, () => {
+        client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        const rest = buffer.subarray(headerEnd + 4);
+        if (rest.length > 0) upstream.write(rest);
+        client.pipe(upstream);
+        upstream.pipe(client);
+      });
+      upstream.on("error", () => client.destroy());
+    };
+    client.on("data", onData);
+    client.on("error", () => client.destroy());
+  });
+  await new Promise<void>((resolve) => proxyServer.listen(0, "127.0.0.1", () => resolve()));
+  const address = proxyServer.address();
+  const proxyPort = address !== null && typeof address === "object" ? address.port : 1;
+  const reports: RunnerReport[] = [];
+  try {
+    const result = await runSlot({
+      ...slotOptions(relay, {
+        proxy: {
+          protocol: "http",
+          host: "127.0.0.1",
+          port: proxyPort,
+          username: "secret-user",
+          password: "secret-pass",
+        },
+        holdMinutes: 0.005,
+        tickMs: 5,
+        heartbeatMs: 20,
+        probeIntervalMs: 60_000,
+      }),
+      report: (report) => reports.push(report),
+    });
+    assert.equal(result.reason, "hold-complete");
+    const key = `http:127.0.0.1:${proxyPort}`;
+    const live = reports.slice(0, -1);
+    assert.ok(live.length > 0, "the run published at least one live report");
+    assert.equal(
+      live.every((report) => report.egressProxyKey === key),
+      true,
+      "every live report carries the selected proxy key",
+    );
+    const last = reports.at(-1);
+    assert.equal(last?.egressProxyKey, null, "the final report clears the slot egress key");
+    assert.equal(last?.proxyKey, key);
+    const serialized = JSON.stringify(reports);
+    assert.equal(serialized.includes("secret-user"), false);
+    assert.equal(serialized.includes("secret-pass"), false);
+  } finally {
+    await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
     await relay.close();
   }
 });

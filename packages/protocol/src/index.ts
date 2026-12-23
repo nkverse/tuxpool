@@ -26,7 +26,7 @@ export const PROTOCOL_VERSION = 1;
  * release can prove the live object is running the code just deployed, instead
  * of an old instance kept alive by its sockets.
  */
-export const SNAPSHOT_SCHEMA = 8;
+export const SNAPSHOT_SCHEMA = 9;
 
 export type { RuntimeState, SlotIntent } from "./deadlines.ts";
 export {
@@ -67,6 +67,120 @@ export interface GatewayAddress {
   port: number;
 }
 
+/** Where an Exit came from. Consumers see it read-only. */
+export type ExitSource = "tuxler" | "p2p-residential";
+
+/** The canonical Exit source list, in the order the Cockpit shows it. */
+export const EXIT_SOURCES: readonly ExitSource[] = ["tuxler", "p2p-residential"];
+
+/** The upstream dial protocol of a `p2p-residential` Exit. */
+export type ProxyProtocol = "socks5" | "http";
+
+export function isExitSource(value: unknown): value is ExitSource {
+  return value === "tuxler" || value === "p2p-residential";
+}
+
+export function isProxyProtocol(value: unknown): value is ProxyProtocol {
+  return value === "socks5" || value === "http";
+}
+
+/**
+ * The one credential-free host validator: no whitespace, credentials, path or
+ * slash, and only host characters (dots, hyphens, colons for IPv6, underscore).
+ */
+export function isValidProxyHost(host: string): boolean {
+  return host !== "" && !/[\s/@\\]/.test(host) && /^[A-Za-z0-9._:-]+$/.test(host);
+}
+
+/** A parsed, credential-free Exit identity. */
+export interface ParsedExitIdentity {
+  source: ExitSource;
+  /** Null for a Tuxler `ip:port` identity; the upstream protocol for P2P. */
+  protocol: ProxyProtocol | null;
+  host: string;
+  port: number;
+}
+
+function readIdentityPort(text: string): number | null {
+  if (!/^\d+$/.test(text)) return null;
+  const port = Number(text);
+  return Number.isInteger(port) && port >= 1 && port <= 65_535 ? port : null;
+}
+
+/**
+ * The credential-free proxy key `protocol:host:port` for a P2P Exit, or null
+ * for a Tuxler Exit and a malformed P2P record. This is the key proxy memory,
+ * sweep candidates and Runner egress reports use, so role exclusion can compare
+ * a free proxy across all three.
+ */
+export function exitProxyKey(
+  record: Pick<ExitRecord, "source" | "protocol" | "host" | "port">,
+): string | null {
+  if (record.source !== "p2p-residential") return null;
+  if (!isProxyProtocol(record.protocol)) return null;
+  const host = typeof record.host === "string" ? record.host.trim() : "";
+  if (host === "" || !isValidProxyHost(host)) return null;
+  if (!Number.isInteger(record.port) || record.port < 1 || record.port > 65_535) return null;
+  return `${record.protocol}:${host}:${record.port}`;
+}
+
+/**
+ * The credential-free identity used everywhere an Exit key is needed. A Tuxler
+ * Exit keeps `ip:port`; a P2P residential Exit is namespaced as
+ * `p2p:<protocol>:<host>:<port>` so it can never collide with a Tuxler key.
+ * A malformed P2P record uses `unknown` for its protocol rather than
+ * fabricating `socks5`; the boundary rejects such records before storage.
+ */
+export function exitIdentity(
+  record: Pick<ExitRecord, "ip" | "port" | "source" | "protocol" | "host">,
+): string {
+  if (record.source === "p2p-residential") {
+    const key = exitProxyKey(record);
+    if (key !== null) return `p2p:${key}`;
+    const protocol = isProxyProtocol(record.protocol) ? record.protocol : "unknown";
+    const host =
+      typeof record.host === "string" && record.host.trim() !== ""
+        ? record.host.trim()
+        : record.ip;
+    return `p2p:${protocol}:${host}:${record.port}`;
+  }
+  return `${record.ip}:${record.port}`;
+}
+
+/** Strip a P2P Exit identity back to its credential-free proxy key, or null. */
+export function p2pProxyKeyFromExitIdentity(identity: string): string | null {
+  const parsed = parseExitIdentity(identity);
+  if (parsed === null || parsed.source !== "p2p-residential" || parsed.protocol === null) {
+    return null;
+  }
+  return `${parsed.protocol}:${parsed.host}:${parsed.port}`;
+}
+
+/** Parse a credential-free Exit identity; malformed or credential-bearing text is rejected. */
+export function parseExitIdentity(identity: string): ParsedExitIdentity | null {
+  if (typeof identity !== "string" || identity === "" || /[\s/@]/.test(identity)) return null;
+  if (identity.startsWith("p2p:")) {
+    const rest = identity.slice("p2p:".length);
+    const first = rest.indexOf(":");
+    const last = rest.lastIndexOf(":");
+    if (first <= 0 || last <= first) return null;
+    const protocol = rest.slice(0, first);
+    if (!isProxyProtocol(protocol)) return null;
+    const host = rest.slice(first + 1, last);
+    if (!isValidProxyHost(host)) return null;
+    const port = readIdentityPort(rest.slice(last + 1));
+    if (port === null) return null;
+    return { source: "p2p-residential", protocol, host, port };
+  }
+  const last = identity.lastIndexOf(":");
+  if (last <= 0) return null;
+  const host = identity.slice(0, last);
+  if (!isValidProxyHost(host)) return null;
+  const port = readIdentityPort(identity.slice(last + 1));
+  if (port === null) return null;
+  return { source: "tuxler", protocol: null, host, port };
+}
+
 /**
  * One Exit reserved for one consumer until release, loss, or expiry. The Pool
  * never re-points an active Lease at a different Exit.
@@ -88,6 +202,10 @@ export interface Lease {
   password: string;
   /** The Exit's country, or null when the Slot did not say. */
   country: string | null;
+  /** The Exit's source label, read-only for consumers. */
+  source: ExitSource;
+  /** The free-feed name for a P2P Exit, secondary attribution only. */
+  feed?: string | null;
   issuedAt: number;
   /** The earlier of the Exit's rotation deadline and the lease ceiling. */
   expiresAt: number;
@@ -95,7 +213,8 @@ export interface Lease {
 
 /**
  * A Lease as the snapshot publishes it: no credential, plus its consumer and the
- * private registry key `ip:port` the cockpit joins its rows on.
+ * private credential-free Exit identity (`ip:port` or `p2p:<protocol>:<host>:<port>`)
+ * the cockpit joins its rows on.
  */
 export type LeaseView = Omit<Lease, "password"> & { consumer: string; exit: string };
 
@@ -142,6 +261,14 @@ export interface ExitRecord {
   city: string | null;
   /** The slot (or runner) that holds it, e.g. `slot-3`. */
   slot: string;
+  /** Where the Exit came from; legacy records without it load as `tuxler`. */
+  source: ExitSource;
+  /** Free-feed registry name for a P2P Exit; never holds credentials. */
+  feed?: string | null;
+  /** Upstream proxy protocol for a P2P Exit. */
+  protocol?: ProxyProtocol;
+  /** Upstream proxy host for a P2P Exit; the identity never includes credentials. */
+  host?: string | null;
   /** The runner's own egress IP — its bucket. */
   bucket: string | null;
   /**
@@ -177,6 +304,12 @@ export interface SlotView {
   desired: "running" | "stopped";
   /** The runner's own egress IP — its bucket. */
   bucket: string | null;
+  /**
+   * The credential-free proxy key `protocol:host:port` currently used as this
+   * running Slot's Tuxler egress, or null when none is reported. Optional so
+   * snapshots written before the field existed still load.
+   */
+  egressProxyKey?: string | null;
   country: string | null;
   /** True while a runner socket is attached. */
   connected: boolean;
@@ -320,8 +453,15 @@ export type ProxyVerdict =
 export interface ProxyRecordView {
   /** Credential-free identity: `protocol:host:port`. */
   key: string;
+  /**
+   * Pre-existing wire field: the feed or verdict attribution (for example a feed
+   * name or `runner`), never the Exit source vocabulary. It keeps its historical
+   * name for cpAA compatibility; `exitSource` carries the Exit source.
+   */
   source: string | null;
-  protocol: "socks5" | "http";
+  /** The Exit source this proxy was observed as, or null when never registered as one. */
+  exitSource: ExitSource | null;
+  protocol: ProxyProtocol;
   host: string;
   port: number;
   country: string | null;
@@ -343,6 +483,16 @@ export interface ProxyCandidateRecord extends ProxyRecordView {
   password?: string;
 }
 
+/** Observed lifetime evidence for one Exit source. */
+export interface ExitSourceSummary {
+  /** Exits of this source currently held in the Pool. */
+  live: number;
+  /** Mean observed lifetime in ms from born to died; null when no samples exist. */
+  averageLifetimeMs: number | null;
+  /** Completed lifetime samples recorded in proxy health memory. */
+  lifetimeSamples: number;
+}
+
 export interface ProxyHealthSummary {
   counts: {
     knownGood: number;
@@ -351,6 +501,11 @@ export interface ProxyHealthSummary {
   };
   total: number;
   records: ProxyRecordView[];
+  /**
+   * Per-source live Exit counts and observed lifetime evidence. Optional so
+   * older snapshots without it still load; the server always emits both sources.
+   */
+  bySource?: Partial<Record<ExitSource, ExitSourceSummary>>;
 }
 
 export interface PoolDefaults {
@@ -619,6 +774,12 @@ export interface RunnerReport {
   demandExceedsLeasable?: boolean;
   /** Selected proxy's credential-free key `protocol:host:port`, when one was used. */
   proxyKey?: string | null;
+  /**
+   * The credential-free key of the Tuxler egress proxy while this Runner is
+   * running; `null` when none is used or the Cycle has ended. Additive, so an
+   * older report without it still loads and clears any stored key.
+   */
+  egressProxyKey?: string | null;
   /**
    * Named Cycle outcome for proxy health. Optional so an older report without
    * these fields still loads and is accepted.

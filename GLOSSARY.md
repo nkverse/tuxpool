@@ -22,8 +22,37 @@ own egress IP.
 _Avoid_: quota key, identity
 
 **Exit**:
-One held `ip:port` relay tunnel, supplied by a **slot**.
-_Avoid_: proxy, node, tunnel
+One held upstream path supplied by a **slot**: a Tuxler `ip:port` relay tunnel or a
+P2P residential proxy dialled through the slot's **gateway**. Every Exit carries an
+**exit source**.
+_Avoid_: proxy server, node, tunnel
+
+**Exit source**:
+The read-only label on an **exit**, **lease** and **snapshot** summary: `tuxler` or
+`p2p-residential`. Consumers cannot request or filter by it.
+_Avoid_: kind, type, provider
+
+**P2P residential Exit**:
+A US consumer-ASN free proxy that a **runner** proved through the **exit-fill** step and holds
+as an **exit**, with credential-free identity `p2p:<protocol>:<host>:<port>` and optional
+free-feed secondary attribution.
+_Avoid_: free exit, proxy exit
+
+**Exit-fill**:
+The background **runner** step that asks Pool proxy memory first, falls back to the sweep
+feeds, proves **US** consumer-ASN candidates through the IP echo and routing registry, and
+registers passing **P2P residential exits** on the **slot**'s **gateway**.
+_Avoid_: proxy sweep, pool fill
+
+**Proxy key**:
+The credential-free `protocol:host:port` identity of a free proxy used by Pool proxy memory,
+role exclusion, sweep candidates and runner egress reports.
+_Avoid_: proxy URL, proxy address
+
+**Egress proxy key**:
+The **proxy key** of the free proxy currently carrying a running **slot**'s Tuxler egress; it
+is excluded from leasing and **exit-fill** while that slot runs.
+_Avoid_: upstream key, login proxy
 
 **Root**:
 The depth-0 **exit** a **runner** buys from its own **bucket**. It is a tunnel for its children.

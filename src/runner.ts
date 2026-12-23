@@ -20,21 +20,53 @@ import {
 import { TuxlerSessionError } from "./tuxler/control.ts";
 import { IpLedger } from "./ip-ledger.ts";
 import type { CommandInbox } from "./pool/command-inbox.ts";
-import type { BucketDayCounter, GatewayNullReason, RunnerReport } from "./pool/protocol.ts";
+import {
+  exitIdentity,
+  type BucketDayCounter,
+  type ExitRecord,
+  type GatewayNullReason,
+  type RunnerReport,
+} from "./pool/protocol.ts";
 import { startPublisher, type Publisher, type RelayPublishOptions } from "./tunnel-publish.ts";
 import type { TunnelConfig } from "./tunnel.ts";
-import type { PoolRegistry } from "./pool/registry.ts";
+import type { PoolRegistry, UnregisterRequest } from "./pool/registry.ts";
 import type { EndpointResolver } from "./tuxler/transport.ts";
-import { formatProxyKey, type ProxyConfig } from "./tuxler/proxy.ts";
+import {
+  connectViaProxy,
+  formatProxyKey,
+  type ProxyConfig,
+} from "./tuxler/proxy.ts";
 import { startGateway } from "./tuxler/gateway.ts";
 import type { SocksServer, TunnelDialer } from "./tuxler/socks.ts";
 import {
   ChangeLedger,
   TreeBuilder,
+  parseProbeEndpoint,
   type ProbeFn,
   type TreeEvent,
   type TreeReport,
 } from "./tree.ts";
+import {
+  EXIT_FILL_COUNTRY,
+  EXIT_FILL_DEFAULT_ECHO_URL,
+  P2P_PROBE_TIMEOUT_MS,
+  buildExitFillRecord,
+  defaultExitFillEcho,
+  probeP2pExit,
+  runExitFillPass,
+  type ExitFillCandidateClient,
+  type ExitFillEchoFn,
+  type ExitFillQualified,
+} from "./tuxler/exit-fill.ts";
+import {
+  SWEEP_DEFAULT_MAX_PROBE_MS,
+  fetchOwnEgressIp,
+  type SweepFeed,
+} from "./tuxler/sweep.ts";
+import {
+  cymruLookup,
+  type AsnLookup,
+} from "./tuxler/validate.ts";
 import { HOME_SUPPLY_KEY, SupplyTracker } from "./supply.ts";
 import { MAX_BRANCH, MAX_ROOTS } from "./limits.ts";
 import { decideRotation, rotateBelowFor } from "./rotation.ts";
@@ -208,7 +240,70 @@ export interface SlotOptions {
    * `refillBudget` overrides it through `TUXPOOL_REFILL_BUDGET`.
    */
   refillBudget?: number;
+  /**
+   * Pool proxy-memory client for the background exit-fill pass. The script
+   * injects the authenticated HTTP client; tests inject a fake. Absent means
+   * this Slot runs no exit fill.
+   */
+  exitFillPool?: ExitFillCandidateClient | null;
+  /**
+   * Feed list for the lazy feed fallback. Absent resolves the sweep operator
+   * overrides and the five built-in feeds; an empty list disables fallback.
+   */
+  exitFillFeeds?: readonly SweepFeed[];
+  /** The CONNECT echo through a candidate proxy; defaults to the IP echo endpoint. */
+  exitFillEcho?: ExitFillEchoFn;
+  /** Optional liveness echo for held P2P Exits; defaults to exitFillEcho. */
+  exitFillProbe?: ExitFillEchoFn;
+  /** The routing registry/ASN lookup; defaults to Team Cymru. */
+  exitFillLookup?: AsnLookup;
+  /**
+   * The Runner's own public egress IP, or a resolver for it, so an echoed
+   * candidate IP equal to it is rejected. Defaults to this Slot's bucket IP.
+   */
+  ownEgressIp?: string | (() => string | Promise<string>);
+  /** Exit-fill time box in ms; defaults to five minutes. */
+  exitFillTimeBoxMs?: number;
+  /** Exit-fill probe concurrency; defaults to 8. */
+  exitFillConcurrency?: number;
+  /** Optional IP echo URL override; defaults to EXIT_PROBE_URL or ipwho.is. */
+  exitFillEchoUrl?: string;
   log?: (line: string) => void;
+}
+
+interface HeldP2pExit {
+  identity: string;
+  /** The held record carries the published probe evidence and expiry. */
+  record: ExitRecord;
+  proxy: ProxyConfig;
+  /** Last failure detail, held locally until a second failure retires the Exit. */
+  probeFailure: string | null;
+  probeFailures: number;
+  settledProbeAt: number | null;
+}
+
+/** Run an async mapper with at most `limit` probes in flight. */
+async function mapLimit<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from(
+    { length: Math.min(Math.max(1, limit), items.length) },
+    async () => {
+      for (;;) {
+        const index = next;
+        next += 1;
+        if (index >= items.length) return;
+        results[index] = await fn(items[index]!);
+      }
+    },
+  );
+  await Promise.all(workers);
+  return results;
 }
 
 export interface SlotResult {
@@ -308,6 +403,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         gateway: null,
         holdUntil: null,
         proxyKey,
+        egressProxyKey: null,
         proxyOutcome: proxyOutcomeForResult(result),
       });
     } catch (error) {
@@ -480,6 +576,30 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   const reports: TreeReport[] = [];
   let budgetHit = false;
   let hostingBanned = false;
+  const heldP2pExits = new Map<string, HeldP2pExit>();
+  const exitFill = {
+    abort: null as AbortController | null,
+    task: null as Promise<void> | null,
+    stopped: false,
+    wanted: false,
+  };
+  const resolveExitFillEndpoint = () =>
+    parseProbeEndpoint(
+      options.exitFillEchoUrl ?? process.env.EXIT_PROBE_URL ?? EXIT_FILL_DEFAULT_ECHO_URL,
+    );
+  /** Shared registry unregister with a named best-effort failure log. */
+  const unregisterExit = async (
+    request: UnregisterRequest,
+    label: string = request.identity ?? `${request.ip}:${request.port}`,
+  ): Promise<boolean> => {
+    if (options.registry === undefined) return false;
+    try {
+      return await options.registry.unregister(request);
+    } catch (error) {
+      log(`registry: unregister ${label} failed (${(error as Error).message})`);
+      return false;
+    }
+  };
   /**
    * Exits the registry has already kept. A heartbeat re-settles every held exit,
    * and only the first keep may reset the Bucket's empty streak — otherwise the
@@ -537,14 +657,27 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   let gatewayNullReason: GatewayNullReason = "tunnel-not-published";
   let tunnelPublished = false;
 
+  /** P2P Exits this Slot holds that still count as leasable supply. */
+  const heldLiveP2pExits = (): ExitRecord[] =>
+    [...heldP2pExits.values()]
+      .filter((held) => held.record.live === true)
+      .map((held) => held.record);
+
   const totals = () => {
     const snapshots = builders.map((builder) => builder.snapshot());
+    const p2p = heldLiveP2pExits();
     return {
-      leasable: snapshots.reduce((total, snap) => total + snap.leasable, 0),
-      uniqueIps: new Set(snapshots.flatMap((snap) => snap.exits.map((exit) => exit.ip))).size,
+      leasable: snapshots.reduce((total, snap) => total + snap.leasable, 0) + p2p.length,
+      uniqueIps: new Set([
+        ...snapshots.flatMap((snap) => snap.exits.map((exit) => exit.ip)),
+        ...p2p.map((exit) => exit.ip),
+      ]).size,
       changesSpent: snapshots.reduce((total, snap) => total + snap.changesSpent, 0),
     };
   };
+
+  /** Final report totals frozen before P2P Exits are unregistered at teardown. */
+  let reportTotalsOverride: ReturnType<typeof totals> | null = null;
 
   /**
    * The Buckets the slot can still reach for a new purchase: home, plus the Bucket
@@ -602,7 +735,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     const homeCooldownEnd = supply.cooldownEnd(HOME_SUPPLY_KEY, now);
     const publishedGateway = publisher?.gateway() ?? null;
     const leaseSecretBlank = (options.leaseSecret ?? "").trim() === "";
-    const currentTotals = totals();
+    const currentTotals = reportTotalsOverride ?? totals();
     const poolDemand = currentPoolDemand();
     const proxyOutcome = stopRequested
       ? "stop-requested"
@@ -620,6 +753,8 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
         ...currentTotals,
         bucketDays: changes.counters(),
         ...(options.proxy === undefined ? {} : { proxyKey: formatProxyKey(options.proxy) }),
+        egressProxyKey:
+          options.proxy === undefined ? null : formatProxyKey(options.proxy),
         ...(proxyOutcome === undefined ? {} : { proxyOutcome }),
         // The live remainder across home and every exit bucket, not the home
         // bucket's opening allowance: the cockpit shows this next to
@@ -661,7 +796,22 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     for (const builder of builders) {
       for (const [key, dial] of builder.gatewayDials()) dials.set(key, dial);
     }
+    for (const held of heldP2pExits.values()) {
+      const proxy = held.proxy;
+      // A P2P Exit is its own upstream proxy: no Tuxler xor framing, just a
+      // fresh CONNECT with the server-side credentials the Slot validated.
+      dials.set(held.identity, (target) => connectViaProxy(proxy, target));
+    }
     return dials;
+  };
+
+  /** Every Tuxler Exit IP currently held by this Slot, for duplicate refusal. */
+  const heldTuxlerIps = (): Set<string> => {
+    const ips = new Set<string>();
+    for (const builder of builders) {
+      for (const exit of builder.snapshot().exits) ips.add(exit.ip);
+    }
+    return ips;
   };
 
   /**
@@ -803,11 +953,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       // The pool must forget the old exit now, not in three minutes: a stale
       // record would show a dead address and could shadow another runner.
       if (options.registry !== undefined && replacement.ip !== target.ip) {
-        try {
-          await options.registry.unregister(target.ip, target.port, slotName);
-        } catch (error) {
-          log(`registry: unregister ${target.ip} failed (${(error as Error).message})`);
-        }
+        await unregisterExit({ ip: target.ip, port: target.port, slot: slotName });
       }
       // And the replacement must be visible now, not at the next heartbeat, or
       // the cockpit shows an empty slot for half a minute after every rotate.
@@ -936,22 +1082,12 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       // whole subtree leaves the pool and every held address is unregistered.
       const removed = builder.dropSubtree(exit.id);
       for (const droppedExit of removed) {
-        try {
-          await options.registry.unregister(droppedExit.ip, droppedExit.port, slotName);
-        } catch (error) {
-          log(
-            `registry: unregister ${droppedExit.ip} failed (${(error as Error).message})`,
-          );
-        }
+        await unregisterExit({ ip: droppedExit.ip, port: droppedExit.port, slot: slotName });
       }
       return removed.length;
     }
     builder.dropNode(exit.id);
-    try {
-      await options.registry.unregister(exit.ip, exit.port, slotName);
-    } catch (error) {
-      log(`registry: unregister ${exit.ip} failed (${(error as Error).message})`);
-    }
+    await unregisterExit({ ip: exit.ip, port: exit.port, slot: slotName });
     return 1;
   };
 
@@ -989,6 +1125,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
         country: exit.country,
         city: exit.city,
         slot: slotName,
+        source: "tuxler",
         bucket: bucket.clientIp,
         live: exit.probeOk,
         requestedCountry: options.country ?? "US",
@@ -1071,9 +1208,51 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     return dropped;
   };
 
+  const p2pProbeExpiryWindow = (): number =>
+    probeInterval > 0 ? probeInterval * 2 : 60_000;
+
+  /** Refresh one held P2P Exit's registry record from its current liveness state. */
+  const p2pRecordForRegistry = (held: HeldP2pExit, now: number): ExitRecord => {
+    const lastProbeAt = held.record.lastProbeAt ?? now;
+    const record: ExitRecord = {
+      ...held.record,
+      // A held P2P Exit stays live and leasable until a second consecutive
+      // definitive probe failure retires it; one failure is tolerated.
+      probeOk: true,
+      probeFailure: null,
+      lastProbeAt,
+      // A held P2P Exit is heartbeat-fresh while it is held; the two-failure
+      // rule decides death, not the probe expiry window.
+      probeExpiresAt: now + p2pProbeExpiryWindow(),
+      live: true,
+      lastSeen: now,
+    };
+    held.record = record;
+    return record;
+  };
+
+  const settleP2pExits = async (force = false): Promise<void> => {
+    if (options.registry === undefined) return;
+    const now = Date.now();
+    for (const held of heldP2pExits.values()) {
+      if (!force && held.settledProbeAt === held.record.lastProbeAt) continue;
+      const record = p2pRecordForRegistry(held, now);
+      try {
+        const result = await options.registry.register(record);
+        if (result.status === "shadowed") {
+          log(`registry: P2P ${held.identity} shadowed — keeping it held locally`);
+        }
+        held.settledProbeAt = held.record.lastProbeAt ?? null;
+      } catch (error) {
+        log(`registry: register ${held.identity} failed (${(error as Error).message})`);
+      }
+    }
+  };
+
   const settle = async (force = false): Promise<number> => {
     let dropped = 0;
     for (const builder of builders) dropped += await settleBuilder(builder, force);
+    await settleP2pExits(force);
     return dropped;
   };
 
@@ -1113,11 +1292,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       const building = buildingBuilders.has(builder);
       enqueueReaction(async () => {
         if (held !== undefined && options.registry !== undefined) {
-          try {
-            await options.registry.unregister(held.ip, held.port, slotName);
-          } catch (error) {
-            log(`registry: unregister ${held.ip} failed (${(error as Error).message})`);
-          }
+          await unregisterExit({ ip: held.ip, port: held.port, slot: slotName });
           pendingRefill = true;
         }
         if (!building) await publish();
@@ -1298,6 +1473,200 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     }
   };
 
+  /**
+   * Register one qualifying P2P Exit on the Slot Gateway and Pool registry.
+   * The dialer enters `heldP2pExits` before the publish so a Lease issued in
+   * the same turn already finds the namespaced identity and upstream proxy.
+   */
+  const registerP2pExit = async (qualified: ExitFillQualified): Promise<boolean> => {
+    if (exitFill.stopped) return false;
+    const now = Date.now();
+    // A zero probe interval is a test cadence; keep the fresh probe evidence
+    // long enough to be live while the Slot holds.
+    const expiryWindow = probeInterval > 0 ? probeInterval * 2 : 60_000;
+    const record = buildExitFillRecord({
+      qualified,
+      slot: slotName,
+      bucket: bucket.clientIp,
+      probeExpiresAt: now + expiryWindow,
+      now,
+    });
+    const identity = exitIdentity(record);
+    if (heldP2pExits.has(identity)) return false;
+    for (const held of heldP2pExits.values()) {
+      if (held.record.ip === record.ip || formatProxyKey(held.proxy) === formatProxyKey(qualified.candidate.proxy)) {
+        return false;
+      }
+    }
+    if (options.registry !== undefined) {
+      try {
+        const result = await options.registry.register(record);
+        if (result.status === "shadowed") {
+          log(`registry: P2P ${identity} shadowed — dropping it`);
+          return false;
+        }
+      } catch (error) {
+        log(`registry: register ${identity} failed (${(error as Error).message})`);
+        return false;
+      }
+    }
+    if (exitFill.stopped) {
+      if (options.registry !== undefined) {
+        await unregisterExit({
+          ip: record.ip,
+          port: record.port,
+          slot: slotName,
+          identity,
+        });
+      }
+      return false;
+    }
+    heldP2pExits.set(identity, {
+      identity,
+      record,
+      proxy: qualified.candidate.proxy,
+      probeFailure: null,
+      probeFailures: 0,
+      settledProbeAt: record.lastProbeAt ?? null,
+    });
+    log(`exit-fill: holding ${identity} ip=${record.ip}`);
+    await publish();
+    return true;
+  };
+
+  /** Resolve the Runner's own egress IPs used to reject duplicate P2P Exits. */
+  const resolveOwnIps = async (): Promise<Set<string>> => {
+    const ownIps = new Set<string>();
+    if (typeof bucket.clientIp === "string" && bucket.clientIp.trim() !== "") {
+      ownIps.add(bucket.clientIp.trim());
+    }
+    try {
+      if (typeof options.ownEgressIp === "string") {
+        if (options.ownEgressIp.trim() !== "") ownIps.add(options.ownEgressIp.trim());
+      } else if (typeof options.ownEgressIp === "function") {
+        const resolved = (await options.ownEgressIp()).trim();
+        if (resolved !== "") ownIps.add(resolved);
+      } else if (ownIps.size === 0) {
+        const resolved = (await fetchOwnEgressIp()).trim();
+        if (resolved !== "") ownIps.add(resolved);
+      }
+    } catch {
+      log("exit-fill: own egress IP unavailable");
+    }
+    return ownIps;
+  };
+
+  /** Launch one memory-first pass, or schedule a follow-up when one is running. */
+  const launchExitFillPass = (): void => {
+    if (exitFill.stopped) return;
+    if (exitFill.task !== null) {
+      exitFill.wanted = true;
+      return;
+    }
+    const client = options.exitFillPool ?? null;
+    if (client === null) {
+      exitFill.wanted = false;
+      return;
+    }
+    exitFill.wanted = false;
+    const controller = new AbortController();
+    exitFill.abort = controller;
+    const echo = options.exitFillEcho ?? defaultExitFillEcho;
+    const lookup = options.exitFillLookup ?? cymruLookup();
+    const endpoint = resolveExitFillEndpoint();
+    exitFill.task = (async () => {
+      try {
+        const ownIps = await resolveOwnIps();
+        if (exitFill.stopped || controller.signal.aborted) return;
+        do {
+          exitFill.wanted = false;
+          if (exitFill.stopped || controller.signal.aborted) return;
+          const outcome = await runExitFillPass({
+            client,
+            egressProxyKey: options.proxy === undefined ? null : formatProxyKey(options.proxy),
+            echo,
+            lookup,
+            ownIps,
+            heldTuxlerIps,
+            heldProxyKeys: () =>
+              new Set([...heldP2pExits.values()].map((held) => formatProxyKey(held.proxy))),
+            ...(options.exitFillFeeds === undefined ? {} : { feeds: options.exitFillFeeds }),
+            endpoint,
+            timeoutMs: SWEEP_DEFAULT_MAX_PROBE_MS,
+            ...(options.exitFillTimeBoxMs === undefined
+              ? {}
+              : { timeBoxMs: options.exitFillTimeBoxMs }),
+            ...(options.exitFillConcurrency === undefined
+              ? {}
+              : { concurrency: options.exitFillConcurrency }),
+            signal: controller.signal,
+            onQualified: registerP2pExit,
+            log,
+          });
+          if (outcome.status !== "aborted" && !exitFill.stopped) {
+            log(
+              `exit-fill: ${outcome.status} probed=${outcome.probed} ` +
+                `qualified=${outcome.qualified} rejected=${outcome.rejected}`,
+            );
+          }
+        } while (
+          exitFill.wanted &&
+          !exitFill.stopped &&
+          !controller.signal.aborted &&
+          holding &&
+          !stopRequested
+        );
+      } catch {
+        log("exit-fill: pass failed");
+      } finally {
+        exitFill.task = null;
+        exitFill.abort = null;
+        if (exitFill.wanted && !exitFill.stopped && holding && !stopRequested) {
+          launchExitFillPass();
+        }
+      }
+    })();
+  };
+
+  /** Start the background memory-first pass after Holding. */
+  const startExitFill = (): void => {
+    if (exitFill.stopped) return;
+    exitFill.wanted = true;
+    launchExitFillPass();
+  };
+
+  /** Replace a dead P2P Exit with a fresh refill pass while the Slot holds. */
+  const requestP2pRefill = (): void => {
+    if (exitFill.stopped || !holding || stopRequested) return;
+    if ((options.exitFillPool ?? null) === null) return;
+    exitFill.wanted = true;
+    launchExitFillPass();
+  };
+
+  /** Abort an in-flight fill pass and wait for it to settle. */
+  const stopExitFill = async (): Promise<void> => {
+    exitFill.stopped = true;
+    exitFill.abort?.abort();
+    const task = exitFill.task;
+    exitFill.task = null;
+    if (task !== null) await task;
+  };
+
+  /** Abort fill, remove P2P dialers and unregister every held P2P Exit. */
+  const releaseP2pExits = async (): Promise<void> => {
+    await stopExitFill();
+    for (const held of [...heldP2pExits.values()]) {
+      heldP2pExits.delete(held.identity);
+      if (options.registry === undefined) continue;
+      await unregisterExit({
+        ip: held.record.ip,
+        port: held.record.port,
+        slot: slotName,
+        identity: held.identity,
+      });
+    }
+  };
+
   // The sequential build settles and publishes after every Root, so exits are
   // visible as they register instead of only once the whole forest is built.
   // Builders settled here are not settled again by the post-build pass below;
@@ -1379,14 +1748,11 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
    * for three minutes, because the cockpit would show them as alive.
    */
   const releaseRegistry = async (): Promise<void> => {
+    await releaseP2pExits();
     if (options.registry === undefined) return;
     for (const builder of builders) {
       for (const exit of builder.snapshot().exits) {
-        try {
-          await options.registry.unregister(exit.ip, exit.port, slotName);
-        } catch (error) {
-          log(`registry: unregister ${exit.ip} failed (${(error as Error).message})`);
-        }
+        await unregisterExit({ ip: exit.ip, port: exit.port, slot: slotName });
       }
     }
   };
@@ -1399,9 +1765,10 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   const endHostingBanned = async (): Promise<SlotResult> => {
     await flushReactions();
     options.inbox?.failAll("slot ended before the command was applied");
+    await stopExitFill();
+    const summary = totals();
     for (const builder of builders) builder.stop();
     await releaseRegistry();
-    const summary = totals();
     log(
       "hosting-banned: the relay blocks exit traffic from this egress IP — stopping without recycling",
     );
@@ -1420,6 +1787,104 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
 
   if (hostingBanned) return endHostingBanned();
 
+  /** Mark one P2P Exit dead, remove its dialer, unregister it as dead and refill. */
+  const retireP2pExit = async (held: HeldP2pExit, failure: string): Promise<void> => {
+    heldP2pExits.delete(held.identity);
+    if (options.registry !== undefined) {
+      const lastProbeAt = held.record.lastProbeAt ?? null;
+      await unregisterExit(
+        {
+          ip: held.record.ip,
+          port: held.record.port,
+          slot: slotName,
+          identity: held.identity,
+          probe: {
+            probeFailure: failure,
+            probeOk: false,
+            lastProbeAt,
+            probeExpiresAt:
+              lastProbeAt === null ? null : lastProbeAt + p2pProbeExpiryWindow(),
+          },
+        },
+        held.identity,
+      );
+    }
+    log(`p2p probe: ${held.identity} dead (${failure})`);
+    requestP2pRefill();
+  };
+
+  /**
+   * Probe every held P2P Exit through its upstream proxy with the same cadence
+   * and two-consecutive-definitive-failure rule as Tuxler Exits.
+   */
+  const probeHeldP2pExits = async (): Promise<number> => {
+    const heldList = [...heldP2pExits.values()];
+    if (heldList.length === 0) return 0;
+    const echo = options.exitFillProbe ?? options.exitFillEcho ?? defaultExitFillEcho;
+    const endpoint = resolveExitFillEndpoint();
+    const results = await mapLimit(heldList, 4, (held) =>
+      probeP2pExit({
+        record: held.record,
+        proxy: held.proxy,
+        echo,
+        endpoint,
+        timeoutMs: P2P_PROBE_TIMEOUT_MS,
+      }),
+    );
+    const counts = { ok: 0, mismatch: 0, tunnel: 0, timeout: 0, endpoint: 0 };
+    for (const result of results) counts[result.kind] += 1;
+    const outage =
+      results.length > 0 &&
+      results.every((result) => result.kind === "endpoint" || result.kind === "timeout");
+    let removed = 0;
+    for (let index = 0; index < heldList.length; index += 1) {
+      const held = heldList[index]!;
+      const result = results[index]!;
+      const probedAt = Date.now();
+      if (result.kind === "ok") {
+        held.probeFailures = 0;
+        held.probeFailure = null;
+        held.record = {
+          ...held.record,
+          probeOk: true,
+          probeFailure: null,
+          lastProbeAt: probedAt,
+          probedIp: result.ip ?? held.record.ip,
+          probedCountry: result.country ?? EXIT_FILL_COUNTRY,
+          lastSeen: probedAt,
+        };
+        continue;
+      }
+      held.probeFailure = result.detail ?? `probe ${result.kind}`;
+      // One failure leaves the published probe evidence intact: the Exit stays
+      // live, leasable and leased until the second consecutive definitive
+      // failure retires it.
+      held.record = {
+        ...held.record,
+        probeOk: true,
+        probeFailure: null,
+        lastProbeAt: probedAt,
+        lastSeen: probedAt,
+      };
+      if (outage) continue;
+      const definitive =
+        result.kind === "mismatch" || result.kind === "tunnel" || result.kind === "timeout";
+      if (!definitive) continue;
+      held.probeFailures += 1;
+      if (held.probeFailures < 2) continue;
+      removed += 1;
+      await retireP2pExit(held, held.probeFailure ?? "probe retired");
+    }
+    const outageNote = outage ? " · endpoint outage, nothing retired" : "";
+    const removedNote = removed > 0 ? ` · ${removed} retired` : "";
+    log(
+      `p2p probe: ${heldList.length} probed, ${counts.ok} ok, ` +
+        `${counts.mismatch + counts.tunnel + (outage ? 0 : counts.timeout)} definitive, ` +
+        `${counts.timeout} timeout, ${counts.endpoint} endpoint${outageNote}${removedNote}`,
+    );
+    return removed;
+  };
+
   /**
    * Probe every held exit and settle the result. A retired exit must leave the
    * registry now: waiting for the heartbeat would leave a dead address listed.
@@ -1428,13 +1893,17 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
    * replaced a Child under its Root, so the caller settles the new address at once
    * rather than waiting for the next heartbeat to publish it.
    */
-  const probeHeldExits = async (): Promise<number> => {
+  const probeHeldExits = async (): Promise<{
+    removed: number;
+    tuxlerRemoved: number;
+    p2pRemoved: number;
+  }> => {
     let probed = 0;
     let ok = 0;
     let definitive = 0;
     let timeout = 0;
     let endpoint = 0;
-    let removed = 0;
+    let tuxlerRemoved = 0;
     let outage = false;
     for (const builder of builders) {
       const round = await builder.probeHeld();
@@ -1446,26 +1915,25 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
       endpoint += round.endpoint;
       outage = outage || round.outage;
       for (const exit of round.removed) {
-        removed += 1;
+        tuxlerRemoved += 1;
         if (options.registry === undefined) continue;
         // The exit-dead reaction already unregisters the exit whose death it
         // observed; the rest of a dropped subtree leaves from here.
         if (reactorUnregisterKeys.delete(`${exit.ip}:${exit.port}`)) continue;
-        try {
-          await options.registry.unregister(exit.ip, exit.port, slotName);
-        } catch (error) {
-          log(`registry: unregister ${exit.ip} failed (${(error as Error).message})`);
-        }
+        await unregisterExit({ ip: exit.ip, port: exit.port, slot: slotName });
       }
     }
-    if (probed === 0) return 0;
-    const outageNote = outage ? " · endpoint outage, nothing retired" : "";
-    const removedNote = removed > 0 ? ` · ${removed} retired` : "";
-    log(
-      `probe: ${probed} probed, ${ok} ok, ${definitive} definitive, ` +
-        `${timeout} timeout, ${endpoint} endpoint${outageNote}${removedNote}`,
-    );
-    return removed;
+    const p2pRemoved = await probeHeldP2pExits();
+    const removed = tuxlerRemoved + p2pRemoved;
+    if (probed > 0) {
+      const outageNote = outage ? " · endpoint outage, nothing retired" : "";
+      const removedNote = removed > 0 ? ` · ${removed} retired` : "";
+      log(
+        `probe: ${probed} probed, ${ok} ok, ${definitive} definitive, ` +
+          `${timeout} timeout, ${endpoint} endpoint${outageNote}${removedNote}`,
+      );
+    }
+    return { removed, tuxlerRemoved, p2pRemoved };
   };
 
   // A settle that drops an Exit as shadowed leaves the Slot short: refill at once,
@@ -1486,9 +1954,9 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   }
   if (hostingBanned) return endHostingBanned();
 
-  const snapshots = builders.map((builder) => builder.snapshot());
-  const uniqueIps = new Set(snapshots.flatMap((snap) => snap.exits.map((exit) => exit.ip))).size;
-  const leasable = snapshots.reduce((total, snap) => total + snap.leasable, 0);
+  const forestTotals = totals();
+  const uniqueIps = forestTotals.uniqueIps;
+  const leasable = forestTotals.leasable;
   const changesSpent = reports.reduce((total, report) => total + report.changesSpent, 0);
 
   log(`forest: ${leasable} leasable, ${uniqueIps} unique IPs, ${changesSpent} changes`);
@@ -1521,6 +1989,9 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   holding = true;
   await publish();
   await applyCommands();
+  // Exit fill starts after Holding is published, in the background: it must
+  // never delay the Tuxler lease supply the Slot already holds.
+  if (!stopRequested) startExitFill();
   const tickMs = options.tickMs ?? HOLD_TICK_MS;
   const heartbeatMs = options.heartbeatMs ?? 30_000;
   let lastLog = 0;
@@ -1552,14 +2023,16 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     }
 
     if (Date.now() - lastProbe >= probeInterval) {
-      const retired = await probeHeldExits();
+      const probe = await probeHeldExits();
+      const retired = probe.removed;
       // A replaced Child is a new address under a live Root; publish it now, not
       // at the next heartbeat, so the pool does not show a hole after a death.
       if (retired > 0) await settle();
-      // A death found by the sweep is replaced in the same tick: Children under
-      // their Root, a Root as a whole new tree. A pass with nothing to do returns
-      // immediately, so an idle slot does not spend.
-      await refill();
+      // P2P death is replaced by the background P2P refill pass (Pool memory
+      // then feeds), never by buying Tuxler supply in demand-driven mode. A
+      // Tuxler death or an idle demand tick keeps the existing refill behavior.
+      const onlyP2pDied = probe.p2pRemoved > 0 && probe.tuxlerRemoved === 0;
+      if (!onlyP2pDied) await refill();
       // Nothing bought still publishes: the cockpit must show the hole in the
       // turn the death was found, not at the next heartbeat.
       if (retired > 0) await publish();
@@ -1623,16 +2096,18 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   // teardown stops them; the final totals below then read the settled forest.
   await flushReactions();
   options.inbox?.failAll("slot ended before the command was applied");
-  // Report what the slot holds now, including trees a refill bought, rather than
-  // the forest as it stood before the hold began.
-  const finalSnapshots = builders.map((builder) => builder.snapshot());
-  const finalUniqueIps = new Set(
-    finalSnapshots.flatMap((snap) => snap.exits.map((exit) => exit.ip)),
-  ).size;
-  const finalLeasable = finalSnapshots.reduce((total, snap) => total + snap.leasable, 0);
-  const finalChangesSpent = finalSnapshots.reduce((total, snap) => total + snap.changesSpent, 0);
+  // Report what the slot holds now, including trees a refill bought and P2P
+  // Exits still held, rather than the forest as it stood before the hold began.
+  const finalTotals = totals();
+  const finalUniqueIps = finalTotals.uniqueIps;
+  const finalLeasable = finalTotals.leasable;
+  const finalChangesSpent = finalTotals.changesSpent;
   const finalBucketDays = changes.counters();
   emitBucketDays();
+  // Every Slot ending path ends its held P2P Exits before the final report:
+  // abort any fill still running, remove their dialers and unregister each
+  // namespaced identity so the Pool ends its Leases with lease-lost.
+  await releaseP2pExits();
   // The cockpit's last word: every path out of the loop above (hold-complete,
   // rotation, drain, stop) ends without another heartbeat, so publish the forest
   // the Slot actually held before the builders are stopped. Without this the
@@ -1641,6 +2116,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   await stopSlotTunnel();
   await stopSlotGateway();
   holdUntil = null;
+  reportTotalsOverride = finalTotals;
   await publish();
   for (const builder of builders) builder.stop();
   await releaseRegistry();

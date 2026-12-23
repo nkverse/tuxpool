@@ -34,6 +34,12 @@ interface GatewayAddress {
   port: number;
 }
 
+/** Where an Exit came from. Consumers see it read-only. */
+type ExitSource = "tuxler" | "p2p-residential";
+
+/** The upstream dial protocol of a `p2p-residential` Exit. */
+type ProxyProtocol = "socks5" | "http";
+
 /**
  * One Exit reserved for one consumer until release, loss, or expiry. The Pool
  * never re-points an active Lease at a different Exit, and a Lease never names
@@ -53,6 +59,10 @@ export interface Lease {
   password: string;
   /** The Exit's country, or null when the Slot did not say. */
   country: string | null;
+  /** The Exit's source label, read-only for consumers. */
+  source: ExitSource;
+  /** The free-feed name for a P2P Exit, secondary attribution only. */
+  feed?: string | null;
   issuedAt: number;
   /** The earlier of the Exit's rotation deadline and the lease ceiling. */
   expiresAt: number;
@@ -94,6 +104,14 @@ interface ExitRecord {
   city: string | null;
   /** The slot (or runner) that holds it, e.g. `slot-3`. */
   slot: string;
+  /** Where the Exit came from; legacy records without it load as `tuxler`. */
+  source: ExitSource;
+  /** Free-feed registry name for a P2P Exit; never holds credentials. */
+  feed?: string | null;
+  /** Upstream proxy protocol for a P2P Exit. */
+  protocol?: ProxyProtocol;
+  /** Upstream proxy host for a P2P Exit; the identity never includes credentials. */
+  host?: string | null;
   /** The runner's own egress IP — its bucket. */
   bucket: string | null;
   /** True while the last probe passed and is fresh; the Durable Object computes it. */
@@ -136,6 +154,12 @@ interface SlotView {
   desired: "running" | "stopped";
   /** The runner's own egress IP — its bucket. */
   bucket: string | null;
+  /**
+   * The credential-free proxy key `protocol:host:port` currently used as this
+   * running Slot's Tuxler egress, or null when none is reported. Optional so
+   * snapshots written before the field existed still load.
+   */
+  egressProxyKey?: string | null;
   country: string | null;
   /** True while a runner socket is attached. */
   connected: boolean;
@@ -258,8 +282,11 @@ type ProxyStatus = "known-good" | "cooling" | "untested";
 
 interface ProxyRecordView {
   key: string;
+  /** Feed or verdict attribution; not the Exit source vocabulary. */
   source: string | null;
-  protocol: "socks5" | "http";
+  /** The Exit source this proxy was observed as, or null. */
+  exitSource: ExitSource | null;
+  protocol: ProxyProtocol;
   host: string;
   port: number;
   country: string | null;
@@ -275,6 +302,15 @@ interface ProxyRecordView {
   status: ProxyStatus;
 }
 
+interface ExitSourceSummary {
+  /** Exits of this source currently held in the Pool. */
+  live: number;
+  /** Mean observed lifetime in ms from born to died; null when no samples exist. */
+  averageLifetimeMs: number | null;
+  /** Completed lifetime samples recorded in proxy health memory. */
+  lifetimeSamples: number;
+}
+
 interface ProxyHealthSummary {
   counts: {
     knownGood: number;
@@ -283,6 +319,8 @@ interface ProxyHealthSummary {
   };
   total: number;
   records: ProxyRecordView[];
+  /** Per-source live Exit counts and observed lifetime evidence (additive). */
+  bySource?: Partial<Record<ExitSource, ExitSourceSummary>>;
 }
 
 interface PoolConfig {
@@ -297,7 +335,7 @@ interface PoolConfig {
 interface PoolSnapshot {
   version: 1;
   /** The Durable Object's snapshot contract; see `SNAPSHOT_SCHEMA` in the protocol. */
-  schema: 8;
+  schema: 9;
   now: number;
   exits: ExitRecord[];
   slots: SlotView[];
@@ -488,6 +526,12 @@ interface RunnerReport {
   demandExceedsLeasable?: boolean;
   /** Selected proxy's credential-free key `protocol:host:port`, when one was used. */
   proxyKey?: string | null;
+  /**
+   * The credential-free key of the Tuxler egress proxy while this Runner is
+   * running; `null` when none is used or the Cycle has ended. Additive, so an
+   * older report without it still loads and clears any stored key.
+   */
+  egressProxyKey?: string | null;
   /**
    * Named Cycle outcome for proxy health. Optional so an older report without
    * these fields still loads and is accepted.

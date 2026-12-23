@@ -59,17 +59,21 @@ import {
   latestSlotCommand,
 } from "./slot-controls-model.ts";
 import { requestErrorText, requestProgressText } from "./request-model.ts";
-import type {
-  ExitRecord,
-  LeaseView,
-  PoolSnapshot,
-  SlotView,
+import {
+  exitIdentity,
+  type ExitRecord,
+  type ExitSource,
+  type LeaseView,
+  type PoolSnapshot,
+  type SlotView,
 } from "@tuxpool/protocol";
 import {
   leaseByExit,
   leaseErrorCount,
   leaseIdentity,
 } from "./exit-lease-model.ts";
+import { exitSourceDisplay } from "./exit-source-model.ts";
+import { ExitSourceTag } from "./ExitSourceTag.tsx";
 import { useRequest } from "./use-request.ts";
 import {
   COMPACT_SURFACE_QUERY,
@@ -90,6 +94,10 @@ type ExitRow = {
   /** The rotate argument: the runner matches on IP, not IP:port. */
   ip: string;
   address: string;
+  /** Read-only source label; missing legacy data falls back to tuxler. */
+  source: ExitSource;
+  /** Free-feed secondary attribution for a P2P Exit, or null. */
+  sourceFeed: string | null;
   /** The relay server that serves the port; the address a consumer dials. */
   relayHost: string | null;
   /** 0 is a root lease, 1 is a child; null predates the field. */
@@ -216,10 +224,14 @@ function rowFrom(
     .filter((part): part is string => part !== null)
     .join(" · ");
   const ageMs = now - exit.firstSeen;
+  const identity = exitIdentity(exit);
+  const sourceView = exitSourceDisplay(exit);
   return {
-    id: `${exit.ip}:${exit.port}`,
+    id: identity,
     ip: exit.ip,
-    address: `${exit.ip}:${exit.port}`,
+    address: identity,
+    source: sourceView.source,
+    sourceFeed: sourceView.secondary,
     relayHost:
       exit.relayHost === undefined || exit.relayHost === ""
         ? null
@@ -253,15 +265,21 @@ function columnsFor(): Record<ExitColumnKey, TableColumn<ExitRow>> {
       width: proportional(2, { minWidth: 120 }),
       sortable: true,
       renderCell: row => (
-        <Text
-          hasTabularNumbers
-          display="block"
-          textWrap="wrap"
-          wordBreak="break-all"
-          xstyle={styles.addressCell}
-          data-testid={`exit-address-${row.address}`}>
-          {row.address}
-        </Text>
+        <VStack gap={0.5}>
+          <Text
+            hasTabularNumbers
+            display="block"
+            textWrap="wrap"
+            wordBreak="break-all"
+            xstyle={styles.addressCell}
+            data-testid={`exit-address-${row.address}`}>
+            {row.address}
+          </Text>
+          <ExitSourceTag
+            exit={{ source: row.source, feed: row.sourceFeed }}
+            testId={`exit-source-${row.address}`}
+          />
+        </VStack>
       ),
     },
     role: {
@@ -404,6 +422,8 @@ function rowMatchesFilters(
     row.city,
     row.country,
     row.probedCountry,
+    row.source,
+    row.sourceFeed ?? "",
     row.leaseLabel ?? "Unleased",
   ].some(field => field.toLowerCase().includes(needle));
 }
@@ -460,7 +480,7 @@ export function ExitTable({
           rowFrom(
             exit,
             snapshot.now,
-            leased.get(`${exit.ip}:${exit.port}`) ?? null,
+            leased.get(exitIdentity(exit)) ?? null,
           ),
         )
         .sort(
@@ -541,7 +561,7 @@ export function ExitTable({
   const confirmExit =
     confirmId === null
       ? undefined
-      : snapshot.exits.find(exit => `${exit.ip}:${exit.port}` === confirmId);
+      : snapshot.exits.find(exit => exitIdentity(exit) === confirmId);
 
   useEffect(() => {
     if (confirmId === null || confirmExit !== undefined) return;
@@ -930,6 +950,13 @@ export function ExitTable({
               {active.address}
             </Text>
           </MetadataListItem>
+          <MetadataListItem label="Source">
+            <ExitSourceTag
+              exit={{ source: active.source, feed: active.sourceFeed }}
+              testId="exit-inspector-source"
+              feedTestId="exit-inspector-feed"
+            />
+          </MetadataListItem>
           <MetadataListItem label="Role">
             <Text type="body" color={active.depth === null ? "secondary" : undefined}>
               {roleLabel(active.depth)}
@@ -1191,7 +1218,7 @@ export function ExitTable({
               rotateRequest.reset();
             }
           }}
-          title={`Rotate ${confirmExit.ip}:${confirmExit.port}?`}
+          title={`Rotate ${exitIdentity(confirmExit)}?`}
           description={`The old exit is released and a fresh address is leased. This spends one change from ${confirmExit.slot}'s bucket.`}
           actionLabel="Rotate exit"
           actionVariant="destructive"

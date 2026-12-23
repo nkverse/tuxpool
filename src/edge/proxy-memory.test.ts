@@ -5,14 +5,25 @@ import { DEFAULT_PROXY_SETTINGS, type ProxySettings } from "@tuxpool/protocol";
 import {
   applyProxyVerdict,
   applyRunnerProxyOutcome,
+  emptyExitLifetimeEvidence,
+  emptyExitLifetimeRecords,
+  exitSourceSummaries,
+  noteExitLifetimeBorn,
+  noteExitLifetimeDied,
+  noteProxyExitBorn,
+  noteProxyExitDied,
   parseProxyKey,
   parseProxyVerdict,
   parseProxyVerdictBatch,
   pruneProxyRecords,
+  proxyCandidatesForExitFill,
   proxyCandidatesForSweep,
   proxyHealthSummary,
   proxyStatus,
+  readExitLifetimeEvidence,
+  readExitLifetimeRecords,
   readStoredProxyRecords,
+  recordExitLifetime,
   type StoredProxyRecord,
   type ProxyVerdictInput,
 } from "./proxy-memory.ts";
@@ -258,6 +269,82 @@ test("sweep candidates put known-good first, return credentials server-side and 
   ]);
 });
 
+test("sweep candidates exclude active-lease keys while keeping non-US records selectable", () => {
+  const records: Record<string, StoredProxyRecord> = {};
+  applyProxyVerdict(
+    records,
+    input({ key: "socks5:192.0.2.10:1080", host: "192.0.2.10", country: "US" }),
+    SETTINGS,
+    NOW - 2,
+  );
+  applyProxyVerdict(
+    records,
+    input({ key: "socks5:192.0.2.11:1080", host: "192.0.2.11", country: "DE" }),
+    SETTINGS,
+    NOW - 1,
+  );
+  const result = proxyCandidatesForSweep(
+    records,
+    SETTINGS,
+    NOW,
+    new Set(["socks5:192.0.2.10:1080"]),
+  );
+  assert.deepEqual(
+    result.records.map((record) => record.key),
+    ["socks5:192.0.2.11:1080"],
+    "the active-lease key is dropped and the non-US proxy stays selectable",
+  );
+});
+
+test("exit-fill candidates return only US consumer records with credentials and skip excluded keys", () => {
+  const records: Record<string, StoredProxyRecord> = {};
+  const add = (
+    key: string,
+    host: string,
+    over: Partial<ProxyVerdictInput> = {},
+  ): void => {
+    applyProxyVerdict(
+      records,
+      input({
+        key,
+        host,
+        protocol: "socks5",
+        port: 1080,
+        username: "secret-user",
+        password: "secret-pass",
+        ...over,
+      }),
+      SETTINGS,
+      NOW - 1,
+    );
+  };
+  add("socks5:192.0.2.10:1080", "192.0.2.10");
+  add("socks5:192.0.2.11:1080", "192.0.2.11", { asnClass: "hosting" });
+  add("socks5:192.0.2.12:1080", "192.0.2.12", { country: "DE" });
+  add("socks5:192.0.2.13:1080", "192.0.2.13", { verdict: "banned" });
+  add("socks5:192.0.2.14:1080", "192.0.2.14");
+  add("socks5:192.0.2.15:1080", "192.0.2.15", { country: "United States" });
+
+  const result = proxyCandidatesForExitFill(
+    records,
+    SETTINGS,
+    NOW,
+    new Set(["socks5:192.0.2.14:1080"]),
+  );
+  assert.deepEqual(
+    result.records.map((record) => record.key),
+    ["socks5:192.0.2.10:1080", "socks5:192.0.2.15:1080"],
+  );
+  assert.equal(result.records[0]?.username, "secret-user");
+  assert.equal(result.records[0]?.password, "secret-pass");
+  assert.deepEqual(result.cooling, [
+    {
+      key: "socks5:192.0.2.13:1080",
+      cooldownUntil: NOW - 1 + SETTINGS.hardCooldownMs,
+    },
+  ]);
+});
+
 test("stored records round-trip only well-formed credential-free keys", () => {
   const loaded = readStoredProxyRecords({
     "socks5:192.0.2.10:1080": {
@@ -283,7 +370,132 @@ test("stored records round-trip only well-formed credential-free keys", () => {
   });
   assert.deepEqual(Object.keys(loaded), ["socks5:192.0.2.10:1080"]);
   assert.equal(loaded["socks5:192.0.2.10:1080"]?.username, "u");
+  assert.equal(loaded["socks5:192.0.2.10:1080"]?.exitSource, null);
   assert.deepEqual(readStoredProxyRecords(undefined), {});
+});
+
+test("proxy records carry an additive exit source beside the feed attribution", () => {
+  const records: Record<string, StoredProxyRecord> = {};
+  applyProxyVerdict(
+    records,
+    input({ exitSource: "p2p-residential" }),
+    SETTINGS,
+    NOW,
+  );
+  const summary = proxyHealthSummary(records, SETTINGS, NOW);
+  assert.equal(summary.records[0]?.source, "unit");
+  assert.equal(summary.records[0]?.exitSource, "p2p-residential");
+  assert.equal("password" in (summary.records[0] ?? {}), false);
+});
+
+test("per-source lifetime evidence defaults both sources and averages completed samples", () => {
+  const evidence = emptyExitLifetimeEvidence();
+  const liveExits = [{ source: "tuxler" as const }, { source: "tuxler" as const }];
+  let summary = exitSourceSummaries(evidence, liveExits);
+  assert.deepEqual(summary, {
+    tuxler: { live: 2, averageLifetimeMs: null, lifetimeSamples: 0 },
+    "p2p-residential": { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
+  });
+
+  recordExitLifetime(evidence, "tuxler", 1_000, 3_000);
+  recordExitLifetime(evidence, "tuxler", 2_000, 1_500);
+  recordExitLifetime(evidence, "p2p-residential", 5_000, 11_000);
+  summary = exitSourceSummaries(evidence, liveExits);
+  assert.deepEqual(summary.tuxler, {
+    live: 2,
+    averageLifetimeMs: 1_000,
+    lifetimeSamples: 2,
+  });
+  assert.deepEqual(summary["p2p-residential"], {
+    live: 0,
+    averageLifetimeMs: 6_000,
+    lifetimeSamples: 1,
+  });
+
+  const reported = proxyHealthSummary({}, SETTINGS, NOW, summary);
+  assert.deepEqual(reported.bySource, summary);
+  const defaults = proxyHealthSummary({}, SETTINGS, NOW);
+  assert.deepEqual(defaults.bySource, {
+    tuxler: { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
+    "p2p-residential": { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
+  });
+});
+
+test("per-source live counts exclude stored Exits that are not live", () => {
+  const evidence = emptyExitLifetimeEvidence();
+  const summary = exitSourceSummaries(evidence, [
+    { source: "tuxler", live: true },
+    { source: "tuxler", live: false },
+    { source: "p2p-residential", live: false },
+  ]);
+  assert.equal(summary.tuxler.live, 1);
+  assert.equal(summary["p2p-residential"].live, 0);
+});
+
+test("Tuxler Exits keep born and died timestamps in persistent lifetime memory", () => {
+  const records = emptyExitLifetimeRecords();
+  const exit = {
+    ip: "198.51.100.10",
+    port: 30_010,
+    slot: "slot-a",
+    source: "tuxler" as const,
+    firstSeen: 1_000,
+  };
+  const key = noteExitLifetimeBorn(records, exit, 1_000);
+  assert.equal(key, "198.51.100.10:30010");
+  assert.deepEqual(records[key], {
+    identity: "198.51.100.10:30010",
+    source: "tuxler",
+    ip: "198.51.100.10",
+    port: 30_010,
+    bornAt: 1_000,
+    diedAt: null,
+  });
+  noteExitLifetimeDied(records, exit, 5_000);
+  assert.equal(records[key]?.diedAt, 5_000);
+  const loaded = readExitLifetimeRecords(records);
+  assert.deepEqual(loaded[key], records[key]);
+  assert.deepEqual(readExitLifetimeRecords(undefined), {});
+  assert.deepEqual(readExitLifetimeRecords({ bad: { identity: "bad" } }), {});
+});
+
+test("stored lifetime evidence fills zero defaults for legacy or malformed state", () => {
+  assert.deepEqual(readExitLifetimeEvidence(undefined), emptyExitLifetimeEvidence());
+  assert.deepEqual(
+    readExitLifetimeEvidence({
+      tuxler: { sumMs: 5_000, samples: 2 },
+      "p2p-residential": { sumMs: "bad", samples: -1 },
+    }),
+    {
+      tuxler: { sumMs: 5_000, samples: 2 },
+      "p2p-residential": { sumMs: 0, samples: 0 },
+    },
+  );
+});
+
+test("P2P stored proxy records persist bornAt and diedAt beside exitSource", () => {
+  const records: Record<string, StoredProxyRecord> = {};
+  applyProxyVerdict(records, input(), SETTINGS, NOW);
+  const exit = {
+    source: "p2p-residential" as const,
+    protocol: "socks5" as const,
+    host: "192.0.2.10",
+    port: 1080,
+    country: "US",
+    firstSeen: NOW - 10_000,
+  };
+  const bornAt = NOW - 10_000;
+  noteProxyExitBorn(records, exit, bornAt, NOW);
+  assert.equal(records["socks5:192.0.2.10:1080"]?.bornAt, bornAt);
+  assert.equal(records["socks5:192.0.2.10:1080"]?.diedAt, null);
+  assert.equal(records["socks5:192.0.2.10:1080"]?.exitSource, "p2p-residential");
+
+  noteProxyExitDied(records, exit, NOW);
+  assert.equal(records["socks5:192.0.2.10:1080"]?.diedAt, NOW);
+
+  const loaded = readStoredProxyRecords(records);
+  assert.equal(loaded["socks5:192.0.2.10:1080"]?.bornAt, bornAt);
+  assert.equal(loaded["socks5:192.0.2.10:1080"]?.diedAt, NOW);
 });
 
 test("runner proxy outcomes map success, failure, hard and neutral without touching neutral health", () => {

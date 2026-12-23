@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { ExitRecord, SlotView } from "../pool/protocol.ts";
+import { exitIdentity, type ExitRecord, type SlotView } from "../pool/protocol.ts";
 import {
   MAX_CONSUMER_PARALLEL,
   MAX_CONSUMER_PARALLEL_CEILING,
@@ -34,6 +34,7 @@ function exit(over: Partial<ExitRecord> & Pick<ExitRecord, "ip" | "slot">): Exit
     city: null,
     bucket: "203.0.113.9",
     live: true,
+    source: "tuxler",
     firstSeen: NOW,
     lastSeen: NOW,
     ...over,
@@ -75,7 +76,206 @@ function demand(
 }
 
 const keys = (assignments: LeaseAssignment[]): string[] =>
-  assignments.map((assignment) => `${assignment.exit.ip}:${assignment.exit.port}`);
+  assignments.map((assignment) => exitIdentity(assignment.exit));
+
+test("P2P residential identities are namespaced and allocate alongside distinct Tuxler Exits", () => {
+  const tuxler = exit({
+    ip: "198.51.100.1",
+    port: 30_001,
+    slot: "slot-a",
+    firstSeen: 1,
+  });
+  const p2p = exit({
+    ip: "198.51.100.2",
+    port: 1080,
+    slot: "slot-a",
+    source: "p2p-residential",
+    protocol: "socks5",
+    host: "198.51.100.2",
+    feed: "stormsia",
+    firstSeen: 2,
+  });
+  const slots = [slot({ slot: "slot-a" })];
+  const assignments = allocateLeases({
+    leases: [],
+    exits: [tuxler, p2p],
+    slots,
+    demands: [demand("consumer-1", 2)],
+    reserved: [],
+    now: NOW,
+  });
+  assert.deepEqual(keys(assignments).sort(), [
+    "198.51.100.1:30001",
+    "p2p:socks5:198.51.100.2:1080",
+  ]);
+  assert.equal(countLeasable({ leases: [], exits: [tuxler, p2p], slots, now: NOW }), 2);
+
+  const heldP2p = allocateLeases({
+    leases: [
+      {
+        consumer: "consumer-1",
+        exit: "p2p:socks5:198.51.100.2:1080",
+        expiresAt: NOW + 60_000,
+      },
+    ],
+    exits: [tuxler, p2p],
+    slots,
+    demands: [demand("consumer-2", 2)],
+    reserved: [],
+    now: NOW,
+  });
+  assert.deepEqual(keys(heldP2p), ["198.51.100.1:30001"], "holding the P2P key leaves the Tuxler key free");
+});
+
+test("an Exit whose proxy key is excluded is not leased or counted, and clears when the exclusion lifts", () => {
+  const p2p = exit({
+    ip: "198.51.100.2",
+    port: 1080,
+    slot: "slot-a",
+    source: "p2p-residential",
+    protocol: "socks5",
+    host: "192.0.2.20",
+    feed: "stormsia",
+  });
+  const tuxler = exit({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" });
+  const slots = [slot({ slot: "slot-a" })];
+  const excluded = new Set(["socks5:192.0.2.20:1080"]);
+  assert.equal(
+    countLeasable({ leases: [], exits: [tuxler, p2p], slots, now: NOW, excludedProxyKeys: excluded }),
+    1,
+  );
+  assert.deepEqual(
+    keys(
+      allocateLeases({
+        leases: [],
+        exits: [tuxler, p2p],
+        slots,
+        demands: [demand("consumer-1", 2)],
+        reserved: [],
+        now: NOW,
+        excludedProxyKeys: excluded,
+      }),
+    ),
+    ["198.51.100.1:30001"],
+    "a Tuxler Exit is unaffected by the proxy-key exclusion",
+  );
+  assert.equal(
+    countLeasable({ leases: [], exits: [tuxler, p2p], slots, now: NOW }),
+    2,
+    "clearing the exclusion restores the P2P Exit",
+  );
+  assert.deepEqual(
+    keys(
+      allocateLeases({
+        leases: [],
+        exits: [tuxler, p2p],
+        slots,
+        demands: [demand("consumer-1", 2)],
+        reserved: [],
+        now: NOW,
+      }),
+    ).sort(),
+    ["198.51.100.1:30001", "p2p:socks5:192.0.2.20:1080"],
+  );
+});
+
+test("allocation tie-break is source-neutral and never orders by the P2P identity prefix", () => {
+  const slots = [slot({ slot: "slot-a" })];
+  const p2pLowerIp = exit({
+    ip: "198.51.100.1",
+    port: 1080,
+    slot: "slot-a",
+    source: "p2p-residential",
+    protocol: "socks5",
+    host: "192.0.2.10",
+    firstSeen: NOW,
+  });
+  const tuxlerHigherIp = exit({
+    ip: "198.51.100.2",
+    port: 30_001,
+    slot: "slot-a",
+    firstSeen: NOW,
+  });
+  const first = allocateLeases({
+    leases: [],
+    exits: [tuxlerHigherIp, p2pLowerIp],
+    slots,
+    demands: [demand("consumer-1", 1)],
+    reserved: [],
+    now: NOW,
+  });
+  assert.deepEqual(
+    keys(first),
+    ["p2p:socks5:192.0.2.10:1080"],
+    "the lower exit IP wins the tie whether its source is Tuxler or P2P",
+  );
+
+  const tuxlerLowerIp = exit({
+    ip: "198.51.100.1",
+    port: 30_001,
+    slot: "slot-a",
+    firstSeen: NOW,
+  });
+  const p2pHigherIp = exit({
+    ip: "198.51.100.2",
+    port: 1080,
+    slot: "slot-a",
+    source: "p2p-residential",
+    protocol: "socks5",
+    host: "192.0.2.10",
+    firstSeen: NOW,
+  });
+  const second = allocateLeases({
+    leases: [],
+    exits: [p2pHigherIp, tuxlerLowerIp],
+    slots,
+    demands: [demand("consumer-1", 1)],
+    reserved: [],
+    now: NOW,
+  });
+  assert.deepEqual(keys(second), ["198.51.100.1:30001"]);
+});
+
+test("an exact mixed-source tie keeps insertion order in either direction", () => {
+  const slots = [slot({ slot: "slot-a" })];
+  const p2p = exit({
+    ip: "198.51.100.1",
+    port: 1080,
+    slot: "slot-a",
+    source: "p2p-residential",
+    protocol: "socks5",
+    host: "192.0.2.10",
+    firstSeen: NOW,
+  });
+  const tuxler = exit({
+    ip: "198.51.100.1",
+    port: 1080,
+    slot: "slot-a",
+    firstSeen: NOW,
+  });
+  const tuxlerFirst = allocateLeases({
+    leases: [],
+    exits: [tuxler, p2p],
+    slots,
+    demands: [demand("consumer-1", 1)],
+    reserved: [],
+    now: NOW,
+  });
+  assert.deepEqual(keys(tuxlerFirst), ["198.51.100.1:1080"]);
+  const p2pFirst = allocateLeases({
+    leases: [],
+    exits: [p2p, tuxler],
+    slots,
+    demands: [demand("consumer-1", 1)],
+    reserved: [],
+    now: NOW,
+  });
+  assert.deepEqual(
+    keys(p2pFirst),
+    ["p2p:socks5:192.0.2.10:1080"],
+    "neither source is preferred when every source-neutral key ties",
+  );
+});
 
 test("a demand of three receives at most three Leases from five live Exits", () => {
   const exits = Array.from({ length: 5 }, (_, index) =>

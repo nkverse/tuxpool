@@ -20,7 +20,13 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { SNAPSHOT_SCHEMA } from "../packages/protocol/src/index.ts";
+import {
+  EXIT_SOURCES,
+  SNAPSHOT_SCHEMA,
+  isExitSource,
+  isProxyProtocol,
+  isValidProxyHost,
+} from "../packages/protocol/src/index.ts";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const SESSION_COOKIE = "tuxpool_session";
@@ -132,6 +138,168 @@ async function jsonBody(response: Response, label: string): Promise<Record<strin
     return parsed as Record<string, unknown>;
   } catch {
     return fail(label, "expected JSON, got a different content type or malformed body");
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isNonNegativeNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+const CREDENTIAL_KEYS = new Set(["username", "password", "proxyurl"]);
+
+/** Find credential-bearing fields or @-style credential strings without echoing them. */
+function credentialIssue(value: unknown, path: string): string | null {
+  if (typeof value === "string") {
+    return value.includes("@") ? `${path} carries an @ credential` : null;
+  }
+  if (Array.isArray(value)) {
+    for (const [index, item] of value.entries()) {
+      const issue = credentialIssue(item, `${path}[${index}]`);
+      if (issue !== null) return issue;
+    }
+    return null;
+  }
+  if (isRecord(value)) {
+    for (const [key, child] of Object.entries(value)) {
+      if (CREDENTIAL_KEYS.has(key.toLowerCase())) {
+        return `${path}.${key} is a credential-bearing field`;
+      }
+      const issue = credentialIssue(child, `${path}.${key}`);
+      if (issue !== null) return issue;
+    }
+  }
+  return null;
+}
+
+function forbiddenKeyIssue(value: unknown, keyName: string, path: string): string | null {
+  if (Array.isArray(value)) {
+    for (const [index, item] of value.entries()) {
+      const issue = forbiddenKeyIssue(item, keyName, `${path}[${index}]`);
+      if (issue !== null) return issue;
+    }
+    return null;
+  }
+  if (isRecord(value)) {
+    for (const [key, child] of Object.entries(value)) {
+      if (key.toLowerCase() === keyName) return `${path}.${key} is present`;
+      const issue = forbiddenKeyIssue(child, keyName, `${path}.${key}`);
+      if (issue !== null) return issue;
+    }
+  }
+  return null;
+}
+
+function validateSnapshotSources(snapshot: Record<string, unknown>): void {
+  const exits = snapshot.exits;
+  if (!Array.isArray(exits)) fail("snapshot sources", "exits is not an array");
+  const leases = snapshot.leases;
+  if (!Array.isArray(leases)) fail("snapshot sources", "leases is not an array");
+
+  for (const [index, exit] of exits.entries()) {
+    if (!isRecord(exit)) fail("snapshot sources", `exits[${index}] is not an object`);
+    if (!isExitSource(exit.source)) {
+      fail("snapshot sources", `exits[${index}].source is not tuxler or p2p-residential`);
+    }
+    if (exit.feed !== undefined && exit.feed !== null && typeof exit.feed !== "string") {
+      fail("snapshot sources", `exits[${index}].feed is not a string or null`);
+    }
+    if (exit.source === "p2p-residential") {
+      if (!isProxyProtocol(exit.protocol)) {
+        fail("snapshot sources", `exits[${index}].protocol is not socks5 or http`);
+      }
+      if (typeof exit.host !== "string" || !isValidProxyHost(exit.host)) {
+        fail("snapshot sources", `exits[${index}].host is not a credential-free host`);
+      }
+    }
+  }
+
+  for (const [index, lease] of leases.entries()) {
+    if (!isRecord(lease)) fail("snapshot sources", `leases[${index}] is not an object`);
+    if (!isExitSource(lease.source)) {
+      fail("snapshot sources", `leases[${index}].source is not tuxler or p2p-residential`);
+    }
+    if (lease.feed !== undefined && lease.feed !== null && typeof lease.feed !== "string") {
+      fail("snapshot sources", `leases[${index}].feed is not a string or null`);
+    }
+    if (typeof lease.exit !== "string" || lease.exit === "" || /[@\s]/.test(lease.exit)) {
+      fail("snapshot sources", `leases[${index}].exit is not a credential-free identity`);
+    }
+  }
+}
+
+function validateSnapshotBySource(snapshot: Record<string, unknown>): void {
+  const health = snapshot.proxyHealth;
+  if (!isRecord(health)) fail("snapshot lifetime stats", "proxyHealth is not an object");
+  if (!Array.isArray(health.records)) {
+    fail("snapshot lifetime stats", "proxyHealth.records is not an array");
+  }
+  const bySource = health.bySource;
+  if (!isRecord(bySource)) {
+    fail("snapshot lifetime stats", "proxyHealth.bySource is not an object");
+  }
+  for (const source of EXIT_SOURCES) {
+    const entry = bySource[source];
+    if (!isRecord(entry)) {
+      fail("snapshot lifetime stats", `proxyHealth.bySource.${source} is not an object`);
+    }
+    if (!isNonNegativeNumber(entry.live)) {
+      fail("snapshot lifetime stats", `proxyHealth.bySource.${source}.live is not a non-negative number`);
+    }
+    if (
+      entry.averageLifetimeMs !== null &&
+      !isNonNegativeNumber(entry.averageLifetimeMs)
+    ) {
+      fail(
+        "snapshot lifetime stats",
+        `proxyHealth.bySource.${source}.averageLifetimeMs is not null or a non-negative number`,
+      );
+    }
+    if (!isNonNegativeNumber(entry.lifetimeSamples)) {
+      fail(
+        "snapshot lifetime stats",
+        `proxyHealth.bySource.${source}.lifetimeSamples is not a non-negative number`,
+      );
+    }
+  }
+}
+
+function validateSnapshotCredentials(snapshot: Record<string, unknown>): void {
+  const exitIssue = credentialIssue(snapshot.exits, "exits");
+  if (exitIssue !== null) fail("snapshot credentials", exitIssue);
+  const healthIssue = credentialIssue(snapshot.proxyHealth, "proxyHealth");
+  if (healthIssue !== null) fail("snapshot credentials", healthIssue);
+  const passwordIssue = forbiddenKeyIssue(snapshot, "password", "snapshot");
+  if (passwordIssue !== null) fail("snapshot credentials", passwordIssue);
+}
+
+async function assertCredentialFreeBody(
+  response: Response,
+  label: string,
+  secrets: readonly string[],
+): Promise<void> {
+  const text = await bodyText(response);
+  for (const secret of secrets) {
+    if (secret !== "" && text.includes(secret)) {
+      fail(label, `response body carried a credential at HTTP ${response.status}`);
+    }
+  }
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    parsed = null;
+  }
+  const leaked =
+    parsed === null ? text.includes("@") : credentialIssue(parsed, "body") !== null;
+  if (leaked) {
+    fail(
+      label,
+      `response body carried credential-like data at HTTP ${response.status}`,
+    );
   }
 }
 
@@ -342,7 +510,60 @@ async function main(): Promise<void> {
     `the cookie reads /v1/snapshot at protocol 1, schema ${SNAPSHOT_SCHEMA}, with config and repo`,
   );
 
-  // 8. DELETE clears the cookie, and no cookie means no access.
+  validateSnapshotSources(snapshot);
+  ok("Snapshot exits and leases carry valid source labels and feed shapes");
+  validateSnapshotBySource(snapshot);
+  ok("Snapshot proxyHealth.bySource covers tuxler and p2p-residential with lifetime stats");
+  validateSnapshotCredentials(snapshot);
+  ok("Snapshot exits and proxyHealth expose no credentials and leases omit password");
+
+  // 8. Candidate endpoints fail closed without credentials, and a UI session
+  // cookie never reads the credentialed exit-fill candidates.
+  const anonFillResponse = await get(`${base}/v1/exit-fill-candidates`);
+  expectStatus(anonFillResponse, 401, "unauthenticated exit-fill candidates status");
+  await assertCredentialFreeBody(
+    anonFillResponse,
+    "unauthenticated exit-fill candidates body",
+    [token],
+  );
+
+  const anonProxyResponse = await get(`${base}/v1/proxy-candidates`);
+  expectStatus(anonProxyResponse, 401, "unauthenticated proxy candidates status");
+  await assertCredentialFreeBody(
+    anonProxyResponse,
+    "unauthenticated proxy candidates body",
+    [token],
+  );
+  ok("unauthenticated candidate requests return 401 without credentials");
+
+  const cookieFillResponse = await get(`${base}/v1/exit-fill-candidates`, {
+    headers: { cookie: cookieHeader(cookie) },
+  });
+  expectStatus(cookieFillResponse, 403, "cookie exit-fill candidates status");
+  await assertCredentialFreeBody(
+    cookieFillResponse,
+    "cookie exit-fill candidates body",
+    [token, cookie],
+  );
+  ok("a UI session cookie is refused (403) by exit-fill candidates without credentials");
+
+  // Every other HTTP route accepts the UI cookie, including the sweep candidate
+  // endpoint. Its body can carry server-side proxy credentials, so read it
+  // without printing or logging it.
+  const cookieProxyResponse = await get(`${base}/v1/proxy-candidates`, {
+    headers: { cookie: cookieHeader(cookie) },
+  });
+  expectStatus(cookieProxyResponse, 200, "cookie proxy candidates status");
+  const cookieProxyBody = await jsonBody(cookieProxyResponse, "cookie proxy candidates JSON");
+  if (!Array.isArray(cookieProxyBody.records) || !Array.isArray(cookieProxyBody.cooling)) {
+    fail(
+      "cookie proxy candidates JSON",
+      "expected records and cooling arrays at HTTP 200",
+    );
+  }
+  ok("a UI session cookie is accepted by /v1/proxy-candidates as documented");
+
+  // 9. DELETE clears the cookie, and no cookie means no access.
   const logoutResponse = await get(`${base}/v1/session`, {
     method: "DELETE",
     headers: { cookie: cookieHeader(cookie), origin },

@@ -20,6 +20,7 @@ function exit(over: Partial<ExitRecord> = {}): ExitRecord {
     slot: "slot-0",
     bucket: "203.0.113.9",
     live: true,
+    source: "tuxler",
     firstSeen: 1_000,
     lastSeen: 1_000,
     ...over,
@@ -99,14 +100,102 @@ test("prune drops a runner that stopped reporting", async () => {
   assert.deepEqual((await registry.list()).map((r) => r.slot), ["slot-1"]);
 });
 
+test("a P2P Exit and a Tuxler Exit with the same IP are duplicates across sources", async () => {
+  const registry = new MemoryRegistry();
+  const tuxler = exit({ ip: "9.9.9.9", port: 30_000, slot: "slot-0", firstSeen: 100 });
+  const p2p = exit({
+    ip: "9.9.9.9",
+    port: 30_000,
+    slot: "slot-1",
+    source: "p2p-residential",
+    protocol: "socks5",
+    host: "proxy.example.test",
+    firstSeen: 200,
+  });
+  await registry.register(tuxler, 100);
+  const result = await registry.register(p2p, 200);
+
+  assert.equal(result.status, "shadowed", "the older live Tuxler Exit outranks the P2P newcomer");
+  assert.equal(result.evicted.length, 1);
+  assert.equal(result.evicted[0]?.source, "p2p-residential");
+  const records = await registry.list();
+  assert.equal(records.length, 1);
+  assert.equal(records[0]?.source, "tuxler");
+});
+
+test("a live P2P Exit shadows a dead Tuxler Exit on the same IP across sources", async () => {
+  const registry = new MemoryRegistry();
+  const tuxler = exit({ ip: "8.8.8.8", port: 30_000, slot: "slot-0", live: false, firstSeen: 1 });
+  const p2p = exit({
+    ip: "8.8.8.8",
+    port: 1080,
+    slot: "slot-1",
+    source: "p2p-residential",
+    protocol: "socks5",
+    host: "proxy.example.test",
+    live: true,
+    firstSeen: 2,
+  });
+  await registry.register(tuxler, 1);
+  const result = await registry.register(p2p, 2);
+  assert.equal(result.status, "kept");
+  assert.equal(result.evicted.length, 1);
+  assert.equal(result.evicted[0]?.source, "tuxler");
+  assert.deepEqual((await registry.list()).map((record) => record.source), ["p2p-residential"]);
+});
+
+test("unregister accepts an optional P2P identity while keeping the ip/port form", async () => {
+  const registry = new MemoryRegistry();
+  const p2p = exit({
+    ip: "7.7.7.7",
+    port: 30_000,
+    slot: "slot-0",
+    source: "p2p-residential",
+    protocol: "socks5",
+    host: "proxy.example.test",
+  });
+  await registry.register(p2p, 1_000);
+
+  assert.equal(
+    await registry.unregister({ ip: "7.7.7.7", port: 30_000, slot: "slot-0" }),
+    false,
+  );
+  assert.equal(
+    await registry.unregister({
+      ip: "7.7.7.7",
+      port: 30_000,
+      slot: "slot-1",
+      identity: "p2p:socks5:proxy.example.test:30000",
+    }),
+    false,
+    "a runner that does not own it cannot remove the identity",
+  );
+  assert.equal(
+    await registry.unregister({
+      ip: "7.7.7.7",
+      port: 30_000,
+      slot: "slot-0",
+      identity: "p2p:socks5:proxy.example.test:30000",
+    }),
+    true,
+  );
+  assert.deepEqual(await registry.list(), []);
+});
+
 test("unregister removes an exit only for the slot that holds it", async () => {
   const registry = new MemoryRegistry();
   await registry.register(exit({ ip: "7.7.7.7", slot: "slot-0" }), 1_000);
 
   // A runner that lost the duplicate must not be able to delete the winner.
-  assert.equal(await registry.unregister("7.7.7.7", 30_000, "slot-1"), false);
+  assert.equal(
+    await registry.unregister({ ip: "7.7.7.7", port: 30_000, slot: "slot-1" }),
+    false,
+  );
   assert.equal((await registry.list()).length, 1);
 
-  assert.equal(await registry.unregister("7.7.7.7", 30_000, "slot-0"), true);
+  assert.equal(
+    await registry.unregister({ ip: "7.7.7.7", port: 30_000, slot: "slot-0" }),
+    true,
+  );
   assert.deepEqual(await registry.list(), []);
 });

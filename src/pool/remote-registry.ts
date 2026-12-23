@@ -12,7 +12,12 @@
  * the request itself is wrong (bad token, bad body), so retrying would only add
  * load to a problem the caller has to fix.
  */
-import type { ExitRecord, PoolRegistry, RegisterResult } from "./registry.ts";
+import type {
+  ExitRecord,
+  PoolRegistry,
+  RegisterResult,
+  UnregisterRequest,
+} from "./registry.ts";
 
 export interface RemoteRegistryOptions {
   /** Base URL, e.g. https://tuxpool-edge.vonii.workers.dev (no trailing slash needed). */
@@ -99,9 +104,30 @@ export class RemoteRegistry implements PoolRegistry {
     return this.request("POST", "/v1/prune", body, (text) => this.parseRecords(text, "prune"));
   }
 
-  async unregister(ip: string, port: number, slot: string, now?: number): Promise<boolean> {
-    const body: { ip: string; port: number; slot: string; now?: number } = { ip, port, slot };
-    if (now !== undefined) body.now = now;
+  async unregister(request: UnregisterRequest): Promise<boolean> {
+    const body: {
+      ip: string;
+      port: number;
+      slot: string;
+      now?: number;
+      identity?: string;
+      probeFailure?: string | null;
+      probeOk?: boolean;
+      lastProbeAt?: number | null;
+      probeExpiresAt?: number | null;
+    } = {
+      ip: request.ip,
+      port: request.port,
+      slot: request.slot,
+    };
+    if (request.now !== undefined) body.now = request.now;
+    if (request.identity !== undefined) body.identity = request.identity;
+    if (request.probe?.probeFailure !== undefined) body.probeFailure = request.probe.probeFailure;
+    if (request.probe?.probeOk !== undefined) body.probeOk = request.probe.probeOk;
+    if (request.probe?.lastProbeAt !== undefined) body.lastProbeAt = request.probe.lastProbeAt;
+    if (request.probe?.probeExpiresAt !== undefined) {
+      body.probeExpiresAt = request.probe.probeExpiresAt;
+    }
 
     return this.request("POST", "/v1/unregister", body, (text) => {
       const parsed = text === "" ? null : (JSON.parse(text) as { removed?: unknown });

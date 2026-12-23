@@ -25,7 +25,7 @@ import type {
   PoolSnapshot,
   ServerMessage,
 } from "../src/pool/protocol.ts";
-import { verifyLeaseToken } from "../src/pool/protocol.ts";
+import { exitIdentity, parseExitIdentity, verifyLeaseToken } from "../src/pool/protocol.ts";
 import type { ExitRecord, RegisterResult } from "../src/pool/registry.ts";
 
 function arg(name: string, fallback = ""): string {
@@ -280,6 +280,7 @@ function exit(over: Partial<ExitRecord> & Pick<ExitRecord, "ip" | "slot">): Exit
     city: "Springfield",
     bucket: "203.0.113.9",
     live: true,
+    source: "tuxler",
     firstSeen: Date.now(),
     lastSeen: Date.now(),
     ...over,
@@ -1481,6 +1482,12 @@ async function main(): Promise<void> {
     assert.ok(typeof stored.updatedAt === "number" && stored.updatedAt > 0);
     assert.deepEqual(await readConfig(), stored);
     ok("PUT stores the complete document and GET reads it back");
+    assert.deepEqual(stored.proxies, defaultDoc.proxies);
+    assert.equal(
+      stored.defaults.maxConcurrentRunners,
+      defaultDoc.defaults.maxConcurrentRunners,
+    );
+    ok("an older config document without optional blocks loads with defaults");
 
     // Each invalid field is refused with one stable message and changes nothing.
     const invalidName = await putConfig({ ...stored, slots: ["slot-0", "Slot-1"] });
@@ -1776,7 +1783,7 @@ async function main(): Promise<void> {
       "consumer hello",
     )) as Extract<ServerMessage, { type: "hello" }>;
     assert.equal(consumerHello.role, "consumer");
-    assert.equal(consumerHello.snapshot.schema, 8);
+    assert.equal(consumerHello.snapshot.schema, 9);
     assert.deepEqual(consumerHello.snapshot.exits, [], "a consumer never sees a relay port");
     assert.deepEqual(consumerHello.snapshot.leases, []);
     assert.equal(consumerHello.snapshot.counts.leased, 0);
@@ -1866,7 +1873,7 @@ async function main(): Promise<void> {
     ok("two consumers never hold the same Exit at once");
 
     const withLeases = await api<PoolSnapshot>("/v1/snapshot");
-    assert.equal(withLeases.schema, 8);
+    assert.equal(withLeases.schema, 9);
     assert.equal(withLeases.counts.leased, withLeases.leases.length);
     assert.ok(withLeases.leases.length >= 4);
     assert.ok(
@@ -1879,7 +1886,7 @@ async function main(): Promise<void> {
       ),
       "the snapshot carries Leases with their usernames and without their tokens",
     );
-    ok("the snapshot carries the Lease list, each username and a leased count at schema 8");
+    ok("the snapshot carries the Lease list, each username and a leased count at schema 9");
 
     await api<RegisterResult>("/v1/register", { record: leaseExit(5) });
     const fullTwo = await waitForLeases(consumerTwo.state, 2, "consumer two's second Lease");
@@ -2136,6 +2143,285 @@ async function main(): Promise<void> {
     ok("the lease checks clean up after themselves");
   }
   // --- end Lease feed -------------------------------------------------------
+
+  // --- source-labeled Exits and namespaced P2P identities ------------------
+  if (!isLoopbackPool) {
+    console.log("  --  source-labeled Exit checks skipped: they need a loopback pool");
+  } else {
+    const sourceSlot = `edge-source-${octet()}`;
+    const sourceGateway = {
+      host: "127.0.0.1",
+      port: 43_000 + Math.floor(Math.random() * 800),
+    };
+    const sourcePort = 35_000 + Math.floor(Math.random() * 300);
+    const sourceRunner = await socket({
+      role: "runner",
+      slot: sourceSlot,
+      runId: "run-source",
+    });
+    await waitFor(sourceRunner.state, (m) => m.type === "hello", "source runner hello");
+    sourceRunner.ws.send(
+      JSON.stringify({
+        type: "report",
+        report: {
+          slot: sourceSlot,
+          bucket: "203.0.113.9",
+          country: "US",
+          phase: "holding",
+          leasable: 4,
+          uniqueIps: 4,
+          changesSpent: 1,
+          allowance: 50,
+          runId: "run-source",
+          gateway: sourceGateway,
+        },
+      }),
+    );
+    await waitForSnapshot(
+      (snapshot) => snapshot.slots.some((slot) => slot.slot === sourceSlot && slot.gateway !== null),
+      "the source runner to report its Gateway",
+    );
+
+    const now = Date.now();
+    const tuxlerRecord = exit({
+      ip: ip(160),
+      port: sourcePort,
+      slot: sourceSlot,
+      country: "United States",
+      requestedCountry: "US",
+      relayCountryIso: "US",
+      registryCountry: "US",
+      probedCountry: "US",
+      probedIp: ip(160),
+      probeOk: true,
+      lastProbeAt: now,
+      probeExpiresAt: now + 2 * 60_000,
+      live: false,
+      firstSeen: now,
+      lastSeen: now,
+    });
+    // A legacy writer omits source; the Pool must accept it as tuxler.
+    const { source: _legacySource, ...legacyWireRecord } = tuxlerRecord;
+    void _legacySource;
+    await api<RegisterResult>("/v1/register", { record: legacyWireRecord });
+
+    // The duplicate-IP rule is global across sources: a P2P record on the same
+    // residential IP loses to the older live Tuxler record and is evicted.
+    const duplicateP2p = {
+      ip: tuxlerRecord.ip,
+      port: tuxlerRecord.port + 1,
+      slot: sourceSlot,
+      source: "p2p-residential",
+      protocol: "socks5",
+      host: "duplicate.example.test",
+      feed: "stormsia",
+      country: "United States",
+      city: null,
+      bucket: "203.0.113.9",
+      live: true,
+      requestedCountry: "US",
+      relayCountryIso: "US",
+      registryCountry: "US",
+      probedCountry: "US",
+      probedIp: tuxlerRecord.ip,
+      probeOk: true,
+      lastProbeAt: now,
+      probeExpiresAt: now + 2 * 60_000,
+      firstSeen: now + 2,
+      lastSeen: now + 2,
+    };
+    const duplicateResult = await api<RegisterResult>("/v1/register", {
+      record: duplicateP2p,
+    });
+    assert.equal(
+      duplicateResult.status,
+      "shadowed",
+      "a P2P Exit on a Tuxler Exit's IP is a duplicate across sources",
+    );
+    assert.equal(duplicateResult.evicted.length, 1);
+    assert.equal(duplicateResult.evicted[0]?.source, "p2p-residential");
+    await waitForSnapshot(
+      (snapshot) =>
+        snapshot.exits.filter((record) => record.ip === tuxlerRecord.ip).length === 1,
+      "the cross-source duplicate IP to be shadowed",
+    );
+
+    const p2pExitIp = ip(161);
+    const p2pRecord = {
+      ip: p2pExitIp,
+      port: tuxlerRecord.port,
+      slot: sourceSlot,
+      source: "p2p-residential",
+      protocol: "socks5",
+      host: "proxy.example.test",
+      feed: "stormsia",
+      country: "United States",
+      city: null,
+      bucket: "203.0.113.9",
+      live: true,
+      requestedCountry: "US",
+      relayCountryIso: "US",
+      registryCountry: "US",
+      probedCountry: "US",
+      probedIp: p2pExitIp,
+      probeOk: true,
+      lastProbeAt: now,
+      probeExpiresAt: now + 2 * 60_000,
+      firstSeen: now + 1,
+      lastSeen: now + 1,
+      // A credential-bearing payload must never reach the snapshot or identity.
+      username: "edge-proxy-user",
+      password: "edge-proxy-pass",
+    };
+    const p2pKey = "p2p:socks5:proxy.example.test:" + String(p2pRecord.port);
+    await api<RegisterResult>("/v1/register", { record: p2pRecord });
+
+    const sourceSnapshot = await waitForSnapshot(
+      (snapshot) =>
+        snapshot.exits.some((record) => exitIdentity(record) === p2pKey) &&
+        snapshot.exits.some((record) => exitIdentity(record) === `${tuxlerRecord.ip}:${tuxlerRecord.port}`),
+      "the source-labeled Exits to appear",
+    );
+    const tuxlerView = sourceSnapshot.exits.find(
+      (record) => exitIdentity(record) === `${tuxlerRecord.ip}:${tuxlerRecord.port}`,
+    );
+    const p2pView = sourceSnapshot.exits.find((record) => exitIdentity(record) === p2pKey);
+    assert.equal(tuxlerView?.source, "tuxler", "a legacy record without source defaults to tuxler");
+    assert.equal(p2pView?.source, "p2p-residential");
+    assert.equal(p2pView?.feed, "stormsia");
+    assert.equal(p2pView?.protocol, "socks5");
+    assert.equal(p2pView?.host, "proxy.example.test");
+    assert.equal(p2pView?.live, true, "P2P probe evidence is live without a relay chain");
+    const serializedSourceSnapshot = JSON.stringify(sourceSnapshot);
+    assert.equal(
+      serializedSourceSnapshot.includes('"feed":"stormsia"'),
+      true,
+      "the P2P feed attribution reaches the credential-free Snapshot",
+    );
+    assert.equal(serializedSourceSnapshot.includes("edge-proxy-user"), false);
+    assert.equal(serializedSourceSnapshot.includes("edge-proxy-pass"), false);
+    assert.ok(p2pView !== undefined);
+    assert.deepEqual(parseExitIdentity(exitIdentity(p2pView)), {
+      source: "p2p-residential",
+      protocol: "socks5",
+      host: "proxy.example.test",
+      port: p2pRecord.port,
+    });
+    assert.ok(
+      sourceSnapshot.counts.leasable >= 2,
+      "mixed Tuxler and P2P live Exits both count as leasable supply",
+    );
+    const sourceSlotView = sourceSnapshot.slots.find((slot) => slot.slot === sourceSlot);
+    assert.equal(sourceSlotView?.changesSpent, 1, "P2P registration leaves changesSpent unchanged");
+    assert.equal(sourceSlotView?.allowance, 50, "P2P registration leaves allowance unchanged");
+    ok("Snapshot Exits carry source, a legacy record defaults to tuxler, and P2P feed attribution is credential-free");
+    ok("a duplicate IP across Tuxler and P2P sources is shadowed and evicted");
+
+    const sourceConsumer = await consumerSocket();
+    await waitFor(sourceConsumer.state, (m) => m.type === "hello", "source consumer hello");
+    sourceConsumer.ws.send(
+      JSON.stringify({ type: "demand", parallel: 2, country: "US", source: "tuxler" }),
+    );
+    const sourceLeases = await waitForLeases(sourceConsumer.state, 2, "source-labeled Leases");
+    const sourceSnapshotWithLeases = await waitForSnapshot(
+      (snapshot) =>
+        snapshot.leases.some((lease) => lease.source === "p2p-residential" && lease.feed === "stormsia") &&
+        snapshot.leases.some((lease) => lease.source === "tuxler"),
+      "Leases with both sources",
+    );
+    const p2pLease = sourceSnapshotWithLeases.leases.find(
+      (lease) => lease.source === "p2p-residential",
+    );
+    const tuxlerLease = sourceSnapshotWithLeases.leases.find((lease) => lease.source === "tuxler");
+    assert.ok(p2pLease !== undefined && tuxlerLease !== undefined);
+    assert.equal(p2pLease.feed, "stormsia");
+    assert.equal(p2pLease.exit, p2pKey);
+    assert.equal(tuxlerLease.exit, `${tuxlerRecord.ip}:${tuxlerRecord.port}`);
+    assert.notEqual(p2pLease.exit, tuxlerLease.exit);
+    assert.ok(
+      sourceLeases.some((lease) => lease.source === "p2p-residential" && lease.feed === "stormsia"),
+      "the consumer Lease message carries the source and feed",
+    );
+    if (leaseSecret !== "") {
+      // The snapshot never carries a password; verify the token the consumer received.
+      const p2pMessage = sourceLeases.find((lease) => lease.id === p2pLease.id);
+      assert.ok(p2pMessage !== undefined);
+      const verified = await verifyLeaseToken(leaseSecret, p2pMessage.password, {
+        slot: sourceSlot,
+        exits: new Set([p2pKey]),
+        username: p2pMessage.username,
+      });
+      assert.equal(verified?.lease, p2pMessage.id, "the P2P token names its namespaced Exit");
+      const collided = await verifyLeaseToken(leaseSecret, p2pMessage.password, {
+        slot: sourceSlot,
+        exits: new Set([`${tuxlerRecord.ip}:${tuxlerRecord.port}`]),
+        username: p2pMessage.username,
+      });
+      assert.equal(collided, null, "a P2P token never verifies against the Tuxler ip:port key");
+      const tuxlerMessage = sourceLeases.find((lease) => lease.id === tuxlerLease.id);
+      assert.ok(tuxlerMessage !== undefined);
+      const verifiedTuxler = await verifyLeaseToken(leaseSecret, tuxlerMessage.password, {
+        slot: sourceSlot,
+        exits: new Set([`${tuxlerRecord.ip}:${tuxlerRecord.port}`]),
+        username: tuxlerMessage.username,
+      });
+      assert.equal(verifiedTuxler?.lease, tuxlerMessage.id);
+    }
+    const sourceSlotAfterLeases = sourceSnapshotWithLeases.slots.find(
+      (slot) => slot.slot === sourceSlot,
+    );
+    assert.equal(
+      sourceSlotAfterLeases?.changesSpent,
+      1,
+      "leasing a P2P Exit leaves Tuxler changesSpent unchanged",
+    );
+    assert.equal(
+      sourceSlotAfterLeases?.allowance,
+      50,
+      "leasing a P2P Exit leaves Tuxler allowance unchanged",
+    );
+    ok("active Leases carry source and a namespaced P2P identity never collides with Tuxler in tokens or Lease keys");
+
+    const removed = await api<{ removed: boolean }>("/v1/unregister", {
+      ip: p2pRecord.ip,
+      port: p2pRecord.port,
+      slot: sourceSlot,
+      identity: p2pKey,
+    });
+    assert.equal(removed.removed, true);
+    const afterP2pRemoval = await waitForSnapshot(
+      (snapshot) => !snapshot.exits.some((record) => exitIdentity(record) === p2pKey),
+      "the P2P Exit to leave by identity",
+    );
+    assert.ok(
+      afterP2pRemoval.exits.some(
+        (record) => exitIdentity(record) === `${tuxlerRecord.ip}:${tuxlerRecord.port}`,
+      ),
+      "unregistering the P2P identity leaves the Tuxler Exit intact",
+    );
+    const sourceSlotAfterRemoval = afterP2pRemoval.slots.find(
+      (slot) => slot.slot === sourceSlot,
+    );
+    assert.equal(
+      sourceSlotAfterRemoval?.changesSpent,
+      1,
+      "losing a P2P Exit leaves Tuxler changesSpent unchanged",
+    );
+    assert.equal(
+      sourceSlotAfterRemoval?.allowance,
+      50,
+      "losing a P2P Exit leaves Tuxler allowance unchanged",
+    );
+    ok("unregister accepts a namespaced P2P identity and leaves the Tuxler ip:port record");
+    sourceConsumer.ws.close();
+    await api("/v1/unregister", {
+      ip: tuxlerRecord.ip,
+      port: tuxlerRecord.port,
+      slot: sourceSlot,
+    });
+    sourceRunner.ws.close();
+  }
+  // --- end source-labeled Exits and namespaced P2P identities --------------
 
   // --- Lease loss and expiry -----------------------------------------------
   // Each reason is driven over the real Worker: an Exit that leaves the
@@ -2747,6 +3033,7 @@ async function main(): Promise<void> {
       (record) => record.key === proxyKey,
     );
     assert.equal(proxyRecord?.status, "known-good");
+    assert.equal(proxyRecord?.exitSource, null);
     assert.equal(proxySnapshot.proxyHealth.counts.knownGood >= 1, true);
     assert.equal(proxySnapshot.config.proxies?.maxRecords, 500);
     const snapshotText = JSON.stringify(proxySnapshot);
@@ -2762,6 +3049,460 @@ async function main(): Promise<void> {
     assert.equal(candidate?.username, "edge-secret-user");
     assert.equal(candidate?.password, "edge-secret-pass");
     ok("the authenticated candidate endpoint returns pool records with server-side credentials");
+
+    // --- exit-fill candidates and two-way role exclusion ------------------
+    const fillUser = "edge-fill-user";
+    const fillPass = "edge-fill-pass";
+    const fillHost = (n: number) => `${prefix}.${100 + n}`;
+    const fillKey = (n: number) => `socks5:${fillHost(n)}:1080`;
+    const fillCountry = `Q${String.fromCharCode(65 + Math.floor(Math.random() * 26))}`;
+    const egressSlot = `edge-ef-egress-${octet()}`;
+    const fillSlot = `edge-ef-${octet()}-${octet()}`;
+    const fillGateway = {
+      host: "127.0.0.1",
+      port: 44_000 + Math.floor(Math.random() * 1_000),
+    };
+    const fillExit = (
+      slot: string,
+      proxyHost: string,
+      exitIp: string,
+      over: Partial<ExitRecord> = {},
+    ): ExitRecord =>
+      exit({
+        ip: exitIp,
+        port: 1080,
+        slot,
+        source: "p2p-residential",
+        protocol: "socks5",
+        host: proxyHost,
+        feed: "stormsia",
+        country: fillCountry,
+        requestedCountry: fillCountry,
+        relayCountryIso: fillCountry,
+        registryCountry: fillCountry,
+        probedCountry: fillCountry,
+        probedIp: exitIp,
+        probeOk: true,
+        lastProbeAt: Date.now(),
+        probeExpiresAt: Date.now() + 2 * 60_000,
+        live: false,
+        firstSeen: Date.now(),
+        lastSeen: Date.now(),
+        ...over,
+      });
+
+    const fillVerdicts = [
+      { key: fillKey(10), verdict: "unbanned" },
+      { key: fillKey(11), verdict: "unbanned", asnClass: "hosting" },
+      { key: fillKey(12), verdict: "unbanned", country: "DE" },
+      { key: fillKey(13), verdict: "banned" },
+      { key: fillKey(14), verdict: "unbanned" },
+      { key: fillKey(15), verdict: "unbanned" },
+      { key: fillKey(16), verdict: "unbanned" },
+      { key: fillKey(17), verdict: "unbanned", country: "United States" },
+    ].map((entry) => ({
+      username: fillUser,
+      password: fillPass,
+      source: "edge-check",
+      country: "US",
+      asnOrg: "Comcast",
+      asnClass: "consumer",
+      ...entry,
+    }));
+    const fillVerdict = await api<{ ok: boolean; updated: number }>("/v1/proxy-verdicts", {
+      verdicts: fillVerdicts,
+    });
+    assert.equal(fillVerdict.updated, fillVerdicts.length);
+
+    const egressRunner = await socket({
+      role: "runner",
+      slot: egressSlot,
+      runId: "run-ef-egress",
+    });
+    await waitFor(egressRunner.state, (m) => m.type === "hello", "egress runner hello");
+    const sendEgressReport = async (egressProxyKey: string | null): Promise<void> => {
+      egressRunner.ws.send(
+        JSON.stringify({
+          type: "report",
+          report: {
+            slot: egressSlot,
+            bucket: "203.0.113.9",
+            country: "US",
+            phase: "building",
+            leasable: 0,
+            uniqueIps: 0,
+            changesSpent: 0,
+            allowance: null,
+            runId: "run-ef-egress",
+            egressProxyKey,
+          },
+        }),
+      );
+      await waitForSnapshot(
+        (snapshot) =>
+          snapshot.slots.some(
+            (slot) => slot.slot === egressSlot && slot.egressProxyKey === egressProxyKey,
+          ),
+        `egress key ${egressProxyKey ?? "null"}`,
+      );
+    };
+    await sendEgressReport(fillKey(15));
+
+    const fillRunner = await socket({
+      role: "runner",
+      slot: fillSlot,
+      runId: "run-ef",
+    });
+    await waitFor(fillRunner.state, (m) => m.type === "hello", "fill runner hello");
+    const fillHoldUntil = Date.now() + 5 * 60_000;
+    fillRunner.ws.send(
+      JSON.stringify({
+        type: "report",
+        report: {
+          slot: fillSlot,
+          bucket: "203.0.113.9",
+          country: fillCountry,
+          phase: "holding",
+          leasable: 1,
+          uniqueIps: 1,
+          changesSpent: 0,
+          allowance: null,
+          runId: "run-ef",
+          gateway: fillGateway,
+          holdUntil: fillHoldUntil,
+          egressProxyKey: null,
+        },
+      }),
+    );
+    await waitForSnapshot(
+      (snapshot) =>
+        snapshot.slots.some(
+          (slot) => slot.slot === fillSlot && slot.gateway?.port === fillGateway.port,
+        ),
+      "the exit-fill slot gateway",
+    );
+    await api<RegisterResult>("/v1/register", {
+      record: fillExit(fillSlot, fillHost(14), ip(150)),
+    });
+    const fillConsumer = await consumerSocket();
+    await waitFor(fillConsumer.state, (m) => m.type === "hello", "fill consumer hello");
+    fillConsumer.ws.send(
+      JSON.stringify({ type: "demand", parallel: 1, country: fillCountry }),
+    );
+    const [fillLease] = await waitForLeases(fillConsumer.state, 1, "the P2P role Lease");
+    assert.equal(fillLease.source, "p2p-residential");
+    await waitForSnapshot(
+      (snapshot) =>
+        snapshot.leases.some(
+          (lease) => lease.slot === fillSlot && lease.country === fillCountry,
+        ),
+      "the P2P Lease in the snapshot",
+    );
+
+    const fillUnauth = await fetch(`${url}/v1/exit-fill-candidates`);
+    assert.equal(fillUnauth.status, 401);
+    const fillUnauthText = await fillUnauth.text();
+    assert.equal(fillUnauthText.includes(fillUser), false);
+    assert.equal(fillUnauthText.includes(fillPass), false);
+
+    const fillLogin = await fetch(`${url}/v1/session`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token }),
+    });
+    const fillCookieValue = /^tuxpool_session=([^;]+)/.exec(
+      fillLogin.headers.get("set-cookie") ?? "",
+    )?.[1];
+    assert.ok(fillCookieValue !== undefined, "the exit-fill check has a UI session cookie");
+    const fillCookie = await fetch(`${url}/v1/exit-fill-candidates`, {
+      headers: { cookie: `tuxpool_session=${fillCookieValue}` },
+    });
+    assert.equal(fillCookie.status, 403);
+    const fillCookieText = await fillCookie.text();
+    assert.equal(fillCookieText.includes(fillUser), false);
+    assert.equal(fillCookieText.includes(fillPass), false);
+    ok("unauthenticated and UI-cookie exit-fill candidate requests are refused without credentials");
+
+    const fillBearer = await fetch(
+      `${url}/v1/exit-fill-candidates?egress=${encodeURIComponent(fillKey(16))}`,
+      { headers: { authorization: `Bearer ${token}` } },
+    );
+    assert.equal(fillBearer.status, 200);
+    const fillBody = (await fillBearer.json()) as {
+      records: Array<{ key: string; username?: string; password?: string }>;
+      cooling: Array<{ key: string; cooldownUntil: number }>;
+      excluded?: string[];
+    };
+    const fillKeys = new Set(fillBody.records.map((record) => record.key));
+    assert.equal(fillKeys.has(fillKey(10)), true);
+    assert.equal(fillKeys.has(fillKey(17)), true);
+    assert.equal(fillKeys.has(fillKey(11)), false, "hosting ASN is not an exit-fill candidate");
+    assert.equal(fillKeys.has(fillKey(12)), false, "non-US is not an exit-fill candidate");
+    assert.equal(fillKeys.has(fillKey(13)), false, "cooling is not an exit-fill candidate");
+    assert.equal(fillKeys.has(fillKey(14)), false, "active lease is excluded");
+    assert.equal(fillKeys.has(fillKey(15)), false, "running slot egress is excluded");
+    assert.equal(fillKeys.has(fillKey(16)), false, "requesting runner own egress is excluded");
+    const fillAllowed = fillBody.records.find((record) => record.key === fillKey(10));
+    assert.equal(fillAllowed?.username, fillUser);
+    assert.equal(fillAllowed?.password, fillPass);
+    assert.equal(
+      fillBody.cooling.some((entry) => entry.key === fillKey(13)),
+      true,
+      "the cooling candidate is named",
+    );
+    assert.ok(
+      fillBody.excluded?.includes(fillKey(14)),
+      "the active P2P Lease key is named as excluded for feed fallback",
+    );
+    assert.ok(
+      fillBody.excluded?.includes(fillKey(15)),
+      "the running Slot egress key is named as excluded for feed fallback",
+    );
+    assert.ok(
+      fillBody.excluded?.includes(fillKey(16)),
+      "the requesting Runner's own egress key is named as excluded",
+    );
+    assert.equal(JSON.stringify(fillBody.excluded).includes(fillUser), false);
+    assert.equal(JSON.stringify(fillBody.excluded).includes(fillPass), false);
+    ok("exit-fill candidates return US consumer records with credentials and apply every exclusion");
+
+    const fillSnapshotText = JSON.stringify(await api<PoolSnapshot>("/v1/snapshot"));
+    assert.equal(fillSnapshotText.includes(fillUser), false);
+    assert.equal(fillSnapshotText.includes(fillPass), false);
+    const fillBadEgress = await fetch(
+      `${url}/v1/exit-fill-candidates?egress=${encodeURIComponent(
+        `socks5:${fillUser}:${fillPass}@${fillHost(16)}:1080`,
+      )}`,
+      { headers: { authorization: `Bearer ${token}` } },
+    );
+    assert.equal(fillBadEgress.status, 400);
+    const fillBadEgressText = await fillBadEgress.text();
+    assert.equal(fillBadEgressText.includes(fillUser), false);
+    assert.equal(fillBadEgressText.includes(fillPass), false);
+    const fillBadRegister = await fetch(`${url}/v1/register`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        record: fillExit(fillSlot, `user:${fillPass}@${fillHost(12)}`, ip(151)),
+      }),
+    });
+    assert.equal(fillBadRegister.status, 400);
+    const fillBadRegisterText = await fillBadRegister.text();
+    assert.equal(fillBadRegisterText.includes(fillPass), false);
+    ok("credentials stay out of the Snapshot and error messages");
+
+    const refuseEgress = await fetch(`${url}/v1/register`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        record: fillExit(fillSlot, fillHost(15), ip(152)),
+      }),
+    });
+    assert.equal(refuseEgress.status, 409);
+
+    await sendEgressReport(fillKey(10));
+    const rotated = await fetch(
+      `${url}/v1/exit-fill-candidates?egress=${encodeURIComponent(fillKey(16))}`,
+      { headers: { authorization: `Bearer ${token}` } },
+    );
+    const rotatedKeys = new Set(
+      ((await rotated.json()) as { records: Array<{ key: string }> }).records.map(
+        (record) => record.key,
+      ),
+    );
+    assert.equal(rotatedKeys.has(fillKey(15)), true, "rotating the egress frees the old key");
+    assert.equal(rotatedKeys.has(fillKey(10)), false, "the new egress key is excluded");
+    await sendEgressReport(null);
+    const cleared = await fetch(
+      `${url}/v1/exit-fill-candidates?egress=${encodeURIComponent(fillKey(16))}`,
+      { headers: { authorization: `Bearer ${token}` } },
+    );
+    const clearedKeys = new Set(
+      ((await cleared.json()) as { records: Array<{ key: string }> }).records.map(
+        (record) => record.key,
+      ),
+    );
+    assert.equal(clearedKeys.has(fillKey(10)), true, "a null report clears the egress key");
+    const acceptedAfterEgress = await api<RegisterResult>("/v1/register", {
+      record: fillExit(fillSlot, fillHost(15), ip(152)),
+    });
+    assert.equal(acceptedAfterEgress.status, "kept");
+    ok("running egress excludes exit-fill and registration and clears on rotation and report null");
+
+    const sweepActive = await api<{
+      records: Array<{ key: string }>;
+      cooling: Array<{ key: string }>;
+    }>("/v1/proxy-candidates");
+    const sweepActiveKeys = new Set(sweepActive.records.map((record) => record.key));
+    assert.equal(sweepActiveKeys.has(fillKey(14)), false, "the active P2P lease is not for sweep");
+    assert.equal(sweepActiveKeys.has(fillKey(12)), true, "non-US stays selectable for login");
+    const refuseLease = await fetch(`${url}/v1/register`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        record: fillExit(fillSlot, fillHost(14), ip(153)),
+      }),
+    });
+    assert.equal(refuseLease.status, 409);
+
+    fillConsumer.ws.send(JSON.stringify({ type: "demand", parallel: 0 }));
+    await waitForSnapshot(
+      (snapshot) => !snapshot.leases.some((lease) => lease.country === fillCountry),
+      "the P2P role Lease to end",
+    );
+    const sweepReleased = await api<{ records: Array<{ key: string }> }>(
+      "/v1/proxy-candidates",
+    );
+    assert.equal(
+      sweepReleased.records.some((record) => record.key === fillKey(14)),
+      true,
+      "ending the Lease restores the sweep candidate",
+    );
+    const fillReleased = await fetch(
+      `${url}/v1/exit-fill-candidates?egress=${encodeURIComponent(fillKey(16))}`,
+      { headers: { authorization: `Bearer ${token}` } },
+    );
+    assert.equal(
+      ((await fillReleased.json()) as { records: Array<{ key: string }> }).records.some(
+        (record) => record.key === fillKey(14),
+      ),
+      true,
+      "ending the Lease clears the exit-fill exclusion",
+    );
+    ok("active Lease excludes sweep and registration and clears when the Lease ends");
+
+    await sendEgressReport(fillKey(17));
+    const beforeClose = await fetch(
+      `${url}/v1/exit-fill-candidates?egress=${encodeURIComponent(fillKey(16))}`,
+      { headers: { authorization: `Bearer ${token}` } },
+    );
+    assert.equal(
+      ((await beforeClose.json()) as { records: Array<{ key: string }> }).records.some(
+        (record) => record.key === fillKey(17),
+      ),
+      false,
+    );
+    egressRunner.ws.close();
+    await waitForSnapshot(
+      (snapshot) =>
+        snapshot.slots.find((slot) => slot.slot === egressSlot)?.egressProxyKey === null,
+      "the egress key to clear on disconnect",
+    );
+    const afterClose = await fetch(
+      `${url}/v1/exit-fill-candidates?egress=${encodeURIComponent(fillKey(16))}`,
+      { headers: { authorization: `Bearer ${token}` } },
+    );
+    assert.equal(
+      ((await afterClose.json()) as { records: Array<{ key: string }> }).records.some(
+        (record) => record.key === fillKey(17),
+      ),
+      true,
+      "disconnect clears the egress exclusion",
+    );
+    ok("a runner disconnect clears its egress exclusion");
+
+    fillConsumer.ws.close();
+    fillRunner.ws.close();
+
+    const lifetimeSlot = `edge-lifetime-${octet()}`;
+    const lifetimeBorn = Date.now() - 4_000;
+    const beforeLifetime = (await api<PoolSnapshot>("/v1/snapshot")).proxyHealth.bySource;
+    const tuxlerBefore = beforeLifetime?.tuxler;
+    const p2pBefore = beforeLifetime?.["p2p-residential"];
+    assert.ok(
+      tuxlerBefore !== undefined && p2pBefore !== undefined,
+      "the Snapshot always emits both per-source summaries",
+    );
+
+    const tuxlerLifetimeRecord = exit({
+      ip: ip(190),
+      port: 31_900,
+      slot: lifetimeSlot,
+      country: "United States",
+      requestedCountry: "US",
+      relayCountryIso: "US",
+      registryCountry: "US",
+      probedCountry: "US",
+      probedIp: ip(190),
+      probeOk: true,
+      lastProbeAt: Date.now(),
+      probeExpiresAt: Date.now() + 2 * 60_000,
+      live: false,
+      firstSeen: lifetimeBorn,
+      lastSeen: lifetimeBorn,
+    });
+    await api<RegisterResult>("/v1/register", { record: tuxlerLifetimeRecord });
+    const withTuxlerLifetime = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(
+      withTuxlerLifetime.proxyHealth.bySource?.tuxler?.live,
+      tuxlerBefore.live + 1,
+      "a registered Tuxler Exit increments the Tuxler live count",
+    );
+    assert.equal(
+      withTuxlerLifetime.proxyHealth.bySource?.tuxler?.lifetimeSamples,
+      tuxlerBefore.lifetimeSamples,
+      "birth alone records no completed lifetime sample",
+    );
+    await api("/v1/unregister", {
+      ip: tuxlerLifetimeRecord.ip,
+      port: tuxlerLifetimeRecord.port,
+      slot: lifetimeSlot,
+    });
+    const afterTuxlerLifetime = await api<PoolSnapshot>("/v1/snapshot");
+    const tuxlerAfter = afterTuxlerLifetime.proxyHealth.bySource?.tuxler;
+    assert.equal(tuxlerAfter?.live, tuxlerBefore.live);
+    assert.equal(tuxlerAfter?.lifetimeSamples, tuxlerBefore.lifetimeSamples + 1);
+    assert.ok((tuxlerAfter?.averageLifetimeMs ?? 0) > 0);
+    ok("Tuxler per-source live count, average lifetime and sample count update on death");
+
+    const p2pLifetimeRecord = {
+      ip: ip(191),
+      port: 31_980,
+      slot: lifetimeSlot,
+      source: "p2p-residential",
+      protocol: "socks5",
+      host: "lifetime.example.test",
+      feed: "stormsia",
+      country: "United States",
+      city: null,
+      bucket: "203.0.113.9",
+      live: true,
+      requestedCountry: "US",
+      relayCountryIso: "US",
+      registryCountry: "US",
+      probedCountry: "US",
+      probedIp: ip(191),
+      probeOk: true,
+      lastProbeAt: Date.now(),
+      probeExpiresAt: Date.now() + 2 * 60_000,
+      firstSeen: lifetimeBorn,
+      lastSeen: lifetimeBorn,
+    };
+    const p2pLifetimeKey = `p2p:socks5:lifetime.example.test:${p2pLifetimeRecord.port}`;
+    await api<RegisterResult>("/v1/register", { record: p2pLifetimeRecord });
+    const withP2pLifetime = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(
+      withP2pLifetime.proxyHealth.bySource?.["p2p-residential"]?.live,
+      p2pBefore.live + 1,
+      "a registered P2P Exit increments the P2P residential live count",
+    );
+    await api("/v1/unregister", {
+      ip: p2pLifetimeRecord.ip,
+      port: p2pLifetimeRecord.port,
+      slot: lifetimeSlot,
+      identity: p2pLifetimeKey,
+    });
+    const afterP2pLifetime = await api<PoolSnapshot>("/v1/snapshot");
+    const p2pAfter = afterP2pLifetime.proxyHealth.bySource?.["p2p-residential"];
+    assert.equal(p2pAfter?.live, p2pBefore.live);
+    assert.equal(p2pAfter?.lifetimeSamples, p2pBefore.lifetimeSamples + 1);
+    assert.ok((p2pAfter?.averageLifetimeMs ?? 0) > 0);
+    assert.ok(
+      afterP2pLifetime.proxyHealth.bySource?.tuxler?.lifetimeSamples ===
+        tuxlerAfter?.lifetimeSamples,
+      "P2P death leaves Tuxler lifetime evidence unchanged",
+    );
+    ok("P2P residential per-source live count, average lifetime and sample count persist through death");
   }
 
   console.log(`\n${passed} checks passed`);

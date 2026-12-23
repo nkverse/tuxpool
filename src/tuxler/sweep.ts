@@ -28,7 +28,10 @@
  * Stage 2 proves real exit traffic.
  */
 import net from "node:net";
-import type { ProxyCandidateRecord } from "@tuxpool/protocol";
+import {
+  p2pProxyKeyFromExitIdentity,
+  type ProxyCandidateRecord,
+} from "@tuxpool/protocol";
 import {
   TuxlerSessionError,
   startSession,
@@ -81,7 +84,7 @@ export const SWEEP_FEED_REGISTRY: readonly SweepFeed[] = [
 export const SWEEP_DEFAULT_LIMIT = 150;
 export const SWEEP_DEFAULT_CONCURRENCY = 8;
 export const SWEEP_DEFAULT_TIME_BOX_MS = 6 * 60_000;
-const SWEEP_FEED_FETCH_TIMEOUT_MS = 30_000;
+export const SWEEP_FEED_FETCH_TIMEOUT_MS = 30_000;
 export const SWEEP_DEFAULT_VERDICT_TIMEOUT_MS = 12_000;
 export const SWEEP_DEFAULT_STAGE_TIMEOUT_MS = 25_000;
 export const SWEEP_DEFAULT_MAX_PROBE_MS = 30_000;
@@ -441,6 +444,8 @@ export interface FetchSweepFeedsOptions {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   log?: (line: string) => void;
+  /** Optional external abort, e.g. an exit-fill pass stopping. */
+  signal?: AbortSignal;
   /** Test seam: defaults to a real timeout. */
   fetch?: typeof fetch;
 }
@@ -459,9 +464,13 @@ export async function fetchSweepFeeds(
   const reports = await Promise.all(
     feeds.map(async (feed): Promise<FetchedSweepFeed> => {
       try {
+        const timeoutSignal = AbortSignal.timeout(timeoutMs);
         const response = await fetchImpl(feed.url, {
           headers: { accept: "application/json, text/plain" },
-          signal: AbortSignal.timeout(timeoutMs),
+          signal:
+            options.signal === undefined
+              ? timeoutSignal
+              : AbortSignal.any([timeoutSignal, options.signal]),
         });
         if (!response.ok) {
           const error = `HTTP ${response.status}`;
@@ -551,7 +560,7 @@ export function selectSweepCandidates(
   return rankSweepCandidates(normalizeFeedValue(feed), limit);
 }
 
-type SweepVerdict =
+export type SweepVerdict =
   | "unbanned"
   | "banned"
   | "spent"
@@ -1005,6 +1014,12 @@ export async function sweepCandidates(
 export interface PoolProxyResponse {
   records: ProxyCandidateRecord[];
   cooling: Array<{ key: string; cooldownUntil: number }>;
+  /**
+   * Credential-free proxy keys the Pool excludes for the requesting Runner
+   * (active Leases, running Slot egresses, the requester's own egress). Additive
+   * and optional so older endpoints still parse.
+   */
+  excluded?: string[];
 }
 
 export interface ProxyVerdictReport {
@@ -1013,18 +1028,39 @@ export interface ProxyVerdictReport {
   protocol: ProxyProtocol;
   host: string;
   port: number;
+  /**
+   * Server-side proxy credentials, present only on the authenticated exit-fill
+   * verdict path so a feed-discovered credentialed proxy can be reused. The
+   * sweep verdict path stays credential-free.
+   */
+  username?: string;
+  password?: string;
   source: string | null;
   country: string | null;
   asnOrg: string | null;
   asnClass: AsnClass | null;
   uptimePct: number | null;
   rttMs: number | null;
+  /** Set when the verdict is about a proxy observed as a P2P Exit candidate. */
+  exitSource?: "p2p-residential" | null;
 }
 
 /** Client seam for the Pool's authenticated proxy memory endpoints. */
 export interface PoolProxyClient {
   fetchCandidates(): Promise<PoolProxyResponse>;
   reportVerdicts(verdicts: readonly ProxyVerdictReport[]): Promise<void>;
+  /** Credentialed US consumer exit-fill candidates, excluding the runner's own egress. */
+  fetchExitFillCandidates?(
+    egressProxyKey: string | null,
+    signal?: AbortSignal,
+  ): Promise<PoolProxyResponse>;
+}
+
+export interface HttpPoolProxyClient extends PoolProxyClient {
+  fetchExitFillCandidates(
+    egressProxyKey: string | null,
+    signal?: AbortSignal,
+  ): Promise<PoolProxyResponse>;
 }
 
 export interface HttpPoolProxyClientOptions {
@@ -1042,14 +1078,23 @@ function safePoolRequestError(error: unknown): string {
 }
 
 /**
- * HTTP client for the Pool's candidate and verdict endpoints. Bearers and
- * proxy credentials never appear in thrown messages or returned summaries.
+ * HTTP client for the Pool's candidate, exit-fill and verdict endpoints. Bearers
+ * and proxy credentials never appear in thrown messages or returned summaries.
  */
-export function httpPoolProxyClient(options: HttpPoolProxyClientOptions): PoolProxyClient {
+export function httpPoolProxyClient(
+  options: HttpPoolProxyClientOptions,
+): HttpPoolProxyClient {
   const base = options.url.replace(/\/+$/, "");
   const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? 10_000;
-  const request = async (path: string, init: RequestInit): Promise<unknown> => {
+  const request = async (
+    path: string,
+    init: RequestInit,
+    externalSignal?: AbortSignal,
+  ): Promise<unknown> => {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const signal =
+      externalSignal === undefined ? timeout : AbortSignal.any([timeout, externalSignal]);
     let response: Response;
     try {
       response = await fetchImpl(`${base}${path}`, {
@@ -1059,7 +1104,7 @@ export function httpPoolProxyClient(options: HttpPoolProxyClientOptions): PoolPr
           accept: "application/json",
           ...(init.body === undefined ? {} : { "content-type": "application/json" }),
         },
-        signal: AbortSignal.timeout(timeoutMs),
+        signal,
       });
     } catch (error) {
       throw new Error(`pool request failed (${safePoolRequestError(error)})`);
@@ -1071,34 +1116,52 @@ export function httpPoolProxyClient(options: HttpPoolProxyClientOptions): PoolPr
       throw new Error("pool request failed (invalid body)");
     }
   };
+  const parseCandidates = (body: unknown): PoolProxyResponse => {
+    if (body === null || typeof body !== "object" || Array.isArray(body)) {
+      throw new Error("pool request failed (invalid body)");
+    }
+    const raw = body as { records?: unknown; cooling?: unknown; excluded?: unknown };
+    const records = Array.isArray(raw.records)
+      ? raw.records.filter(
+          (entry): entry is ProxyCandidateRecord =>
+            entry !== null && typeof entry === "object",
+        )
+      : [];
+    const cooling = Array.isArray(raw.cooling)
+      ? raw.cooling.flatMap((entry) => {
+          if (entry === null || typeof entry !== "object") return [];
+          const value = entry as { key?: unknown; cooldownUntil?: unknown };
+          if (typeof value.key !== "string") return [];
+          return [
+            {
+              key: value.key,
+              cooldownUntil:
+                typeof value.cooldownUntil === "number" ? value.cooldownUntil : 0,
+            },
+          ];
+        })
+      : [];
+    const excluded = Array.isArray(raw.excluded)
+      ? raw.excluded.filter((key): key is string => typeof key === "string")
+      : undefined;
+    return { records, cooling, ...(excluded === undefined ? {} : { excluded }) };
+  };
   return {
     async fetchCandidates() {
-      const body = await request("/v1/proxy-candidates", { method: "GET" });
-      if (body === null || typeof body !== "object" || Array.isArray(body)) {
-        throw new Error("pool request failed (invalid body)");
-      }
-      const raw = body as { records?: unknown; cooling?: unknown };
-      const records = Array.isArray(raw.records)
-        ? raw.records.filter(
-            (entry): entry is ProxyCandidateRecord =>
-              entry !== null && typeof entry === "object",
-          )
-        : [];
-      const cooling = Array.isArray(raw.cooling)
-        ? raw.cooling.flatMap((entry) => {
-            if (entry === null || typeof entry !== "object") return [];
-            const value = entry as { key?: unknown; cooldownUntil?: unknown };
-            if (typeof value.key !== "string") return [];
-            return [
-              {
-                key: value.key,
-                cooldownUntil:
-                  typeof value.cooldownUntil === "number" ? value.cooldownUntil : 0,
-              },
-            ];
-          })
-        : [];
-      return { records, cooling };
+      return parseCandidates(await request("/v1/proxy-candidates", { method: "GET" }));
+    },
+    async fetchExitFillCandidates(egressProxyKey, signal) {
+      const query =
+        egressProxyKey === null || egressProxyKey.trim() === ""
+          ? ""
+          : `?egress=${encodeURIComponent(egressProxyKey.trim())}`;
+      return parseCandidates(
+        await request(
+          `/v1/exit-fill-candidates${query}`,
+          { method: "GET" },
+          signal,
+        ),
+      );
     },
     async reportVerdicts(verdicts) {
       await request("/v1/proxy-verdicts", {
@@ -1109,7 +1172,7 @@ export function httpPoolProxyClient(options: HttpPoolProxyClientOptions): PoolPr
   };
 }
 
-function poolRecordCandidate(record: ProxyCandidateRecord): SweepCandidate {
+export function poolRecordCandidate(record: ProxyCandidateRecord): SweepCandidate {
   const proxy: ProxyConfig = {
     protocol: record.protocol,
     host: record.host,
@@ -1143,20 +1206,68 @@ export interface OrderSweepCandidatesInput {
   feed: readonly SweepCandidate[];
   pool: PoolProxyResponse | null;
   excludeIps?: ReadonlySet<string>;
+  /** Credential-free proxy keys to skip, e.g. proxies under an active Lease. */
+  excludeKeys?: ReadonlySet<string>;
   limit?: number;
   now?: number;
+}
+
+export interface SnapshotSweepExclusions {
+  /** Previous bucket egress IPs of running Slots. */
+  excludeIps: Set<string>;
+  /** Proxy keys of active P2P consumer Leases. */
+  excludeKeys: Set<string>;
+}
+
+/**
+ * Read the sweep exclusions from a Pool snapshot: running Slot bucket IPs plus
+ * the credential-free proxy keys of every active P2P Lease. Stopped Slots and
+ * expired or Tuxler Leases contribute nothing.
+ */
+export function sweepExclusionsFromSnapshot(
+  body: unknown,
+  now: number = Date.now(),
+): SnapshotSweepExclusions {
+  const excludeIps = new Set<string>();
+  const excludeKeys = new Set<string>();
+  if (body === null || typeof body !== "object") return { excludeIps, excludeKeys };
+  const slots = Array.isArray((body as { slots?: unknown }).slots)
+    ? ((body as { slots: unknown[] }).slots)
+    : [];
+  for (const raw of slots) {
+    if (raw === null || typeof raw !== "object") continue;
+    const slot = raw as Record<string, unknown>;
+    if (slot.desired === "stopped") continue;
+    if (typeof slot.bucket === "string" && net.isIP(slot.bucket) !== 0) {
+      excludeIps.add(slot.bucket);
+    }
+  }
+  const leases = Array.isArray((body as { leases?: unknown }).leases)
+    ? ((body as { leases: unknown[] }).leases)
+    : [];
+  for (const raw of leases) {
+    if (raw === null || typeof raw !== "object") continue;
+    const lease = raw as Record<string, unknown>;
+    if (typeof lease.exit !== "string") continue;
+    if (typeof lease.expiresAt !== "number" || lease.expiresAt <= now) continue;
+    const key = p2pProxyKeyFromExitIdentity(lease.exit);
+    if (key !== null) excludeKeys.add(key);
+  }
+  return { excludeIps, excludeKeys };
 }
 
 /**
  * Build the sweep's probe order: known-good Pool records first, then ranked
  * feed candidates (skipping cooling keys and Pool duplicates), then remaining
- * Pool records. Excluded previous-bucket IPs are dropped before ordering.
+ * Pool records. Excluded previous-bucket IPs and active-lease proxy keys are
+ * dropped before ordering; non-US proxies remain eligible for Tuxler login.
  */
 export function orderSweepCandidates(input: OrderSweepCandidatesInput): SweepCandidate[] {
   const limit = input.limit ?? SWEEP_DEFAULT_LIMIT;
   if (!Number.isInteger(limit) || limit <= 0) return [];
   const now = input.now ?? Date.now();
   const excluded = input.excludeIps ?? new Set<string>();
+  const excludedKeys = input.excludeKeys ?? new Set<string>();
   const poolRecords = input.pool?.records ?? [];
   const poolKeys = new Set(poolRecords.map((record) => record.key));
   const coolingKeys = new Set<string>();
@@ -1167,7 +1278,10 @@ export function orderSweepCandidates(input: OrderSweepCandidatesInput): SweepCan
     if (recordInCooldown(record, now)) coolingKeys.add(record.key);
   }
   const usablePool = poolRecords.filter(
-    (record) => !recordInCooldown(record, now) && !excluded.has(record.host),
+    (record) =>
+      !recordInCooldown(record, now) &&
+      !excluded.has(record.host) &&
+      !excludedKeys.has(record.key),
   );
   const knownGood = usablePool
     .filter((record) => record.status === "known-good")
@@ -1179,7 +1293,7 @@ export function orderSweepCandidates(input: OrderSweepCandidatesInput): SweepCan
     .filter((candidate) => !knownGoodKeys.has(formatProxyKey(candidate.proxy)));
   const usableFeed = input.feed.filter((candidate) => {
     const key = formatProxyKey(candidate.proxy);
-    if (coolingKeys.has(key) || poolKeys.has(key)) return false;
+    if (coolingKeys.has(key) || poolKeys.has(key) || excludedKeys.has(key)) return false;
     return !excluded.has(candidate.proxy.host);
   });
   const feedBudget = Math.max(0, limit - knownGood.length);
@@ -1214,6 +1328,8 @@ export interface SweepWithPoolOptions {
   timeBoxMs?: number;
   now?: () => number;
   excludeIps?: ReadonlySet<string>;
+  /** Credential-free proxy keys to skip, e.g. proxies under an active Lease. */
+  excludeKeys?: ReadonlySet<string>;
   probe: (candidate: SweepCandidate) => Promise<CandidateResult>;
   log?: (line: string) => void;
 }
@@ -1259,6 +1375,7 @@ export async function sweepWithPool(
     feed: feedCandidates,
     pool,
     ...(options.excludeIps === undefined ? {} : { excludeIps: options.excludeIps }),
+    ...(options.excludeKeys === undefined ? {} : { excludeKeys: options.excludeKeys }),
     ...(options.limit === undefined ? {} : { limit: options.limit }),
     now,
   });
