@@ -765,28 +765,32 @@ export class PoolObject implements DurableObject {
     const now = Date.now();
     const key = recordKey(record);
     const existing = this.state.exits[key];
-    // A brand-new root is one fresh-yield observation: duplicate when a held
-    // exit already carries its IP, or when this pool saw the IP recently and
-    // it has since expired or been evicted (a recycled address brings no
-    // fresh yield inside the window). Refreshes of a held exit are not new
-    // roots.
-    const seenRecently =
+    // A brand-new Tuxler root is one fresh-yield observation: duplicate when a
+    // held Tuxler exit already carries its IP, or when this pool saw the IP
+    // recently and it has since expired or been evicted (a recycled address
+    // brings no fresh yield inside the window). Refreshes of a held exit are not
+    // new roots, and a P2P residential Exit is never a Tuxler tree root.
+    const tuxlerRoot =
       existing === undefined &&
       record.depth === 0 &&
+      (record.source ?? "tuxler") === "tuxler";
+    const seenRecently =
+      tuxlerRoot &&
       this.state.recentRootIps.some(
         (seen) => seen.ip === record.ip && now - seen.at <= FRESH_YIELD_WINDOW_MS,
       );
-    const rootObservation =
-      existing === undefined && record.depth === 0
-        ? {
-            at: now,
-            outcome:
-              seenRecently ||
-              Object.values(this.state.exits).some((other) => other.ip === record.ip)
-                ? ("duplicate" as const)
-                : ("fresh" as const),
-          }
-        : null;
+    const rootObservation = tuxlerRoot
+      ? {
+          at: now,
+          outcome:
+            seenRecently ||
+            Object.values(this.state.exits).some(
+              (other) => (other.source ?? "tuxler") === "tuxler" && other.ip === record.ip,
+            )
+              ? ("duplicate" as const)
+              : ("fresh" as const),
+        }
+      : null;
     // A refresh must not make an old exit look new: `firstSeen` is what lets it
     // outrank a fresher copy of the same address.
     const stored: ExitRecord = applyLiveness(
@@ -3544,8 +3548,19 @@ function parseRecord(value: unknown): ExitRecord | Response {
       return fail("record.depth must be a non-negative integer");
     }
     const relayHost = credentialFreeToken(record.relayHost, 255);
-    const via = Array.isArray(record.via) ? readVia(record.via) : [];
-    if (via === null) return fail("record.via malformed for a p2p-residential exit");
+    // A P2P Exit is dialled through its own upstream proxy, never through a
+    // Tuxler hop chain; an empty chain is the normal shape, not malformed.
+    let via: RelayHop[] = [];
+    if (record.via !== undefined && record.via !== null) {
+      if (!Array.isArray(record.via)) {
+        return fail("record.via malformed for a p2p-residential exit");
+      }
+      if (record.via.length > 0) {
+        const hops = readVia(record.via);
+        if (hops === null) return fail("record.via malformed for a p2p-residential exit");
+        via = hops;
+      }
+    }
     return {
       ...base,
       source,

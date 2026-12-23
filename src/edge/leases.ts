@@ -166,9 +166,13 @@ export function allocateLeases(input: LeaseAllocationInput): LeaseAssignment[] {
   }
 
   const slots = new Map(input.slots.map((slot) => [slot.slot, slot]));
+  // Order by age, then by source-neutral identity facts: an Exit's source must
+  // never bias allocation, and the `p2p:` identity prefix must not win a tie.
   const exits = offerableExits(input, slots).sort(
     (left, right) =>
       left.firstSeen - right.firstSeen ||
+      left.ip.localeCompare(right.ip) ||
+      left.port - right.port ||
       exitIdentity(left).localeCompare(exitIdentity(right)),
   );
 

@@ -603,14 +603,27 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   let gatewayNullReason: GatewayNullReason = "tunnel-not-published";
   let tunnelPublished = false;
 
+  /** P2P Exits this Slot holds that still count as leasable supply. */
+  const heldLiveP2pExits = (): ExitRecord[] =>
+    [...heldP2pExits.values()]
+      .filter((held) => held.record.live === true)
+      .map((held) => held.record);
+
   const totals = () => {
     const snapshots = builders.map((builder) => builder.snapshot());
+    const p2p = heldLiveP2pExits();
     return {
-      leasable: snapshots.reduce((total, snap) => total + snap.leasable, 0),
-      uniqueIps: new Set(snapshots.flatMap((snap) => snap.exits.map((exit) => exit.ip))).size,
+      leasable: snapshots.reduce((total, snap) => total + snap.leasable, 0) + p2p.length,
+      uniqueIps: new Set([
+        ...snapshots.flatMap((snap) => snap.exits.map((exit) => exit.ip)),
+        ...p2p.map((exit) => exit.ip),
+      ]).size,
       changesSpent: snapshots.reduce((total, snap) => total + snap.changesSpent, 0),
     };
   };
+
+  /** Final report totals frozen before P2P Exits are unregistered at teardown. */
+  let reportTotalsOverride: ReturnType<typeof totals> | null = null;
 
   /**
    * The Buckets the slot can still reach for a new purchase: home, plus the Bucket
@@ -668,7 +681,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
     const homeCooldownEnd = supply.cooldownEnd(HOME_SUPPLY_KEY, now);
     const publishedGateway = publisher?.gateway() ?? null;
     const leaseSecretBlank = (options.leaseSecret ?? "").trim() === "";
-    const currentTotals = totals();
+    const currentTotals = reportTotalsOverride ?? totals();
     const poolDemand = currentPoolDemand();
     const proxyOutcome = stopRequested
       ? "stop-requested"
@@ -1644,9 +1657,10 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   const endHostingBanned = async (): Promise<SlotResult> => {
     await flushReactions();
     options.inbox?.failAll("slot ended before the command was applied");
+    await stopExitFill();
+    const summary = totals();
     for (const builder of builders) builder.stop();
     await releaseRegistry();
-    const summary = totals();
     log(
       "hosting-banned: the relay blocks exit traffic from this egress IP — stopping without recycling",
     );
@@ -1731,9 +1745,9 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   }
   if (hostingBanned) return endHostingBanned();
 
-  const snapshots = builders.map((builder) => builder.snapshot());
-  const uniqueIps = new Set(snapshots.flatMap((snap) => snap.exits.map((exit) => exit.ip))).size;
-  const leasable = snapshots.reduce((total, snap) => total + snap.leasable, 0);
+  const forestTotals = totals();
+  const uniqueIps = forestTotals.uniqueIps;
+  const leasable = forestTotals.leasable;
   const changesSpent = reports.reduce((total, report) => total + report.changesSpent, 0);
 
   log(`forest: ${leasable} leasable, ${uniqueIps} unique IPs, ${changesSpent} changes`);
@@ -1871,14 +1885,12 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   // teardown stops them; the final totals below then read the settled forest.
   await flushReactions();
   options.inbox?.failAll("slot ended before the command was applied");
-  // Report what the slot holds now, including trees a refill bought, rather than
-  // the forest as it stood before the hold began.
-  const finalSnapshots = builders.map((builder) => builder.snapshot());
-  const finalUniqueIps = new Set(
-    finalSnapshots.flatMap((snap) => snap.exits.map((exit) => exit.ip)),
-  ).size;
-  const finalLeasable = finalSnapshots.reduce((total, snap) => total + snap.leasable, 0);
-  const finalChangesSpent = finalSnapshots.reduce((total, snap) => total + snap.changesSpent, 0);
+  // Report what the slot holds now, including trees a refill bought and P2P
+  // Exits still held, rather than the forest as it stood before the hold began.
+  const finalTotals = totals();
+  const finalUniqueIps = finalTotals.uniqueIps;
+  const finalLeasable = finalTotals.leasable;
+  const finalChangesSpent = finalTotals.changesSpent;
   const finalBucketDays = changes.counters();
   emitBucketDays();
   // Every Slot ending path ends its held P2P Exits before the final report:
@@ -1893,6 +1905,7 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
   await stopSlotTunnel();
   await stopSlotGateway();
   holdUntil = null;
+  reportTotalsOverride = finalTotals;
   await publish();
   for (const builder of builders) builder.stop();
   await releaseRegistry();
