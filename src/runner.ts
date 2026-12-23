@@ -1253,6 +1253,9 @@ async function runSlotCore(
           pending.settle("stopped");
         } else if (action === "drain") {
           draining = true;
+          // Graceful drain stops new tunnel and exit acquisition immediately;
+          // held exits, their Leases and the hold continue to completion.
+          await stopExitFill();
           pending.settle("draining");
         } else if (action === "rotate") {
           pending.settle(await rotate(pending.command.arg));
@@ -1982,7 +1985,7 @@ async function runSlotCore(
 
   /** Launch one memory-first pass, or schedule a follow-up when one is running. */
   const launchExitFillPass = (): void => {
-    if (exitFill.stopped) return;
+    if (exitFill.stopped || draining) return;
     if (exitFill.task !== null) {
       exitFill.wanted = true;
       return;
@@ -2061,14 +2064,15 @@ async function runSlotCore(
           !exitFill.stopped &&
           !controller.signal.aborted &&
           holding &&
-          !stopRequested
+          !stopRequested &&
+          !draining
         );
       } catch {
         log("exit-fill: pass failed");
       } finally {
         exitFill.task = null;
         exitFill.abort = null;
-        if (exitFill.wanted && !exitFill.stopped && holding && !stopRequested) {
+        if (exitFill.wanted && !exitFill.stopped && holding && !stopRequested && !draining) {
           launchExitFillPass();
         }
       }
@@ -2077,14 +2081,14 @@ async function runSlotCore(
 
   /** Start the background memory-first pass after Holding. */
   const startExitFill = (): void => {
-    if (exitFill.stopped) return;
+    if (exitFill.stopped || draining) return;
     exitFill.wanted = true;
     launchExitFillPass();
   };
 
   /** Replace a dead exit or refresh VPN Gate inventory while the Slot holds. */
   const requestExitFillRefill = (): void => {
-    if (exitFill.stopped || !holding || stopRequested) return;
+    if (exitFill.stopped || !holding || stopRequested || draining) return;
     if ((options.exitFillPool ?? null) === null && vpnGateExitSource === null) return;
     exitFill.wanted = true;
     launchExitFillPass();
@@ -2712,7 +2716,7 @@ async function runSlotCore(
   }
   // Exit fill starts after Holding is published, in the background: it must
   // never delay the Tuxler lease supply the Slot already holds.
-  if (!stopRequested) startExitFill();
+  if (!stopRequested && !draining) startExitFill();
   const tickMs = options.tickMs ?? HOLD_TICK_MS;
   const heartbeatMs = options.heartbeatMs ?? 30_000;
   const vpnGateRefreshMs = Math.max(

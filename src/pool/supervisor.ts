@@ -10,6 +10,7 @@
 import {
   DEFAULT_REFILL_BUDGET,
   validatePoolConfig,
+  workflowSlotName,
   type PoolConfig,
 } from "./config.ts";
 import type { EffectivePoolDefaults, FreshYieldView, SettingSource } from "./protocol.ts";
@@ -278,11 +279,6 @@ export function isSlotRunAlive(run: LiveRun, workflowSlot: string): boolean {
  */
 export function aliveRun(slot: string, status = "in_progress"): LiveRun {
   return { displayTitle: `tuxpool slot ${workflowSlotName(slot)} c1`, status };
-}
-
-/** Strip the `slot-` prefix so `slot-a` becomes the workflow input `a`. */
-function workflowSlotName(slot: string): string {
-  return slot.startsWith("slot-") ? slot.slice("slot-".length) : slot;
 }
 
 /**

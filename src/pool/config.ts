@@ -362,6 +362,14 @@ export function resolveEffectiveDefaults(
   };
 }
 
+/**
+ * The workflow input for a slot: declared `slot-<name>` strips its prefix,
+ * while an ephemeral `auto-<n>` name rides unchanged.
+ */
+export function workflowSlotName(slot: string): string {
+  return slot.startsWith("slot-") ? slot.slice("slot-".length) : slot;
+}
+
 /** The workflow inputs a start should send, with config defaults filling any gap. */
 export function buildDispatchInputs(
   slot: string,
@@ -375,7 +383,7 @@ export function buildDispatchInputs(
   }),
 ): Record<string, string> {
   return {
-    slot: slot.replace(/^slot-/, ""),
+    slot: workflowSlotName(slot),
     country: arg ?? defaults.country,
     roots: String(params?.roots ?? defaults.roots),
     branch: String(params?.branch ?? defaults.branch),

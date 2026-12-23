@@ -305,6 +305,16 @@ test("the slot workflow passes the effective settings and tunnel cap to the runn
   }
 });
 
+test("the slot workflow accepts auto-<n> slot names without changing declared slot inputs", () => {
+  const text = readFileSync(workflow, "utf8");
+  const env = runStep(text);
+  assert.match(
+    env,
+    /TUXPOOL_SLOT:\s*\$\{\{\s*startsWith\(inputs\.slot,\s*'auto-'\)\s*&&\s*inputs\.slot\s*\|\|\s*format\('slot-\{0\}',\s*inputs\.slot\)\s*\}\}/,
+    "slot.yml must keep auto-0 as auto-0 while still prefixing declared slot indexes",
+  );
+});
+
 test("the runner reads, echoes and passes the effective settings from the environment", () => {
   const script = readFileSync(join(here, "..", "scripts", "runner.mts"), "utf8");
   for (const envName of [

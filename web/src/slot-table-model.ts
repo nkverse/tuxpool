@@ -19,6 +19,12 @@ import {
 
 export type SlotRowModel = {
   slot: string;
+  /** True for an ephemeral auto slot named auto-<n>. */
+  auto: boolean;
+  /** Operator-facing kind wording that distinguishes auto from declared slots. */
+  kindLabel: string;
+  /** True while an auto slot is draining for removal. */
+  retiring: boolean;
   /** The snapshot's raw runtime, for the table and the filter. */
   runtime: RuntimeState;
   /** The server's wording for `runtime`; never decided here. */
@@ -55,6 +61,8 @@ export type SlotRowModel = {
   channelLabel: string | null;
   /** The latest spawn decision: outcome, named reason, concurrency, inventory vs demand. */
   spawnDecisionLabel: string | null;
+  /** The pool-level auto-spawn decision with its named reason and counts. */
+  autoSpawnDecisionLabel: string | null;
   /** The fresh-yield signal behind the decision, or `null` when none was carried. */
   freshYieldLabel: string | null;
   /** Runner-minutes backstop wording (consumed, reserved, ceiling, headroom). */
@@ -140,6 +148,12 @@ export function slotRowModel(
     spawnDecision === null
       ? null
       : `${spawnDecision.outcome} · ${spawnDecision.reason} · ${spawnDecision.concurrentRunners} concurrent · inventory ${spawnDecision.inventory} vs demand ${spawnDecision.demand}`;
+  const autoSpawn = slot.autoSpawnDecision ?? null;
+  const autoSpawnDecisionLabel =
+    autoSpawn === null
+      ? null
+      : `${autoSpawn.reason} · desired ${autoSpawn.desiredAutoSlots} auto · ${autoSpawn.liveAutoSlots} live · ${autoSpawn.declaredSlots} declared · ${autoSpawn.onlineUsNodes} US nodes · max ${autoSpawn.maxTotalSlots} · cap ${autoSpawn.tunnelCap}`;
+  const auto = slot.auto === true;
   const freshYield = spawnDecision?.freshYield ?? null;
   const freshYieldLabel =
     freshYield === null
@@ -163,6 +177,9 @@ export function slotRowModel(
 
   return {
     slot: slot.slot,
+    auto,
+    kindLabel: auto ? "Auto slot" : "Declared slot",
+    retiring: slot.retiring === true,
     runtime: slot.runtime,
     runtimeLabel: slot.runtimeLabel,
     runtimeTone: slot.runtimeTone,
@@ -191,6 +208,7 @@ export function slotRowModel(
     gatewayLabel,
     channelLabel,
     spawnDecisionLabel,
+    autoSpawnDecisionLabel,
     freshYieldLabel,
     runnerMinutesLabel,
     egressNodeLabel,
@@ -233,6 +251,9 @@ export function deriveSlotRows(
     const presentation = runtimePresentation("awaiting-supervisor");
     return {
       slot: name,
+      auto: false,
+      retiring: false,
+      autoSpawnDecision: null,
       desired: "running",
       bucket: null,
       country: null,
