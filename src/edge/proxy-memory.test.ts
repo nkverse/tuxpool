@@ -6,7 +6,10 @@ import {
   applyProxyVerdict,
   applyRunnerProxyOutcome,
   emptyExitLifetimeEvidence,
+  emptyExitLifetimeRecords,
   exitSourceSummaries,
+  noteExitLifetimeBorn,
+  noteExitLifetimeDied,
   noteProxyExitBorn,
   noteProxyExitDied,
   parseProxyKey,
@@ -18,6 +21,7 @@ import {
   proxyHealthSummary,
   proxyStatus,
   readExitLifetimeEvidence,
+  readExitLifetimeRecords,
   readStoredProxyRecords,
   recordExitLifetime,
   type StoredProxyRecord,
@@ -415,6 +419,44 @@ test("per-source lifetime evidence defaults both sources and averages completed 
     tuxler: { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
     "p2p-residential": { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
   });
+});
+
+test("per-source live counts exclude stored Exits that are not live", () => {
+  const evidence = emptyExitLifetimeEvidence();
+  const summary = exitSourceSummaries(evidence, [
+    { source: "tuxler", live: true },
+    { source: "tuxler", live: false },
+    { source: "p2p-residential", live: false },
+  ]);
+  assert.equal(summary.tuxler.live, 1);
+  assert.equal(summary["p2p-residential"].live, 0);
+});
+
+test("Tuxler Exits keep born and died timestamps in persistent lifetime memory", () => {
+  const records = emptyExitLifetimeRecords();
+  const exit = {
+    ip: "198.51.100.10",
+    port: 30_010,
+    slot: "slot-a",
+    source: "tuxler" as const,
+    firstSeen: 1_000,
+  };
+  const key = noteExitLifetimeBorn(records, exit, 1_000);
+  assert.equal(key, "198.51.100.10:30010");
+  assert.deepEqual(records[key], {
+    identity: "198.51.100.10:30010",
+    source: "tuxler",
+    ip: "198.51.100.10",
+    port: 30_010,
+    bornAt: 1_000,
+    diedAt: null,
+  });
+  noteExitLifetimeDied(records, exit, 5_000);
+  assert.equal(records[key]?.diedAt, 5_000);
+  const loaded = readExitLifetimeRecords(records);
+  assert.deepEqual(loaded[key], records[key]);
+  assert.deepEqual(readExitLifetimeRecords(undefined), {});
+  assert.deepEqual(readExitLifetimeRecords({ bad: { identity: "bad" } }), {});
 });
 
 test("stored lifetime evidence fills zero defaults for legacy or malformed state", () => {

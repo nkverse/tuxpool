@@ -47,7 +47,6 @@ import type {
 } from "@astryxdesign/core/Table";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { Timestamp } from "@astryxdesign/core/Timestamp";
-import { Token } from "@astryxdesign/core/Token";
 import { useMediaQuery } from "@astryxdesign/core/hooks";
 import {
   ChevronDownIcon,
@@ -55,18 +54,16 @@ import {
   XMarkIcon,
 } from "@heroicons/react/24/outline";
 
-import type {
-  CommandRecord,
-  ExitRecord,
-  PoolDefaults,
-  SlotView,
+import {
+  exitIdentity,
+  type CommandRecord,
+  type ExitRecord,
+  type PoolDefaults,
+  type SlotView,
 } from "@tuxpool/protocol";
 import { SlotControls } from "./SlotControls.tsx";
-import {
-  exitAddress,
-  exitSourceDisplay,
-  exitsHeldBySlot,
-} from "./exit-source-model.ts";
+import { exitsHeldBySlot } from "./exit-source-model.ts";
+import { ExitSourceTag } from "./ExitSourceTag.tsx";
 import {
   ALLOWANCE_HELP,
   ALLOWANCE_LABEL,
@@ -634,29 +631,13 @@ export function SlotTable({
             ) : (
               <VStack gap={2} data-testid="slot-exits">
                 {heldExits.map(exit => {
-                  const address = exitAddress(exit);
-                  const sourceView = exitSourceDisplay(exit);
+                  const address = exitIdentity(exit);
                   return (
                     <VStack key={address} gap={0.5} data-testid={`slot-exit-${address}`}>
                       <Text hasTabularNumbers wordBreak="break-all">
                         {address}
                       </Text>
-                      <HStack
-                        gap={1}
-                        vAlign="center"
-                        wrap="wrap"
-                        data-testid={`slot-exit-source-${address}`}>
-                        <Token
-                          label={sourceView.label}
-                          size="sm"
-                          color={sourceView.source === "p2p-residential" ? "blue" : "gray"}
-                        />
-                        {sourceView.secondary === null ? null : (
-                          <Text type="supporting" color="secondary">
-                            {sourceView.secondary}
-                          </Text>
-                        )}
-                      </HStack>
+                      <ExitSourceTag exit={exit} testId={`slot-exit-source-${address}`} />
                     </VStack>
                   );
                 })}

@@ -27,7 +27,7 @@ import {
   type ExitRecord,
   type PoolRegistry,
   type RegisterResult,
-  type UnregisterProbeState,
+  type UnregisterRequest,
 } from "./pool/registry.ts";
 import { runSlot, type SlotOptions } from "./runner.ts";
 import { startFakeProxy } from "./fixtures/fake-proxy.ts";
@@ -158,14 +158,8 @@ class RecordingRegistry implements PoolRegistry {
     return this.inner.prune(ttlMs, now);
   }
 
-  async unregister(
-    ip: string,
-    port: number,
-    slot: string,
-    now?: number,
-    identity?: string,
-    probe?: UnregisterProbeState,
-  ): Promise<boolean> {
+  async unregister(request: UnregisterRequest): Promise<boolean> {
+    const { ip, port, slot, identity, probe } = request;
     this.unregistered.push({
       ip,
       port,
@@ -180,7 +174,7 @@ class RecordingRegistry implements PoolRegistry {
             ...(probe.probeOk === undefined ? {} : { probeOk: probe.probeOk }),
           }),
     });
-    return this.inner.unregister(ip, port, slot, now, identity, probe);
+    return this.inner.unregister(request);
   }
 
   async list(): Promise<ExitRecord[]> {
@@ -839,7 +833,9 @@ for (const protocol of ["socks5", "http"] as const) {
         reports,
         registered: registry.registered,
         listed: await registry.list(),
-        verdicts: client.verdicts,
+        verdicts: client.verdicts.map(
+          ({ username: _username, password: _password, ...rest }) => rest,
+        ),
       });
       for (const secret of [candidateUser, candidatePass]) {
         assert.equal(serialized.includes(secret), false, `credential ${secret} stayed out of data`);
@@ -964,7 +960,9 @@ test("empty Pool memory falls back to an injected feed and leases the feed-attri
       reports,
       registered: registry.registered,
       listed: await registry.list(),
-      verdicts: client.verdicts,
+      verdicts: client.verdicts.map(
+        ({ username: _username, password: _password, ...rest }) => rest,
+      ),
     });
     for (const secret of [feedUser, feedPass]) {
       assert.equal(serialized.includes(secret), false, `credential ${secret} stayed out of data`);
@@ -1013,13 +1011,13 @@ test("a candidate failing any qualification rule is rejected and never registere
     }),
   ];
   const client = exitFillClient(records);
-  const echo: ExitFillEchoFn = async ({ candidate }) => {
+  const echo: ExitFillEchoFn = async ({ proxy }) => {
     tuxlerIp = registry.registered.find((record) => record.source === "tuxler")?.ip ?? tuxlerIp;
-    const port = candidate.proxy.port;
+    const port = proxy.port;
     if (port === 20_001) {
       return {
         kind: "tunnel",
-        detail: `unreachable with ${candidate.proxy.password ?? ""}`,
+        detail: `unreachable with ${proxy.password ?? ""}`,
       };
     }
     if (port === 20_002) {
@@ -1088,7 +1086,9 @@ test("a candidate failing any qualification rule is rejected and never registere
     assert.equal(byKey.get("socks5:fail.example.test:20004")?.verdict, "banned");
     assert.equal(byKey.get("socks5:fail.example.test:20005")?.verdict, "mismatch");
     assert.equal(byKey.get("socks5:fail.example.test:20006")?.verdict, "mismatch");
-    const serialized = JSON.stringify(client.verdicts);
+    const serialized = JSON.stringify(
+      client.verdicts.map(({ username: _username, password: _password, ...rest }) => rest),
+    );
     for (let index = 1; index <= records.length; index += 1) {
       const user = `leak-user-${index}`;
       const pass = `leak-pass-${index}`;
@@ -1121,8 +1121,8 @@ test("stopping the Slot aborts an in-flight exit-fill pass and ends held P2P Exi
   let slowStarted = false;
   let slowAborted = false;
   let heldIdentity = "p2p:socks5:pass.example.test:21001";
-  const echo: ExitFillEchoFn = async ({ candidate, signal }) => {
-    if (candidate.proxy.port === 21_002) {
+  const echo: ExitFillEchoFn = async ({ proxy, signal }) => {
+    if (proxy.port === 21_002) {
       slowStarted = true;
       await new Promise<void>((resolve) => {
         if (signal?.aborted === true) {
@@ -1494,17 +1494,17 @@ test("a P2P Exit survives one probe failure then dies, ends dead, leaves the dia
   const secondProbeGate = new Promise<void>((resolve) => {
     releaseSecondProbe = resolve;
   });
-  const qualificationEcho: ExitFillEchoFn = async ({ candidate }) => {
-    if (candidate.proxy.port === proxy1.port) {
+  const qualificationEcho: ExitFillEchoFn = async ({ proxy }) => {
+    if (proxy.port === proxy1.port) {
       return { kind: "ok", ip: "198.51.100.200", country: "US" };
     }
-    if (candidate.proxy.port === proxy2.port) {
+    if (proxy.port === proxy2.port) {
       return { kind: "ok", ip: "198.51.100.201", country: "US" };
     }
     return { kind: "tunnel", detail: "unexpected candidate" };
   };
-  const livenessProbe: ExitFillEchoFn = async ({ candidate }) => {
-    if (candidate.proxy.port === proxy1.port) {
+  const livenessProbe: ExitFillEchoFn = async ({ proxy }) => {
+    if (proxy.port === proxy1.port) {
       livenessCalls += 1;
       if (livenessCalls === 1) {
         return { kind: "tunnel", detail: "first liveness failure p1-pass" };
@@ -1513,7 +1513,7 @@ test("a P2P Exit survives one probe failure then dies, ends dead, leaves the dia
       await secondProbeGate;
       return { kind: "tunnel", detail: "second liveness failure p1-pass" };
     }
-    if (candidate.proxy.port === proxy2.port) {
+    if (proxy.port === proxy2.port) {
       return { kind: "ok", ip: "198.51.100.201", country: "US" };
     }
     return { kind: "tunnel", detail: "unexpected liveness probe" };
@@ -1624,7 +1624,9 @@ test("a P2P Exit survives one probe failure then dies, ends dead, leaves the dia
       reports,
       registered: registry.registered,
       unregistered: registry.unregistered,
-      verdicts,
+      verdicts: verdicts.map(
+        ({ username: _username, password: _password, ...rest }) => rest,
+      ),
     });
     for (const secret of ["p1-user", "p1-pass", "p2-user", "p2-pass"]) {
       assert.equal(serialized.includes(secret), false, `${secret} never leaked`);
@@ -1705,8 +1707,8 @@ test("a P2P refill pass has its own time box, concurrency 8, no fixed cap and ch
   const refillDelay = 15;
   let activeRefillProbes = 0;
   let maxActiveRefillProbes = 0;
-  const qualificationEcho: ExitFillEchoFn = async ({ candidate }) => {
-    const port = candidate.proxy.port;
+  const qualificationEcho: ExitFillEchoFn = async ({ proxy }) => {
+    const port = proxy.port;
     const ip = portIp.get(port);
     if (ip === undefined) return { kind: "tunnel", detail: "unknown candidate" };
     const isRefillMemory = refillPorts.includes(port);
@@ -1723,8 +1725,8 @@ test("a P2P refill pass has its own time box, concurrency 8, no fixed cap and ch
     return { kind: "ok", ip, country: "US" };
   };
   let triggerDeath = false;
-  const livenessProbe: ExitFillEchoFn = async ({ candidate }) => {
-    const port = candidate.proxy.port;
+  const livenessProbe: ExitFillEchoFn = async ({ proxy }) => {
+    const port = proxy.port;
     const ip = portIp.get(port);
     if (ip === undefined) return { kind: "tunnel", detail: "unknown liveness candidate" };
     if (port === initialPort && triggerDeath) {

@@ -1014,6 +1014,12 @@ export async function sweepCandidates(
 export interface PoolProxyResponse {
   records: ProxyCandidateRecord[];
   cooling: Array<{ key: string; cooldownUntil: number }>;
+  /**
+   * Credential-free proxy keys the Pool excludes for the requesting Runner
+   * (active Leases, running Slot egresses, the requester's own egress). Additive
+   * and optional so older endpoints still parse.
+   */
+  excluded?: string[];
 }
 
 export interface ProxyVerdictReport {
@@ -1022,6 +1028,13 @@ export interface ProxyVerdictReport {
   protocol: ProxyProtocol;
   host: string;
   port: number;
+  /**
+   * Server-side proxy credentials, present only on the authenticated exit-fill
+   * verdict path so a feed-discovered credentialed proxy can be reused. The
+   * sweep verdict path stays credential-free.
+   */
+  username?: string;
+  password?: string;
   source: string | null;
   country: string | null;
   asnOrg: string | null;
@@ -1107,7 +1120,7 @@ export function httpPoolProxyClient(
     if (body === null || typeof body !== "object" || Array.isArray(body)) {
       throw new Error("pool request failed (invalid body)");
     }
-    const raw = body as { records?: unknown; cooling?: unknown };
+    const raw = body as { records?: unknown; cooling?: unknown; excluded?: unknown };
     const records = Array.isArray(raw.records)
       ? raw.records.filter(
           (entry): entry is ProxyCandidateRecord =>
@@ -1128,7 +1141,10 @@ export function httpPoolProxyClient(
           ];
         })
       : [];
-    return { records, cooling };
+    const excluded = Array.isArray(raw.excluded)
+      ? raw.excluded.filter((key): key is string => typeof key === "string")
+      : undefined;
+    return { records, cooling, ...(excluded === undefined ? {} : { excluded }) };
   };
   return {
     async fetchCandidates() {

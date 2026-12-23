@@ -146,10 +146,12 @@ not an input.
   sockets receive a full snapshot on every change; runner sockets receive commands.
 - **Auth:** `POST /v1/session` exchanges `POOL_TOKEN` for a 7-day `HttpOnly`
   cookie signed with `TICKET_SECRET`; `GET` reports it, `DELETE` clears it. Every
-  HTTP route accepts either that cookie or `POOL_TOKEN` bearer; sockets use a
-  120 s HMAC ticket signed with the same `TICKET_SECRET`. A cookie-authenticated
-  mutation with a foreign `Origin` is refused. No credential appears in a URL or
-  a log line.
+  HTTP route accepts either that cookie or `POOL_TOKEN` bearer, except
+  `GET /v1/exit-fill-candidates`: it is bearer-only because it returns
+  server-side proxy credentials, so a UI session cookie is refused with 403.
+  Sockets use a 120 s HMAC ticket signed with the same `TICKET_SECRET`. A
+  cookie-authenticated mutation with a foreign `Origin` is refused. No credential
+  appears in a URL or a log line.
 
 ```bash
 npx wrangler dev \

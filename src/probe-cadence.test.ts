@@ -17,7 +17,7 @@ import {
   type ExitRecord,
   type PoolRegistry,
   type RegisterResult,
-  type UnregisterProbeState,
+  type UnregisterRequest,
 } from "./pool/registry.ts";
 import { runSlot, type SlotOptions } from "./runner.ts";
 import {
@@ -199,14 +199,8 @@ class RecordingRegistry implements PoolRegistry {
     return this.inner.prune(ttlMs, now);
   }
 
-  async unregister(
-    ip: string,
-    port: number,
-    slot: string,
-    now?: number,
-    identity?: string,
-    probe?: UnregisterProbeState,
-  ): Promise<boolean> {
+  async unregister(request: UnregisterRequest): Promise<boolean> {
+    const { ip, port, slot, identity, probe } = request;
     this.unregistered.push({
       ip,
       port,
@@ -221,7 +215,7 @@ class RecordingRegistry implements PoolRegistry {
             ...(probe.probeOk === undefined ? {} : { probeOk: probe.probeOk }),
           }),
     });
-    return this.inner.unregister(ip, port, slot, now, identity, probe);
+    return this.inner.unregister(request);
   }
 
   async list(): Promise<ExitRecord[]> {
@@ -472,6 +466,151 @@ test("one definitive P2P probe failure stays live, a passing probe resets the st
   }
 });
 
+test("P2P death and refill in demand-driven mode spend zero Tuxler Changes", async () => {
+  const relay = await FakeRelay.start({
+    changes: distinctChanges(12),
+    changesUsed: 0,
+    changesLimit: 10,
+    tunnelHosts: TUNNELS,
+  });
+  const registry = new RecordingRegistry();
+  const inbox = new CommandInbox();
+  const fake = exitFillClient([p2pCandidate("demand-p2p.example.test", 26_401)]);
+  const reports: import("./pool/protocol.ts").RunnerReport[] = [];
+  const poolState = { demand: 0, leasable: 0, leased: 0 };
+  let stopPromise: Promise<string> | null = null;
+  const originalUnregister = registry.unregister.bind(registry);
+  registry.unregister = async (request) => {
+    const result = await originalUnregister(request);
+    if (
+      request.identity === "p2p:socks5:demand-p2p.example.test:26401" &&
+      request.probe?.probeFailure !== undefined
+    ) {
+      // The Pool snapshot after a P2P death now shows only the Tuxler supply:
+      // demand exceeds it, but that death must not trigger a Tuxler purchase.
+      poolState.demand = 2;
+      poolState.leasable = 1;
+      stopPromise = inbox.push({
+        id: "cmd-stop-demand",
+        action: "stop",
+        slot: "local",
+        arg: null,
+        params: null,
+        issuedAt: Date.now(),
+        issuedBy: "ui",
+        status: "queued",
+        result: null,
+      });
+    }
+    return result;
+  };
+  const pending: Array<(result: ProbeResult) => void> = [];
+  const livenessProbe: ExitFillEchoFn = () =>
+    new Promise<ProbeResult>((resolve) => {
+      pending.push(resolve);
+    });
+  let p2pRegistered = false;
+  const originalRegister = registry.register.bind(registry);
+  registry.register = async (record, now) => {
+    const result = await originalRegister(record, now);
+    if (record.source === "p2p-residential" && result.status === "kept") {
+      p2pRegistered = true;
+    }
+    return result;
+  };
+  const running = runSlot({
+    ...slotOptions(relay, {
+      roots: 1,
+      branch: 0,
+      branchFloor: 0,
+      demandDrivenGrowth: true,
+      holdMinutes: 0.1,
+      probeIntervalMs: 15,
+      heartbeatMs: 60_000,
+      poolState,
+      bucketReader: async () => ({ ...freshBucket(), changesLimit: 10 }),
+      probe: async (input) => ({ kind: "ok", ip: input.ip, country: "US" }),
+      registry,
+      inbox,
+      log: () => {},
+      report: (report) => {
+        reports.push(report);
+        poolState.leasable = report.leasable;
+        if (p2pRegistered) poolState.demand = 2;
+      },
+      exitFillPool: fake.client,
+      exitFillFeeds: [],
+      exitFillEcho: async () => ({
+        kind: "ok",
+        ip: "198.51.100.88",
+        country: "US",
+      }),
+      exitFillProbe: livenessProbe,
+      exitFillLookup: lookupUsConsumer,
+    }),
+    slot: "local",
+  });
+  try {
+    const registered = await waitUntil(
+      () => registry.registered.some((record) => record.source === "p2p-residential"),
+      3_000,
+    );
+    assert.equal(registered, true, "the P2P Exit registered");
+    const metDemand = await waitUntil(() => poolState.demand === 2, 2_000);
+    assert.equal(metDemand, true, "demand is met by Tuxler plus the P2P Exit");
+    await waitUntil(() => pending.length > 0, 2_000);
+    pending.shift()!({ kind: "tunnel", detail: "first failure" });
+    await waitUntil(() => pending.length > 0, 2_000);
+    pending.shift()!({ kind: "tunnel", detail: "second failure" });
+    const died = await waitUntil(
+      () =>
+        registry.unregistered.some(
+          (entry) =>
+            entry.identity === "p2p:socks5:demand-p2p.example.test:26401" &&
+            entry.probeFailure !== undefined,
+        ),
+      2_000,
+    );
+    assert.equal(died, true, "the P2P Exit retired");
+    const result = await running;
+    if (stopPromise !== null) assert.equal(await stopPromise, "stopped");
+    assert.equal(relay.stats().changeRequests, 1, "only the build Root spent a Tuxler Change");
+    assert.equal(result.changesSpent, 1);
+    const holding = reports.filter((report) => report.phase === "holding");
+    assert.ok(holding.length > 0);
+    assert.equal(
+      holding.every(
+        (report) =>
+          report.changesSpent === 1 &&
+          report.allowance === 9 &&
+          JSON.stringify(report.bucketDays) === JSON.stringify(holding[0]!.bucketDays),
+      ),
+      true,
+      "P2P death and refill left Allowance, spent buckets and bucketDays unchanged",
+    );
+  } finally {
+    for (const resolve of pending.splice(0)) {
+      resolve({ kind: "ok", ip: "198.51.100.88", country: "US" });
+    }
+    if (stopPromise === null) {
+      stopPromise = inbox.push({
+        id: "cmd-stop-demand-final",
+        action: "stop",
+        slot: "local",
+        arg: null,
+        params: null,
+        issuedAt: Date.now(),
+        issuedBy: "ui",
+        status: "queued",
+        result: null,
+      });
+    }
+    await stopPromise;
+    await running;
+    await relay.close();
+  }
+});
+
 test("all-timeout outage rounds and endpoint failures never retire a P2P Exit", async () => {
   for (const kind of ["endpoint", "timeout"] as const) {
     const relay = await FakeRelay.start({
@@ -548,13 +687,13 @@ test("a P2P timeout outside an all-outage round counts and retires on the second
       inbox,
       exitFillPool: fake.client,
       exitFillFeeds: [],
-      exitFillEcho: async ({ candidate }) => ({
+      exitFillEcho: async ({ proxy }) => ({
         kind: "ok",
-        ip: candidate.proxy.port === 26_301 ? "198.51.100.91" : "198.51.100.92",
+        ip: proxy.port === 26_301 ? "198.51.100.91" : "198.51.100.92",
         country: "US",
       }),
-      exitFillProbe: async ({ candidate }) =>
-        candidate.proxy.port === 26_301
+      exitFillProbe: async ({ proxy }) =>
+        proxy.port === 26_301
           ? { kind: "ok", ip: "198.51.100.91", country: "US" }
           : { kind: "timeout", detail: "single timeout" },
       exitFillLookup: lookupUsConsumer,

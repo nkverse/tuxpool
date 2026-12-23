@@ -42,7 +42,6 @@ import type {
   TablePlugin,
 } from "@astryxdesign/core/Table";
 import { Heading, Text } from "@astryxdesign/core/Text";
-import { Token } from "@astryxdesign/core/Token";
 import { useAnnounce, useMediaQuery } from "@astryxdesign/core/hooks";
 import { colorVars } from "@astryxdesign/core/theme/tokens.stylex";
 import {
@@ -60,22 +59,21 @@ import {
   latestSlotCommand,
 } from "./slot-controls-model.ts";
 import { requestErrorText, requestProgressText } from "./request-model.ts";
-import type {
-  ExitRecord,
-  LeaseView,
-  PoolSnapshot,
-  SlotView,
+import {
+  exitIdentity,
+  type ExitRecord,
+  type ExitSource,
+  type LeaseView,
+  type PoolSnapshot,
+  type SlotView,
 } from "@tuxpool/protocol";
 import {
   leaseByExit,
   leaseErrorCount,
   leaseIdentity,
 } from "./exit-lease-model.ts";
-import {
-  exitAddress,
-  exitSourceDisplay,
-} from "./exit-source-model.ts";
-import type { ExitSource } from "@tuxpool/protocol";
+import { exitSourceDisplay } from "./exit-source-model.ts";
+import { ExitSourceTag } from "./ExitSourceTag.tsx";
 import { useRequest } from "./use-request.ts";
 import {
   COMPACT_SURFACE_QUERY,
@@ -98,7 +96,6 @@ type ExitRow = {
   address: string;
   /** Read-only source label; missing legacy data falls back to tuxler. */
   source: ExitSource;
-  sourceLabel: ExitSource;
   /** Free-feed secondary attribution for a P2P Exit, or null. */
   sourceFeed: string | null;
   /** The relay server that serves the port; the address a consumer dials. */
@@ -227,14 +224,13 @@ function rowFrom(
     .filter((part): part is string => part !== null)
     .join(" · ");
   const ageMs = now - exit.firstSeen;
-  const identity = exitAddress(exit);
+  const identity = exitIdentity(exit);
   const sourceView = exitSourceDisplay(exit);
   return {
     id: identity,
     ip: exit.ip,
     address: identity,
     source: sourceView.source,
-    sourceLabel: sourceView.label,
     sourceFeed: sourceView.secondary,
     relayHost:
       exit.relayHost === undefined || exit.relayHost === ""
@@ -279,22 +275,10 @@ function columnsFor(): Record<ExitColumnKey, TableColumn<ExitRow>> {
             data-testid={`exit-address-${row.address}`}>
             {row.address}
           </Text>
-          <HStack
-            gap={1}
-            vAlign="center"
-            wrap="wrap"
-            data-testid={`exit-source-${row.address}`}>
-            <Token
-              label={row.sourceLabel}
-              size="sm"
-              color={row.source === "p2p-residential" ? "blue" : "gray"}
-            />
-            {row.sourceFeed === null ? null : (
-              <Text type="supporting" color="secondary">
-                {row.sourceFeed}
-              </Text>
-            )}
-          </HStack>
+          <ExitSourceTag
+            exit={{ source: row.source, feed: row.sourceFeed }}
+            testId={`exit-source-${row.address}`}
+          />
         </VStack>
       ),
     },
@@ -438,7 +422,7 @@ function rowMatchesFilters(
     row.city,
     row.country,
     row.probedCountry,
-    row.sourceLabel,
+    row.source,
     row.sourceFeed ?? "",
     row.leaseLabel ?? "Unleased",
   ].some(field => field.toLowerCase().includes(needle));
@@ -496,7 +480,7 @@ export function ExitTable({
           rowFrom(
             exit,
             snapshot.now,
-            leased.get(exitAddress(exit)) ?? null,
+            leased.get(exitIdentity(exit)) ?? null,
           ),
         )
         .sort(
@@ -577,7 +561,7 @@ export function ExitTable({
   const confirmExit =
     confirmId === null
       ? undefined
-      : snapshot.exits.find(exit => exitAddress(exit) === confirmId);
+      : snapshot.exits.find(exit => exitIdentity(exit) === confirmId);
 
   useEffect(() => {
     if (confirmId === null || confirmExit !== undefined) return;
@@ -967,18 +951,11 @@ export function ExitTable({
             </Text>
           </MetadataListItem>
           <MetadataListItem label="Source">
-            <HStack gap={1.5} vAlign="center" wrap="wrap" data-testid="exit-inspector-source">
-              <Token
-                label={active.sourceLabel}
-                size="sm"
-                color={active.source === "p2p-residential" ? "blue" : "gray"}
-              />
-              {active.sourceFeed === null ? null : (
-                <Text type="body" color="secondary" data-testid="exit-inspector-feed">
-                  {active.sourceFeed}
-                </Text>
-              )}
-            </HStack>
+            <ExitSourceTag
+              exit={{ source: active.source, feed: active.sourceFeed }}
+              testId="exit-inspector-source"
+              feedTestId="exit-inspector-feed"
+            />
           </MetadataListItem>
           <MetadataListItem label="Role">
             <Text type="body" color={active.depth === null ? "secondary" : undefined}>
@@ -1241,7 +1218,7 @@ export function ExitTable({
               rotateRequest.reset();
             }
           }}
-          title={`Rotate ${exitAddress(confirmExit)}?`}
+          title={`Rotate ${exitIdentity(confirmExit)}?`}
           description={`The old exit is released and a fresh address is leased. This spends one change from ${confirmExit.slot}'s bucket.`}
           actionLabel="Rotate exit"
           actionVariant="destructive"
