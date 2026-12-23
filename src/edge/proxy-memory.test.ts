@@ -13,6 +13,7 @@ import {
   parseProxyVerdict,
   parseProxyVerdictBatch,
   pruneProxyRecords,
+  proxyCandidatesForExitFill,
   proxyCandidatesForSweep,
   proxyHealthSummary,
   proxyStatus,
@@ -261,6 +262,82 @@ test("sweep candidates put known-good first, return credentials server-side and 
   assert.equal(result.records[0]?.password, "secret-pass");
   assert.deepEqual(result.cooling, [
     { key: "socks5:192.0.2.12:1080", cooldownUntil: NOW + SETTINGS.softCooldownMs },
+  ]);
+});
+
+test("sweep candidates exclude active-lease keys while keeping non-US records selectable", () => {
+  const records: Record<string, StoredProxyRecord> = {};
+  applyProxyVerdict(
+    records,
+    input({ key: "socks5:192.0.2.10:1080", host: "192.0.2.10", country: "US" }),
+    SETTINGS,
+    NOW - 2,
+  );
+  applyProxyVerdict(
+    records,
+    input({ key: "socks5:192.0.2.11:1080", host: "192.0.2.11", country: "DE" }),
+    SETTINGS,
+    NOW - 1,
+  );
+  const result = proxyCandidatesForSweep(
+    records,
+    SETTINGS,
+    NOW,
+    new Set(["socks5:192.0.2.10:1080"]),
+  );
+  assert.deepEqual(
+    result.records.map((record) => record.key),
+    ["socks5:192.0.2.11:1080"],
+    "the active-lease key is dropped and the non-US proxy stays selectable",
+  );
+});
+
+test("exit-fill candidates return only US consumer records with credentials and skip excluded keys", () => {
+  const records: Record<string, StoredProxyRecord> = {};
+  const add = (
+    key: string,
+    host: string,
+    over: Partial<ProxyVerdictInput> = {},
+  ): void => {
+    applyProxyVerdict(
+      records,
+      input({
+        key,
+        host,
+        protocol: "socks5",
+        port: 1080,
+        username: "secret-user",
+        password: "secret-pass",
+        ...over,
+      }),
+      SETTINGS,
+      NOW - 1,
+    );
+  };
+  add("socks5:192.0.2.10:1080", "192.0.2.10");
+  add("socks5:192.0.2.11:1080", "192.0.2.11", { asnClass: "hosting" });
+  add("socks5:192.0.2.12:1080", "192.0.2.12", { country: "DE" });
+  add("socks5:192.0.2.13:1080", "192.0.2.13", { verdict: "banned" });
+  add("socks5:192.0.2.14:1080", "192.0.2.14");
+  add("socks5:192.0.2.15:1080", "192.0.2.15", { country: "United States" });
+
+  const result = proxyCandidatesForExitFill(
+    records,
+    SETTINGS,
+    NOW,
+    new Set(["socks5:192.0.2.14:1080"]),
+  );
+  assert.deepEqual(
+    result.records.map((record) => record.key),
+    ["socks5:192.0.2.10:1080", "socks5:192.0.2.15:1080"],
+  );
+  assert.equal(result.records[0]?.username, "secret-user");
+  assert.equal(result.records[0]?.password, "secret-pass");
+  assert.deepEqual(result.cooling, [
+    {
+      key: "socks5:192.0.2.13:1080",
+      cooldownUntil: NOW - 1 + SETTINGS.hardCooldownMs,
+    },
   ]);
 });
 

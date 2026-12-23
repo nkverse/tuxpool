@@ -28,7 +28,10 @@
  * Stage 2 proves real exit traffic.
  */
 import net from "node:net";
-import type { ProxyCandidateRecord } from "@tuxpool/protocol";
+import {
+  p2pProxyKeyFromExitIdentity,
+  type ProxyCandidateRecord,
+} from "@tuxpool/protocol";
 import {
   TuxlerSessionError,
   startSession,
@@ -1143,20 +1146,68 @@ export interface OrderSweepCandidatesInput {
   feed: readonly SweepCandidate[];
   pool: PoolProxyResponse | null;
   excludeIps?: ReadonlySet<string>;
+  /** Credential-free proxy keys to skip, e.g. proxies under an active Lease. */
+  excludeKeys?: ReadonlySet<string>;
   limit?: number;
   now?: number;
+}
+
+export interface SnapshotSweepExclusions {
+  /** Previous bucket egress IPs of running Slots. */
+  excludeIps: Set<string>;
+  /** Proxy keys of active P2P consumer Leases. */
+  excludeKeys: Set<string>;
+}
+
+/**
+ * Read the sweep exclusions from a Pool snapshot: running Slot bucket IPs plus
+ * the credential-free proxy keys of every active P2P Lease. Stopped Slots and
+ * expired or Tuxler Leases contribute nothing.
+ */
+export function sweepExclusionsFromSnapshot(
+  body: unknown,
+  now: number = Date.now(),
+): SnapshotSweepExclusions {
+  const excludeIps = new Set<string>();
+  const excludeKeys = new Set<string>();
+  if (body === null || typeof body !== "object") return { excludeIps, excludeKeys };
+  const slots = Array.isArray((body as { slots?: unknown }).slots)
+    ? ((body as { slots: unknown[] }).slots)
+    : [];
+  for (const raw of slots) {
+    if (raw === null || typeof raw !== "object") continue;
+    const slot = raw as Record<string, unknown>;
+    if (slot.desired === "stopped") continue;
+    if (typeof slot.bucket === "string" && net.isIP(slot.bucket) !== 0) {
+      excludeIps.add(slot.bucket);
+    }
+  }
+  const leases = Array.isArray((body as { leases?: unknown }).leases)
+    ? ((body as { leases: unknown[] }).leases)
+    : [];
+  for (const raw of leases) {
+    if (raw === null || typeof raw !== "object") continue;
+    const lease = raw as Record<string, unknown>;
+    if (typeof lease.exit !== "string") continue;
+    if (typeof lease.expiresAt !== "number" || lease.expiresAt <= now) continue;
+    const key = p2pProxyKeyFromExitIdentity(lease.exit);
+    if (key !== null) excludeKeys.add(key);
+  }
+  return { excludeIps, excludeKeys };
 }
 
 /**
  * Build the sweep's probe order: known-good Pool records first, then ranked
  * feed candidates (skipping cooling keys and Pool duplicates), then remaining
- * Pool records. Excluded previous-bucket IPs are dropped before ordering.
+ * Pool records. Excluded previous-bucket IPs and active-lease proxy keys are
+ * dropped before ordering; non-US proxies remain eligible for Tuxler login.
  */
 export function orderSweepCandidates(input: OrderSweepCandidatesInput): SweepCandidate[] {
   const limit = input.limit ?? SWEEP_DEFAULT_LIMIT;
   if (!Number.isInteger(limit) || limit <= 0) return [];
   const now = input.now ?? Date.now();
   const excluded = input.excludeIps ?? new Set<string>();
+  const excludedKeys = input.excludeKeys ?? new Set<string>();
   const poolRecords = input.pool?.records ?? [];
   const poolKeys = new Set(poolRecords.map((record) => record.key));
   const coolingKeys = new Set<string>();
@@ -1167,7 +1218,10 @@ export function orderSweepCandidates(input: OrderSweepCandidatesInput): SweepCan
     if (recordInCooldown(record, now)) coolingKeys.add(record.key);
   }
   const usablePool = poolRecords.filter(
-    (record) => !recordInCooldown(record, now) && !excluded.has(record.host),
+    (record) =>
+      !recordInCooldown(record, now) &&
+      !excluded.has(record.host) &&
+      !excludedKeys.has(record.key),
   );
   const knownGood = usablePool
     .filter((record) => record.status === "known-good")
@@ -1179,7 +1233,7 @@ export function orderSweepCandidates(input: OrderSweepCandidatesInput): SweepCan
     .filter((candidate) => !knownGoodKeys.has(formatProxyKey(candidate.proxy)));
   const usableFeed = input.feed.filter((candidate) => {
     const key = formatProxyKey(candidate.proxy);
-    if (coolingKeys.has(key) || poolKeys.has(key)) return false;
+    if (coolingKeys.has(key) || poolKeys.has(key) || excludedKeys.has(key)) return false;
     return !excluded.has(candidate.proxy.host);
   });
   const feedBudget = Math.max(0, limit - knownGood.length);
@@ -1214,6 +1268,8 @@ export interface SweepWithPoolOptions {
   timeBoxMs?: number;
   now?: () => number;
   excludeIps?: ReadonlySet<string>;
+  /** Credential-free proxy keys to skip, e.g. proxies under an active Lease. */
+  excludeKeys?: ReadonlySet<string>;
   probe: (candidate: SweepCandidate) => Promise<CandidateResult>;
   log?: (line: string) => void;
 }
@@ -1259,6 +1315,7 @@ export async function sweepWithPool(
     feed: feedCandidates,
     pool,
     ...(options.excludeIps === undefined ? {} : { excludeIps: options.excludeIps }),
+    ...(options.excludeKeys === undefined ? {} : { excludeKeys: options.excludeKeys }),
     ...(options.limit === undefined ? {} : { limit: options.limit }),
     now,
   });

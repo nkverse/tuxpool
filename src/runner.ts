@@ -308,6 +308,7 @@ export async function runSlot(options: SlotOptions): Promise<SlotResult> {
         gateway: null,
         holdUntil: null,
         proxyKey,
+        egressProxyKey: null,
         proxyOutcome: proxyOutcomeForResult(result),
       });
     } catch (error) {
@@ -620,6 +621,8 @@ async function runSlotCore(options: SlotOptions): Promise<SlotResult> {
         ...currentTotals,
         bucketDays: changes.counters(),
         ...(options.proxy === undefined ? {} : { proxyKey: formatProxyKey(options.proxy) }),
+        egressProxyKey:
+          options.proxy === undefined ? null : formatProxyKey(options.proxy),
         ...(proxyOutcome === undefined ? {} : { proxyOutcome }),
         // The live remainder across home and every exit bucket, not the home
         // bucket's opening allowance: the cockpit shows this next to

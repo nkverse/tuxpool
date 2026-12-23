@@ -457,32 +457,10 @@ export function proxyHealthSummary(
   return { counts, total: views.length, records: views, bySource: normaliseBySource(bySource) };
 }
 
-/**
- * Proxy records for the authenticated sweep, sorted known-good first. Cooling
- * records are excluded from `records` but still named in `cooling` so the sweep
- * can skip matching feed candidates before probing them.
- */
-export function proxyCandidatesForSweep(
-  records: Record<string, StoredProxyRecord>,
-  settings: ProxySettings,
-  now: number,
+function sortProxyCandidates(
+  result: { records: ProxyCandidateRecord[]; cooling: Array<{ key: string; cooldownUntil: number }> },
 ): { records: ProxyCandidateRecord[]; cooling: Array<{ key: string; cooldownUntil: number }> } {
-  const candidates: ProxyCandidateRecord[] = [];
-  const cooling: Array<{ key: string; cooldownUntil: number }> = [];
-  for (const record of Object.values(records)) {
-    if (now - record.lastSeen > settings.retentionMs) continue;
-    const view = toView(record, settings, now);
-    if (view.status === "cooling") {
-      if (view.cooldownUntil !== null) cooling.push({ key: view.key, cooldownUntil: view.cooldownUntil });
-      continue;
-    }
-    candidates.push({
-      ...view,
-      ...(record.username === undefined ? {} : { username: record.username }),
-      ...(record.password === undefined ? {} : { password: record.password }),
-    });
-  }
-  candidates.sort((left, right) => {
+  result.records.sort((left, right) => {
     const leftGood = left.status === "known-good" ? 0 : 1;
     const rightGood = right.status === "known-good" ? 0 : 1;
     if (leftGood !== rightGood) return leftGood - rightGood;
@@ -490,8 +468,87 @@ export function proxyCandidatesForSweep(
     const rightSeen = right.lastSuccessAt ?? right.lastSeen;
     return rightSeen - leftSeen || left.key.localeCompare(right.key);
   });
-  cooling.sort((left, right) => left.key.localeCompare(right.key));
-  return { records: candidates, cooling };
+  result.cooling.sort((left, right) => left.key.localeCompare(right.key));
+  return result;
+}
+
+function candidateRecord(record: StoredProxyRecord, view: ProxyRecordView): ProxyCandidateRecord {
+  return {
+    ...view,
+    ...(record.username === undefined ? {} : { username: record.username }),
+    ...(record.password === undefined ? {} : { password: record.password }),
+  };
+}
+
+function isUsCountry(country: string | null): boolean {
+  if (country === null) return false;
+  const upper = country.trim().toUpperCase();
+  return (
+    upper === "US" ||
+    upper === "USA" ||
+    upper === "UNITED STATES" ||
+    upper === "UNITED STATES OF AMERICA"
+  );
+}
+
+function isUsConsumerExitFillRecord(record: StoredProxyRecord): boolean {
+  return record.asnClass === "consumer" && isUsCountry(record.country);
+}
+
+/**
+ * Proxy records for the authenticated sweep, sorted known-good first. Cooling
+ * records are excluded from `records` but still named in `cooling` so the sweep
+ * can skip matching feed candidates before probing them. Keys the caller names
+ * (for example proxies under an active consumer Lease) are omitted entirely;
+ * non-US records stay selectable for Tuxler login.
+ */
+export function proxyCandidatesForSweep(
+  records: Record<string, StoredProxyRecord>,
+  settings: ProxySettings,
+  now: number,
+  excludeKeys: ReadonlySet<string> = new Set(),
+): { records: ProxyCandidateRecord[]; cooling: Array<{ key: string; cooldownUntil: number }> } {
+  const candidates: ProxyCandidateRecord[] = [];
+  const cooling: Array<{ key: string; cooldownUntil: number }> = [];
+  for (const record of Object.values(records)) {
+    if (now - record.lastSeen > settings.retentionMs) continue;
+    if (excludeKeys.has(record.key)) continue;
+    const view = toView(record, settings, now);
+    if (view.status === "cooling") {
+      if (view.cooldownUntil !== null) cooling.push({ key: view.key, cooldownUntil: view.cooldownUntil });
+      continue;
+    }
+    candidates.push(candidateRecord(record, view));
+  }
+  return sortProxyCandidates({ records: candidates, cooling });
+}
+
+/**
+ * Proxy records for the authenticated exit-fill endpoint: US consumer-ASN
+ * records only, never cooling, and never a key excluded by a running Slot's
+ * egress, the requesting Runner's own egress or an active Lease. Credentials
+ * are returned server-side exactly like sweep candidates.
+ */
+export function proxyCandidatesForExitFill(
+  records: Record<string, StoredProxyRecord>,
+  settings: ProxySettings,
+  now: number,
+  excludeKeys: ReadonlySet<string> = new Set(),
+): { records: ProxyCandidateRecord[]; cooling: Array<{ key: string; cooldownUntil: number }> } {
+  const candidates: ProxyCandidateRecord[] = [];
+  const cooling: Array<{ key: string; cooldownUntil: number }> = [];
+  for (const record of Object.values(records)) {
+    if (now - record.lastSeen > settings.retentionMs) continue;
+    if (!isUsConsumerExitFillRecord(record)) continue;
+    if (excludeKeys.has(record.key)) continue;
+    const view = toView(record, settings, now);
+    if (view.status === "cooling") {
+      if (view.cooldownUntil !== null) cooling.push({ key: view.key, cooldownUntil: view.cooldownUntil });
+      continue;
+    }
+    candidates.push(candidateRecord(record, view));
+  }
+  return sortProxyCandidates({ records: candidates, cooling });
 }
 
 

@@ -127,6 +127,58 @@ test("P2P residential identities are namespaced and never collide with a Tuxler 
   assert.deepEqual(keys(heldP2p), ["198.51.100.1:30001"], "holding the P2P key leaves the Tuxler key free");
 });
 
+test("an Exit whose proxy key is excluded is not leased or counted, and clears when the exclusion lifts", () => {
+  const p2p = exit({
+    ip: "198.51.100.2",
+    port: 1080,
+    slot: "slot-a",
+    source: "p2p-residential",
+    protocol: "socks5",
+    host: "192.0.2.20",
+    feed: "stormsia",
+  });
+  const tuxler = exit({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" });
+  const slots = [slot({ slot: "slot-a" })];
+  const excluded = new Set(["socks5:192.0.2.20:1080"]);
+  assert.equal(
+    countLeasable({ leases: [], exits: [tuxler, p2p], slots, now: NOW, excludedProxyKeys: excluded }),
+    1,
+  );
+  assert.deepEqual(
+    keys(
+      allocateLeases({
+        leases: [],
+        exits: [tuxler, p2p],
+        slots,
+        demands: [demand("consumer-1", 2)],
+        reserved: [],
+        now: NOW,
+        excludedProxyKeys: excluded,
+      }),
+    ),
+    ["198.51.100.1:30001"],
+    "a Tuxler Exit is unaffected by the proxy-key exclusion",
+  );
+  assert.equal(
+    countLeasable({ leases: [], exits: [tuxler, p2p], slots, now: NOW }),
+    2,
+    "clearing the exclusion restores the P2P Exit",
+  );
+  assert.deepEqual(
+    keys(
+      allocateLeases({
+        leases: [],
+        exits: [tuxler, p2p],
+        slots,
+        demands: [demand("consumer-1", 2)],
+        reserved: [],
+        now: NOW,
+      }),
+    ).sort(),
+    ["198.51.100.1:30001", "p2p:socks5:192.0.2.20:1080"],
+  );
+});
+
 test("a demand of three receives at most three Leases from five live Exits", () => {
   const exits = Array.from({ length: 5 }, (_, index) =>
     exit({ ip: `198.51.100.${index + 1}`, port: 30_000 + index, slot: "slot-a" }),
