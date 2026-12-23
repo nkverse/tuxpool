@@ -382,7 +382,7 @@ interface PoolConfig {
 interface PoolSnapshot {
   version: 1;
   /** The Durable Object's snapshot contract; see `SNAPSHOT_SCHEMA` in the protocol. */
-  schema: 9;
+  schema: 10;
   now: number;
   exits: ExitRecord[];
   slots: SlotView[];

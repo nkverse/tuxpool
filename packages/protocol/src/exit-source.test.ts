@@ -192,8 +192,8 @@ test("ProxyRecordView.source stays the feed attribution field beside exitSource"
   assert.equal(view.exitSource, "tuxler");
 });
 
-test("the snapshot schema is bumped for the source fields", () => {
-  assert.equal(SNAPSHOT_SCHEMA, 9);
+test("the snapshot schema is 10 for the VPN Gate contract", () => {
+  assert.equal(SNAPSHOT_SCHEMA, 10);
 });
 
 test("older proxy health summaries without per-source lifetime evidence still satisfy the contract", () => {

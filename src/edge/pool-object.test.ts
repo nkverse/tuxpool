@@ -2981,10 +2981,54 @@ test("an old record with no probe fields loads unverified", async () => {
   assert.equal((await pool.list())[0]?.live, false);
 });
 
-test("the snapshot reports schema 9", () => {
+test("the snapshot reports schema 10", () => {
   const fake = fakeContext(undefined);
   const pool = new PoolObject(fake.ctx, env as never);
-  assert.equal(pool.snapshot().schema, 9);
+  assert.equal(pool.snapshot().schema, 10);
+});
+
+test("a legacy stored document loads defaults for every schema 10 field", async () => {
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-legacy"],
+        defaults: { country: "DE", roots: 10, branch: 10, holdMinutes: 30, maxCycles: 500 },
+        updatedAt: 7,
+      },
+      slots: { "slot-legacy": storedView("slot-legacy") },
+      desired: { "slot-legacy": { state: "running", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const snapshot = pool.snapshot();
+  assert.equal(snapshot.schema, 10);
+  assert.equal(snapshot.config.defaults.autoSpawnEnabled, true);
+  assert.equal(snapshot.config.defaults.maxTotalSlots, 8);
+  assert.equal(snapshot.config.defaults.vpnTunnelCap, 32);
+  assert.deepEqual(snapshot.effectiveDefaults, {
+    autoSpawnEnabled: { value: true, source: "default" },
+    maxTotalSlots: { value: 8, source: "default" },
+    vpnTunnelCap: { value: 32, source: "default" },
+  });
+  const slot = snapshot.slots.find((entry) => entry.slot === "slot-legacy");
+  assert.equal(slot?.auto, false);
+  assert.equal(slot?.retiring, false);
+  assert.equal(slot?.egressProxyKey, null);
+  assert.deepEqual(slot?.tunnelHealth, {
+    egressNode: null,
+    activeUsExitTunnels: 0,
+    lastRefreshAt: null,
+    onlineUsNodes: 0,
+    stale: true,
+  });
+  assert.equal(slot?.autoSpawnDecision?.reason, "auto-spawn-seed-missing");
+  assert.deepEqual(snapshot.proxyHealth.bySource?.vpngate, {
+    live: 0,
+    averageLifetimeMs: null,
+    lifetimeSamples: 0,
+  });
 });
 
 test("register refuses a record without a relay host and stores nothing", async () => {
@@ -3508,7 +3552,7 @@ test("a consumer demand receives one signed Lease per live Exit and the snapshot
     "two Leases from one Slot are unique under (host, port, username)",
   );
 
-  assert.equal(snapshot.schema, 9);
+  assert.equal(snapshot.schema, 10);
   assert.equal(snapshot.leases.length, 2);
   assert.equal(snapshot.counts.leased, 2);
   assert.deepEqual(

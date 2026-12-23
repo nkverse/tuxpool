@@ -26,7 +26,7 @@ export const PROTOCOL_VERSION = 1;
  * release can prove the live object is running the code just deployed, instead
  * of an old instance kept alive by its sockets.
  */
-export const SNAPSHOT_SCHEMA = 9;
+export const SNAPSHOT_SCHEMA = 10;
 
 export type { RuntimeState, SlotIntent } from "./deadlines.ts";
 export {

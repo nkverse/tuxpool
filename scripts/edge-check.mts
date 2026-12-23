@@ -25,7 +25,12 @@ import type {
   PoolSnapshot,
   ServerMessage,
 } from "../src/pool/protocol.ts";
-import { exitIdentity, parseExitIdentity, verifyLeaseToken } from "../src/pool/protocol.ts";
+import {
+  SNAPSHOT_SCHEMA,
+  exitIdentity,
+  parseExitIdentity,
+  verifyLeaseToken,
+} from "../src/pool/protocol.ts";
 import type { ExitRecord, RegisterResult } from "../src/pool/registry.ts";
 
 function arg(name: string, fallback = ""): string {
@@ -1460,6 +1465,7 @@ async function main(): Promise<void> {
     if (initial.updatedAt === 0) {
       assert.deepEqual(initial, defaultDoc);
       const freshSnapshot = await api<PoolSnapshot>("/v1/snapshot");
+      assert.equal(freshSnapshot.schema, SNAPSHOT_SCHEMA);
       assert.deepEqual(freshSnapshot.config.defaults, defaultDoc.defaults);
       assert.deepEqual(freshSnapshot.effectiveDefaults, {
         autoSpawnEnabled: { value: true, source: "default" },
@@ -1637,6 +1643,7 @@ async function main(): Promise<void> {
       (snapshot) => snapshot.slots.some((slot) => slot.slot === "auto-0" && slot.auto === true),
       "the auto slot with its auto marker",
     );
+    assert.equal(withAuto.schema, SNAPSHOT_SCHEMA);
     assert.equal(
       withAuto.config.slots.includes("auto-0"),
       false,
@@ -1948,7 +1955,7 @@ async function main(): Promise<void> {
       "consumer hello",
     )) as Extract<ServerMessage, { type: "hello" }>;
     assert.equal(consumerHello.role, "consumer");
-    assert.equal(consumerHello.snapshot.schema, 9);
+    assert.equal(consumerHello.snapshot.schema, SNAPSHOT_SCHEMA);
     assert.deepEqual(consumerHello.snapshot.exits, [], "a consumer never sees a relay port");
     assert.deepEqual(consumerHello.snapshot.leases, []);
     assert.equal(consumerHello.snapshot.counts.leased, 0);
@@ -2038,7 +2045,7 @@ async function main(): Promise<void> {
     ok("two consumers never hold the same Exit at once");
 
     const withLeases = await api<PoolSnapshot>("/v1/snapshot");
-    assert.equal(withLeases.schema, 9);
+    assert.equal(withLeases.schema, SNAPSHOT_SCHEMA);
     assert.equal(withLeases.counts.leased, withLeases.leases.length);
     assert.ok(withLeases.leases.length >= 4);
     assert.ok(
@@ -2051,7 +2058,7 @@ async function main(): Promise<void> {
       ),
       "the snapshot carries Leases with their usernames and without their tokens",
     );
-    ok("the snapshot carries the Lease list, each username and a leased count at schema 9");
+    ok(`the snapshot carries the Lease list, each username and a leased count at schema ${SNAPSHOT_SCHEMA}`);
 
     await api<RegisterResult>("/v1/register", { record: leaseExit(5) });
     const fullTwo = await waitForLeases(consumerTwo.state, 2, "consumer two's second Lease");
@@ -2638,6 +2645,7 @@ async function main(): Promise<void> {
         ),
       "the VPN Gate runner to report its Gateway and tunnel health",
     );
+    assert.equal(healthSnapshot.schema, SNAPSHOT_SCHEMA);
     const healthView = healthSnapshot.slots.find((slot) => slot.slot === vpngateSlot)
       ?.tunnelHealth;
     assert.deepEqual(healthView, {
