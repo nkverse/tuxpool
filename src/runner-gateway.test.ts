@@ -13,8 +13,14 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import type { BucketState } from "./bucket.ts";
-import { LEASE_TOKEN_VERSION, signLeaseToken, type GatewayAddress } from "./pool/protocol.ts";
+import {
+  LEASE_TOKEN_VERSION,
+  signLeaseToken,
+  type GatewayAddress,
+  type ProxyCandidateRecord,
+} from "./pool/protocol.ts";
 import type { RunnerReport } from "./pool/protocol.ts";
+import { CommandInbox } from "./pool/command-inbox.ts";
 import {
   MemoryRegistry,
   type ExitRecord,
@@ -22,9 +28,19 @@ import {
   type RegisterResult,
 } from "./pool/registry.ts";
 import { runSlot, type SlotOptions } from "./runner.ts";
+import { startFakeProxy } from "./fixtures/fake-proxy.ts";
 import type { ProbeResult } from "./tree.ts";
 import type { TunnelSpawn } from "./tunnel.ts";
 import { FakeRelay, type FakeChange } from "./tuxler/fake-relay.ts";
+import type {
+  ExitFillCandidateClient,
+  ExitFillEchoFn,
+} from "./tuxler/exit-fill.ts";
+import type {
+  PoolProxyResponse,
+  ProxyVerdictReport,
+} from "./tuxler/sweep.ts";
+import type { AsnLookup } from "./tuxler/validate.ts";
 
 const EMAIL = "operator@example.test";
 const PASSWORD = "correct-horse-battery";
@@ -118,6 +134,7 @@ async function refillRelay(): Promise<FakeRelay> {
 class RecordingRegistry implements PoolRegistry {
   private readonly inner = new MemoryRegistry();
   readonly registered: ExitRecord[] = [];
+  readonly unregistered: Array<{ ip: string; port: number; slot: string; identity?: string }> = [];
 
   async register(record: ExitRecord, now?: number): Promise<RegisterResult> {
     this.registered.push(record);
@@ -132,8 +149,20 @@ class RecordingRegistry implements PoolRegistry {
     return this.inner.prune(ttlMs, now);
   }
 
-  async unregister(ip: string, port: number, slot: string): Promise<boolean> {
-    return this.inner.unregister(ip, port, slot);
+  async unregister(
+    ip: string,
+    port: number,
+    slot: string,
+    now?: number,
+    identity?: string,
+  ): Promise<boolean> {
+    this.unregistered.push({
+      ip,
+      port,
+      slot,
+      ...(identity === undefined ? {} : { identity }),
+    });
+    return this.inner.unregister(ip, port, slot, now, identity);
   }
 
   async list(): Promise<ExitRecord[]> {
@@ -532,6 +561,553 @@ test("a lease token for a child exit is dialled through its ancestors", async ()
     const pending = exchange;
     assert.ok(pending !== null, "the gateway and a child exit were published");
     assert.equal(await pending, "hello-through-the-child");
+  } finally {
+    await relay.close();
+  }
+});
+
+async function waitUntil(
+  condition: () => boolean,
+  timeoutMs = 4_000,
+  stepMs = 5,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (condition()) return true;
+    await new Promise((resolve) => setTimeout(resolve, stepMs));
+  }
+  return condition();
+}
+
+function exitFillRecord(
+  protocol: "socks5" | "http",
+  host: string,
+  port: number,
+  overrides: Partial<ProxyCandidateRecord> = {},
+): ProxyCandidateRecord {
+  return {
+    key: `${protocol}:${host}:${port}`,
+    source: "stormsia",
+    exitSource: null,
+    protocol,
+    host,
+    port,
+    username: "candidate-user",
+    password: "candidate-pass",
+    country: "US",
+    asnOrg: "Comcast",
+    asnClass: "consumer",
+    uptimePct: null,
+    rttMs: null,
+    lastSuccessAt: null,
+    lastFailureReason: null,
+    lastVerdict: null,
+    lastSeen: Date.now(),
+    cooldownUntil: null,
+    status: "known-good",
+    ...overrides,
+  };
+}
+
+function exitFillClient(records: ProxyCandidateRecord[]): {
+  client: ExitFillCandidateClient;
+  verdicts: ProxyVerdictReport[];
+  egressKeys: Array<string | null>;
+  onFetch?: () => void;
+} {
+  const verdicts: ProxyVerdictReport[] = [];
+  const egressKeys: Array<string | null> = [];
+  const holder: {
+    client: ExitFillCandidateClient;
+    verdicts: ProxyVerdictReport[];
+    egressKeys: Array<string | null>;
+    onFetch?: () => void;
+  } = {
+    verdicts,
+    egressKeys,
+    client: {
+      async fetchExitFillCandidates(egressProxyKey): Promise<PoolProxyResponse> {
+        egressKeys.push(egressProxyKey);
+        holder.onFetch?.();
+        return { records, cooling: [] };
+      },
+      async reportVerdicts(reports) {
+        verdicts.push(...reports);
+      },
+    },
+  };
+  return holder;
+}
+
+const lookupUsConsumer: AsnLookup = async () => ({
+  asn: 7922,
+  prefix: "192.0.2.0/24",
+  country: "US",
+  name: "COMCAST-7922 - Comcast Cable Communications, LLC",
+});
+
+function stopCommandRecord(): Parameters<CommandInbox["push"]>[0] {
+  return {
+    id: `cmd-stop-${Date.now()}`,
+    action: "stop",
+    slot: "local",
+    arg: null,
+    params: null,
+    issuedAt: Date.now(),
+    issuedBy: "ui",
+    status: "queued",
+    result: null,
+  };
+}
+
+function startTcpEcho(): Promise<{ port: number; close: () => Promise<void> }> {
+  return new Promise((resolve) => {
+    const sockets = new Set<net.Socket>();
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on("error", () => {});
+      socket.on("close", () => sockets.delete(socket));
+      socket.pipe(socket);
+    });
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (address === null || typeof address === "string") throw new Error("no echo port");
+      resolve({
+        port: address.port,
+        close: () =>
+          new Promise<void>((done) => {
+            for (const socket of sockets) socket.destroy();
+            server.close(() => done());
+          }),
+      });
+    });
+  });
+}
+
+for (const protocol of ["socks5", "http"] as const) {
+  test(`a credentialed ${protocol} exit-fill candidate registers and leases through the Slot Gateway without leaking credentials`, async () => {
+    const relay = await refillRelay();
+    const registry = new RecordingRegistry();
+    const inbox = new CommandInbox();
+    const echoServer = await startTcpEcho();
+    const egressProxy = await startFakeProxy({ protocol });
+    const candidateUser = `candidate-user-${protocol}`;
+    const candidatePass = `candidate-pass-${protocol}`;
+    const upstreamProxy = await startFakeProxy({
+      protocol,
+      requireAuth: { username: candidateUser, password: candidatePass },
+      forwardTo: { host: "127.0.0.1", port: echoServer.port },
+    });
+    const client = exitFillClient([
+      exitFillRecord(protocol, "127.0.0.1", upstreamProxy.port, {
+        username: candidateUser,
+        password: candidatePass,
+      }),
+    ]);
+    const reports: RunnerReport[] = [];
+    const logs: string[] = [];
+    let holdingAddress: GatewayAddress | null = null;
+    let holdingBeforeFetch = false;
+    let echoStarted = false;
+    let releaseEcho = (): void => {};
+    const echoGate = new Promise<void>((resolve) => {
+      releaseEcho = resolve;
+    });
+    client.onFetch = () => {
+      holdingBeforeFetch =
+        reports.some((report) => report.phase === "holding" && report.gateway !== null) &&
+        holdingAddress !== null;
+    };
+    const echo: ExitFillEchoFn = async () => {
+      echoStarted = true;
+      await echoGate;
+      return { kind: "ok", ip: "198.51.100.200", country: "US" };
+    };
+    const egressConfig = {
+      protocol,
+      host: "127.0.0.1",
+      port: egressProxy.port,
+    };
+    try {
+      const running = runSlot({
+        ...options(relay, {
+          holdMinutes: 0.1,
+          tickMs: 5,
+          exitFillPool: client.client,
+          exitFillEcho: echo,
+          exitFillLookup: lookupUsConsumer,
+          inbox,
+          log: (line) => logs.push(line),
+          report: (report) => {
+            reports.push(report);
+            if (
+              report.gateway !== null &&
+              report.gateway !== undefined &&
+              holdingAddress === null
+            ) {
+              holdingAddress = report.gateway;
+            }
+          },
+          proxy: egressConfig,
+          registry,
+        }),
+        slot: "local",
+        leaseSecret: LEASE_SECRET,
+      });
+
+      const held = await waitUntil(() => holdingAddress !== null, 4_000);
+      assert.equal(held, true, "the Holding report published the Gateway before the fill");
+      assert.equal(
+        registry.registered.some((record) => record.source === "p2p-residential"),
+        false,
+        "no candidate is registered before its echo resolves",
+      );
+      const started = await waitUntil(() => echoStarted, 2_000);
+      assert.equal(started, true, "the background exit-fill pass started after Holding");
+      assert.equal(holdingBeforeFetch, true, "the pass read Pool memory after Holding was reported");
+      releaseEcho();
+
+      const registered = await waitUntil(() => {
+        return registry.registered.some((record) => record.source === "p2p-residential");
+      }, 3_000);
+      assert.equal(registered, true, "the passing candidate registered as a P2P Exit");
+      const record = registry.registered.find((entry) => entry.source === "p2p-residential");
+      assert.ok(record !== undefined);
+      const identity = `p2p:${protocol}:127.0.0.1:${upstreamProxy.port}`;
+      assert.equal(record.ip, "198.51.100.200");
+      assert.equal(record.port, upstreamProxy.port);
+      assert.equal(record.protocol, protocol);
+      assert.equal(record.host, "127.0.0.1");
+      assert.equal(record.feed, "stormsia");
+      assert.equal(record.source, "p2p-residential");
+      assert.equal(record.depth, 0);
+      assert.deepEqual(record.via, []);
+      assert.equal(record.probeOk, true);
+      assert.equal(record.probeFailure, null);
+      assert.equal(record.country, "United States");
+      assert.equal(record.requestedCountry, "US");
+      assert.equal(record.relayCountryIso, "US");
+      assert.equal(record.registryCountry, "US");
+      assert.equal(record.probedCountry, "US");
+      assert.equal(record.probedIp, "198.51.100.200");
+      assert.equal(record.bucket, "203.0.113.9");
+      assert.equal(record.slot, "local");
+      assert.ok(
+        typeof record.lastProbeAt === "number" &&
+          typeof record.probeExpiresAt === "number" &&
+          record.probeExpiresAt > record.lastProbeAt,
+      );
+      assert.deepEqual(record.firstSeen !== undefined, true);
+      assert.deepEqual(
+        client.egressKeys[0],
+        `${protocol}:127.0.0.1:${egressProxy.port}`,
+        "the candidate request carried the runner's credential-free egress key",
+      );
+      assert.equal(client.verdicts.some((verdict) => verdict.verdict === "unbanned"), true);
+
+      const address = holdingAddress;
+      assert.ok(address !== null);
+      const reply = await leaseEcho(address, identity, "chatty.example.test");
+      assert.equal(reply, "hello-through-the-child");
+      assert.equal(upstreamProxy.requests.length, 1, "the leased dial used the P2P upstream");
+      assert.equal(upstreamProxy.requests[0]?.host, "chatty.example.test");
+      assert.deepEqual(upstreamProxy.auth[0], {
+        username: candidateUser,
+        password: candidatePass,
+      });
+
+      const serialized = JSON.stringify({
+        reports,
+        registered: registry.registered,
+        listed: await registry.list(),
+        verdicts: client.verdicts,
+      });
+      for (const secret of [candidateUser, candidatePass]) {
+        assert.equal(serialized.includes(secret), false, `credential ${secret} stayed out of data`);
+        assert.equal(
+          logs.join("\n").includes(secret),
+          false,
+          `credential ${secret} stayed out of logs`,
+        );
+      }
+      const stopped = inbox.push(stopCommandRecord());
+      await running;
+      assert.equal(await stopped, "stopped");
+      assert.equal(
+        registry.unregistered.some((entry) => entry.identity === identity),
+        true,
+        "stopping the Slot unregisters the namespaced P2P identity",
+      );
+      assert.equal(
+        (await registry.list()).some((entry) => entry.source === "p2p-residential"),
+        false,
+      );
+    } finally {
+      await relay.close();
+      await upstreamProxy.close();
+      await egressProxy.close();
+      await echoServer.close();
+    }
+  });
+}
+
+test("a candidate failing any qualification rule is rejected and never registered", async () => {
+  const relay = await refillRelay();
+  const registry = new RecordingRegistry();
+  const inbox = new CommandInbox();
+  const logs: string[] = [];
+  let tuxlerIp = "198.51.100.10";
+  const records = [
+    exitFillRecord("socks5", "fail.example.test", 20_001, {
+      username: "leak-user-1",
+      password: "leak-pass-1",
+    }),
+    exitFillRecord("socks5", "fail.example.test", 20_002, {
+      username: "leak-user-2",
+      password: "leak-pass-2",
+    }),
+    exitFillRecord("socks5", "fail.example.test", 20_003, {
+      username: "leak-user-3",
+      password: "leak-pass-3",
+    }),
+    exitFillRecord("socks5", "fail.example.test", 20_004, {
+      username: "leak-user-4",
+      password: "leak-pass-4",
+    }),
+    exitFillRecord("socks5", "fail.example.test", 20_005, {
+      username: "leak-user-5",
+      password: "leak-pass-5",
+    }),
+    exitFillRecord("socks5", "fail.example.test", 20_006, {
+      username: "leak-user-6",
+      password: "leak-pass-6",
+    }),
+  ];
+  const client = exitFillClient(records);
+  const echo: ExitFillEchoFn = async ({ candidate }) => {
+    tuxlerIp = registry.registered.find((record) => record.source === "tuxler")?.ip ?? tuxlerIp;
+    const port = candidate.proxy.port;
+    if (port === 20_001) {
+      return {
+        kind: "tunnel",
+        detail: `unreachable with ${candidate.proxy.password ?? ""}`,
+      };
+    }
+    if (port === 20_002) {
+      return { kind: "ok", ip: "198.51.100.202", country: "DE" };
+    }
+    if (port === 20_003) {
+      return { kind: "ok", ip: "198.51.100.203", country: "US" };
+    }
+    if (port === 20_004) {
+      return { kind: "ok", ip: "198.51.100.204", country: "US" };
+    }
+    if (port === 20_005) {
+      return { kind: "ok", ip: "203.0.113.9", country: "US" };
+    }
+    return { kind: "ok", ip: tuxlerIp, country: "US" };
+  };
+  const lookup: AsnLookup = async (ip) => {
+    if (ip === "198.51.100.203") {
+      return {
+        asn: 3320,
+        prefix: "198.51.100.0/24",
+        country: "DE",
+        name: "DTAG Internet service provider",
+      };
+    }
+    if (ip === "198.51.100.204") {
+      return {
+        asn: 14061,
+        prefix: "198.51.100.0/24",
+        country: "US",
+        name: "DigitalOcean, LLC",
+      };
+    }
+    return lookupUsConsumer(ip);
+  };
+  try {
+    const running = runSlot({
+      ...options(relay, {
+        holdMinutes: 0.1,
+        tickMs: 5,
+        exitFillPool: client.client,
+        exitFillEcho: echo,
+        exitFillLookup: lookup,
+        inbox,
+        log: (line) => logs.push(line),
+      }),
+      slot: "local",
+      registry,
+    });
+    const reported = await waitUntil(() => client.verdicts.length >= records.length, 4_000);
+    assert.equal(reported, true, "every failing candidate reported a verdict");
+    await inbox.push(stopCommandRecord());
+    await running;
+    assert.equal(
+      registry.registered.some((record) => record.source === "p2p-residential"),
+      false,
+      "no rejected candidate was registered",
+    );
+    const byKey = new Map(
+      client.verdicts.map((verdict) => [`${verdict.protocol}:${verdict.host}:${verdict.port}`, verdict]),
+    );
+    assert.equal(byKey.get("socks5:fail.example.test:20001")?.verdict, "error");
+    assert.equal(byKey.get("socks5:fail.example.test:20002")?.verdict, "mismatch");
+    assert.equal(byKey.get("socks5:fail.example.test:20003")?.verdict, "mismatch");
+    assert.equal(byKey.get("socks5:fail.example.test:20004")?.verdict, "banned");
+    assert.equal(byKey.get("socks5:fail.example.test:20005")?.verdict, "mismatch");
+    assert.equal(byKey.get("socks5:fail.example.test:20006")?.verdict, "mismatch");
+    const serialized = JSON.stringify(client.verdicts);
+    for (let index = 1; index <= records.length; index += 1) {
+      const user = `leak-user-${index}`;
+      const pass = `leak-pass-${index}`;
+      assert.equal(serialized.includes(user), false);
+      assert.equal(serialized.includes(pass), false);
+      assert.equal(logs.join("\n").includes(user), false);
+      assert.equal(logs.join("\n").includes(pass), false);
+    }
+  } finally {
+    await relay.close();
+  }
+});
+
+test("stopping the Slot aborts an in-flight exit-fill pass and ends held P2P Exits", async () => {
+  const relay = await refillRelay();
+  const registry = new RecordingRegistry();
+  const inbox = new CommandInbox();
+  const logs: string[] = [];
+  const records = [
+    exitFillRecord("socks5", "pass.example.test", 21_001, {
+      username: "stop-user-pass",
+      password: "stop-pass-pass",
+    }),
+    exitFillRecord("http", "slow.example.test", 21_002, {
+      username: "stop-user-slow",
+      password: "stop-pass-slow",
+    }),
+  ];
+  const client = exitFillClient(records);
+  let slowStarted = false;
+  let slowAborted = false;
+  let heldIdentity = "p2p:socks5:pass.example.test:21001";
+  const echo: ExitFillEchoFn = async ({ candidate, signal }) => {
+    if (candidate.proxy.port === 21_002) {
+      slowStarted = true;
+      await new Promise<void>((resolve) => {
+        if (signal?.aborted === true) {
+          slowAborted = true;
+          resolve();
+          return;
+        }
+        signal?.addEventListener(
+          "abort",
+          () => {
+            slowAborted = true;
+            resolve();
+          },
+          { once: true },
+        );
+      });
+      return { kind: "ok", ip: "198.51.100.221", country: "US" };
+    }
+    return { kind: "ok", ip: "198.51.100.220", country: "US" };
+  };
+  try {
+    const running = runSlot({
+      ...options(relay, {
+        holdMinutes: 0.1,
+        tickMs: 5,
+        exitFillPool: client.client,
+        exitFillEcho: echo,
+        exitFillLookup: lookupUsConsumer,
+        inbox,
+        log: (line) => logs.push(line),
+      }),
+      slot: "local",
+      registry,
+    });
+    const registered = await waitUntil(
+      () =>
+        registry.registered.some((record) => record.source === "p2p-residential") && slowStarted,
+      4_000,
+    );
+    assert.equal(registered, true, "one candidate registered while the second probe is in flight");
+    const heldRecord = registry.registered.find((record) => record.source === "p2p-residential");
+    assert.ok(heldRecord !== undefined);
+    heldIdentity = `p2p:${heldRecord.protocol}:${heldRecord.host}:${heldRecord.port}`;
+    const stopped = inbox.push(stopCommandRecord());
+    const result = await running;
+    assert.equal(await stopped, "stopped");
+    assert.equal(result.reason, "stop-requested");
+    assert.equal(slowAborted, true, "the in-flight probe was aborted");
+    assert.equal(
+      registry.registered.some(
+        (record) => record.source === "p2p-residential" && record.port === 21_002,
+      ),
+      false,
+      "an aborted probe never registers afterwards",
+    );
+    assert.equal(
+      registry.unregistered.some((entry) => entry.identity === heldIdentity),
+      true,
+      "the held P2P identity was unregistered on stop",
+    );
+    assert.equal(
+      (await registry.list()).some((record) => record.source === "p2p-residential"),
+      false,
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("rotation ends held P2P Exits with their namespaced identity", async () => {
+  const relay = await refillRelay();
+  const registry = new RecordingRegistry();
+  const inbox = new CommandInbox();
+  const client = exitFillClient([
+    exitFillRecord("socks5", "rotate.example.test", 22_001, {
+      username: "rotate-user",
+      password: "rotate-pass",
+    }),
+  ]);
+  try {
+    const result = await runSlot({
+      ...options(relay, {
+        roots: 1,
+        branch: 1,
+        rotateBelow: 1_000,
+        holdMinutes: 0.02,
+        tickMs: 40,
+        bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+        exitFillPool: client.client,
+        exitFillEcho: async () => ({
+          kind: "ok",
+          ip: "198.51.100.230",
+          country: "US",
+        }),
+        exitFillLookup: lookupUsConsumer,
+        inbox,
+        log: () => {},
+      }),
+      slot: "local",
+      registry,
+    });
+    assert.equal(result.reason, "budget-exhausted");
+    assert.equal(result.recycle, true, "rotation asks the workflow for a fresh egress IP");
+    const held = registry.registered.find((record) => record.source === "p2p-residential");
+    assert.ok(held !== undefined, "the qualifying P2P Exit registered before rotation");
+    const identity = `p2p:${held.protocol}:${held.host}:${held.port}`;
+    assert.equal(
+      registry.unregistered.some((entry) => entry.identity === identity),
+      true,
+      "rotation unregistered the held P2P identity",
+    );
+    assert.equal(
+      (await registry.list()).some((record) => record.source === "p2p-residential"),
+      false,
+    );
   } finally {
     await relay.close();
   }

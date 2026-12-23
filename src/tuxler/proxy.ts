@@ -139,7 +139,15 @@ export function formatProxyUrl(proxy: ProxyConfig): string {
   return `${proxy.protocol}://${user}:${pass}@${host}:${proxy.port}`;
 }
 
-function connectTcp(host: string, port: number, timeoutMs: number): Promise<net.Socket> {
+function connectTcp(
+  host: string,
+  port: number,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<net.Socket> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error("connect aborted"));
+  }
   const socket = net.connect({ host, port });
   socket.setNoDelay(true);
   socket.setKeepAlive(true, 15_000);
@@ -149,6 +157,7 @@ function connectTcp(host: string, port: number, timeoutMs: number): Promise<net.
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       socket.off("connect", onConnect);
       socket.off("error", onError);
       if (error !== undefined) {
@@ -160,6 +169,8 @@ function connectTcp(host: string, port: number, timeoutMs: number): Promise<net.
     };
     const onConnect = (): void => finish();
     const onError = (error: Error): void => finish(error);
+    const onAbort = (): void => finish(new Error("connect aborted"));
+    signal?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(
       () => finish(new Error(`connect to ${host}:${port} timed out`)),
       Math.max(1, timeoutMs),
@@ -408,10 +419,21 @@ export async function connectViaProxy(
   proxy: ProxyConfig,
   target: ProxyTarget,
   timeoutMs = PROXY_CONNECT_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<net.Socket> {
   const deadline = Date.now() + Math.max(1, timeoutMs);
-  const socket = await connectTcp(proxy.host, proxy.port, deadline - Date.now());
+  const socket = await connectTcp(
+    proxy.host,
+    proxy.port,
+    deadline - Date.now(),
+    signal,
+  );
   const stream = new HandshakeStream(socket);
+  const onAbort = (): void => {
+    socket.destroy(new Error("connect aborted"));
+  };
+  if (signal?.aborted) onAbort();
+  else signal?.addEventListener("abort", onAbort, { once: true });
   try {
     if (proxy.protocol === "socks5") {
       await socks5Handshake(socket, stream, proxy, target, deadline);
@@ -429,5 +451,7 @@ export async function connectViaProxy(
     throw new Error(
       `proxy ${formatProxyLabel(proxy)} CONNECT ${target.host}:${target.port} failed: ${reason}`,
     );
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
   }
 }

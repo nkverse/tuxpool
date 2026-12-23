@@ -554,7 +554,7 @@ export function selectSweepCandidates(
   return rankSweepCandidates(normalizeFeedValue(feed), limit);
 }
 
-type SweepVerdict =
+export type SweepVerdict =
   | "unbanned"
   | "banned"
   | "spent"
@@ -1022,12 +1022,26 @@ export interface ProxyVerdictReport {
   asnClass: AsnClass | null;
   uptimePct: number | null;
   rttMs: number | null;
+  /** Set when the verdict is about a proxy observed as a P2P Exit candidate. */
+  exitSource?: "p2p-residential" | null;
 }
 
 /** Client seam for the Pool's authenticated proxy memory endpoints. */
 export interface PoolProxyClient {
   fetchCandidates(): Promise<PoolProxyResponse>;
   reportVerdicts(verdicts: readonly ProxyVerdictReport[]): Promise<void>;
+  /** Credentialed US consumer exit-fill candidates, excluding the runner's own egress. */
+  fetchExitFillCandidates?(
+    egressProxyKey: string | null,
+    signal?: AbortSignal,
+  ): Promise<PoolProxyResponse>;
+}
+
+export interface HttpPoolProxyClient extends PoolProxyClient {
+  fetchExitFillCandidates(
+    egressProxyKey: string | null,
+    signal?: AbortSignal,
+  ): Promise<PoolProxyResponse>;
 }
 
 export interface HttpPoolProxyClientOptions {
@@ -1045,14 +1059,23 @@ function safePoolRequestError(error: unknown): string {
 }
 
 /**
- * HTTP client for the Pool's candidate and verdict endpoints. Bearers and
- * proxy credentials never appear in thrown messages or returned summaries.
+ * HTTP client for the Pool's candidate, exit-fill and verdict endpoints. Bearers
+ * and proxy credentials never appear in thrown messages or returned summaries.
  */
-export function httpPoolProxyClient(options: HttpPoolProxyClientOptions): PoolProxyClient {
+export function httpPoolProxyClient(
+  options: HttpPoolProxyClientOptions,
+): HttpPoolProxyClient {
   const base = options.url.replace(/\/+$/, "");
   const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? 10_000;
-  const request = async (path: string, init: RequestInit): Promise<unknown> => {
+  const request = async (
+    path: string,
+    init: RequestInit,
+    externalSignal?: AbortSignal,
+  ): Promise<unknown> => {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const signal =
+      externalSignal === undefined ? timeout : AbortSignal.any([timeout, externalSignal]);
     let response: Response;
     try {
       response = await fetchImpl(`${base}${path}`, {
@@ -1062,7 +1085,7 @@ export function httpPoolProxyClient(options: HttpPoolProxyClientOptions): PoolPr
           accept: "application/json",
           ...(init.body === undefined ? {} : { "content-type": "application/json" }),
         },
-        signal: AbortSignal.timeout(timeoutMs),
+        signal,
       });
     } catch (error) {
       throw new Error(`pool request failed (${safePoolRequestError(error)})`);
@@ -1074,34 +1097,49 @@ export function httpPoolProxyClient(options: HttpPoolProxyClientOptions): PoolPr
       throw new Error("pool request failed (invalid body)");
     }
   };
+  const parseCandidates = (body: unknown): PoolProxyResponse => {
+    if (body === null || typeof body !== "object" || Array.isArray(body)) {
+      throw new Error("pool request failed (invalid body)");
+    }
+    const raw = body as { records?: unknown; cooling?: unknown };
+    const records = Array.isArray(raw.records)
+      ? raw.records.filter(
+          (entry): entry is ProxyCandidateRecord =>
+            entry !== null && typeof entry === "object",
+        )
+      : [];
+    const cooling = Array.isArray(raw.cooling)
+      ? raw.cooling.flatMap((entry) => {
+          if (entry === null || typeof entry !== "object") return [];
+          const value = entry as { key?: unknown; cooldownUntil?: unknown };
+          if (typeof value.key !== "string") return [];
+          return [
+            {
+              key: value.key,
+              cooldownUntil:
+                typeof value.cooldownUntil === "number" ? value.cooldownUntil : 0,
+            },
+          ];
+        })
+      : [];
+    return { records, cooling };
+  };
   return {
     async fetchCandidates() {
-      const body = await request("/v1/proxy-candidates", { method: "GET" });
-      if (body === null || typeof body !== "object" || Array.isArray(body)) {
-        throw new Error("pool request failed (invalid body)");
-      }
-      const raw = body as { records?: unknown; cooling?: unknown };
-      const records = Array.isArray(raw.records)
-        ? raw.records.filter(
-            (entry): entry is ProxyCandidateRecord =>
-              entry !== null && typeof entry === "object",
-          )
-        : [];
-      const cooling = Array.isArray(raw.cooling)
-        ? raw.cooling.flatMap((entry) => {
-            if (entry === null || typeof entry !== "object") return [];
-            const value = entry as { key?: unknown; cooldownUntil?: unknown };
-            if (typeof value.key !== "string") return [];
-            return [
-              {
-                key: value.key,
-                cooldownUntil:
-                  typeof value.cooldownUntil === "number" ? value.cooldownUntil : 0,
-              },
-            ];
-          })
-        : [];
-      return { records, cooling };
+      return parseCandidates(await request("/v1/proxy-candidates", { method: "GET" }));
+    },
+    async fetchExitFillCandidates(egressProxyKey, signal) {
+      const query =
+        egressProxyKey === null || egressProxyKey.trim() === ""
+          ? ""
+          : `?egress=${encodeURIComponent(egressProxyKey.trim())}`;
+      return parseCandidates(
+        await request(
+          `/v1/exit-fill-candidates${query}`,
+          { method: "GET" },
+          signal,
+        ),
+      );
     },
     async reportVerdicts(verdicts) {
       await request("/v1/proxy-verdicts", {
@@ -1112,7 +1150,7 @@ export function httpPoolProxyClient(options: HttpPoolProxyClientOptions): PoolPr
   };
 }
 
-function poolRecordCandidate(record: ProxyCandidateRecord): SweepCandidate {
+export function poolRecordCandidate(record: ProxyCandidateRecord): SweepCandidate {
   const proxy: ProxyConfig = {
     protocol: record.protocol,
     host: record.host,

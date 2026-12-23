@@ -226,3 +226,17 @@ test("the slot workflow probes held exits every 30 seconds", () => {
       "at the ADR's 30-second cadence; the code default stays 60 s",
   );
 });
+
+test("the runner reads and echoes exit-fill budget env overrides and injects the Pool candidate client", () => {
+  const script = readFileSync(join(here, "..", "scripts", "runner.mts"), "utf8");
+  assert.ok(script.includes("EXIT_FILL_TIME_BOX_MS_ENV"));
+  assert.ok(script.includes("EXIT_FILL_CONCURRENCY_ENV"));
+  assert.ok(script.includes("httpPoolProxyClient"));
+  assert.ok(script.includes("exitFillPool"));
+  assert.ok(script.includes("exitFillTimeBoxMs=${"));
+  assert.ok(script.includes("exitFillConcurrency=${"));
+  assert.ok(
+    script.indexOf("runner config:") < script.indexOf("await runSlot("),
+    "the exit-fill budget echo is emitted before the slot starts",
+  );
+});

@@ -21,6 +21,11 @@ import { runSlot } from "../src/runner.ts";
 import { readRunnerSecrets } from "../src/runner-secrets.ts";
 import { formatProxyLabel, readProxyEnv, type ProxyConfig } from "../src/tuxler/proxy.ts";
 import {
+  EXIT_FILL_CONCURRENCY_ENV,
+  EXIT_FILL_TIME_BOX_MS_ENV,
+} from "../src/tuxler/exit-fill.ts";
+import { httpPoolProxyClient } from "../src/tuxler/sweep.ts";
+import {
   GATEWAY_LEASE_SOCKET_CAP_ENV,
   GATEWAY_SWEEP_MS_ENV,
 } from "../src/tuxler/gateway.ts";
@@ -69,6 +74,9 @@ try {
 const poolUrl = process.env.TUXPOOL_POOL_URL ?? "";
 const { poolToken, leaseSecret } = readRunnerSecrets();
 const poolReady = poolUrl !== "" && poolToken !== "";
+const exitFillPool = poolReady
+  ? httpPoolProxyClient({ url: poolUrl, token: poolToken })
+  : undefined;
 const runId = process.env.GITHUB_RUN_ID ?? null;
 const slot = process.env.TUXPOOL_SLOT ?? "local";
 const country = arg("--country", "US");
@@ -183,6 +191,10 @@ function envFlag(name: string): boolean {
 }
 
 const probeIntervalMs = envNumber("EXIT_PROBE_INTERVAL_MS");
+// Exit-fill budget: script-level constants with env overrides like the sweep,
+// never PoolConfig fields. The defaults live in `src/tuxler/exit-fill.ts`.
+const exitFillTimeBoxMs = envNumber(EXIT_FILL_TIME_BOX_MS_ENV);
+const exitFillConcurrency = envNumber(EXIT_FILL_CONCURRENCY_ENV);
 // The Gateway's credential guards: how often an open socket is re-checked, and
 // how many sockets one Lease may hold. Both have library defaults.
 const gatewaySweepMs = envNumber(GATEWAY_SWEEP_MS_ENV);
@@ -222,7 +234,9 @@ log(
     `proxy=${proxy === undefined ? "direct" : formatProxyLabel(proxy)} ` +
     `allowPartiallySpentBucket=${allowPartiallySpentBucket ? "on" : "off"} ` +
     `branchFloor=${Number.isFinite(branchFloor) ? branchFloor : "unset"} ` +
-    `demandDrivenGrowth=${demandDrivenGrowth ? "on" : "off"}`,
+    `demandDrivenGrowth=${demandDrivenGrowth ? "on" : "off"} ` +
+    `exitFillTimeBoxMs=${Number.isFinite(exitFillTimeBoxMs) && exitFillTimeBoxMs > 0 ? exitFillTimeBoxMs : "unset"} ` +
+    `exitFillConcurrency=${Number.isFinite(exitFillConcurrency) && exitFillConcurrency > 0 ? exitFillConcurrency : "unset"}`,
 );
 
 const result = await runSlot({
@@ -234,6 +248,13 @@ const result = await runSlot({
   holdMinutes,
   pacingMs: Number(arg("--pacing", "5000")),
   ...(Number.isFinite(probeIntervalMs) && probeIntervalMs > 0 ? { probeIntervalMs } : {}),
+  ...(exitFillPool === undefined ? {} : { exitFillPool }),
+  ...(Number.isFinite(exitFillTimeBoxMs) && exitFillTimeBoxMs > 0
+    ? { exitFillTimeBoxMs }
+    : {}),
+  ...(Number.isFinite(exitFillConcurrency) && exitFillConcurrency > 0
+    ? { exitFillConcurrency }
+    : {}),
   ...(Number.isFinite(gatewaySweepMs) && gatewaySweepMs > 0 ? { gatewaySweepMs } : {}),
   ...(Number.isFinite(gatewayLeaseSocketCap) ? { gatewayLeaseSocketCap } : {}),
   ...(Number.isFinite(saturationStrikes) && saturationStrikes > 0 ? { saturationStrikes } : {}),
