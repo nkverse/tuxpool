@@ -4,12 +4,18 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** claimed
+**Status:** resolved
 
 **Checks:** `npm test`, `npm run verify:worker`, `npm run e2e:browser`, Astryx doctor on built Cockpit output
 
-- [ ] A fresh config and a legacy stored config load auto-spawn enabled true, maximum total slots 8, and tunnel cap 32; out-of-range values are refused with the field's exact range message; `TUXPOOL_AUTO_SPAWN_ENABLED`, `TUXPOOL_AUTO_SPAWN_MAX_SLOTS` and `TUXPOOL_VPN_TUNNEL_CAP` override the config, and effective values plus their source appear in snapshot and runner inputs.
-- [ ] Dispatch passes the effective tunnel cap to the slot workflow, and the default pool can run 8 concurrent slots under the configured total ceiling while declared slot inventory still refuses above the existing slot limit.
-- [ ] Ordinary Tuxler-driven dispatches still observe the existing demand, fresh-yield and runner-minutes gates under the new ceiling.
-- [ ] Config Destination exposes `config-default-auto-spawn-enabled`, `config-default-max-total-slots` and `config-default-vpn-tunnel-cap`, saves valid edits, and shows validation feedback for invalid values.
-- [ ] The named checks pass: `npm test`, `npm run verify:worker`, `npm run e2e:browser`, and Astryx doctor on the built Cockpit output.
+- [x] A fresh config and a legacy stored config load auto-spawn enabled true, maximum total slots 8, and tunnel cap 32; out-of-range values are refused with the field's exact range message; `TUXPOOL_AUTO_SPAWN_ENABLED`, `TUXPOOL_AUTO_SPAWN_MAX_SLOTS` and `TUXPOOL_VPN_TUNNEL_CAP` override the config, and effective values plus their source appear in snapshot and runner inputs.
+- [x] Dispatch passes the effective tunnel cap to the slot workflow, and the default pool can run 8 concurrent slots under the configured total ceiling while declared slot inventory still refuses above the existing slot limit.
+- [x] Ordinary Tuxler-driven dispatches still observe the existing demand, fresh-yield and runner-minutes gates under the new ceiling.
+- [x] Config Destination exposes `config-default-auto-spawn-enabled`, `config-default-max-total-slots` and `config-default-vpn-tunnel-cap`, saves valid edits, and shows validation feedback for invalid values.
+- [x] The named checks pass: `npm test`, `npm run verify:worker`, `npm run e2e:browser`, and Astryx doctor on the built Cockpit output.
+
+## Comments
+
+Resolved on branch `vpngate/02-configurable-auto-spawn-ceiling-tunnel-cap` (commit 7fefde87; merged current `vpngate-integration` tip cd2c1abe before resolving).
+
+Checks: `npm test` 1245/1245, `npm run lint`, `npm run check:issues`, `npm run verify:worker` 117 checks, `npm run e2e:browser` (local scenario including the three new Config rows), `npm run web:build`, Astryx doctor on built `web/dist` (26 pass) and source (24 pass).
