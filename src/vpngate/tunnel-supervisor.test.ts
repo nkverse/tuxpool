@@ -140,6 +140,7 @@ function readLog(file: string): LogEntry[] {
 interface HarnessOptions {
   env?: Record<string, string>;
   refuseProxy?: boolean;
+  targetBody?: string;
 }
 
 interface Harness {
@@ -170,7 +171,7 @@ async function setupHarness(options: HarnessOptions = {}): Promise<Harness> {
   const targetServer = http.createServer((request, response) => {
     targetRequests.push(`${request.method ?? "GET"} ${request.url ?? "/"}`);
     response.writeHead(200, { "content-type": "text/plain" });
-    response.end("ok");
+    response.end(options.targetBody ?? "192.0.2.10");
   });
   await new Promise<void>((resolve) => targetServer.listen(0, "127.0.0.1", resolve));
   const targetAddress = targetServer.address();
@@ -547,6 +548,31 @@ test("unavailable install, sudo or tun returns a named skip without failing the 
     assert.equal(supervisor.status().skip?.reason, "tun-unavailable");
   } finally {
     await tunHarness.close();
+  }
+});
+
+test("readiness rejects an echo that answers with a different IP than the node", async () => {
+  const h = await setupHarness({ targetBody: "203.0.113.99" });
+  try {
+    const supervisor = h.makeSupervisor({
+      cap: 2,
+      readinessTimeoutMs: 160,
+      readinessRetryMs: 10,
+      readinessAttemptTimeoutMs: 80,
+    });
+    const result = await supervisor.acquireUsExit(h.node("us1.vpngate.net"));
+    assert.equal(result.status, "failed");
+    if (result.status === "failed") {
+      assert.equal(result.reason, "readiness-timeout");
+      assert.match(result.detail, /203\.0\.113\.99/);
+      assert.match(result.detail, /192\.0\.2\.10/);
+    }
+    assert.equal(supervisor.status().active, 0);
+    const ops = namespaceOps(h.log());
+    assert.deepEqual(ops.del, ops.add);
+    assert.deepEqual(listFiles(h.tempRoot), []);
+  } finally {
+    await h.close();
   }
 });
 

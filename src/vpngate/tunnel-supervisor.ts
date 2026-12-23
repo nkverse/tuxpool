@@ -284,7 +284,7 @@ const SIGNAL_NUMBERS: Record<VpnTunnelSignal, number> = {
   SIGINT: 2,
   SIGTERM: 15,
 };
-const DEFAULT_READINESS_HOST = "1.1.1.1";
+const DEFAULT_READINESS_HOST = "api.ipify.org";
 const DEFAULT_READINESS_PORT = 80;
 const DEFAULT_READINESS_TIMEOUT_MS = 20_000;
 const DEFAULT_READINESS_RETRY_MS = 250;
@@ -1482,6 +1482,7 @@ export class VpnTunnelSupervisor {
         await this.probeReadiness(
           endpoint,
           Math.max(1, Math.min(this.readinessAttemptTimeoutMs, remaining)),
+          record.node.address,
         );
         if (record.childExit !== null) continue;
         return;
@@ -1498,6 +1499,7 @@ export class VpnTunnelSupervisor {
   private async probeReadiness(
     endpoint: VpnTunnelEndpoint,
     timeoutMs: number,
+    expectedIp: string,
   ): Promise<void> {
     const socket = await connectViaProxy(
       { protocol: "socks5", host: endpoint.host, port: endpoint.port },
@@ -1507,6 +1509,7 @@ export class VpnTunnelSupervisor {
     await new Promise<void>((resolve, reject) => {
       let settled = false;
       let timer: NodeJS.Timeout | null = null;
+      let raw = "";
       const cleanup = (): void => {
         if (timer !== null) clearTimeout(timer);
         socket.off("data", onData);
@@ -1529,7 +1532,20 @@ export class VpnTunnelSupervisor {
         reject(error);
       };
       const onData = (chunk: Buffer): void => {
-        if (chunk.length > 0) succeed();
+        raw += chunk.toString("utf8");
+        const split = raw.indexOf("\r\n\r\n");
+        if (split === -1) return;
+        const body = raw.slice(split + 4).trim();
+        if (net.isIP(body) === 0) return;
+        if (body === expectedIp.trim()) {
+          succeed();
+          return;
+        }
+        fail(
+          new Error(
+            `readiness echo returned ${body}, not the VPN Gate node address ${expectedIp}`,
+          ),
+        );
       };
       const onError = (error: Error): void => fail(error);
       const onEnd = (): void => fail(new Error("the readiness target closed without a response"));
