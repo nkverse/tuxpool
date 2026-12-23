@@ -1210,6 +1210,11 @@ export class VpnTunnelSupervisor {
         tempDir,
         "--config",
         configPath,
+        // VPN Gate's generated configs omit redirect-gateway; without it the
+        // namespace default route via the host veth stays in use and the local
+        // SOCKS endpoint would exit on the runner's own IP instead of the node.
+        "--redirect-gateway",
+        "def1",
       ],
       "openvpn",
       record,

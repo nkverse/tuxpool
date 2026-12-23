@@ -356,6 +356,11 @@ test("a configured node starts OpenVPN and microsocks and is ready only after SO
     const configPath = openvpnArgs[openvpnArgs.indexOf("--config") + 1]!;
     assert.ok(configPath.startsWith(h.tempRoot), "the decoded config lives under tempRoot");
     assert.equal(fs.readFileSync(configPath, "utf8"), node.openVpnConfig);
+    assert.ok(
+      openvpnArgs.includes("--redirect-gateway") &&
+        openvpnArgs[openvpnArgs.indexOf("--redirect-gateway") + 1] === "def1",
+      "OpenVPN pushes all namespace traffic through the VPN Gate tunnel",
+    );
 
     const microsocksArgs = microsocks.args ?? [];
     const microsocksHost = microsocksArgs[microsocksArgs.indexOf("-i") + 1]!;
