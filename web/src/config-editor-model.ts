@@ -30,6 +30,7 @@ import {
   RUNNER_MINUTES_RESERVE_MAX,
   VPN_TUNNEL_CAP_MAX,
   VPN_TUNNEL_CAP_MIN,
+  autoSpawnEnabledError,
   type PoolConfig,
   type ProxySettings,
 } from "@tuxpool/protocol";
@@ -214,10 +215,11 @@ export function configWrite(
  * is answered immediately instead of on the round trip.
  */
 export function defaultsError(defaults: DefaultsDraft): string | null {
-  if (typeof defaults.autoSpawnEnabled !== "boolean") {
-    return "defaults.autoSpawnEnabled must be a boolean";
-  }
-  return boundsError("defaults", defaults) ?? spawnCapsError(defaults);
+  return (
+    autoSpawnEnabledError(defaults.autoSpawnEnabled) ??
+    boundsError("defaults", defaults) ??
+    spawnCapsError(defaults)
+  );
 }
 
 export type SlotChange =

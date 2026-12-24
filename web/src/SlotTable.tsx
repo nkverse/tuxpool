@@ -734,6 +734,31 @@ export function SlotTable({
                 {activeRow.onlineUsLabel}
               </Text>
             </MetadataListItem>
+            <MetadataListItem label="Tunnel cap">
+              <Text hasTabularNumbers data-testid="slot-detail-tunnel-cap">
+                {activeRow.tunnelCapLabel}
+              </Text>
+            </MetadataListItem>
+            <MetadataListItem label="Tunnel status">
+              <Text data-testid="slot-detail-tunnel-status">
+                {activeRow.tunnelStatusLabel}
+              </Text>
+            </MetadataListItem>
+            <MetadataListItem label="Tunnel skip">
+              <Text data-testid="slot-detail-tunnel-skip">
+                {activeRow.tunnelSkipLabel}
+              </Text>
+            </MetadataListItem>
+            <MetadataListItem label="Tunnel failure">
+              <Text data-testid="slot-detail-tunnel-failure">
+                {activeRow.tunnelFailureLabel}
+              </Text>
+            </MetadataListItem>
+            <MetadataListItem label="Tunnel cleanup">
+              <Text data-testid="slot-detail-tunnel-cleanup">
+                {activeRow.tunnelCleanupLabel}
+              </Text>
+            </MetadataListItem>
             <MetadataListItem label="Gateway">
               <Text data-testid="slot-detail-gateway">{activeRow.gatewayLabel}</Text>
             </MetadataListItem>

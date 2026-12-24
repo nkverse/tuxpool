@@ -75,6 +75,16 @@ export type SlotRowModel = {
   lastRefreshLabel: string;
   /** Online US VPN Gate nodes from the latest refresh, or `—`. */
   onlineUsLabel: string;
+  /** Effective per-slot VPN tunnel cap, or `—` when none reported. */
+  tunnelCapLabel: string;
+  /** Supervisor tunnel status summary, or `—`. */
+  tunnelStatusLabel: string;
+  /** Named graceful skip reason, or `—`. */
+  tunnelSkipLabel: string;
+  /** Most recent tunnel failure, or `—`. */
+  tunnelFailureLabel: string;
+  /** Last tunnel cleanup result, or `—`. */
+  tunnelCleanupLabel: string;
   /** How long the slot has been in this runtime state. */
   waitedLabel: string;
   /** Time remaining on the published runtime window, or `null` when it has none. */
@@ -174,6 +184,28 @@ export function slotRowModel(
       : `${formatAge(Math.max(0, now - tunnelHealth.lastRefreshAt))} ago`;
   const onlineUsLabel =
     tunnelHealth === null ? NONE : String(tunnelHealth.onlineUsNodes);
+  const tunnelCapLabel =
+    tunnelHealth === null ? NONE : String(tunnelHealth.cap ?? NONE);
+  const tunnelStatus = tunnelHealth?.status ?? null;
+  const tunnelStatusLabel =
+    tunnelStatus === null
+      ? NONE
+      : `${tunnelStatus.stopped ? "stopped" : "running"} · ${tunnelStatus.active} active · ` +
+        `${tunnelStatus.usExits} US exits` +
+        (tunnelStatus.egress === null ? "" : ` · egress ${tunnelStatus.egress.state}`);
+  const tunnelSkip = tunnelHealth?.skip ?? null;
+  const tunnelSkipLabel =
+    tunnelSkip === null ? NONE : `${tunnelSkip.reason}: ${tunnelSkip.detail}`;
+  const tunnelFailure = tunnelHealth?.lastFailure ?? null;
+  const tunnelFailureLabel =
+    tunnelFailure === null
+      ? NONE
+      : `${tunnelFailure.identity} ${tunnelFailure.reason}: ${tunnelFailure.detail}`;
+  const tunnelCleanup = tunnelStatus?.cleanup ?? null;
+  const tunnelCleanupLabel =
+    tunnelCleanup === null
+      ? NONE
+      : `${tunnelCleanup.state}${tunnelCleanup.detail === null ? "" : `: ${tunnelCleanup.detail}`}`;
 
   return {
     slot: slot.slot,
@@ -215,6 +247,11 @@ export function slotRowModel(
     exitTunnelsLabel,
     lastRefreshLabel,
     onlineUsLabel,
+    tunnelCapLabel,
+    tunnelStatusLabel,
+    tunnelSkipLabel,
+    tunnelFailureLabel,
+    tunnelCleanupLabel,
     waitedLabel: formatAge(now - slot.runtimeSince),
     deadlineLabel:
       slot.runtimeDeadlineAt === null

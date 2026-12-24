@@ -503,6 +503,7 @@ test("the package install command gets its own longer timeout", async () => {
       cap: 2,
       commandTimeoutMs: 40,
       installTimeoutMs: 2_000,
+      readinessTimeoutMs: 3_000,
     });
     const result = await supervisor.acquireUsExit(h.node());
     assert.equal(result.status, "ready");
@@ -610,6 +611,46 @@ test("readiness accepts a node exit IP that differs from the listed address", as
     if (result.status !== "ready") return;
     assert.equal(h.targetRequests.length > 0, true);
     assert.equal(supervisor.status().active, 1);
+  } finally {
+    await h.close();
+  }
+});
+
+test("readiness rejects a response on the runner's direct egress IP", async () => {
+  const h = await setupHarness({ targetBody: "203.0.113.50" });
+  try {
+    const supervisor = h.makeSupervisor({
+      cap: 2,
+      directEgressIp: "203.0.113.50",
+      readinessTimeoutMs: 160,
+      readinessRetryMs: 10,
+      readinessAttemptTimeoutMs: 60,
+    });
+    const result = await supervisor.acquireUsExit(h.node("us1.vpngate.net"));
+    assert.equal(result.status, "failed");
+    if (result.status === "failed") {
+      assert.equal(result.reason, "readiness-timeout");
+      assert.match(result.detail, /direct egress IP 203\.0\.113\.50/);
+    }
+    assert.equal(supervisor.status().active, 0);
+    assert.equal(supervisor.status().lastFailure?.identity, "vpngate:us1.vpngate.net");
+  } finally {
+    await h.close();
+  }
+});
+
+test("readiness accepts a node exit IP that differs from the runner direct IP", async () => {
+  const h = await setupHarness({ targetBody: "203.0.113.99" });
+  try {
+    const supervisor = h.makeSupervisor({
+      cap: 2,
+      directEgressIp: async () => "203.0.113.50",
+      readinessTimeoutMs: 400,
+      readinessRetryMs: 10,
+      readinessAttemptTimeoutMs: 80,
+    });
+    const result = await supervisor.acquireUsExit(h.node("us1.vpngate.net"));
+    assert.equal(result.status, "ready");
   } finally {
     await h.close();
   }
@@ -770,6 +811,9 @@ test("cycle-end cleanup stops both children, deletes the namespace and removes t
     assert.equal(status.stopped, true);
     assert.equal(status.active, 0);
     assert.deepEqual(status.tunnels, []);
+    assert.equal(status.cleanup.state, "done");
+    assert.equal(typeof status.cleanup.at, "number");
+    assert.match(status.cleanup.detail ?? "", /stopped 1 tunnel/);
     assert.equal(supervisor.health(result.tunnel.identity), null);
   } finally {
     await h.close();

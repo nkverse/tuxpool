@@ -467,6 +467,26 @@ test("the row formats VPN Gate tunnel health and inventory, with safe defaults",
         activeUsExitTunnels: 3,
         lastRefreshAt: NOW - 90_000,
         onlineUsNodes: 12,
+        cap: 16,
+        usExitCapacity: 15,
+        status: {
+          active: 4,
+          usExits: 3,
+          stopped: false,
+          egress: {
+            identity: "vpngate:egress.opengw.net",
+            state: "ready",
+            detail: null,
+          },
+          cleanup: { state: "done", at: NOW - 5_000, detail: "stopped 1 tunnel(s)" },
+        },
+        skip: null,
+        lastFailure: {
+          identity: "vpngate:dead.opengw.net",
+          reason: "openvpn-exited",
+          detail: "openvpn exited 1",
+          at: NOW - 10_000,
+        },
         stale: false,
       },
     }),
@@ -476,6 +496,14 @@ test("the row formats VPN Gate tunnel health and inventory, with safe defaults",
   assert.equal(row.exitTunnelsLabel, "3");
   assert.equal(row.lastRefreshLabel, "1m ago");
   assert.equal(row.onlineUsLabel, "12");
+  assert.equal(row.tunnelCapLabel, "16");
+  assert.equal(row.tunnelStatusLabel, "running · 4 active · 3 US exits · egress ready");
+  assert.equal(row.tunnelSkipLabel, "—");
+  assert.equal(
+    row.tunnelFailureLabel,
+    "vpngate:dead.opengw.net openvpn-exited: openvpn exited 1",
+  );
+  assert.equal(row.tunnelCleanupLabel, "done: stopped 1 tunnel(s)");
 
   const fallback = slotRowModel(
     slot({
@@ -484,6 +512,11 @@ test("the row formats VPN Gate tunnel health and inventory, with safe defaults",
         activeUsExitTunnels: 0,
         lastRefreshAt: null,
         onlineUsNodes: 0,
+        cap: 32,
+        usExitCapacity: 31,
+        status: null,
+        skip: { reason: "sudo-unavailable", detail: "passwordless sudo is unavailable" },
+        lastFailure: null,
         stale: true,
       },
     }),
@@ -493,12 +526,25 @@ test("the row formats VPN Gate tunnel health and inventory, with safe defaults",
   assert.equal(fallback.exitTunnelsLabel, "0");
   assert.equal(fallback.lastRefreshLabel, "—");
   assert.equal(fallback.onlineUsLabel, "0");
+  assert.equal(fallback.tunnelCapLabel, "32");
+  assert.equal(fallback.tunnelStatusLabel, "—");
+  assert.equal(
+    fallback.tunnelSkipLabel,
+    "sudo-unavailable: passwordless sudo is unavailable",
+  );
+  assert.equal(fallback.tunnelFailureLabel, "—");
+  assert.equal(fallback.tunnelCleanupLabel, "—");
 
   const legacy = slotRowModel(slot({}), NOW);
   assert.equal(legacy.egressNodeLabel, "—");
   assert.equal(legacy.exitTunnelsLabel, "—");
   assert.equal(legacy.lastRefreshLabel, "—");
   assert.equal(legacy.onlineUsLabel, "—");
+  assert.equal(legacy.tunnelCapLabel, "—");
+  assert.equal(legacy.tunnelStatusLabel, "—");
+  assert.equal(legacy.tunnelSkipLabel, "—");
+  assert.equal(legacy.tunnelFailureLabel, "—");
+  assert.equal(legacy.tunnelCleanupLabel, "—");
 });
 
 test("the row marks an auto slot, names its kind and formats the auto-spawn decision", () => {

@@ -13,7 +13,15 @@ import {
   workflowSlotName,
   type PoolConfig,
 } from "./config.ts";
-import type { EffectivePoolDefaults, FreshYieldView, SettingSource } from "./protocol.ts";
+import {
+  MAX_TOTAL_SLOTS_MAX,
+  MAX_TOTAL_SLOTS_MIN,
+  VPN_TUNNEL_CAP_MAX,
+  VPN_TUNNEL_CAP_MIN,
+  type EffectivePoolDefaults,
+  type FreshYieldView,
+  type SettingSource,
+} from "./protocol.ts";
 import {
   decideSpawn,
   effectiveRunnerMinutesReserve,
@@ -157,10 +165,20 @@ function readEffectiveDefaults(value: unknown): EffectivePoolDefaults | undefine
     typeof raw === "boolean" ? raw : null,
   );
   const maxTotalSlots = readEffectiveSetting(record.maxTotalSlots, (raw) =>
-    typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= 50 ? raw : null,
+    typeof raw === "number" &&
+    Number.isInteger(raw) &&
+    raw >= MAX_TOTAL_SLOTS_MIN &&
+    raw <= MAX_TOTAL_SLOTS_MAX
+      ? raw
+      : null,
   );
   const vpnTunnelCap = readEffectiveSetting(record.vpnTunnelCap, (raw) =>
-    typeof raw === "number" && Number.isInteger(raw) && raw >= 2 && raw <= 64 ? raw : null,
+    typeof raw === "number" &&
+    Number.isInteger(raw) &&
+    raw >= VPN_TUNNEL_CAP_MIN &&
+    raw <= VPN_TUNNEL_CAP_MAX
+      ? raw
+      : null,
   );
   if (autoSpawnEnabled === null || maxTotalSlots === null || vpnTunnelCap === null) {
     return undefined;

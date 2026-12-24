@@ -97,23 +97,28 @@ import type {
   RuntimeState,
   ServerMessage,
   SlotActionView,
+  SlotTunnelFailure,
   SlotTunnelHealth,
   SlotTunnelHealthView,
+  SlotTunnelSkip,
+  SlotTunnelStatusSummary,
   SlotView,
   SpawnDecisionView,
   StartParams,
   SupplyReason,
 } from "../pool/protocol.ts";
 import {
+  DEFAULT_VPN_TUNNEL_CAP,
   LEASE_TOKEN_VERSION,
   PROTOCOL_VERSION,
   SNAPSHOT_SCHEMA,
   VPN_GATE_INVENTORY_STALE_MS,
+  VPN_TUNNEL_CAP_MAX,
+  VPN_TUNNEL_CAP_MIN,
   exitIdentity,
   exitProxyKey,
   isExitSource,
   isValidVpngateHost,
-  parseExitIdentity,
   proxyKeyFromExitIdentity,
   isProxyProtocol,
   isRuntimeState,
@@ -3095,7 +3100,12 @@ export class PoolObject implements DurableObject {
         cooldownsUsed: 0,
         spawnDecision: null,
         runnerMinutes: this.poolRunnerMinutesView(now),
-        tunnelHealth: tunnelHealthView(null, 0, now),
+        tunnelHealth: tunnelHealthView(
+          null,
+          0,
+          now,
+          this.effectiveTunnelCap(),
+        ),
         connectedAt: null,
         lastSeen: intent?.updatedAt ?? now,
         runtime,
@@ -3152,7 +3162,12 @@ export class PoolObject implements DurableObject {
       cooldownsUsed: view.cooldownsUsed,
       spawnDecision: view.poolSpawnDecision ?? view.spawnDecision,
       runnerMinutes: this.poolRunnerMinutesView(now, view.runnerMinutes),
-      tunnelHealth: tunnelHealthView(view.tunnelHealth, view.lastSeen, now),
+      tunnelHealth: tunnelHealthView(
+        view.tunnelHealth,
+        view.lastSeen,
+        now,
+        this.effectiveTunnelCap(),
+      ),
       connectedAt: view.connectedAt,
       lastSeen: view.lastSeen,
       runtime: view.runtime,
@@ -3342,8 +3357,13 @@ export class PoolObject implements DurableObject {
     );
   }
 
+  private effectiveTunnelCap(): number {
+    return this.effectiveDefaults().vpnTunnelCap.value;
+  }
+
   /** The seed facts for one declared slot's fresh inventory report. */
   private seedFacts(declaredSlots: readonly string[], now: number): AutoSeedSlotFact[] {
+    const fallbackCap = this.effectiveTunnelCap();
     return declaredSlots.map((slot) => {
       const view = this.state.slots[slot];
       const intent = this.state.desired[slot]?.state ?? "running";
@@ -3354,16 +3374,25 @@ export class PoolObject implements DurableObject {
         tunnelHealth:
           view === undefined || view.tunnelHealth === null
             ? null
-            : tunnelHealthView(view.tunnelHealth, view.lastSeen, now),
+            : tunnelHealthView(view.tunnelHealth, view.lastSeen, now, fallbackCap),
         lastSeen: view?.lastSeen ?? 0,
       };
     });
   }
 
-  private autoSpawnDecision(now: number): AutoSpawnDecisionView {
+  /**
+   * The one auto-spawn plan read by both the published decision and the
+   * reconciler, so the two cannot drift.
+   */
+  private autoSpawnPlan(now: number): {
+    config: PoolConfig;
+    effective: ReturnType<PoolObject["effectiveDefaults"]>;
+    seed: ReturnType<typeof evaluateAutoSeed>;
+    demand: ReturnType<typeof desiredAutoSlots>;
+  } {
     const config = this.config();
     const effective = this.effectiveDefaults();
-    const seed = evaluateAutoSeed(this.seedFacts(config.slots, now), now);
+    const seed = evaluateAutoSeed(this.seedFacts(config.slots, now));
     const demand = desiredAutoSlots({
       autoSpawnEnabled: effective.autoSpawnEnabled.value,
       seedFresh: seed.status === "fresh",
@@ -3376,6 +3405,11 @@ export class PoolObject implements DurableObject {
       vpnTunnelCap: effective.vpnTunnelCap.value,
       maxTotalSlots: effective.maxTotalSlots.value,
     });
+    return { config, effective, seed, demand };
+  }
+
+  private autoSpawnDecision(now: number): AutoSpawnDecisionView {
+    const { config, effective, seed, demand } = this.autoSpawnPlan(now);
     return {
       reason: this.autoSpawnSuppressionReason() ?? demand.reason,
       desiredAutoSlots: demand.desiredAutoSlots,
@@ -3418,21 +3452,7 @@ export class PoolObject implements DurableObject {
     now: number,
     justLost: ReadonlySet<string> = new Set(),
   ): Promise<boolean> {
-    const config = this.config();
-    const effective = this.effectiveDefaults();
-    const seed = evaluateAutoSeed(this.seedFacts(config.slots, now), now);
-    const demand = desiredAutoSlots({
-      autoSpawnEnabled: effective.autoSpawnEnabled.value,
-      seedFresh: seed.status === "fresh",
-      seedReason:
-        seed.status === "missing" || seed.status === "stale" || seed.status === "stopped"
-          ? seed.status
-          : undefined,
-      declaredSlotCount: config.slots.length,
-      onlineUsNodes: seed.onlineUsNodes,
-      vpnTunnelCap: effective.vpnTunnelCap.value,
-      maxTotalSlots: effective.maxTotalSlots.value,
-    });
+    const { config, effective, demand } = this.autoSpawnPlan(now);
 
     const allNames = this.autoSlotNames();
     const retiring: string[] = [];
@@ -4305,6 +4325,99 @@ function readSpawnDecision(value: unknown): SpawnDecisionView | null {
   };
 }
 
+/** VPN Gate tunnel status summary from a report; malformed input is ignored. */
+function readTunnelStatus(value: unknown): SlotTunnelStatusSummary | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const active = readCount(record.active);
+  const usExits = readCount(record.usExits);
+  const cleanupRecord =
+    record.cleanup !== null &&
+    typeof record.cleanup === "object" &&
+    !Array.isArray(record.cleanup)
+      ? (record.cleanup as Record<string, unknown>)
+      : null;
+  const cleanupState = cleanupRecord?.state;
+  if (
+    active === null ||
+    usExits === null ||
+    typeof record.stopped !== "boolean" ||
+    cleanupRecord === null ||
+    (cleanupState !== "idle" &&
+      cleanupState !== "running" &&
+      cleanupState !== "done" &&
+      cleanupState !== "failed")
+  ) {
+    return null;
+  }
+  const cleanupAt =
+    typeof cleanupRecord.at === "number" && Number.isFinite(cleanupRecord.at)
+      ? cleanupRecord.at
+      : null;
+  const cleanupDetail =
+    typeof cleanupRecord.detail === "string" && cleanupRecord.detail.trim() !== ""
+      ? cleanupRecord.detail.trim()
+      : null;
+  let egress: SlotTunnelStatusSummary["egress"] = null;
+  if (record.egress !== null && record.egress !== undefined) {
+    if (typeof record.egress !== "object" || Array.isArray(record.egress)) return null;
+    const rawEgress = record.egress as Record<string, unknown>;
+    if (
+      typeof rawEgress.identity !== "string" ||
+      rawEgress.identity.trim() === "" ||
+      typeof rawEgress.state !== "string" ||
+      rawEgress.state.trim() === ""
+    ) {
+      return null;
+    }
+    egress = {
+      identity: rawEgress.identity.trim(),
+      state: rawEgress.state.trim(),
+      detail:
+        typeof rawEgress.detail === "string" && rawEgress.detail.trim() !== ""
+          ? rawEgress.detail.trim()
+          : null,
+    };
+  }
+  return {
+    active,
+    usExits,
+    stopped: record.stopped,
+    egress,
+    cleanup: { state: cleanupState, at: cleanupAt, detail: cleanupDetail },
+  };
+}
+
+function readTunnelSkip(value: unknown): SlotTunnelSkip | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (typeof record.reason !== "string" || record.reason.trim() === "") return null;
+  if (typeof record.detail !== "string") return null;
+  return { reason: record.reason.trim(), detail: record.detail.trim() };
+}
+
+function readTunnelFailure(value: unknown): SlotTunnelFailure | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.identity !== "string" ||
+    record.identity.trim() === "" ||
+    typeof record.reason !== "string" ||
+    record.reason.trim() === "" ||
+    typeof record.detail !== "string" ||
+    typeof record.at !== "number" ||
+    !Number.isFinite(record.at)
+  ) {
+    return null;
+  }
+  return {
+    identity: record.identity.trim(),
+    reason: record.reason.trim(),
+    detail: record.detail.trim(),
+    at: record.at,
+  };
+}
+
 /** VPN Gate tunnel health and inventory from a report; malformed input is ignored. */
 function readTunnelHealth(value: unknown): SlotTunnelHealth | null {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
@@ -4320,12 +4433,29 @@ function readTunnelHealth(value: unknown): SlotTunnelHealth | null {
     typeof record.lastRefreshAt === "number" && Number.isFinite(record.lastRefreshAt)
       ? record.lastRefreshAt
       : null;
-  return {
+  const health: SlotTunnelHealth = {
     egressNode,
     activeUsExitTunnels,
     lastRefreshAt,
     onlineUsNodes,
   };
+  if (
+    typeof record.cap === "number" &&
+    Number.isInteger(record.cap) &&
+    record.cap >= VPN_TUNNEL_CAP_MIN &&
+    record.cap <= VPN_TUNNEL_CAP_MAX
+  ) {
+    health.cap = record.cap;
+  }
+  const usExitCapacity = readCount(record.usExitCapacity);
+  if (usExitCapacity !== null) health.usExitCapacity = usExitCapacity;
+  const status = readTunnelStatus(record.status);
+  if (status !== null) health.status = status;
+  const skip = readTunnelSkip(record.skip);
+  if (skip !== null) health.skip = skip;
+  const lastFailure = readTunnelFailure(record.lastFailure);
+  if (lastFailure !== null) health.lastFailure = lastFailure;
+  return health;
 }
 
 /** Publish tunnel health with defaults for legacy views and server staleness. */
@@ -4333,6 +4463,7 @@ function tunnelHealthView(
   health: SlotTunnelHealth | null,
   lastSeen: number,
   now: number,
+  fallbackCap: number = DEFAULT_VPN_TUNNEL_CAP,
 ): SlotTunnelHealthView {
   const base: SlotTunnelHealth =
     health ?? {
@@ -4341,13 +4472,22 @@ function tunnelHealthView(
       lastRefreshAt: null,
       onlineUsNodes: 0,
     };
+  const cap = health?.cap ?? fallbackCap;
   const lastRefreshAt = health?.lastRefreshAt ?? null;
   const stale =
     health === null ||
     lastRefreshAt === null ||
     now - lastSeen > VPN_GATE_INVENTORY_STALE_MS ||
     now - lastRefreshAt > VPN_GATE_INVENTORY_STALE_MS;
-  return { ...base, stale };
+  return {
+    ...base,
+    cap,
+    usExitCapacity: health?.usExitCapacity ?? Math.max(1, cap - 1),
+    status: health?.status ?? null,
+    skip: health?.skip ?? null,
+    lastFailure: health?.lastFailure ?? null,
+    stale,
+  };
 }
 
 /** Runner-minutes quota state from a report, kept only when all figures are. */
@@ -4576,9 +4716,7 @@ function readEgressProxyKey(value: unknown): string | null {
   if (trimmed === "") return null;
   const parts = parseProxyKey(trimmed);
   if (parts !== null) return `${parts.protocol}:${parts.host}:${parts.port}`;
-  const parsed = parseExitIdentity(trimmed);
-  if (parsed !== null && parsed.source === "vpngate") return `vpngate:${parsed.host}`;
-  return null;
+  return proxyKeyFromExitIdentity(trimmed);
 }
 
 /** Upper-case a country claim; absent or blank is no claim at all. */

@@ -12,6 +12,7 @@ import {
   noteExitLifetimeDied,
   noteProxyExitBorn,
   noteProxyExitDied,
+  parseMemoryKey,
   parseProxyKey,
   parseProxyVerdict,
   parseProxyVerdictBatch,
@@ -68,6 +69,25 @@ test("parseProxyKey accepts credential-free keys and rejects credentials and mal
   ]) {
     assert.equal(parseProxyKey(key), null, key);
   }
+});
+
+test("parseMemoryKey parses dialable proxy keys and VPN Gate hostname identities canonically", () => {
+  assert.deepEqual(parseMemoryKey("socks5:192.0.2.10:1080"), {
+    key: "socks5:192.0.2.10:1080",
+    protocol: "socks5",
+    host: "192.0.2.10",
+    port: 1080,
+    vpngate: false,
+  });
+  assert.deepEqual(parseMemoryKey("vpngate:public-vpn-1.opengw.net"), {
+    key: "vpngate:public-vpn-1.opengw.net",
+    protocol: "socks5",
+    host: "public-vpn-1.opengw.net",
+    port: 0,
+    vpngate: true,
+  });
+  assert.equal(parseMemoryKey("vpngate:bad host"), null);
+  assert.equal(parseMemoryKey("socks5:user:pass@192.0.2.10:1080"), null);
 });
 
 test("parseProxyVerdict normalizes metadata and skips unknown verdicts or malformed keys", () => {

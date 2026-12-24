@@ -27,8 +27,12 @@ import {
   MAX_TOTAL_SLOTS_MIN,
   VPN_TUNNEL_CAP_MAX,
   VPN_TUNNEL_CAP_MIN,
-  type SettingSource,
 } from "../packages/protocol/src/index.ts";
+import {
+  readEnvBoolean,
+  readEnvInteger,
+  readSettingSource,
+} from "../src/pool/config.ts";
 import { formatProxyLabel, readProxyEnv, type ProxyConfig } from "../src/tuxler/proxy.ts";
 import {
   EXIT_FILL_CONCURRENCY_ENV,
@@ -214,34 +218,6 @@ function envNumber(name: string): number {
   return raw === undefined || raw.trim() === "" ? Number.NaN : Number(raw);
 }
 
-/** A boolean environment flag: only `1` or `true` (case-insensitive) turns it on. */
-function envFlag(name: string): boolean {
-  const raw = (process.env[name] ?? "").trim().toLowerCase();
-  return raw === "1" || raw === "true";
-}
-
-/** A tri-state boolean override; unset, blank and malformed values are undefined. */
-function envOptionalBoolean(name: string): boolean | undefined {
-  const raw = (process.env[name] ?? "").trim().toLowerCase();
-  if (raw === "1" || raw === "true") return true;
-  if (raw === "0" || raw === "false") return false;
-  return undefined;
-}
-
-/** An integer override inside its inclusive range; anything else is undefined. */
-function envBoundedInteger(name: string, min: number, max: number): number | undefined {
-  const raw = (process.env[name] ?? "").trim();
-  if (raw === "") return undefined;
-  const value = Number(raw);
-  return Number.isInteger(value) && value >= min && value <= max ? value : undefined;
-}
-
-/** Provenance metadata passed by the dispatcher, or the local env/default fallback. */
-function settingSource(name: string, fallback: SettingSource): SettingSource {
-  const raw = (process.env[name] ?? "").trim();
-  return raw === "config" || raw === "environment" || raw === "default" ? raw : fallback;
-}
-
 const probeIntervalMs = envNumber("EXIT_PROBE_INTERVAL_MS");
 // Exit-fill budget: script-level constants with env overrides like the sweep,
 // never PoolConfig fields. The defaults live in `src/tuxler/exit-fill.ts`.
@@ -262,38 +238,40 @@ const rotateBelow = envNumber("TUXPOOL_ROTATE_BELOW");
 // Refill pass budget: trees one refill pass may buy, from the pool config.
 const refillBudget = envNumber("TUXPOOL_REFILL_BUDGET");
 // Spent-bucket gate relaxation: off by default, enabled by configuration only.
-const allowPartiallySpentBucket = envFlag("TUXPOOL_ALLOW_PARTIALLY_SPENT_BUCKET");
+const allowPartiallySpentBucket =
+  readEnvBoolean(process.env.TUXPOOL_ALLOW_PARTIALLY_SPENT_BUCKET) === true;
 // Demand-driven acquisition: minimal floor and demand-gated growth, off by
 // default. The floor branch is clamped to 0..1 by the runner.
-const demandDrivenGrowth = envFlag("TUXPOOL_DEMAND_DRIVEN_GROWTH");
+const demandDrivenGrowth =
+  readEnvBoolean(process.env.TUXPOOL_DEMAND_DRIVEN_GROWTH) === true;
 const branchFloor = envNumber("TUXPOOL_BRANCH_FLOOR");
 // Effective pool settings: valid env overrides win; the dispatcher also passes
 // the resolved provenance so a workflow-driven run reports config/default, not
 // the transport env it arrived over.
-const autoSpawnEnabledOverride = envOptionalBoolean("TUXPOOL_AUTO_SPAWN_ENABLED");
+const autoSpawnEnabledOverride = readEnvBoolean(process.env.TUXPOOL_AUTO_SPAWN_ENABLED);
 const autoSpawnEnabled = autoSpawnEnabledOverride ?? DEFAULT_AUTO_SPAWN_ENABLED;
-const autoSpawnEnabledSource = settingSource(
-  "TUXPOOL_AUTO_SPAWN_ENABLED_SOURCE",
+const autoSpawnEnabledSource = readSettingSource(
+  process.env.TUXPOOL_AUTO_SPAWN_ENABLED_SOURCE,
   autoSpawnEnabledOverride === undefined ? "default" : "environment",
 );
-const maxTotalSlotsOverride = envBoundedInteger(
-  "TUXPOOL_AUTO_SPAWN_MAX_SLOTS",
+const maxTotalSlotsOverride = readEnvInteger(
+  process.env.TUXPOOL_AUTO_SPAWN_MAX_SLOTS,
   MAX_TOTAL_SLOTS_MIN,
   MAX_TOTAL_SLOTS_MAX,
 );
 const maxTotalSlots = maxTotalSlotsOverride ?? DEFAULT_MAX_TOTAL_SLOTS;
-const maxTotalSlotsSource = settingSource(
-  "TUXPOOL_AUTO_SPAWN_MAX_SLOTS_SOURCE",
+const maxTotalSlotsSource = readSettingSource(
+  process.env.TUXPOOL_AUTO_SPAWN_MAX_SLOTS_SOURCE,
   maxTotalSlotsOverride === undefined ? "default" : "environment",
 );
-const vpnTunnelCapOverride = envBoundedInteger(
-  "TUXPOOL_VPN_TUNNEL_CAP",
+const vpnTunnelCapOverride = readEnvInteger(
+  process.env.TUXPOOL_VPN_TUNNEL_CAP,
   VPN_TUNNEL_CAP_MIN,
   VPN_TUNNEL_CAP_MAX,
 );
 const vpnTunnelCap = vpnTunnelCapOverride ?? DEFAULT_VPN_TUNNEL_CAP;
-const vpnTunnelCapSource = settingSource(
-  "TUXPOOL_VPN_TUNNEL_CAP_SOURCE",
+const vpnTunnelCapSource = readSettingSource(
+  process.env.TUXPOOL_VPN_TUNNEL_CAP_SOURCE,
   vpnTunnelCapOverride === undefined ? "default" : "environment",
 );
 
@@ -305,6 +283,7 @@ let vpnGateExits: VpnGateExitSource | undefined;
 if (proxy === undefined) {
   const vpnSupervisor = createVpnTunnelSupervisor({
     cap: vpnTunnelCap,
+    directEgressIp: () => fetchOwnEgressIp(),
     log,
   });
   const vpnProvider = new VpnGateProviderClient({ log });

@@ -277,8 +277,12 @@ test("both slot workflows default rollout flags off and forward configured value
 
 test("the runner config echo reports the demand-driven rollout flags", () => {
   const script = readFileSync(join(here, "..", "scripts", "runner.mts"), "utf8");
-  assert.ok(script.includes('envFlag("TUXPOOL_DEMAND_DRIVEN_GROWTH")'));
-  assert.ok(script.includes('envFlag("TUXPOOL_ALLOW_PARTIALLY_SPENT_BUCKET")'));
+  assert.ok(
+    script.includes("readEnvBoolean(process.env.TUXPOOL_DEMAND_DRIVEN_GROWTH)"),
+  );
+  assert.ok(
+    script.includes("readEnvBoolean(process.env.TUXPOOL_ALLOW_PARTIALLY_SPENT_BUCKET)"),
+  );
   assert.ok(script.includes('envNumber("TUXPOOL_BRANCH_FLOOR")'));
 });
 

@@ -56,7 +56,11 @@ import {
   spawnCapBoundsText,
   spawnCapFieldError,
 } from "./config-editor-model.ts";
-import type { PoolConfig, ProxyHealthSummary } from "@tuxpool/protocol";
+import {
+  autoSpawnEnabledError,
+  type PoolConfig,
+  type ProxyHealthSummary,
+} from "@tuxpool/protocol";
 import { REQUEST_TIMED_OUT_REASON, requestErrorText } from "./request-model.ts";
 import { CONFIG_NARROW_QUERY } from "./table-view.ts";
 import { useRequest, type RequestController } from "./use-request.ts";
@@ -296,9 +300,7 @@ export function ConfigEditor({ config, proxyHealth }: ConfigEditorProps) {
       field === "country"
         ? null
         : field === "autoSpawnEnabled"
-          ? typeof draft.autoSpawnEnabled === "boolean"
-            ? null
-            : "defaults.autoSpawnEnabled must be a boolean"
+          ? autoSpawnEnabledError(draft.autoSpawnEnabled)
           : isSpawnCapField(field)
             ? spawnCapFieldError(field, draft[field])
             : boundsError("defaults", { [field]: draft[field] });
