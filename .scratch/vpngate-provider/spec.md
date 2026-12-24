@@ -1,6 +1,6 @@
 # VPN Gate provider for egress and US exits
 
-**Status:** ready-for-agent
+**Status:** implemented
 
 ## Problem Statement
 
