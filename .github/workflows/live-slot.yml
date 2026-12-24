@@ -101,7 +101,7 @@ jobs:
         if: inputs.egressMode == 'vpngate'
         env:
           TUXPOOL_VPN_DEBUG: "1"
-        run: node --import tsx scripts/probe-vpngate-tunnel.mts --nodes 2
+        run: node --import tsx scripts/probe-vpngate-tunnel.mts --nodes 5
 
       - name: Select egress proxy
         if: inputs.egressMode != 'vpngate'
