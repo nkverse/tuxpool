@@ -17,6 +17,12 @@ the files named here; this page says where they live and what not to do.
 - After remote branch deletes, run `git fetch --prune` so local remote
   tracking branches match origin.
 
+## Landing hygiene
+
+- Squash or rename debug and WIP commits before landing. New commits with
+  `debug(...)` or `wip` subjects are rejected by the pre-push hook
+  (`scripts/check-commits.mts`).
+
 ## Deploy
 
 - Follow the deploy sequence in `README.md` under "Checks and deploy", and
@@ -60,9 +66,19 @@ the files named here; this page says where they live and what not to do.
 
 - Never pipe a gate through `tail` or `head`: the pipeline exits with the
   pager's status and hides a failure.
+- Use `npm run gate:all` for the full gate set, run sequentially. Never run
+  gates concurrently in the same checkout; `gate:all` takes a cross-worktree
+  lock.
 - When many agents run in parallel, full `npm test` runs contend. Stagger
   gates where possible, expect timeout flakes, and rerun before treating a
   timeout as a code failure.
+
+## Production quota
+
+- Local workerd gates (`npm test`, `verify:worker`, `e2e:browser`) do not
+  consume Cloudflare Durable Objects quota. `prod:check`, `pool:snapshot`,
+  `pool:command`, production `e2e:browser` mode and deployed `slot.yml`
+  workflows do. Avoid extra production calls during quota pressure.
 
 ## Scenario standards
 

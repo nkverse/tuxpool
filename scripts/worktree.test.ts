@@ -8,7 +8,14 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+} from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -110,6 +117,50 @@ test("an existing worktree only matches when its branch matches", () => {
     const mismatch = runWorktree(repo, ["--ticket", "demo", "--branch", "spec/02-demo"]);
     assert.equal(mismatch.status, 1);
     assert.match(mismatch.stderr, /already a worktree on spec\/01-demo, not spec\/02-demo/);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+function workerPort(stdout: string): number {
+  const match = /worker port\s+(\d+)/.exec(stdout);
+  assert.ok(match, `missing worker port in output:\n${stdout}`);
+  return Number(match[1]);
+}
+
+test("two worktrees get distinct worker ports recorded in the registry", () => {
+  const repo = makeTempRepo();
+  try {
+    const first = runWorktree(repo, ["--ticket", "alpha"]);
+    assert.equal(first.status, 0, first.stderr);
+    const second = runWorktree(repo, ["--ticket", "beta"]);
+    assert.equal(second.status, 0, second.stderr);
+
+    const firstPort = workerPort(first.stdout);
+    const secondPort = workerPort(second.stdout);
+    assert.notEqual(firstPort, secondPort);
+
+    const registryPath = path.join(repo, ".worktrees", ".ports.json");
+    assert.equal(existsSync(registryPath), true);
+    const registry = JSON.parse(readFileSync(registryPath, "utf8")) as Record<string, number>;
+    assert.equal(registry[path.join(repo, ".worktrees", "alpha")], firstPort);
+    assert.equal(registry[path.join(repo, ".worktrees", "beta")], secondPort);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("re-running an existing worktree reuses its recorded worker port", () => {
+  const repo = makeTempRepo();
+  try {
+    const first = runWorktree(repo, ["--ticket", "demo"]);
+    assert.equal(first.status, 0, first.stderr);
+    const port = workerPort(first.stdout);
+
+    const again = runWorktree(repo, ["--ticket", "demo"]);
+    assert.equal(again.status, 0, again.stderr);
+    assert.match(again.stdout, /already exists/);
+    assert.equal(workerPort(again.stdout), port);
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }

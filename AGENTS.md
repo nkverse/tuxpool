@@ -15,6 +15,8 @@ Issue tracker, triage labels and domain docs: see the Agent skills section in th
   Landing, rendering, deploy and rollback recipes: `docs/agents/landing.md`
   and `README.md`. Status commands and their env: `docs/agents/live-runs.md`;
   run `npm run relay:push` only when updating the relay host is in scope.
+- Search `src`, `scripts`, `web/src`, `packages` (or rely on `.ignore`) rather
+  than broad `web` to avoid `node_modules` output.
 - GitHub identity: `nkverse`. Commits use that author, and the repo-local
   `core.sshCommand` selects `~/.ssh/nkverse`; the GitHub MCP and `GITHUB_PAT_TOKEN` need an
   account that can see this repository.
@@ -29,3 +31,4 @@ Issue tracker, triage labels and domain docs: see the Agent skills section in th
 - Counting a Root's children: count live depth-1 exits from the snapshot, never
   `root.children` — `dropNode` (`src/tree.ts`) retains shadow-dropped leaves; see the
   `growOneChild` comment in `src/runner.ts`.
+- VPN Gate provider/API facts and refresh cadence: `docs/vpngate.md`.

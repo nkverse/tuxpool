@@ -21,6 +21,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -35,6 +37,12 @@ jobs:
 
       - name: Install web workspace
         run: npm --prefix web ci
+
+      - name: Commit subjects
+        run: |
+          if git rev-parse --verify --quiet origin/main >/dev/null; then
+            npm run check:commits -- origin/main..HEAD
+          fi
 
       # The suite hung once, swallowing the whole job, so it gets its own cap.
       - name: Unit tests

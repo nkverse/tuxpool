@@ -10,7 +10,15 @@
  * derives a persist directory, prints the next commands and starts nothing.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, unlinkSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:net";
 import path from "node:path";
 
@@ -284,9 +292,69 @@ async function portIsFree(port: number): Promise<boolean> {
   });
 }
 
-async function findFreePort(): Promise<number> {
+/** Read the worktree -> worker port registry, dropping invalid entries. */
+function readPortRegistry(file: string): Record<string, number> {
+  if (!existsSync(file)) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(file, "utf8")) as unknown;
+  } catch (error) {
+    console.warn(
+      `worktree: warning: could not parse ${file}: ${(error as Error).message}; starting a fresh port registry.`,
+    );
+    return {};
+  }
+  if (!isRecord(parsed)) return {};
+  const entries: Record<string, number> = {};
+  for (const [directory, port] of Object.entries(parsed)) {
+    if (typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= PORT_MAX) {
+      entries[path.resolve(directory)] = port;
+    }
+  }
+  return entries;
+}
+
+function writePortRegistry(file: string, entries: Record<string, number>): void {
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, `${JSON.stringify(entries, null, 2)}\n`);
+}
+
+/**
+ * Pick a stable worker port for one worktree. The registry under
+ * `.worktrees/.ports.json` keeps ports distinct across live worktrees even when
+ * none of them is listening, while stale entries for removed directories are
+ * dropped. An existing worktree keeps its recorded port on re-runs, even if its
+ * own worker is already listening on it.
+ */
+async function allocateWorktreePort(
+  worktreesDir: string,
+  directory: string,
+): Promise<number> {
+  const registryPath = path.join(worktreesDir, ".ports.json");
+  const registry = readPortRegistry(registryPath);
+  const live: Record<string, number> = {};
+  for (const [recordedDirectory, port] of Object.entries(registry)) {
+    if (existsSync(recordedDirectory)) live[recordedDirectory] = port;
+  }
+
+  const own = live[directory];
+  if (own !== undefined) {
+    writePortRegistry(registryPath, live);
+    return own;
+  }
+
+  const reserved = new Set<number>();
+  for (const [recordedDirectory, port] of Object.entries(live)) {
+    if (recordedDirectory !== directory) reserved.add(port);
+  }
+
   for (let port = PORT_START; port <= PORT_MAX; port += 1) {
-    if (await portIsFree(port)) return port;
+    if (reserved.has(port)) continue;
+    if (await portIsFree(port)) {
+      live[directory] = port;
+      writePortRegistry(registryPath, live);
+      return port;
+    }
   }
   fail(`no free TCP port on 127.0.0.1 between ${PORT_START} and ${PORT_MAX}.`);
 }
@@ -495,7 +563,7 @@ if (pathExists && registered !== undefined) {
         `Choose another --ticket or --branch, or remove it with \`git worktree remove --force ${directory}\`.`,
     );
   }
-  const port = await findFreePort();
+  const port = await allocateWorktreePort(worktreesDir, directory);
   const persist = persistInfo();
   printReport({
     directory,
@@ -547,8 +615,8 @@ const baseShort = shortCommit(root, baseCommit.stdout.trim());
 
 // --- create ----------------------------------------------------------------
 
-const port = await findFreePort();
 mkdirSync(worktreesDir, { recursive: true });
+const port = await allocateWorktreePort(worktreesDir, directory);
 
 const add = git(["worktree", "add", "-b", branch, directory, base], root);
 if (add.status !== 0) {

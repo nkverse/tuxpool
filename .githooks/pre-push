@@ -12,6 +12,8 @@ if [ -n "$pin" ] && [ -n "$running" ] && [ "$running" != "$pin" ]; then
   fi
 fi
 
+node --import tsx scripts/check-commits.mts --pre-push
+
 npm run lint
 
 # Worker verification against a local workerd/miniflare (edge-check et al.).
