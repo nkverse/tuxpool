@@ -24,9 +24,16 @@ function arg(name: string, fallback: string): string {
   return index === -1 ? fallback : (process.argv[index + 1] ?? fallback);
 }
 
-async function fetchIpThroughTunnel(tunnel: VpnTunnel, timeoutMs = 15_000): Promise<string> {
-  const { address } = await dns.lookup("api.ipify.org", { family: 4 });
-  const socket = await connectViaProxy(tunnel.proxy, { host: address, port: 80 }, timeoutMs);
+async function fetchIpThroughTunnel(
+  tunnel: VpnTunnel,
+  options: { timeoutMs?: number; useTunnelDns?: boolean } = {},
+): Promise<string> {
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  const targetHost =
+    options.useTunnelDns === true
+      ? "api.ipify.org"
+      : (await dns.lookup("api.ipify.org", { family: 4 })).address;
+  const socket = await connectViaProxy(tunnel.proxy, { host: targetHost, port: 80 }, timeoutMs);
   try {
     return await new Promise<string>((resolve, reject) => {
       let body = "";
@@ -109,6 +116,21 @@ try {
         exitCode = 0;
       } else {
         log("vpngate proof: echo answered with the runner direct egress IP; tunnel did not carry the request");
+      }
+      if (throughNode) {
+        try {
+          const dnsIp = await fetchIpThroughTunnel(tunnel, {
+            useTunnelDns: true,
+            timeoutMs: 8_000,
+          });
+          log(`vpngate proof: dns-through-tunnel hostname=api.ipify.org observedIp=${dnsIp}`);
+        } catch (error) {
+          log(
+            `vpngate proof: dns-through-tunnel failed: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        }
       }
     } catch (error) {
       log(

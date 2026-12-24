@@ -1336,6 +1336,21 @@ export class VpnTunnelSupervisor {
         `writing namespace DNS resolver failed: ${describeFailure(write)}`,
       );
     }
+    if (this.debug) {
+      const check = await this.runCommand("sudo", [
+        "-n",
+        "ip",
+        "netns",
+        "exec",
+        namespace,
+        "cat",
+        "/etc/resolv.conf",
+      ]);
+      this.log(
+        `vpngate: namespace ${namespace} resolv.conf check ok=${check.ok} ` +
+          `stdout="${clampDetail(check.stdout)}" stderr="${clampDetail(check.stderr)}"`,
+      );
+    }
   }
 
   private async detectHostInterface(): Promise<string> {
