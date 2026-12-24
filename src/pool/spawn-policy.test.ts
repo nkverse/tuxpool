@@ -13,8 +13,12 @@ import test from "node:test";
 
 import type { FreshYieldView } from "./protocol.ts";
 import {
+  autoSlotName,
   decideSpawn,
   deriveFreshYield,
+  desiredAutoSlots,
+  evaluateAutoSeed,
+  isAutoSlotName,
   derivedRunnerMinutesReserve,
   effectiveRunnerMinutesReserve,
   emptyRunnerMinutesLedger,
@@ -31,7 +35,7 @@ import {
 
 const CONFIG: SpawnPolicyConfig = {
   baselineConcurrentRunners: 2,
-  maxConcurrentRunners: 5,
+  maxConcurrentRunners: 8,
   runnerMinutesCeilingMinutes: 720,
   runnerMinutesReserveMinutes: 55,
 };
@@ -65,7 +69,7 @@ test("zero usable inventory inside the baseline of two is approved", () => {
   assert.equal(decision.reason, "inventory-below-demand");
   assert.equal(decision.concurrentRunners, 0);
   assert.equal(decision.baselineConcurrentRunners, 2);
-  assert.equal(decision.maxConcurrentRunners, 5);
+  assert.equal(decision.maxConcurrentRunners, 8);
   assert.equal(decision.inventory, 0);
   assert.equal(decision.demand, 3);
 });
@@ -111,16 +115,16 @@ test("beyond the baseline, duplicate-prone yield refuses by its own name", () =>
   assert.equal(decision.reason, "duplicate-prone-yield");
 });
 
-test("at the hard maximum of five concurrent runners every spawn is refused", () => {
+test("at the configured ceiling of eight concurrent runners every spawn is refused", () => {
   const decision = decideSpawn(
-    input({ concurrentRunners: 5, inventory: 0, demand: 9, freshYield: healthyYield() }),
+    input({ concurrentRunners: 8, inventory: 0, demand: 9, freshYield: healthyYield() }),
   );
   assert.equal(decision.outcome, "refused");
   assert.equal(decision.reason, "concurrency-cap-reached");
-  assert.equal(decision.maxConcurrentRunners, 5);
+  assert.equal(decision.maxConcurrentRunners, 8);
 });
 
-test("a configured maximum below five caps scaling there", () => {
+test("a configured total slot ceiling below eight caps scaling there", () => {
   const decision = decideSpawn(
     input({
       concurrentRunners: 3,
@@ -195,16 +199,18 @@ test("the backstop never overrides a yield refusal: concurrency and yield stay p
   assert.equal(decision.reason, "yield-too-low");
 });
 
-test("the effective config fills provisional defaults and clamps the maximum to five", () => {
+test("the effective config fills provisional defaults and clamps to the total-slot range", () => {
   const base = { country: "US", roots: 10, branch: 10, holdMinutes: 30, maxCycles: 500 };
   assert.deepEqual(spawnPolicyConfig(base), {
     baselineConcurrentRunners: 2,
-    maxConcurrentRunners: 5,
+    maxConcurrentRunners: 8,
     runnerMinutesCeilingMinutes: 720,
     runnerMinutesReserveMinutes: 55,
   });
-  assert.equal(spawnPolicyConfig({ ...base, maxConcurrentRunners: 9 }).maxConcurrentRunners, 5);
-  assert.deepEqual(spawnPolicyConfig({ ...base, maxConcurrentRunners: 1 }), {
+  assert.equal(spawnPolicyConfig({ ...base, maxTotalSlots: 9 }).maxConcurrentRunners, 9);
+  assert.equal(spawnPolicyConfig({ ...base, maxTotalSlots: 99 }).maxConcurrentRunners, 50);
+  assert.equal(spawnPolicyConfig(base, 12).maxConcurrentRunners, 12);
+  assert.deepEqual(spawnPolicyConfig({ ...base, maxTotalSlots: 1 }), {
     baselineConcurrentRunners: 1,
     maxConcurrentRunners: 1,
     runnerMinutesCeilingMinutes: 720,
@@ -427,4 +433,155 @@ test("inventory above demand refuses a spawn inside the baseline as speculative"
   assert.equal(decision.reason, "speculative-spawn-refused");
   assert.equal(decision.inventory, 4);
   assert.equal(decision.demand, 3);
+});
+
+test("auto slot names follow auto-<n> and do not match declared names or malformed values", () => {
+  assert.equal(isAutoSlotName("auto-0"), true);
+  assert.equal(isAutoSlotName("auto-12"), true);
+  assert.equal(isAutoSlotName("auto-01"), false);
+  assert.equal(isAutoSlotName("slot-0"), false);
+  assert.equal(isAutoSlotName("auto-"), false);
+  assert.equal(autoSlotName(0), "auto-0");
+  assert.equal(autoSlotName(12), "auto-12");
+});
+
+test("desired auto slots use ceil(online US / (tunnel cap - 1)), reserve declared slots even when stopped, clamp and cap", () => {
+  const base = {
+    autoSpawnEnabled: true,
+    seedFresh: true,
+    declaredSlotCount: 2,
+    vpnTunnelCap: 32,
+    maxTotalSlots: 8,
+  };
+  // 62 US nodes fit exactly in two declared slots (31 exits each).
+  assert.deepEqual(desiredAutoSlots({ ...base, onlineUsNodes: 62 }), {
+    desiredTotalSlots: 2,
+    desiredAutoSlots: 0,
+    reason: "auto-spawn-declared-capacity",
+  });
+  // 63 needs a third slot, so one auto slot beyond the two declared.
+  assert.deepEqual(desiredAutoSlots({ ...base, onlineUsNodes: 63 }), {
+    desiredTotalSlots: 3,
+    desiredAutoSlots: 1,
+    reason: "auto-spawn-capacity",
+  });
+  // The ceiling counts declared and auto together: declared 2, max 2 allows none.
+  assert.deepEqual(
+    desiredAutoSlots({ ...base, onlineUsNodes: 200, maxTotalSlots: 2 }),
+    {
+      desiredTotalSlots: 7,
+      desiredAutoSlots: 0,
+      reason: "auto-spawn-ceiling-limited",
+    },
+  );
+  // declared 1, max 3 allows at most two auto slots.
+  assert.deepEqual(
+    desiredAutoSlots({
+      ...base,
+      declaredSlotCount: 1,
+      onlineUsNodes: 300,
+      maxTotalSlots: 3,
+    }),
+    {
+      desiredTotalSlots: 10,
+      desiredAutoSlots: 2,
+      reason: "auto-spawn-ceiling-limited",
+    },
+  );
+  // More declared slots than the ceiling still clamps at zero.
+  assert.equal(
+    desiredAutoSlots({ ...base, onlineUsNodes: 300, maxTotalSlots: 1 }).desiredAutoSlots,
+    0,
+  );
+  assert.equal(
+    desiredAutoSlots({ ...base, onlineUsNodes: 0 }).desiredAutoSlots,
+    0,
+  );
+  assert.equal(
+    desiredAutoSlots({ ...base, seedFresh: false, onlineUsNodes: 300 }).desiredAutoSlots,
+    0,
+  );
+  assert.equal(
+    desiredAutoSlots({ ...base, autoSpawnEnabled: false, onlineUsNodes: 300 }).desiredAutoSlots,
+    0,
+  );
+});
+
+test("auto seed evaluation requires a running declared slot with a fresh VPN Gate report", () => {
+  const freshHealth = {
+    egressNode: "vpngate:egress.opengw.net",
+    activeUsExitTunnels: 1,
+    lastRefreshAt: T0,
+    onlineUsNodes: 63,
+    cap: 32,
+    usExitCapacity: 31,
+    status: null,
+    skip: null,
+    lastFailure: null,
+    stale: false,
+  };
+  const fact = (over: Record<string, unknown> = {}) => ({
+    declared: true,
+    desiredRunning: true,
+    connected: true,
+    tunnelHealth: freshHealth,
+    lastSeen: T0,
+    ...over,
+  });
+  assert.deepEqual(evaluateAutoSeed([fact()]), {
+    status: "fresh",
+    onlineUsNodes: 63,
+  });
+  assert.equal(evaluateAutoSeed([fact({ tunnelHealth: null })]).status, "missing");
+  assert.equal(
+    evaluateAutoSeed([fact({ tunnelHealth: { ...freshHealth, stale: true } })]).status,
+    "stale",
+  );
+  assert.equal(evaluateAutoSeed([fact({ connected: false })]).status, "missing");
+  assert.equal(
+    evaluateAutoSeed([fact({ desiredRunning: false })]).status,
+    "stopped",
+  );
+  assert.equal(
+    evaluateAutoSeed([fact({ declared: false })]).status,
+    "stopped",
+  );
+  assert.equal(
+    evaluateAutoSeed([fact(), fact({ tunnelHealth: { ...freshHealth, onlineUsNodes: 90 } })]).onlineUsNodes,
+    90,
+    "the largest fresh observed inventory wins when several seed slots report",
+  );
+});
+
+test("auto-capacity dispatch bypasses demand and yield but still observes ceiling and minutes", () => {
+  const approved = decideSpawn(
+    input({
+      concurrentRunners: 2,
+      inventory: 10,
+      demand: 0,
+      freshYield: healthyYield({ healthy: false, freshIps: 0, duplicateIps: 5 }),
+      autoCapacity: true,
+    }),
+  );
+  assert.equal(approved.outcome, "approved");
+  assert.equal(approved.reason, "auto-spawn-capacity");
+
+  const ceiling = decideSpawn(
+    input({ concurrentRunners: 8, inventory: 10, demand: 0, autoCapacity: true }),
+  );
+  assert.equal(ceiling.outcome, "refused");
+  assert.equal(ceiling.reason, "concurrency-cap-reached");
+
+  const paced = decideSpawn(
+    input({
+      concurrentRunners: 1,
+      inventory: 10,
+      demand: 0,
+      consumedMinutes: 700,
+      reservedMinutes: 0,
+      autoCapacity: true,
+    }),
+  );
+  assert.equal(paced.outcome, "paced");
+  assert.equal(paced.reason, "runner-minutes-backstop");
 });

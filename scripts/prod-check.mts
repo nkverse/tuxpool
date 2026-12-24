@@ -207,12 +207,12 @@ function validateSnapshotSources(snapshot: Record<string, unknown>): void {
   for (const [index, exit] of exits.entries()) {
     if (!isRecord(exit)) fail("snapshot sources", `exits[${index}] is not an object`);
     if (!isExitSource(exit.source)) {
-      fail("snapshot sources", `exits[${index}].source is not tuxler or p2p-residential`);
+      fail("snapshot sources", `exits[${index}].source is not a known Exit source`);
     }
     if (exit.feed !== undefined && exit.feed !== null && typeof exit.feed !== "string") {
       fail("snapshot sources", `exits[${index}].feed is not a string or null`);
     }
-    if (exit.source === "p2p-residential") {
+    if (exit.source === "p2p-residential" || exit.source === "vpngate") {
       if (!isProxyProtocol(exit.protocol)) {
         fail("snapshot sources", `exits[${index}].protocol is not socks5 or http`);
       }
@@ -225,7 +225,7 @@ function validateSnapshotSources(snapshot: Record<string, unknown>): void {
   for (const [index, lease] of leases.entries()) {
     if (!isRecord(lease)) fail("snapshot sources", `leases[${index}] is not an object`);
     if (!isExitSource(lease.source)) {
-      fail("snapshot sources", `leases[${index}].source is not tuxler or p2p-residential`);
+      fail("snapshot sources", `leases[${index}].source is not a known Exit source`);
     }
     if (lease.feed !== undefined && lease.feed !== null && typeof lease.feed !== "string") {
       fail("snapshot sources", `leases[${index}].feed is not a string or null`);
@@ -268,6 +268,120 @@ function validateSnapshotBySource(snapshot: Record<string, unknown>): void {
         "snapshot lifetime stats",
         `proxyHealth.bySource.${source}.lifetimeSamples is not a non-negative number`,
       );
+    }
+  }
+}
+
+function validateSnapshotSchema10(snapshot: Record<string, unknown>): void {
+  const label = "snapshot schema 10";
+  const config = snapshot.config;
+  if (!isRecord(config)) fail(label, "config is not an object");
+  const defaults = config.defaults;
+  if (!isRecord(defaults)) fail(label, "config.defaults is not an object");
+  if (typeof defaults.autoSpawnEnabled !== "boolean") {
+    fail(label, "config.defaults.autoSpawnEnabled is not a boolean");
+  }
+  if (!Number.isInteger(defaults.maxTotalSlots)) {
+    fail(label, "config.defaults.maxTotalSlots is not an integer");
+  }
+  if (!Number.isInteger(defaults.vpnTunnelCap)) {
+    fail(label, "config.defaults.vpnTunnelCap is not an integer");
+  }
+  if (!Array.isArray(config.slots)) fail(label, "config.slots is not an array");
+
+  const effective = snapshot.effectiveDefaults;
+  if (!isRecord(effective)) fail(label, "effectiveDefaults is not an object");
+  for (const [name, kind] of [
+    ["autoSpawnEnabled", "boolean"],
+    ["maxTotalSlots", "number"],
+    ["vpnTunnelCap", "number"],
+  ] as const) {
+    const setting = effective[name];
+    if (!isRecord(setting)) {
+      fail(label, `effectiveDefaults.${name} is not an object`);
+    }
+    const validValue =
+      kind === "boolean"
+        ? typeof setting.value === "boolean"
+        : typeof setting.value === "number" && Number.isFinite(setting.value);
+    if (!validValue) {
+      fail(label, `effectiveDefaults.${name}.value is not a ${kind}`);
+    }
+    if (
+      setting.source !== "config" &&
+      setting.source !== "environment" &&
+      setting.source !== "default"
+    ) {
+      fail(label, `effectiveDefaults.${name}.source is not config, environment or default`);
+    }
+  }
+
+  const slots = snapshot.slots;
+  if (!Array.isArray(slots)) fail(label, "slots is not an array");
+  const declared = new Set(config.slots.filter((name): name is string => typeof name === "string"));
+  for (const [index, slot] of slots.entries()) {
+    if (!isRecord(slot)) fail(label, `slots[${index}] is not an object`);
+    if (typeof slot.auto !== "boolean") {
+      fail(label, `slots[${index}].auto is not a boolean`);
+    }
+    if (slot.retiring !== undefined && typeof slot.retiring !== "boolean") {
+      fail(label, `slots[${index}].retiring is not a boolean`);
+    }
+    if (slot.auto === true) {
+      if (typeof slot.slot !== "string" || !/^auto-\d+$/.test(slot.slot)) {
+        fail(label, `slots[${index}].slot is not an auto-<n> name`);
+      }
+      if (declared.has(slot.slot)) {
+        fail(label, `slots[${index}] is an auto slot present in config.slots`);
+      }
+    }
+    const health = slot.tunnelHealth;
+    if (!isRecord(health)) {
+      fail(label, `slots[${index}].tunnelHealth is not an object`);
+    }
+    if (health.egressNode !== null && typeof health.egressNode !== "string") {
+      fail(label, `slots[${index}].tunnelHealth.egressNode is not a string or null`);
+    }
+    if (!isNonNegativeNumber(health.activeUsExitTunnels)) {
+      fail(label, `slots[${index}].tunnelHealth.activeUsExitTunnels is not a non-negative number`);
+    }
+    if (health.lastRefreshAt !== null && typeof health.lastRefreshAt !== "number") {
+      fail(label, `slots[${index}].tunnelHealth.lastRefreshAt is not a number or null`);
+    }
+    if (!isNonNegativeNumber(health.onlineUsNodes)) {
+      fail(label, `slots[${index}].tunnelHealth.onlineUsNodes is not a non-negative number`);
+    }
+    if (typeof health.stale !== "boolean") {
+      fail(label, `slots[${index}].tunnelHealth.stale is not a boolean`);
+    }
+    if (
+      typeof health.cap !== "number" ||
+      !Number.isInteger(health.cap) ||
+      health.cap < 2 ||
+      health.cap > 64
+    ) {
+      fail(label, `slots[${index}].tunnelHealth.cap is not an integer between 2 and 64`);
+    }
+    if (!isNonNegativeNumber(health.usExitCapacity)) {
+      fail(label, `slots[${index}].tunnelHealth.usExitCapacity is not a non-negative number`);
+    }
+    if (health.status !== null) {
+      if (!isRecord(health.status)) {
+        fail(label, `slots[${index}].tunnelHealth.status is not an object or null`);
+      } else if (
+        !isNonNegativeNumber(health.status.active) ||
+        !isNonNegativeNumber(health.status.usExits) ||
+        typeof health.status.stopped !== "boolean" ||
+        !isRecord(health.status.cleanup)
+      ) {
+        fail(label, `slots[${index}].tunnelHealth.status is malformed`);
+      }
+    }
+    if (health.skip !== null && !isRecord(health.skip)) {
+      fail(label, `slots[${index}].tunnelHealth.skip is not an object or null`);
+    }
+    if (health.lastFailure !== null && !isRecord(health.lastFailure)) {
+      fail(label, `slots[${index}].tunnelHealth.lastFailure is not an object or null`);
     }
   }
 }
@@ -517,7 +631,9 @@ async function main(): Promise<void> {
   validateSnapshotSources(snapshot);
   ok("Snapshot exits and leases carry valid source labels and feed shapes");
   validateSnapshotBySource(snapshot);
-  ok("Snapshot proxyHealth.bySource covers tuxler and p2p-residential with lifetime stats");
+  ok("Snapshot proxyHealth.bySource covers every Exit source with lifetime stats");
+  validateSnapshotSchema10(snapshot);
+  ok("Snapshot schema 10 carries config defaults, effective settings, auto markers and tunnel health");
   validateSnapshotCredentials(snapshot);
   ok("Snapshot exits and proxyHealth expose no credentials and leases omit password");
 

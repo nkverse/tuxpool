@@ -52,7 +52,31 @@ test("a P2P residential Exit identity is namespaced and omits credentials", () =
   assert.equal(exitIdentity({ ...p2p, protocol: "http" }), "p2p:http:proxy.example.test:1080");
 });
 
-test("parseExitIdentity round-trips Tuxler and P2P identities", () => {
+test("a VPN Gate Exit identity is its hostname and ignores the local tunnel port", () => {
+  const node = record({
+    source: "vpngate",
+    ip: "203.0.113.50",
+    port: 41_001,
+    protocol: "socks5",
+    host: "node1.example.test",
+  });
+  assert.equal(exitIdentity(node), "vpngate:node1.example.test");
+  assert.equal(exitProxyKey(node), "vpngate:node1.example.test");
+  const moved = { ...node, port: 41_002 };
+  assert.equal(exitIdentity(moved), exitIdentity(node));
+  assert.equal(exitProxyKey(moved), exitProxyKey(node));
+  assert.deepEqual(parseExitIdentity("vpngate:node1.example.test"), {
+    source: "vpngate",
+    protocol: null,
+    host: "node1.example.test",
+    port: null,
+  });
+  assert.equal(exitProxyKey({ ...node, host: "bad host" }), null);
+  assert.equal(exitProxyKey({ ...node, host: "user@node1.example.test" }), null);
+  assert.equal(exitProxyKey({ ...node, host: "" }), null);
+});
+
+test("parseExitIdentity round-trips Tuxler, P2P and VPN Gate identities", () => {
   assert.deepEqual(parseExitIdentity("198.51.100.10:31001"), {
     source: "tuxler",
     protocol: null,
@@ -71,6 +95,12 @@ test("parseExitIdentity round-trips Tuxler and P2P identities", () => {
     host: "203.0.113.44",
     port: 8080,
   });
+  assert.deepEqual(parseExitIdentity("vpngate:public-vpn-123.opengw.net"), {
+    source: "vpngate",
+    protocol: null,
+    host: "public-vpn-123.opengw.net",
+    port: null,
+  });
 });
 
 test("parseExitIdentity rejects credentials and malformed identities", () => {
@@ -88,13 +118,18 @@ test("parseExitIdentity rejects credentials and malformed identities", () => {
     "p2p:socks5::1080",
     "p2p:socks5:proxy.example.test:1080/path",
     "p2p:socks4:proxy.example.test:1080",
+    "vpngate:",
+    "vpngate:bad host",
+    "vpngate:user@node.example.test",
+    "vpngate:node.example.test:1080",
+    "vpngate:node.example.test/path",
   ]) {
     assert.equal(parseExitIdentity(identity), null, `${JSON.stringify(identity)} must be rejected`);
   }
 });
 
 test("the canonical Exit source list is exported in display order", () => {
-  assert.deepEqual([...EXIT_SOURCES], ["tuxler", "p2p-residential"]);
+  assert.deepEqual([...EXIT_SOURCES], ["tuxler", "p2p-residential", "vpngate"]);
 });
 
 test("proxy host validation and exitProxyKey use one canonical codec", () => {
@@ -157,8 +192,8 @@ test("ProxyRecordView.source stays the feed attribution field beside exitSource"
   assert.equal(view.exitSource, "tuxler");
 });
 
-test("the snapshot schema is bumped for the source fields", () => {
-  assert.equal(SNAPSHOT_SCHEMA, 9);
+test("the snapshot schema is 10 for the VPN Gate contract", () => {
+  assert.equal(SNAPSHOT_SCHEMA, 10);
 });
 
 test("older proxy health summaries without per-source lifetime evidence still satisfy the contract", () => {
@@ -173,8 +208,32 @@ test("older proxy health summaries without per-source lifetime evidence still sa
     bySource: {
       tuxler: { live: 1, averageLifetimeMs: 5_000, lifetimeSamples: 2 },
       "p2p-residential": { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
+      vpngate: { live: 1, averageLifetimeMs: 9_000, lifetimeSamples: 1 },
     },
   };
   assert.equal(current.bySource?.tuxler?.averageLifetimeMs, 5_000);
   assert.equal(current.bySource?.["p2p-residential"]?.lifetimeSamples, 0);
+  assert.equal(current.bySource?.vpngate?.live, 1);
+});
+
+test("a legacy Exit record without a source keeps its Tuxler ip:port identity", () => {
+  const legacy = {
+    ip: "198.51.100.10",
+    port: 31_001,
+    country: "United States",
+    city: "Ashburn",
+    slot: "slot-0",
+    bucket: "203.0.113.9",
+    live: true,
+    firstSeen: 1,
+    lastSeen: 1,
+  } as ExitRecord;
+  assert.equal(exitIdentity(legacy), "198.51.100.10:31001");
+  assert.equal(exitProxyKey(legacy), null);
+  assert.deepEqual(parseExitIdentity(exitIdentity(legacy)), {
+    source: "tuxler",
+    protocol: null,
+    host: "198.51.100.10",
+    port: 31_001,
+  });
 });

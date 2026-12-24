@@ -10,14 +10,17 @@
  * facts in and store the decision for the cockpit.
  */
 import {
+  DEFAULT_MAX_TOTAL_SLOTS,
   DEFAULT_RUNNER_MINUTES_CEILING,
   DEFAULT_RUNNER_MINUTES_RESERVE,
-  HARD_MAX_CONCURRENT_RUNNERS,
+  MAX_TOTAL_SLOTS_MAX,
+  MAX_TOTAL_SLOTS_MIN,
 } from "./config.ts";
 import type {
   FreshYieldView,
   PoolDefaults,
   RunnerMinutesQuotaView,
+  SlotTunnelHealthView,
   SpawnDecisionView,
   SupplyReason,
 } from "./protocol.ts";
@@ -86,14 +89,135 @@ export interface SpawnPolicyInput {
   holdMinutes?: number;
   /** An already-derived per-dispatch reserve, when the caller computed one. */
   reserveMinutes?: number;
+  /**
+   * Auto-spawn capacity dispatch: bypass the Tuxler demand and fresh-yield
+   * gates, while keeping the total ceiling and the runner-minutes backstop.
+   */
+  autoCapacity?: boolean;
 }
 
-/** Effective caps for a pool document; the maximum can never pass the hard five. */
-export function spawnPolicyConfig(defaults: PoolDefaults): SpawnPolicyConfig {
-  const max = Math.min(
-    HARD_MAX_CONCURRENT_RUNNERS,
-    Math.max(1, defaults.maxConcurrentRunners ?? HARD_MAX_CONCURRENT_RUNNERS),
+/** Whether a slot name is an ephemeral auto slot (`auto-<n>`). */
+export function isAutoSlotName(slot: string): boolean {
+  return /^auto-(?:0|[1-9]\d*)$/.test(slot);
+}
+
+/** Build the canonical ephemeral auto slot name for one index. */
+export function autoSlotName(index: number): string {
+  return `auto-${Math.max(0, Math.trunc(index))}`;
+}
+
+/** Inputs to the auto-spawn capacity formula. */
+export interface AutoSlotDemandInput {
+  autoSpawnEnabled: boolean;
+  seedFresh: boolean;
+  /** Why a non-fresh seed failed: missing (default), stale or stopped. */
+  seedReason?: "missing" | "stale" | "stopped";
+  declaredSlotCount: number;
+  onlineUsNodes: number;
+  vpnTunnelCap: number;
+  maxTotalSlots: number;
+}
+
+/** The computed auto-spawn target with its named reason. */
+export interface AutoSlotDemand {
+  desiredTotalSlots: number;
+  desiredAutoSlots: number;
+  reason: string;
+}
+
+/**
+ * Desired auto capacity: `ceil(online US nodes / (tunnel cap - 1))` total
+ * slots, with every declared slot reserved even when stopped, minus the declared
+ * count, clamped at zero and capped so declared plus auto never exceeds the
+ * configured maximum total slots.
+ */
+export function desiredAutoSlots(input: AutoSlotDemandInput): AutoSlotDemand {
+  const declared = Math.max(0, Math.trunc(input.declaredSlotCount));
+  if (!input.autoSpawnEnabled) {
+    return { desiredTotalSlots: 0, desiredAutoSlots: 0, reason: "auto-spawn-disabled" };
+  }
+  if (!input.seedFresh) {
+    return {
+      desiredTotalSlots: 0,
+      desiredAutoSlots: 0,
+      reason: `auto-spawn-seed-${input.seedReason ?? "missing"}`,
+    };
+  }
+  const capacityPerSlot = Math.max(1, Math.trunc(input.vpnTunnelCap) - 1);
+  const online = Math.max(0, Math.trunc(input.onlineUsNodes));
+  const desiredTotalSlots = Math.ceil(online / capacityPerSlot);
+  const maxTotal = Math.max(0, Math.trunc(input.maxTotalSlots));
+  const autoCeiling = Math.max(0, maxTotal - declared);
+  const wanted = Math.max(0, desiredTotalSlots - declared);
+  const desired = Math.min(wanted, autoCeiling);
+  const reason =
+    wanted === 0
+      ? desiredTotalSlots <= declared
+        ? "auto-spawn-declared-capacity"
+        : "auto-spawn-ceiling-limited"
+      : wanted > autoCeiling
+        ? "auto-spawn-ceiling-limited"
+        : "auto-spawn-capacity";
+  return { desiredTotalSlots, desiredAutoSlots: desired, reason };
+}
+
+/** One declared slot's facts for evaluating whether auto-spawn has a fresh seed. */
+export interface AutoSeedSlotFact {
+  declared: boolean;
+  desiredRunning: boolean;
+  connected: boolean;
+  tunnelHealth: SlotTunnelHealthView | null;
+  lastSeen: number;
+}
+
+export interface AutoSeedEvaluation {
+  status: "fresh" | "missing" | "stale" | "stopped";
+  onlineUsNodes: number;
+}
+
+/**
+ * Whether at least one operator-declared Slot with running intent has
+ * registered and reported a fresh VPN Gate inventory summary. The report and
+ * its list refresh must both be fresh according to the server staleness flag.
+ */
+export function evaluateAutoSeed(
+  facts: readonly AutoSeedSlotFact[],
+): AutoSeedEvaluation {
+  const declared = facts.filter((fact) => fact.declared);
+  const running = declared.filter((fact) => fact.desiredRunning);
+  if (running.length === 0) {
+    return { status: "stopped", onlineUsNodes: 0 };
+  }
+  const fresh = running.filter(
+    (fact) =>
+      fact.connected &&
+      fact.tunnelHealth !== null &&
+      !fact.tunnelHealth.stale &&
+      fact.tunnelHealth.lastRefreshAt !== null,
   );
+  if (fresh.length > 0) {
+    return {
+      status: "fresh",
+      onlineUsNodes: Math.max(...fresh.map((fact) => fact.tunnelHealth?.onlineUsNodes ?? 0)),
+    };
+  }
+  const reportedStale = running.some(
+    (fact) => fact.tunnelHealth !== null && fact.tunnelHealth.stale,
+  );
+  return { status: reportedStale ? "stale" : "missing", onlineUsNodes: 0 };
+}
+
+/**
+ * Effective caps for a pool document. The concurrency ceiling is the configured
+ * total slot ceiling (environment override passed in when present), clamped to
+ * the declared-inventory limit's 1..50 range.
+ */
+export function spawnPolicyConfig(
+  defaults: PoolDefaults,
+  effectiveMaxTotalSlots?: number,
+): SpawnPolicyConfig {
+  const configured = effectiveMaxTotalSlots ?? defaults.maxTotalSlots ?? DEFAULT_MAX_TOTAL_SLOTS;
+  const max = Math.min(MAX_TOTAL_SLOTS_MAX, Math.max(MAX_TOTAL_SLOTS_MIN, configured));
   return {
     baselineConcurrentRunners: Math.min(BASELINE_CONCURRENT_RUNNERS, max),
     maxConcurrentRunners: max,
@@ -318,23 +442,27 @@ export function decideSpawn(input: SpawnPolicyInput): SpawnDecisionView {
   if (input.concurrentRunners >= config.maxConcurrentRunners) {
     return { outcome: "refused", reason: "concurrency-cap-reached", ...base };
   }
-  if (input.inventory > input.demand) {
-    return { outcome: "refused", reason: "speculative-spawn-refused", ...base };
-  }
   let approvalReason: string;
-  if (input.concurrentRunners >= config.baselineConcurrentRunners) {
-    if (!freshYield.healthy) {
-      const duplicateProne =
-        freshYield.duplicateIps > 0 && freshYield.duplicateIps >= freshYield.freshIps;
-      return {
-        outcome: "refused",
-        reason: duplicateProne ? "duplicate-prone-yield" : "yield-too-low",
-        ...base,
-      };
-    }
-    approvalReason = "fresh-yield-healthy";
+  if (input.autoCapacity === true) {
+    approvalReason = "auto-spawn-capacity";
   } else {
-    approvalReason = "inventory-below-demand";
+    if (input.inventory > input.demand) {
+      return { outcome: "refused", reason: "speculative-spawn-refused", ...base };
+    }
+    if (input.concurrentRunners >= config.baselineConcurrentRunners) {
+      if (!freshYield.healthy) {
+        const duplicateProne =
+          freshYield.duplicateIps > 0 && freshYield.duplicateIps >= freshYield.freshIps;
+        return {
+          outcome: "refused",
+          reason: duplicateProne ? "duplicate-prone-yield" : "yield-too-low",
+          ...base,
+        };
+      }
+      approvalReason = "fresh-yield-healthy";
+    } else {
+      approvalReason = "inventory-below-demand";
+    }
   }
 
   // The backstop last: it paces an approved spawn whose new reserve would

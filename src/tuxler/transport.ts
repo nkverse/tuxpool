@@ -14,6 +14,7 @@
  * arrives, so the dialer must not wait for a byte, and a port this session no
  * longer owns is hung up at once. Both facts are encoded in `exitTunnelDialer`.
  */
+import { oneLine as sharedOneLine } from "../oneline.ts";
 import net from "node:net";
 import { Duplex } from "node:stream";
 import { once } from "node:events";
@@ -250,7 +251,7 @@ export interface ExitTunnelOptions {
 
 /** One line, bounded, and never a multi-line surprise from a relay message. */
 function oneLine(text: string): string {
-  return text.replace(/\s+/g, " ").trim().slice(0, 200);
+  return sharedOneLine(text, 200);
 }
 
 const MAX_LOGGED_BYTES = 120;

@@ -459,6 +459,134 @@ test("the row names runner-minutes consumed, reserved, ceiling and headroom", ()
   );
 });
 
+test("the row formats VPN Gate tunnel health and inventory, with safe defaults", () => {
+  const row = slotRowModel(
+    slot({
+      tunnelHealth: {
+        egressNode: "vpngate:egress.opengw.net",
+        activeUsExitTunnels: 3,
+        lastRefreshAt: NOW - 90_000,
+        onlineUsNodes: 12,
+        cap: 16,
+        usExitCapacity: 15,
+        status: {
+          active: 4,
+          usExits: 3,
+          stopped: false,
+          egress: {
+            identity: "vpngate:egress.opengw.net",
+            state: "ready",
+            detail: null,
+          },
+          cleanup: { state: "done", at: NOW - 5_000, detail: "stopped 1 tunnel(s)" },
+        },
+        skip: null,
+        lastFailure: {
+          identity: "vpngate:dead.opengw.net",
+          reason: "openvpn-exited",
+          detail: "openvpn exited 1",
+          at: NOW - 10_000,
+        },
+        stale: false,
+      },
+    }),
+    NOW,
+  );
+  assert.equal(row.egressNodeLabel, "vpngate:egress.opengw.net");
+  assert.equal(row.exitTunnelsLabel, "3");
+  assert.equal(row.lastRefreshLabel, "1m ago");
+  assert.equal(row.onlineUsLabel, "12");
+  assert.equal(row.tunnelCapLabel, "16");
+  assert.equal(row.tunnelStatusLabel, "running · 4 active · 3 US exits · egress ready");
+  assert.equal(row.tunnelSkipLabel, "—");
+  assert.equal(
+    row.tunnelFailureLabel,
+    "vpngate:dead.opengw.net openvpn-exited: openvpn exited 1",
+  );
+  assert.equal(row.tunnelCleanupLabel, "done: stopped 1 tunnel(s)");
+
+  const fallback = slotRowModel(
+    slot({
+      tunnelHealth: {
+        egressNode: "socks5:proxy.example.test:1080",
+        activeUsExitTunnels: 0,
+        lastRefreshAt: null,
+        onlineUsNodes: 0,
+        cap: 32,
+        usExitCapacity: 31,
+        status: null,
+        skip: { reason: "sudo-unavailable", detail: "passwordless sudo is unavailable" },
+        lastFailure: null,
+        stale: true,
+      },
+    }),
+    NOW,
+  );
+  assert.equal(fallback.egressNodeLabel, "socks5:proxy.example.test:1080");
+  assert.equal(fallback.exitTunnelsLabel, "0");
+  assert.equal(fallback.lastRefreshLabel, "—");
+  assert.equal(fallback.onlineUsLabel, "0");
+  assert.equal(fallback.tunnelCapLabel, "32");
+  assert.equal(fallback.tunnelStatusLabel, "—");
+  assert.equal(
+    fallback.tunnelSkipLabel,
+    "sudo-unavailable: passwordless sudo is unavailable",
+  );
+  assert.equal(fallback.tunnelFailureLabel, "—");
+  assert.equal(fallback.tunnelCleanupLabel, "—");
+
+  const legacy = slotRowModel(slot({}), NOW);
+  assert.equal(legacy.egressNodeLabel, "—");
+  assert.equal(legacy.exitTunnelsLabel, "—");
+  assert.equal(legacy.lastRefreshLabel, "—");
+  assert.equal(legacy.onlineUsLabel, "—");
+  assert.equal(legacy.tunnelCapLabel, "—");
+  assert.equal(legacy.tunnelStatusLabel, "—");
+  assert.equal(legacy.tunnelSkipLabel, "—");
+  assert.equal(legacy.tunnelFailureLabel, "—");
+  assert.equal(legacy.tunnelCleanupLabel, "—");
+});
+
+test("the row marks an auto slot, names its kind and formats the auto-spawn decision", () => {
+  const row = slotRowModel(
+    slot({
+      slot: "auto-0",
+      auto: true,
+      spawnDecision: {
+        outcome: "approved",
+        reason: "auto-spawn-capacity",
+        concurrentRunners: 1,
+        inventory: 0,
+        demand: 0,
+      },
+      autoSpawnDecision: {
+        reason: "auto-spawn-capacity",
+        desiredAutoSlots: 2,
+        liveAutoSlots: 1,
+        declaredSlots: 2,
+        onlineUsNodes: 63,
+        maxTotalSlots: 8,
+        tunnelCap: 32,
+      },
+    }),
+    NOW,
+  );
+  assert.equal(row.auto, true);
+  assert.equal(row.kindLabel, "Auto slot");
+  assert.equal(
+    row.spawnDecisionLabel,
+    "approved · auto-spawn-capacity · 1 concurrent · inventory 0 vs demand 0",
+  );
+  assert.equal(
+    row.autoSpawnDecisionLabel,
+    "auto-spawn-capacity · desired 2 auto · 1 live · 2 declared · 63 US nodes · max 8 · cap 32",
+  );
+  const declared = slotRowModel(slot({ slot: "slot-0" }), NOW);
+  assert.equal(declared.auto, false);
+  assert.equal(declared.kindLabel, "Declared slot");
+  assert.equal(declared.autoSpawnDecisionLabel, null);
+});
+
 test("formatAge is compact and never negative", () => {
   assert.equal(formatAge(0), "0s");
   assert.equal(formatAge(45_000), "45s");

@@ -108,10 +108,11 @@ duplicate looks like nothing happening.
   production where a direct bearer read may be refused. The default output prints an
   `Exits by source` table with exit and lease counts and the `proxyHealth.bySource` live
   count, average lifetime (`ms` under one second, `s` above or `no samples`), and lifetime
-  sample count for `tuxler` and `p2p-residential`, then slots (`slot`, `connected`,
-  `leasable`, `gateway`, `runId`) and leases (`id`, `slot`, `source`, `exitIp`,
-  `consumer`, `username`). `--json` prints the raw snapshot body unchanged. The token
-  and cookie are never printed.
+  sample count for `tuxler`, `p2p-residential` and `vpngate`, then slots (`slot`,
+  `connected`, `leasable`, `gateway`, `runId`) and leases (`id`, `slot`, `source`,
+  `exitIp`, `consumer`, `username`). `--json` prints the raw snapshot body unchanged,
+  including `tunnelHealth`, `effectiveDefaults` and auto slot markers. The token and
+  cookie are never printed.
 - `npm run pool:command -- <action> <slot> [arg]` is the write tool for the same
   authenticated Pool: actions are `start` (optional country or `any`), `stop`, `drain`,
   and `rotate` (optional exit IP). It logs in with `POST /v1/session`, sends
@@ -122,9 +123,10 @@ duplicate looks like nothing happening.
 - Measuring per-source counts and lifetimes during a live run: run `npm run pool:snapshot`
   at the start and end of the hold, or periodically, and record the timestamp with the
   `Exits by source` rows. For raw values, `npm run pool:snapshot -- --json` carries
-  `proxyHealth.bySource.tuxler` and `proxyHealth.bySource["p2p-residential"]` with
-  `live`, `averageLifetimeMs` and `lifetimeSamples`, and `exits[].source` gives exit
-  counts. Report the sample count with the averages; a live count alone is a
+  `proxyHealth.bySource.tuxler`, `proxyHealth.bySource["p2p-residential"]` and
+  `proxyHealth.bySource.vpngate` with `live`, `averageLifetimeMs` and
+  `lifetimeSamples`, and `exits[].source` gives exit counts. Report the sample count
+  with the averages; a live count alone is a
   point-in-time snapshot, not a lifetime comparison.
 - `npm run relay:status -- --routes --metrics --version` reads `RELAY_TOKEN` on the relay host
   and curls the loopback admin listener, so the token never reaches this machine. It takes the
@@ -164,9 +166,10 @@ The api log is `/home/cipherlogs/Repos/AI/cpaa/logs/api.log`.
 
 ## What the run does
 
-- Before the runner step, every cycle runs `Select egress proxy`: `npm run
-  probe:sweep -- --write-env` reads this runner's direct egress IP (ipify/ipwho, no
-  Tuxler credentials), fetches stormsia's free proxy list, tests up to 60 candidates
+- In the manual live-evidence workflow, before the runner step every cycle runs
+  `Select egress proxy`: `npm run probe:sweep -- --write-env` reads this runner's
+  direct egress IP (ipify/ipwho, no Tuxler credentials), fetches stormsia's free
+  proxy list, tests up to 60 candidates
   (six at a time through a concurrent worker pool, three relay-host attempts per
   candidate) with login-only Tuxler sessions (zero Changes), and exports the first
   proxy whose session returns login/account frames + `YOUR_IP` with no
@@ -174,10 +177,11 @@ The api log is `/home/cipherlogs/Repos/AI/cpaa/logs/api.log`.
   runner's direct egress IP, and a fresh bucket on that egress IP
   (`changesUsed === 0`; the runner refuses any bucket with changes already spent,
   so a proxy that already spent its bucket is skipped instead of recycling
-  forever) as `TUXLER_PROXY` in `$GITHUB_ENV`. In production the step also reads
-  the pool snapshot and excludes a running slot's previous bucket egress IP, so a
-  flaky proxy that failed without spending a change is not picked again on the
-  next dispatch. A passing login slower than 30 s is rejected, and the proxy must
+  forever) as `TUXLER_PROXY` in `$GITHUB_ENV`. When run with pool env, the step also
+  reads the pool snapshot and excludes a running slot's previous bucket egress IP
+  and active Lease identities, so a flaky proxy that failed without spending a
+  change is not picked again on the next dispatch. A passing login slower than 30 s
+  is rejected, and the proxy must
   carry three consecutive fresh connections to Tuxler's entry host before it is
   accepted; otherwise the sweep moves to the next candidate.
   Feed `out_ip` is logged for visibility but
@@ -190,11 +194,14 @@ The api log is `/home/cipherlogs/Repos/AI/cpaa/logs/api.log`.
   currently sends no positive `UNBANNED_IP_HOSTING` frame even on residential egress;
   absence of `BANNED_IP_HOSTING` through a short settle window is the login-only pass
   signal, and the slot's own exit probe proves real exit traffic.
-- Production `slot.yml` runs the same `Select egress proxy` sweep before the
-  runner on every dispatch, so each production slot cycle dials Tuxler through a
-  fresh unbanned proxy exported as `TUXLER_PROXY` in `$GITHUB_ENV`; the runner step
-  must not redefine `TUXLER_PROXY` (a step-level env value would override the
-  exported proxy). No manual `TUXLER_PROXY` secret is required.
+- Production `slot.yml` has no separate pre-run `Select egress proxy` step: the
+  runner selects its own egress before Tuxler login on every dispatch. It tries
+  non-US VPN Gate nodes first, then US VPN Gate nodes only when no non-US node
+  passes, then the existing sweep feeds, and cleans up its tunnel supervisor at
+  cycle end. The selected credential-free identity is reported to the Pool for
+  egress exclusion. Manual `probe:sweep` selection keeps its existing behaviour,
+  and an explicit `TUXLER_PROXY` pin is still honoured without runner selection.
+  The live-evidence workflow keeps its manual `Select egress proxy` sweep step.
 - One Slot on `ubuntu-latest`, one real egress Bucket, **no pool connection**: it sets no
   `TUXPOOL_POOL_URL` / `TUXPOOL_POOL_TOKEN`, so there is no shared dedupe, no cockpit channel
   and no production state touched. It also sets none of the Gateway relay settings and no

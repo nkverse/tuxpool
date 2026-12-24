@@ -21,19 +21,25 @@ import {
   defaultPoolConfig,
   migrateLegacyDefaultPoolConfig,
   normalizeProxySettings,
+  resolveEffectiveDefaults,
   validateCountry,
   validatePoolConfig,
   validateStartParams,
   withProxyDefaults,
   withSpawnDefaults,
+  workflowSlotName,
   type PoolConfig,
 } from "../pool/config.ts";
 import {
+  autoSlotName,
   decideSpawn,
   deriveFreshYield,
+  desiredAutoSlots,
   effectiveRunnerMinutesReserve,
   emptyRunnerMinutesLedger,
+  evaluateAutoSeed,
   FRESH_YIELD_WINDOW_MS,
+  isAutoSlotName,
   isSupplyHealthy,
   reconcileRunnerMinutes,
   releaseRunnerMinutes,
@@ -41,6 +47,7 @@ import {
   rollRunnerMinutesLedger,
   runnerMinutesView,
   spawnPolicyConfig,
+  type AutoSeedSlotFact,
   type RootYieldObservation,
   type RunnerMinutesLedger,
 } from "../pool/spawn-policy.ts";
@@ -71,11 +78,13 @@ import {
 } from "@tuxpool/protocol/machines";
 
 import type {
+  AutoSpawnDecisionView,
   ChannelHealthView,
   ClientMessage,
   CommandAction,
   CommandRecord,
   CommandRequest,
+  EffectivePoolDefaults,
   GatewayAddress,
   GatewayNullReason,
   Lease,
@@ -88,19 +97,29 @@ import type {
   RuntimeState,
   ServerMessage,
   SlotActionView,
+  SlotTunnelFailure,
+  SlotTunnelHealth,
+  SlotTunnelHealthView,
+  SlotTunnelSkip,
+  SlotTunnelStatusSummary,
   SlotView,
   SpawnDecisionView,
   StartParams,
   SupplyReason,
 } from "../pool/protocol.ts";
 import {
+  DEFAULT_VPN_TUNNEL_CAP,
   LEASE_TOKEN_VERSION,
   PROTOCOL_VERSION,
   SNAPSHOT_SCHEMA,
+  VPN_GATE_INVENTORY_STALE_MS,
+  VPN_TUNNEL_CAP_MAX,
+  VPN_TUNNEL_CAP_MIN,
   exitIdentity,
   exitProxyKey,
   isExitSource,
-  p2pProxyKeyFromExitIdentity,
+  isValidVpngateHost,
+  proxyKeyFromExitIdentity,
   isProxyProtocol,
   isRuntimeState,
   normaliseDeadlineScale,
@@ -173,12 +192,26 @@ export interface PoolEnv {
   SLOT_AWAITING_TIMEOUT_MS?: string;
   /** Most Leases one consumer may hold at once; default 64, clamped to 1..1000. */
   MAX_CONSUMER_PARALLEL?: string;
+  /** Environment override for auto-spawn enabled; valid boolean wins over config. */
+  TUXPOOL_AUTO_SPAWN_ENABLED?: string;
+  /** Environment override for the total slot ceiling; valid 1..50 wins over config. */
+  TUXPOOL_AUTO_SPAWN_MAX_SLOTS?: string;
+  /** Environment override for the per-slot VPN tunnel cap; valid 2..64 wins over config. */
+  TUXPOOL_VPN_TUNNEL_CAP?: string;
 }
 
 /** What the operator asked for; kept apart from the runtime view so it outlives it. */
 interface DesiredEntry {
   state: "running" | "stopped";
   updatedAt: number;
+}
+
+/** Why auto-spawn is paused after an operator stopped or drained an auto slot. */
+interface AutoSpawnSuppression {
+  reason: "operator-stop" | "operator-drain";
+  /** The auto slot the operator acted on. */
+  slot: string;
+  at: number;
 }
 
 /** The runtime half of a slot; `desired` is derived from intent when read. */
@@ -215,8 +248,12 @@ interface RuntimeSlotView {
   spawnDecision: SpawnDecisionView | null;
   /** Runner-minutes quota state a runner reported; null when none was carried. */
   runnerMinutes: RunnerMinutesQuotaView | null;
+  /** VPN Gate inventory and tunnel health from the latest report; null when none. */
+  tunnelHealth: SlotTunnelHealth | null;
   /** The latest spawn decision the pool itself made for this slot; wins over a reported one. */
   poolSpawnDecision: SpawnDecisionView | null;
+  /** Why this ephemeral auto slot is draining for removal; null unless retiring. */
+  autoRetireReason: string | null;
   connectedAt: number | null;
   lastSeen: number;
   runtime: RuntimeState;
@@ -301,6 +338,8 @@ interface StoredState {
   exitLifetimeRecords: ExitLifetimeRecords;
   /** Slots hard-deleted from inventory: late runners for these are refused. */
   removedSlots: Record<string, number>;
+  /** Operator stop or drain of an auto slot pauses auto-spawn until cleared. */
+  autoSpawnSuppression: AutoSpawnSuppression | null;
 }
 
 interface SocketAttachment {
@@ -383,6 +422,7 @@ const emptyState = (): StoredState => ({
   exitLifetimes: emptyExitLifetimeEvidence(),
   exitLifetimeRecords: emptyExitLifetimeRecords(),
   removedSlots: {},
+  autoSpawnSuppression: null,
 });
 
 /** Hard bound on the recent-IP history; the window prunes by age first. */
@@ -505,6 +545,7 @@ export class PoolObject implements DurableObject {
       exitLifetimes: readExitLifetimeEvidence(stored.exitLifetimes),
       exitLifetimeRecords: readExitLifetimeRecords(stored.exitLifetimeRecords),
       removedSlots: readRemovedSlots(stored.removedSlots),
+      autoSpawnSuppression: readAutoSpawnSuppression(stored.autoSpawnSuppression),
     };
   }
 
@@ -754,18 +795,28 @@ export class PoolObject implements DurableObject {
 
   // --- registry -----------------------------------------------------------
 
-  /** A refresh of the same held P2P Exit by its owning slot may pass role checks. */
-  private isP2pRefresh(record: ExitRecord): boolean {
+  /** A refresh of the same held proxy Exit by its owning slot may pass role checks. */
+  private isProxyExitRefresh(record: ExitRecord): boolean {
     const existing = this.state.exits[recordKey(record)];
-    return (
-      existing !== undefined &&
-      existing.source === "p2p-residential" &&
-      existing.slot === record.slot &&
-      existing.ip === record.ip &&
-      existing.port === record.port &&
-      existing.host === record.host &&
-      existing.protocol === record.protocol
-    );
+    if (
+      existing === undefined ||
+      existing.source !== record.source ||
+      existing.slot !== record.slot ||
+      existing.ip !== record.ip
+    ) {
+      return false;
+    }
+    if (record.source === "p2p-residential") {
+      return (
+        existing.port === record.port &&
+        existing.host === record.host &&
+        existing.protocol === record.protocol
+      );
+    }
+    // A VPN Gate identity is its hostname, so a moved local tunnel port is still
+    // the same node's refresh.
+    if (record.source === "vpngate") return existing.host === record.host;
+    return false;
   }
 
   private async handleRegister(body: unknown): Promise<Response> {
@@ -778,7 +829,10 @@ export class PoolObject implements DurableObject {
     // fact about the slot's request, not a refresh of an existing exit.
     const refusal = countryRefusal(record, this.state.slots[record.slot]?.country ?? null);
     if (refusal !== null) return fail(`register refused: ${refusal}`);
-    if (record.source === "p2p-residential" && !this.isP2pRefresh(record)) {
+    if (
+      (record.source === "p2p-residential" || record.source === "vpngate") &&
+      !this.isProxyExitRefresh(record)
+    ) {
       const proxyKey = exitProxyKey(record);
       if (proxyKey !== null) {
         const exclusions = this.proxyRoleExclusions(Date.now());
@@ -927,6 +981,7 @@ export class PoolObject implements DurableObject {
     const configured = new Set(this.config().slots);
     const retention = Math.max(ttl * 2, SLOT_TTL_MS);
     for (const [slot, view] of Object.entries(this.state.slots)) {
+      if (isAutoSlotName(slot)) continue;
       if (now - view.lastSeen <= retention) continue;
       const intent = this.state.desired[slot]?.state ?? "running";
       const orphanRunning = intent === "running" && !configured.has(slot);
@@ -950,7 +1005,7 @@ export class PoolObject implements DurableObject {
     // An orphaned running intent can outlive its view. It would otherwise keep
     // showing as `awaiting-supervisor` forever, so drop it past the same window.
     for (const [slot, entry] of Object.entries(this.state.desired)) {
-      if (configured.has(slot)) continue;
+      if (configured.has(slot) || isAutoSlotName(slot)) continue;
       if (this.state.slots[slot] !== undefined) continue;
       if (entry.state !== "running") continue;
       if (now - entry.updatedAt <= retention) continue;
@@ -982,10 +1037,19 @@ export class PoolObject implements DurableObject {
     if (stored === null) return defaultPoolConfig(0);
     return {
       slots: [...stored.slots],
-      defaults: { ...stored.defaults },
+      defaults: withSpawnDefaults(stored.defaults),
       proxies: normalizeProxySettings(stored.proxies),
       updatedAt: stored.updatedAt,
     };
+  }
+
+  /**
+   * The effective auto-spawn, total-slot and tunnel-cap settings with their
+   * source. Resolution reads the raw stored config so a legacy document that
+   * never carried a field still reports the default source.
+   */
+  effectiveDefaults(): EffectivePoolDefaults {
+    return resolveEffectiveDefaults(this.state.config, this.env);
   }
 
   /** Prioritized proxy records for the authenticated sweep, credentials included. */
@@ -997,7 +1061,7 @@ export class PoolObject implements DurableObject {
         this.state.proxies,
         settings,
         now,
-        this.activeLeasedP2pProxyKeys(now),
+        this.activeLeasedProxyKeys(now),
       ),
     );
   }
@@ -1015,12 +1079,12 @@ export class PoolObject implements DurableObject {
     return keys;
   }
 
-  /** Credential-free proxy keys under an active P2P consumer Lease. */
-  private activeLeasedP2pProxyKeys(now: number): Set<string> {
+  /** Credential-free proxy keys under an active P2P or VPN Gate consumer Lease. */
+  private activeLeasedProxyKeys(now: number): Set<string> {
     const keys = new Set<string>();
     for (const lease of this.state.leases) {
       if (lease.expiresAt <= now) continue;
-      const key = p2pProxyKeyFromExitIdentity(lease.exit);
+      const key = proxyKeyFromExitIdentity(lease.exit);
       if (key !== null) keys.add(key);
     }
     return keys;
@@ -1033,7 +1097,7 @@ export class PoolObject implements DurableObject {
   } {
     return {
       runningEgress: this.runningEgressProxyKeys(),
-      leased: this.activeLeasedP2pProxyKeys(now),
+      leased: this.activeLeasedProxyKeys(now),
     };
   }
 
@@ -1047,9 +1111,9 @@ export class PoolObject implements DurableObject {
     const excludeKeys = new Set<string>();
     const egressParam = url.searchParams.get("egress");
     if (egressParam !== null && egressParam.trim() !== "") {
-      const parsed = parseProxyKey(egressParam);
-      if (parsed === null) return fail("egress must be a credential-free proxy key");
-      excludeKeys.add(`${parsed.protocol}:${parsed.host}:${parsed.port}`);
+      const key = readEgressProxyKey(egressParam);
+      if (key === null) return fail("egress must be a credential-free proxy key");
+      excludeKeys.add(key);
     } else {
       const slotParam = url.searchParams.get("slot");
       if (slotParam !== null && slotParam.trim() !== "") {
@@ -1105,7 +1169,9 @@ export class PoolObject implements DurableObject {
         branch: input.defaults.branch,
         holdMinutes: input.defaults.holdMinutes,
         maxCycles: input.defaults.maxCycles,
-        maxConcurrentRunners: input.defaults.maxConcurrentRunners,
+        autoSpawnEnabled: input.defaults.autoSpawnEnabled,
+        maxTotalSlots: input.defaults.maxTotalSlots,
+        vpnTunnelCap: input.defaults.vpnTunnelCap,
         runnerMinutesCeilingMinutes: input.defaults.runnerMinutesCeilingMinutes,
         runnerMinutesReserveMinutes: input.defaults.runnerMinutesReserveMinutes,
         refillBudget: input.defaults.refillBudget,
@@ -1153,6 +1219,17 @@ export class PoolObject implements DurableObject {
         });
       }
     }
+    const previousEffective = this.effectiveDefaults();
+    const nextEffective = resolveEffectiveDefaults(next, this.env);
+    if (
+      this.state.autoSpawnSuppression !== null &&
+      (previousEffective.autoSpawnEnabled.value !== nextEffective.autoSpawnEnabled.value ||
+        previousEffective.maxTotalSlots.value !== nextEffective.maxTotalSlots.value)
+    ) {
+      // Toggling auto-spawn or changing the ceiling is the operator's explicit
+      // resume signal: clear the stop/drain suppression and reconcile again.
+      this.state.autoSpawnSuppression = null;
+    }
     this.state.config = next;
 
     for (const slot of current.slots) {
@@ -1160,6 +1237,7 @@ export class PoolObject implements DurableObject {
       await this.removeSlotEverywhere(slot, issuedBy, now);
     }
     await this.cleanupStaleSlots(issuedBy, now);
+    await this.reconcileAutoSlots(now);
 
     await this.persist();
     this.broadcast();
@@ -1192,7 +1270,9 @@ export class PoolObject implements DurableObject {
     if (this.state.config === null) return false;
     const configured = new Set(this.config().slots);
     const stale = this.staleSlotNames(configured).filter(
-      (slot) => issuedBy !== "alarm" || /^slot-[a-z0-9-]{1,24}$/.test(slot),
+      (slot) =>
+        !isAutoSlotName(slot) &&
+        (issuedBy !== "alarm" || /^slot-[a-z0-9-]{1,24}$/.test(slot)),
     );
     for (const slot of stale) {
       await this.removeSlotEverywhere(slot, issuedBy, now);
@@ -1220,6 +1300,19 @@ export class PoolObject implements DurableObject {
       this.recordCommand(command);
       stopCommand = command;
     }
+    await this.hardDeleteSlot(slot, runId, now);
+    return stopCommand;
+  }
+
+  /**
+   * Hard-delete one Slot's Pool state without creating a command. Callers that
+   * need a stop delivered to an attached Runner do so before calling this.
+   */
+  private async hardDeleteSlot(
+    slot: string,
+    runId: string | null,
+    now: number,
+  ): Promise<void> {
     // Tombstone before awaiting the GitHub cancel so a late Runner cannot slip
     // in during the network wait and recreate the Slot.
     this.state.removedSlots[slot] = now;
@@ -1234,7 +1327,6 @@ export class PoolObject implements DurableObject {
     delete this.state.desired[slot];
     this.slotActors.delete(slot);
     this.state.spawnLedger = releaseRunnerMinutes(this.state.spawnLedger, slot, now);
-    return stopCommand;
   }
 
   /**
@@ -1442,6 +1534,14 @@ export class PoolObject implements DurableObject {
           this.failCommand(command, decision.reason ?? "stop refused");
           break;
         }
+        const operatorAutoStop = isAutoSlotName(slot) && issuedBy !== "alarm";
+        if (operatorAutoStop) {
+          this.state.autoSpawnSuppression = {
+            reason: "operator-stop",
+            slot,
+            at: now,
+          };
+        }
         if (this.runnerSockets(slot).length === 0) {
           // Nothing to deliver: durable intent already is the ack.
           command.status = "acked";
@@ -1449,6 +1549,12 @@ export class PoolObject implements DurableObject {
           command.ackDeadlineAt = null;
         } else {
           this.deliver(command, now);
+        }
+        if (operatorAutoStop) {
+          // Stopping an ephemeral auto slot removes it, unlike a declared
+          // slot whose stopped intent must persist in inventory.
+          const runId = this.state.slots[slot]?.runId ?? null;
+          await this.hardDeleteSlot(slot, runId, now);
         }
         break;
       }
@@ -1465,6 +1571,24 @@ export class PoolObject implements DurableObject {
           break;
         }
         this.deliver(command, now);
+        if (
+          request.action === "drain" &&
+          command.status !== "failed" &&
+          isAutoSlotName(slot) &&
+          issuedBy !== "alarm"
+        ) {
+          // Operator drain of an auto slot retires it and pauses auto-spawn;
+          // other live auto slots are not touched by the suppression.
+          this.state.autoSpawnSuppression = {
+            reason: "operator-drain",
+            slot,
+            at: now,
+          };
+          const reason = this.autoSpawnSuppressionReason() ?? "auto-spawn-suppressed-operator-drain";
+          const view = this.ensureView(slot, now);
+          view.autoRetireReason = reason;
+          view.poolSpawnDecision = this.autoRetireDecision(reason, slot, now);
+        }
       }
     }
 
@@ -1562,7 +1686,9 @@ export class PoolObject implements DurableObject {
       cooldownsUsed: 0,
       spawnDecision: null,
       runnerMinutes: null,
+      tunnelHealth: null,
       poolSpawnDecision: null,
+      autoRetireReason: null,
       connectedAt: null,
       lastSeen: now,
       runtime: intent === "stopped" ? "stopped" : "awaiting-supervisor",
@@ -1744,7 +1870,8 @@ export class PoolObject implements DurableObject {
     // reserves runner-minutes and reaches GitHub.
     const now = Date.now();
     this.state.spawnLedger = rollRunnerMinutesLedger(this.state.spawnLedger, now);
-    const policy = spawnPolicyConfig(this.config().defaults);
+    const effective = this.effectiveDefaults();
+    const policy = spawnPolicyConfig(this.config().defaults, effective.maxTotalSlots.value);
     // The reserve derives from this dispatch's own hold (build window +
     // hold + setup, floored at the configured reserve), so a long hold
     // reserves what its cycle can burn instead of the fixed default.
@@ -1790,6 +1917,7 @@ export class PoolObject implements DurableObject {
       config: policy,
       holdMinutes: dispatchHoldMinutes,
       reserveMinutes,
+      ...(isAutoSlotName(slot) ? { autoCapacity: true } : {}),
     });
     this.ensureView(slot, now).poolSpawnDecision = decision;
     if (decision.outcome !== "approved") {
@@ -1807,6 +1935,7 @@ export class PoolObject implements DurableObject {
       command.arg,
       command.params,
       this.config().defaults,
+      effective,
     );
     const apiBase = (this.env.GITHUB_API_BASE ?? "https://api.github.com").replace(/\/+$/, "");
     try {
@@ -1957,7 +2086,7 @@ export class PoolObject implements DurableObject {
         console.error(`slot-cancel-failed slot=${slot}: invalid run lookup body`);
         return;
       }
-      const workflowSlot = slot.replace(/^slot-/, "");
+      const workflowSlot = workflowSlotName(slot);
       const matching: string[] = [];
       for (const raw of parsed.workflow_runs) {
         if (raw === null || typeof raw !== "object") continue;
@@ -2274,10 +2403,13 @@ export class PoolObject implements DurableObject {
           view.uniqueIps = 0;
           view.egressProxyKey = null;
           view.lastSeen = now;
-          // P2P Exits are Slot-held: a lost Runner socket ends them with the
-          // Slot, and their Leases are lost below as `slot-gone`.
+          // P2P and VPN Gate Exits are Slot-held: a lost Runner socket ends them
+          // with the Slot, and their Leases are lost below as `slot-gone`.
           for (const [key, record] of Object.entries(this.state.exits)) {
-            if (record.slot !== attachment.slot || record.source !== "p2p-residential") {
+            if (
+              record.slot !== attachment.slot ||
+              (record.source !== "p2p-residential" && record.source !== "vpngate")
+            ) {
               continue;
             }
             delete this.state.exits[key];
@@ -2686,6 +2818,7 @@ export class PoolObject implements DurableObject {
     if (!isEffectivelyLive(record, now)) return false;
     const view = this.state.slots[record.slot];
     if (view === undefined || view.gateway === null) return false;
+    if (view.autoRetireReason !== null) return false;
     if (this.runnerSockets(record.slot).length === 0) return false;
     const proxyKey = exitProxyKey(record);
     if (proxyKey !== null && this.runningEgressProxyKeys().has(proxyKey)) return false;
@@ -2747,6 +2880,9 @@ export class PoolObject implements DurableObject {
         : 0;
     view.spawnDecision = readSpawnDecision(report.spawnDecision);
     view.runnerMinutes = readRunnerMinutes(report.runnerMinutes);
+    // Tunnel health supersedes on every report; an older runner omitting it
+    // clears any previous inventory so it cannot be mistaken for fresh.
+    view.tunnelHealth = readTunnelHealth(report.tunnelHealth);
     // A Runner's selected-proxy outcome is additive: older reports omit it and
     // malformed keys or unknown outcomes are ignored without failing the report.
     if (typeof report.proxyKey === "string" && typeof report.proxyOutcome === "string") {
@@ -2844,8 +2980,9 @@ export class PoolObject implements DurableObject {
       ...Object.keys(this.state.desired),
       ...this.config().slots,
     ]);
+    const autoDecision = this.autoSpawnDecision(now);
     const slots = [...names]
-      .map((slot) => this.slotView(slot, now))
+      .map((slot) => this.slotView(slot, now, autoDecision))
       .sort((a, b) => a.slot.localeCompare(b.slot));
     const connected = slots.filter((slot) => slot.connected);
     const leases = this.state.leases
@@ -2886,6 +3023,7 @@ export class PoolObject implements DurableObject {
       },
       commands: this.state.commands.map(toWireCommand),
       config: this.config(),
+      effectiveDefaults: this.effectiveDefaults(),
       proxyHealth: proxyHealthSummary(
         this.state.proxies,
         normalizeProxySettings(this.config().proxies),
@@ -2926,7 +3064,11 @@ export class PoolObject implements DurableObject {
   }
 
   /** A runtime view, or an intent-only slot when no runner has reported yet. */
-  private slotView(slot: string, now: number): SlotView {
+  private slotView(
+    slot: string,
+    now: number,
+    autoSpawnDecision: AutoSpawnDecisionView | null = null,
+  ): SlotView {
     const intent = this.state.desired[slot];
     const desired = intent?.state ?? "running";
     const view = this.state.slots[slot];
@@ -2936,6 +3078,9 @@ export class PoolObject implements DurableObject {
       const presentation = runtimePresentation(runtime);
       return {
         slot,
+        auto: isAutoSlotName(slot),
+        retiring: false,
+        autoSpawnDecision,
         desired,
         bucket: null,
         egressProxyKey: null,
@@ -2955,6 +3100,12 @@ export class PoolObject implements DurableObject {
         cooldownsUsed: 0,
         spawnDecision: null,
         runnerMinutes: this.poolRunnerMinutesView(now),
+        tunnelHealth: tunnelHealthView(
+          null,
+          0,
+          now,
+          this.effectiveTunnelCap(),
+        ),
         connectedAt: null,
         lastSeen: intent?.updatedAt ?? now,
         runtime,
@@ -2989,6 +3140,9 @@ export class PoolObject implements DurableObject {
         : { ...view.channel, status: "disconnected", retrying: false, nextRetryAt: null };
     return {
       slot: view.slot,
+      auto: isAutoSlotName(view.slot),
+      retiring: view.autoRetireReason !== null,
+      autoSpawnDecision,
       desired,
       bucket: view.bucket,
       egressProxyKey: view.egressProxyKey,
@@ -3008,6 +3162,12 @@ export class PoolObject implements DurableObject {
       cooldownsUsed: view.cooldownsUsed,
       spawnDecision: view.poolSpawnDecision ?? view.spawnDecision,
       runnerMinutes: this.poolRunnerMinutesView(now, view.runnerMinutes),
+      tunnelHealth: tunnelHealthView(
+        view.tunnelHealth,
+        view.lastSeen,
+        now,
+        this.effectiveTunnelCap(),
+      ),
       connectedAt: view.connectedAt,
       lastSeen: view.lastSeen,
       runtime: view.runtime,
@@ -3147,6 +3307,275 @@ export class PoolObject implements DurableObject {
     }
   }
 
+  // --- auto slots ---------------------------------------------------------
+
+  /** The named suppression reason in force, or null when auto-spawn is not paused. */
+  private autoSpawnSuppressionReason(): string | null {
+    const suppression = this.state.autoSpawnSuppression;
+    if (suppression === null) return null;
+    if (!this.effectiveDefaults().autoSpawnEnabled.value) return null;
+    return `auto-spawn-suppressed-${suppression.reason}`;
+  }
+
+  /** Every auto slot name currently held in runtime or intent state. */
+  private autoSlotNames(): string[] {
+    const names = new Set<string>();
+    for (const slot of Object.keys(this.state.slots)) {
+      if (isAutoSlotName(slot)) names.add(slot);
+    }
+    for (const slot of Object.keys(this.state.desired)) {
+      if (isAutoSlotName(slot)) names.add(slot);
+    }
+    for (const slot of this.slotActors.keys()) {
+      if (isAutoSlotName(slot)) names.add(slot);
+    }
+    return [...names].sort((left, right) => {
+      const leftIndex = Number(left.slice("auto-".length));
+      const rightIndex = Number(right.slice("auto-".length));
+      return leftIndex - rightIndex || left.localeCompare(right);
+    });
+  }
+
+  /** The next free auto slot name, reusing a removed index's clear name. */
+  private nextAutoSlotName(): string {
+    const used = new Set(this.autoSlotNames());
+    for (let index = 0; ; index += 1) {
+      const name = autoSlotName(index);
+      if (!used.has(name)) return name;
+    }
+  }
+
+  /** Whether an auto slot has a live runner or an outstanding dispatch window. */
+  private autoSlotAlive(slot: string, now: number): boolean {
+    if (this.runnerSockets(slot).length > 0) return true;
+    const view = this.state.slots[slot];
+    return (
+      view !== undefined &&
+      view.runtime === "awaiting-supervisor" &&
+      view.deadlineAt !== null &&
+      view.deadlineAt > now
+    );
+  }
+
+  private effectiveTunnelCap(): number {
+    return this.effectiveDefaults().vpnTunnelCap.value;
+  }
+
+  /** The seed facts for one declared slot's fresh inventory report. */
+  private seedFacts(declaredSlots: readonly string[], now: number): AutoSeedSlotFact[] {
+    const fallbackCap = this.effectiveTunnelCap();
+    return declaredSlots.map((slot) => {
+      const view = this.state.slots[slot];
+      const intent = this.state.desired[slot]?.state ?? "running";
+      return {
+        declared: true,
+        desiredRunning: intent === "running",
+        connected: view?.connected === true && this.runnerSockets(slot).length > 0,
+        tunnelHealth:
+          view === undefined || view.tunnelHealth === null
+            ? null
+            : tunnelHealthView(view.tunnelHealth, view.lastSeen, now, fallbackCap),
+        lastSeen: view?.lastSeen ?? 0,
+      };
+    });
+  }
+
+  /**
+   * The one auto-spawn plan read by both the published decision and the
+   * reconciler, so the two cannot drift.
+   */
+  private autoSpawnPlan(now: number): {
+    config: PoolConfig;
+    effective: ReturnType<PoolObject["effectiveDefaults"]>;
+    seed: ReturnType<typeof evaluateAutoSeed>;
+    demand: ReturnType<typeof desiredAutoSlots>;
+  } {
+    const config = this.config();
+    const effective = this.effectiveDefaults();
+    const seed = evaluateAutoSeed(this.seedFacts(config.slots, now));
+    const demand = desiredAutoSlots({
+      autoSpawnEnabled: effective.autoSpawnEnabled.value,
+      seedFresh: seed.status === "fresh",
+      seedReason:
+        seed.status === "missing" || seed.status === "stale" || seed.status === "stopped"
+          ? seed.status
+          : undefined,
+      declaredSlotCount: config.slots.length,
+      onlineUsNodes: seed.onlineUsNodes,
+      vpnTunnelCap: effective.vpnTunnelCap.value,
+      maxTotalSlots: effective.maxTotalSlots.value,
+    });
+    return { config, effective, seed, demand };
+  }
+
+  private autoSpawnDecision(now: number): AutoSpawnDecisionView {
+    const { config, effective, seed, demand } = this.autoSpawnPlan(now);
+    return {
+      reason: this.autoSpawnSuppressionReason() ?? demand.reason,
+      desiredAutoSlots: demand.desiredAutoSlots,
+      liveAutoSlots: this.autoSlotNames().length,
+      declaredSlots: config.slots.length,
+      onlineUsNodes: seed.onlineUsNodes,
+      maxTotalSlots: effective.maxTotalSlots.value,
+      tunnelCap: effective.vpnTunnelCap.value,
+    };
+  }
+
+  /** The spawn-decision shape recorded on an auto slot drained for removal. */
+  private autoRetireDecision(
+    reason: string,
+    slot: string,
+    now: number,
+  ): SpawnDecisionView {
+    const config = this.config();
+    const effective = this.effectiveDefaults();
+    const policy = spawnPolicyConfig(config.defaults, effective.maxTotalSlots.value);
+    return {
+      outcome: "refused",
+      reason,
+      concurrentRunners: this.concurrentRunnerCount(now, slot),
+      baselineConcurrentRunners: policy.baselineConcurrentRunners,
+      maxConcurrentRunners: policy.maxConcurrentRunners,
+      inventory: this.snapshot().counts.leasable,
+      demand: this.totalDemand(),
+    };
+  }
+
+  /**
+   * Reconcile ephemeral auto slots from the fresh seed inventory: create and
+   * dispatch up to the desired count through the same workflow path as declared
+   * slots, and gracefully drain surplus slots (stop new leases, keep existing
+   * leases and the hold, remove after the runner and leases finish). Declared
+   * slots are never touched here.
+   */
+  private async reconcileAutoSlots(
+    now: number,
+    justLost: ReadonlySet<string> = new Set(),
+  ): Promise<boolean> {
+    const { config, effective, demand } = this.autoSpawnPlan(now);
+
+    const allNames = this.autoSlotNames();
+    const retiring: string[] = [];
+    const serving: string[] = [];
+    for (const slot of allNames) {
+      const view = this.state.slots[slot];
+      if (view?.autoRetireReason != null) retiring.push(slot);
+      else serving.push(slot);
+    }
+    const wanted = new Set(serving.slice(0, demand.desiredAutoSlots));
+    const scaleDownReason =
+      demand.desiredAutoSlots === 0 ? demand.reason : "auto-spawn-surplus";
+    let changed = false;
+
+    for (const slot of serving) {
+      if (wanted.has(slot)) continue;
+      const view = this.ensureView(slot, now);
+      if (
+        view.autoRetireReason !== scaleDownReason ||
+        view.poolSpawnDecision?.reason !== scaleDownReason ||
+        view.poolSpawnDecision?.outcome !== "refused"
+      ) {
+        view.autoRetireReason = scaleDownReason;
+        view.poolSpawnDecision = this.autoRetireDecision(scaleDownReason, slot, now);
+        changed = true;
+      }
+    }
+    if (demand.desiredAutoSlots === 0) {
+      for (const slot of retiring) {
+        const view = this.state.slots[slot];
+        if (view === undefined) continue;
+        if (
+          view.autoRetireReason !== demand.reason ||
+          view.poolSpawnDecision?.reason !== demand.reason ||
+          view.poolSpawnDecision?.outcome !== "refused"
+        ) {
+          view.autoRetireReason = demand.reason;
+          view.poolSpawnDecision = this.autoRetireDecision(demand.reason, slot, now);
+          changed = true;
+        }
+      }
+    }
+
+    const retiringNow = allNames.filter((slot) => {
+      const view = this.state.slots[slot];
+      return !wanted.has(slot) || view?.autoRetireReason != null;
+    });
+    for (const slot of retiringNow) {
+      const view = this.state.slots[slot];
+      if (view === undefined) {
+        if (this.state.desired[slot] !== undefined) {
+          await this.removeSlotEverywhere(slot, "alarm", now);
+          changed = true;
+        }
+        continue;
+      }
+      if (this.runnerSockets(slot).length > 0) {
+        const runtime = this.slotStateFor(slot, now).runtime;
+        const pendingDrain = this.state.commands.some(
+          (command) =>
+            command.slot === slot &&
+            command.action === "drain" &&
+            (command.status === "queued" || command.status === "delivered"),
+        );
+        if ((runtime === "building" || runtime === "holding") && !pendingDrain) {
+          const command = await this.command({ action: "drain", slot }, "alarm");
+          if (command.status !== "failed") changed = true;
+        }
+        continue;
+      }
+      const activeLease = this.state.leases.some(
+        (lease) => lease.slot === slot && lease.expiresAt > now,
+      );
+      if (activeLease) continue;
+      await this.removeSlotEverywhere(slot, "alarm", now);
+      changed = true;
+    }
+
+    const suppressed = this.autoSpawnSuppressionReason() !== null;
+    const wantedNow = allNames.filter((slot) => {
+      const view = this.state.slots[slot];
+      return wanted.has(slot) && view?.autoRetireReason == null;
+    });
+    for (const slot of wantedNow) {
+      if (suppressed) continue;
+      const intent = this.state.desired[slot]?.state ?? "running";
+      if (intent !== "running") continue;
+      if (this.autoSlotAlive(slot, now)) continue;
+      if (justLost.has(slot)) continue;
+      if (!this.canDispatch()) continue;
+      await this.command({ action: "start", slot }, "alarm");
+    }
+
+    if (this.canDispatch() && !suppressed) {
+      const totalAutoNow = this.autoSlotNames().length;
+      const wantedCount = allNames.filter((slot) => wanted.has(slot)).length;
+      const createCount = Math.min(
+        Math.max(0, demand.desiredAutoSlots - wantedCount),
+        Math.max(0, effective.maxTotalSlots.value - config.slots.length - totalAutoNow),
+      );
+      for (let index = 0; index < createCount; index += 1) {
+        const slot = this.nextAutoSlotName();
+        delete this.state.removedSlots[slot];
+        this.setDesired(slot, "running", now);
+        this.ensureView(slot, now, {
+          runtime: "awaiting-supervisor",
+          runtimeSince: now,
+          deadlineAt: null,
+          autoRetireReason: null,
+          lastSeen: now,
+        });
+        changed = true;
+        await this.command({ action: "start", slot }, "alarm");
+      }
+    }
+
+    if (changed) {
+      await this.persist();
+      this.broadcast();
+    }
+    return changed;
+  }
+
   // --- alarm --------------------------------------------------------------
 
   async alarm(): Promise<void> {
@@ -3177,7 +3606,7 @@ export class PoolObject implements DurableObject {
           evidence = await this.liveGitHubRuns();
           evidenceRead = true;
         }
-        const workflowSlot = slot.replace(/^slot-/, "");
+        const workflowSlot = workflowSlotName(slot);
         const liveRun = evidence?.some((run) => isSlotRunAlive(run, workflowSlot));
         if (liveRun) {
           // A live GitHub run proves provisioning, however slow: at the
@@ -3248,6 +3677,7 @@ export class PoolObject implements DurableObject {
     // Replace dead slots last: a loss that just landed is visible in the
     // snapshot above before a retry takes the slot back to awaiting-supervisor.
     await this.reconcileDeadSlots(now, justLost);
+    await this.reconcileAutoSlots(now, justLost);
     // Persist already re-arms; this covers the no-change case too.
     await this.armAlarm();
   }
@@ -3428,6 +3858,16 @@ function readRemovedSlots(value: unknown): Record<string, number> {
   return out;
 }
 
+/** Stored auto-spawn suppression; older documents have none. */
+function readAutoSpawnSuppression(value: unknown): AutoSpawnSuppression | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (record.reason !== "operator-stop" && record.reason !== "operator-drain") return null;
+  if (typeof record.slot !== "string" || record.slot === "") return null;
+  if (typeof record.at !== "number" || !Number.isFinite(record.at)) return null;
+  return { reason: record.reason, slot: record.slot, at: record.at };
+}
+
 /**
  * A v1 slot has `phase` and no runtime. The operator's intent decides whether it
  * is lost (running) or stopped (stopped); every runner fact is preserved.
@@ -3470,7 +3910,12 @@ function migrateSlot(
         : 0,
     spawnDecision: readSpawnDecision(record.spawnDecision),
     runnerMinutes: readRunnerMinutes(record.runnerMinutes),
+    tunnelHealth: readTunnelHealth(record.tunnelHealth),
     poolSpawnDecision: readSpawnDecision(record.poolSpawnDecision),
+    autoRetireReason:
+      typeof record.autoRetireReason === "string" && record.autoRetireReason !== ""
+        ? record.autoRetireReason
+        : null,
     connectedAt: typeof record.connectedAt === "number" ? record.connectedAt : null,
     lastSeen: typeof record.lastSeen === "number" ? record.lastSeen : now,
     runtime,
@@ -3571,11 +4016,12 @@ function readStoredConfig(value: unknown): PoolConfig | null {
   // spawn-cap marker) raises to the two-slot baseline on load; the
   // constructor's persist then stores it, so the raise happens once.
   const migrated = migrateLegacyDefaultPoolConfig(config);
-  // A document written before the spawn caps existed loads with them filled.
+  // Keep raw defaults in storage so a field a legacy document never carried
+  // still resolves with the default source; config() fills the outward copy.
   return withProxyDefaults({
     ...migrated,
     slots: [...migrated.slots],
-    defaults: withSpawnDefaults(migrated.defaults),
+    defaults: { ...migrated.defaults },
   });
 }
 
@@ -3601,7 +4047,7 @@ function parseRecord(value: unknown): ExitRecord | Response {
   }
   if (typeof slot !== "string" || slot === "") return fail("record.slot required");
   if (record.source !== undefined && !isExitSource(record.source)) {
-    return fail("record.source must be tuxler or p2p-residential");
+    return fail("record.source must be tuxler, p2p-residential or vpngate");
   }
   const source: ExitSource = record.source === undefined ? "tuxler" : record.source;
   const firstSeen = typeof record.firstSeen === "number" ? record.firstSeen : Date.now();
@@ -3629,6 +4075,21 @@ function parseRecord(value: unknown): ExitRecord | Response {
     firstSeen,
     lastSeen: typeof record.lastSeen === "number" ? record.lastSeen : firstSeen,
   };
+  if (source === "vpngate") {
+    if (record.protocol !== "socks5") {
+      return fail("record.protocol must be socks5 for a vpngate exit");
+    }
+    const host = credentialFreeToken(record.host, 255);
+    if (host === null || !isValidVpngateHost(host)) {
+      return fail("record.host must be a VPN Gate hostname for a vpngate exit");
+    }
+    return {
+      ...base,
+      source,
+      protocol: "socks5",
+      host,
+    };
+  }
   if (source === "p2p-residential") {
     const protocol = record.protocol;
     if (!isProxyProtocol(protocol)) {
@@ -3707,15 +4168,27 @@ function normaliseStoredRecord(record: Partial<ExitRecord>): ExitRecord {
   const depth = storedDepth(record.depth);
   const via = storedVia(record.via);
   const port = record.port ?? 0;
-  const p2p =
-    source === "p2p-residential"
+  const proxy =
+    source === "p2p-residential" || source === "vpngate"
       ? {
           feed:
-            typeof record.feed === "string" && credentialFreeToken(record.feed, 64) !== null
+            source === "p2p-residential" &&
+            typeof record.feed === "string" &&
+            credentialFreeToken(record.feed, 64) !== null
               ? credentialFreeToken(record.feed, 64)
               : null,
-          protocol: isProxyProtocol(record.protocol) ? record.protocol : undefined,
-          host: credentialFreeToken(record.host, 255),
+          protocol:
+            source === "vpngate"
+              ? ("socks5" as const)
+              : isProxyProtocol(record.protocol)
+                ? record.protocol
+                : undefined,
+          host:
+            source === "vpngate"
+              ? typeof record.host === "string" && isValidVpngateHost(record.host.trim())
+                ? record.host.trim()
+                : null
+              : credentialFreeToken(record.host, 255),
         }
       : null;
   return {
@@ -3728,12 +4201,12 @@ function normaliseStoredRecord(record: Partial<ExitRecord>): ExitRecord {
     city: record.city ?? null,
     slot: record.slot ?? "",
     source,
-    ...(p2p === null
+    ...(proxy === null
       ? {}
       : {
-          feed: p2p.feed,
-          ...(p2p.protocol === undefined ? {} : { protocol: p2p.protocol as ProxyProtocol }),
-          host: p2p.host,
+          feed: proxy.feed,
+          ...(proxy.protocol === undefined ? {} : { protocol: proxy.protocol as ProxyProtocol }),
+          host: proxy.host,
         }),
     bucket: record.bucket ?? null,
     live: record.live === true,
@@ -3753,8 +4226,8 @@ function normaliseStoredRecord(record: Partial<ExitRecord>): ExitRecord {
         depth,
         via,
         port,
-        protocol: p2p?.protocol,
-        host: p2p?.host,
+        protocol: proxy?.protocol,
+        host: proxy?.host,
       }) && record.probeOk === true,
     lastProbeAt: typeof record.lastProbeAt === "number" ? record.lastProbeAt : null,
     probeExpiresAt:
@@ -3849,6 +4322,171 @@ function readSpawnDecision(value: unknown): SpawnDecisionView | null {
     inventory: readCount(decision.inventory) ?? 0,
     demand: readCount(decision.demand) ?? 0,
     ...(freshYield === undefined ? {} : { freshYield }),
+  };
+}
+
+/** VPN Gate tunnel status summary from a report; malformed input is ignored. */
+function readTunnelStatus(value: unknown): SlotTunnelStatusSummary | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const active = readCount(record.active);
+  const usExits = readCount(record.usExits);
+  const cleanupRecord =
+    record.cleanup !== null &&
+    typeof record.cleanup === "object" &&
+    !Array.isArray(record.cleanup)
+      ? (record.cleanup as Record<string, unknown>)
+      : null;
+  const cleanupState = cleanupRecord?.state;
+  if (
+    active === null ||
+    usExits === null ||
+    typeof record.stopped !== "boolean" ||
+    cleanupRecord === null ||
+    (cleanupState !== "idle" &&
+      cleanupState !== "running" &&
+      cleanupState !== "done" &&
+      cleanupState !== "failed")
+  ) {
+    return null;
+  }
+  const cleanupAt =
+    typeof cleanupRecord.at === "number" && Number.isFinite(cleanupRecord.at)
+      ? cleanupRecord.at
+      : null;
+  const cleanupDetail =
+    typeof cleanupRecord.detail === "string" && cleanupRecord.detail.trim() !== ""
+      ? cleanupRecord.detail.trim()
+      : null;
+  let egress: SlotTunnelStatusSummary["egress"] = null;
+  if (record.egress !== null && record.egress !== undefined) {
+    if (typeof record.egress !== "object" || Array.isArray(record.egress)) return null;
+    const rawEgress = record.egress as Record<string, unknown>;
+    if (
+      typeof rawEgress.identity !== "string" ||
+      rawEgress.identity.trim() === "" ||
+      typeof rawEgress.state !== "string" ||
+      rawEgress.state.trim() === ""
+    ) {
+      return null;
+    }
+    egress = {
+      identity: rawEgress.identity.trim(),
+      state: rawEgress.state.trim(),
+      detail:
+        typeof rawEgress.detail === "string" && rawEgress.detail.trim() !== ""
+          ? rawEgress.detail.trim()
+          : null,
+    };
+  }
+  return {
+    active,
+    usExits,
+    stopped: record.stopped,
+    egress,
+    cleanup: { state: cleanupState, at: cleanupAt, detail: cleanupDetail },
+  };
+}
+
+function readTunnelSkip(value: unknown): SlotTunnelSkip | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (typeof record.reason !== "string" || record.reason.trim() === "") return null;
+  if (typeof record.detail !== "string") return null;
+  return { reason: record.reason.trim(), detail: record.detail.trim() };
+}
+
+function readTunnelFailure(value: unknown): SlotTunnelFailure | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.identity !== "string" ||
+    record.identity.trim() === "" ||
+    typeof record.reason !== "string" ||
+    record.reason.trim() === "" ||
+    typeof record.detail !== "string" ||
+    typeof record.at !== "number" ||
+    !Number.isFinite(record.at)
+  ) {
+    return null;
+  }
+  return {
+    identity: record.identity.trim(),
+    reason: record.reason.trim(),
+    detail: record.detail.trim(),
+    at: record.at,
+  };
+}
+
+/** VPN Gate tunnel health and inventory from a report; malformed input is ignored. */
+function readTunnelHealth(value: unknown): SlotTunnelHealth | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const activeUsExitTunnels = readCount(record.activeUsExitTunnels);
+  const onlineUsNodes = readCount(record.onlineUsNodes);
+  if (activeUsExitTunnels === null || onlineUsNodes === null) return null;
+  const egressNode =
+    typeof record.egressNode === "string" && record.egressNode.trim() !== ""
+      ? record.egressNode.trim()
+      : null;
+  const lastRefreshAt =
+    typeof record.lastRefreshAt === "number" && Number.isFinite(record.lastRefreshAt)
+      ? record.lastRefreshAt
+      : null;
+  const health: SlotTunnelHealth = {
+    egressNode,
+    activeUsExitTunnels,
+    lastRefreshAt,
+    onlineUsNodes,
+  };
+  if (
+    typeof record.cap === "number" &&
+    Number.isInteger(record.cap) &&
+    record.cap >= VPN_TUNNEL_CAP_MIN &&
+    record.cap <= VPN_TUNNEL_CAP_MAX
+  ) {
+    health.cap = record.cap;
+  }
+  const usExitCapacity = readCount(record.usExitCapacity);
+  if (usExitCapacity !== null) health.usExitCapacity = usExitCapacity;
+  const status = readTunnelStatus(record.status);
+  if (status !== null) health.status = status;
+  const skip = readTunnelSkip(record.skip);
+  if (skip !== null) health.skip = skip;
+  const lastFailure = readTunnelFailure(record.lastFailure);
+  if (lastFailure !== null) health.lastFailure = lastFailure;
+  return health;
+}
+
+/** Publish tunnel health with defaults for legacy views and server staleness. */
+function tunnelHealthView(
+  health: SlotTunnelHealth | null,
+  lastSeen: number,
+  now: number,
+  fallbackCap: number = DEFAULT_VPN_TUNNEL_CAP,
+): SlotTunnelHealthView {
+  const base: SlotTunnelHealth =
+    health ?? {
+      egressNode: null,
+      activeUsExitTunnels: 0,
+      lastRefreshAt: null,
+      onlineUsNodes: 0,
+    };
+  const cap = health?.cap ?? fallbackCap;
+  const lastRefreshAt = health?.lastRefreshAt ?? null;
+  const stale =
+    health === null ||
+    lastRefreshAt === null ||
+    now - lastSeen > VPN_GATE_INVENTORY_STALE_MS ||
+    now - lastRefreshAt > VPN_GATE_INVENTORY_STALE_MS;
+  return {
+    ...base,
+    cap,
+    usExitCapacity: health?.usExitCapacity ?? Math.max(1, cap - 1),
+    status: health?.status ?? null,
+    skip: health?.skip ?? null,
+    lastFailure: health?.lastFailure ?? null,
+    stale,
   };
 }
 
@@ -4016,10 +4654,16 @@ function isDialable(
     "source" | "relayHost" | "depth" | "via" | "port" | "protocol" | "host"
   >,
 ): boolean {
-  if (record.source === "p2p-residential") {
+  if (record.source === "p2p-residential" || record.source === "vpngate") {
+    const host = typeof record.host === "string" ? record.host.trim() : "";
+    const validHost =
+      record.source === "vpngate"
+        ? isValidVpngateHost(host)
+        : credentialFreeToken(record.host, 255) !== null;
     return (
       isProxyProtocol(record.protocol) &&
-      credentialFreeToken(record.host, 255) !== null &&
+      (record.source !== "vpngate" || record.protocol === "socks5") &&
+      validHost &&
       typeof record.port === "number" &&
       record.port > 0
     );
@@ -4068,8 +4712,11 @@ function applyLiveness(record: ExitRecord, now: number): ExitRecord {
 /** A credential-free proxy key from a report or stored view, or null when absent/malformed. */
 function readEgressProxyKey(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  const parts = parseProxyKey(value);
-  return parts === null ? null : `${parts.protocol}:${parts.host}:${parts.port}`;
+  const trimmed = value.trim();
+  if (trimmed === "") return null;
+  const parts = parseProxyKey(trimmed);
+  if (parts !== null) return `${parts.protocol}:${parts.host}:${parts.port}`;
+  return proxyKeyFromExitIdentity(trimmed);
 }
 
 /** Upper-case a country claim; absent or blank is no claim at all. */

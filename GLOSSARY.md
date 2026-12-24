@@ -8,8 +8,27 @@ The pool of GitHub runners that hold egress capacity, and the cockpit an operato
 One GitHub Actions runner with one egress IP, and therefore one bucket.
 _Avoid_: worker, node, agent
 
+**Auto slot**:
+An ephemeral **slot**, named `auto-<n>`, that the **pool** creates, drains and removes to
+cover exit capacity beyond the operator-declared **slots**. It is absent from operator config
+inventory and marked as an auto slot in the **pool** snapshot and cockpit.
+_Avoid_: dynamic slot, extra runner, worker
+
+**Auto-spawn**:
+The **pool** act of creating an **auto slot** when the online US **VPN Gate nodes** reported
+by runners exceed operator-declared **slot** capacity, up to the ceiling.
+_Avoid_: autoscale, dynamic scaling
+
+**Auto-spawn suppression**:
+A persistent **pool** pause on creating or re-dispatching **auto slots**, recorded with a named
+reason when the operator stops or drains an **auto slot** and cleared when auto-spawn is toggled
+off and on or the maximum total slots setting changes. Other live **auto slots** stay while
+suppressed.
+_Avoid_: freeze, lockout
+
 **Pool**:
-The whole set of slots the operator manages, together with the exits those slots hold.
+The whole set of operator-declared **slots** and **auto slots**, together with the **exits**
+those slots hold.
 _Avoid_: cluster, fleet
 
 **Runner**:
@@ -22,14 +41,14 @@ own egress IP.
 _Avoid_: quota key, identity
 
 **Exit**:
-One held upstream path supplied by a **slot**: a Tuxler `ip:port` relay tunnel or a
-P2P residential proxy dialled through the slot's **gateway**. Every Exit carries an
-**exit source**.
+One held upstream path supplied by a **slot**: a Tuxler `ip:port` relay tunnel, a
+P2P residential proxy, or a **VPN Gate exit** dialled through the slot's **gateway**. Every
+Exit carries an **exit source**.
 _Avoid_: proxy server, node, tunnel
 
 **Exit source**:
-The read-only label on an **exit**, **lease** and **snapshot** summary: `tuxler` or
-`p2p-residential`. Consumers cannot request or filter by it.
+The read-only label on an **exit**, **lease** and **snapshot** summary: `tuxler`,
+`p2p-residential` or `vpngate`. Consumers cannot request or filter by it.
 _Avoid_: kind, type, provider
 
 **P2P residential Exit**:
@@ -38,20 +57,45 @@ as an **exit**, with credential-free identity `p2p:<protocol>:<host>:<port>` and
 free-feed secondary attribution.
 _Avoid_: free exit, proxy exit
 
+**VPN Gate node**:
+One volunteer VPN server published by VPN Gate, identified by its hostname and IP address,
+and reachable only through a **VPN tunnel**.
+_Avoid_: proxy, relay host, server
+
+**VPN Gate exit**:
+A US **VPN Gate node** that a **runner** proved through the **exit-fill** step and holds as
+an **exit**, with exit source `vpngate` and credential-free identity `vpngate:<HostName>`.
+_Avoid_: free exit, tunnel proxy
+
+**VPN tunnel**:
+The connection a **slot** opens to one **VPN Gate node** so traffic can leave from that
+node's address. It is not the **Tunnel** to the **Gateway relay**.
+_Avoid_: tunnel (unqualified), forward
+
+**Tunnel health**:
+The per-**slot** VPN Gate inventory and supervisor summary in the snapshot: egress
+**VPN Gate node** or fallback identity, active US exit tunnels, last successful list
+refresh, online US node count, effective tunnel cap and US exit capacity, supervisor
+status, named skip, last failure, last cleanup and a stale flag when the report or refresh
+is older than five minutes.
+_Avoid_: tunnel status, inventory
+
 **Exit-fill**:
-The background **runner** step that asks Pool proxy memory first, falls back to the sweep
-feeds, proves **US** consumer-ASN candidates through the IP echo and routing registry, and
-registers passing **P2P residential exits** on the **slot**'s **gateway**.
+The background **runner** step that tries **VPN Gate nodes** first, then Pool proxy memory and
+the sweep feeds, proves **US** consumer-ASN candidates through the IP echo and
+routing registry, and registers passing **P2P residential exits** and **VPN Gate exits** on
+the **slot**'s **gateway**.
 _Avoid_: proxy sweep, pool fill
 
 **Proxy key**:
-The credential-free `protocol:host:port` identity of a free proxy used by Pool proxy memory,
-role exclusion, sweep candidates and runner egress reports.
+The credential-free `protocol:host:port` identity of a free proxy or `vpngate:<HostName>`
+identity of a **VPN Gate node** used by Pool proxy memory, role exclusion, sweep candidates and
+runner egress reports.
 _Avoid_: proxy URL, proxy address
 
 **Egress proxy key**:
-The **proxy key** of the free proxy currently carrying a running **slot**'s Tuxler egress; it
-is excluded from leasing and **exit-fill** while that slot runs.
+The identity of the free proxy or **VPN Gate node** currently carrying a running **slot**'s
+Tuxler egress; it is excluded from leasing and **exit-fill** while that slot runs.
 _Avoid_: upstream key, login proxy
 
 **Root**:

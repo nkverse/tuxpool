@@ -18,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       slot:
-        description: Slot index (owns its concurrency group)
+        description: Slot index or auto slot name (owns its concurrency group)
         required: true
         default: "0"
       os:
@@ -67,6 +67,30 @@ on:
         description: Children built with the minimal startup root (0 or 1)
         required: true
         default: "0"
+      autoSpawnEnabled:
+        description: Effective auto-spawn enabled setting
+        required: true
+        default: "true"
+      maxTotalSlots:
+        description: Effective maximum total slots
+        required: true
+        default: "8"
+      vpnTunnelCap:
+        description: Effective per-slot VPN tunnel cap
+        required: true
+        default: "32"
+      autoSpawnEnabledSource:
+        description: Source of the effective auto-spawn setting
+        required: true
+        default: "default"
+      maxTotalSlotsSource:
+        description: Source of the effective maximum total slots setting
+        required: true
+        default: "default"
+      vpnTunnelCapSource:
+        description: Source of the effective VPN tunnel cap setting
+        required: true
+        default: "default"
 
 run-name: "tuxpool slot ${{ inputs.slot }} c${{ inputs.cycle }}"
 
@@ -91,16 +115,6 @@ jobs:
           cache: npm
       - run: npm ci
 
-      - name: Select egress proxy
-        env:
-          TUXLER_USERNAME: ${{ secrets.TUXLER_USERNAME }}
-          TUXLER_PASSWD: ${{ secrets.TUXLER_PASSWD }}
-          # Read-only snapshot for excluding a running slot's previous bucket
-          # egress IP; the sweep never logs the token.
-          TUXPOOL_POOL_URL: ${{ vars.TUXPOOL_POOL_URL }}
-          TUXPOOL_POOL_TOKEN: ${{ secrets.TUXPOOL_POOL_TOKEN }}
-        run: npm run probe:sweep -- --write-env
-
       - name: Write relay SSH key
         env:
           TUXPOOL_RELAY_SSH_KEY: ${{ secrets.TUXPOOL_RELAY_SSH_KEY }}
@@ -117,15 +131,16 @@ jobs:
         env:
           TUXLER_USERNAME: ${{ secrets.TUXLER_USERNAME }}
           TUXLER_PASSWD: ${{ secrets.TUXLER_PASSWD }}
-          # TUXLER_PROXY comes from the Select egress proxy step's $GITHUB_ENV
-          # export; defining it here would override that export.
+          # Egress is selected by the runner before Tuxler login: non-US VPN Gate
+          # nodes, then US VPN Gate nodes, then the existing sweep feeds. An
+          # explicit TUXLER_PROXY pin keeps manual selection behaviour.
           # The pool Durable Object: shared dedupe and the cockpit command channel.
           TUXPOOL_POOL_URL: ${{ vars.TUXPOOL_POOL_URL }}
           TUXPOOL_POOL_TOKEN: ${{ secrets.TUXPOOL_POOL_TOKEN }}
           # The Lease signing key. It is never the pool token: a deployment that
           # omits it publishes no Gateway and fails closed.
           TUXPOOL_LEASE_SECRET: ${{ secrets.TUXPOOL_LEASE_SECRET }}
-          TUXPOOL_SLOT: slot-${{ inputs.slot }}
+          TUXPOOL_SLOT: ${{ startsWith(inputs.slot, 'auto-') && inputs.slot || format('slot-{0}', inputs.slot) }}
           # The outbound tunnel that publishes the Gateway on the relay host. A
           # blank host or user means no tunnel, and the slot publishes no address.
           TUXPOOL_RELAY_HOST: ${{ vars.TUXPOOL_RELAY_HOST }}
@@ -150,6 +165,12 @@ jobs:
           TUXPOOL_ALLOW_PARTIALLY_SPENT_BUCKET: ${{ inputs.allowPartiallySpentBucket }}
           TUXPOOL_DEMAND_DRIVEN_GROWTH: ${{ inputs.demandDrivenGrowth }}
           TUXPOOL_BRANCH_FLOOR: ${{ inputs.branchFloor }}
+          TUXPOOL_AUTO_SPAWN_ENABLED: ${{ inputs.autoSpawnEnabled }}
+          TUXPOOL_AUTO_SPAWN_MAX_SLOTS: ${{ inputs.maxTotalSlots }}
+          TUXPOOL_VPN_TUNNEL_CAP: ${{ inputs.vpnTunnelCap }}
+          TUXPOOL_AUTO_SPAWN_ENABLED_SOURCE: ${{ inputs.autoSpawnEnabledSource }}
+          TUXPOOL_AUTO_SPAWN_MAX_SLOTS_SOURCE: ${{ inputs.maxTotalSlotsSource }}
+          TUXPOOL_VPN_TUNNEL_CAP_SOURCE: ${{ inputs.vpnTunnelCapSource }}
         run: |
           if [ -f "$RUNNER_TEMP/tuxpool_relay_key" ]; then
             export TUXPOOL_RELAY_KEY_PATH="$RUNNER_TEMP/tuxpool_relay_key"

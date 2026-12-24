@@ -19,12 +19,38 @@ import { RemoteRegistry } from "../src/pool/remote-registry.ts";
 import { SlotChannel } from "../src/pool/slot-channel.ts";
 import { runSlot } from "../src/runner.ts";
 import { readRunnerSecrets } from "../src/runner-secrets.ts";
+import {
+  DEFAULT_AUTO_SPAWN_ENABLED,
+  DEFAULT_MAX_TOTAL_SLOTS,
+  DEFAULT_VPN_TUNNEL_CAP,
+  MAX_TOTAL_SLOTS_MAX,
+  MAX_TOTAL_SLOTS_MIN,
+  VPN_TUNNEL_CAP_MAX,
+  VPN_TUNNEL_CAP_MIN,
+} from "../packages/protocol/src/index.ts";
+import {
+  readEnvBoolean,
+  readEnvInteger,
+  readSettingSource,
+} from "../src/pool/config.ts";
 import { formatProxyLabel, readProxyEnv, type ProxyConfig } from "../src/tuxler/proxy.ts";
 import {
   EXIT_FILL_CONCURRENCY_ENV,
   EXIT_FILL_TIME_BOX_MS_ENV,
 } from "../src/tuxler/exit-fill.ts";
-import { httpPoolProxyClient } from "../src/tuxler/sweep.ts";
+import {
+  fetchOwnEgressIp,
+  fetchPoolSnapshotExclusions,
+  httpPoolProxyClient,
+  resolveSweepFeeds,
+} from "../src/tuxler/sweep.ts";
+import {
+  createSweepEgressSelector,
+  type RunnerEgressOptions,
+} from "../src/vpngate/egress-selection.ts";
+import { VpnGateProviderClient } from "../src/vpngate/provider.ts";
+import { createVpnTunnelSupervisor } from "../src/vpngate/tunnel-supervisor.ts";
+import type { VpnGateExitSource } from "../src/vpngate/us-exits.ts";
 import {
   GATEWAY_LEASE_SOCKET_CAP_ENV,
   GATEWAY_SWEEP_MS_ENV,
@@ -192,12 +218,6 @@ function envNumber(name: string): number {
   return raw === undefined || raw.trim() === "" ? Number.NaN : Number(raw);
 }
 
-/** A boolean environment flag: only `1` or `true` (case-insensitive) turns it on. */
-function envFlag(name: string): boolean {
-  const raw = (process.env[name] ?? "").trim().toLowerCase();
-  return raw === "1" || raw === "true";
-}
-
 const probeIntervalMs = envNumber("EXIT_PROBE_INTERVAL_MS");
 // Exit-fill budget: script-level constants with env overrides like the sweep,
 // never PoolConfig fields. The defaults live in `src/tuxler/exit-fill.ts`.
@@ -218,11 +238,78 @@ const rotateBelow = envNumber("TUXPOOL_ROTATE_BELOW");
 // Refill pass budget: trees one refill pass may buy, from the pool config.
 const refillBudget = envNumber("TUXPOOL_REFILL_BUDGET");
 // Spent-bucket gate relaxation: off by default, enabled by configuration only.
-const allowPartiallySpentBucket = envFlag("TUXPOOL_ALLOW_PARTIALLY_SPENT_BUCKET");
+const allowPartiallySpentBucket =
+  readEnvBoolean(process.env.TUXPOOL_ALLOW_PARTIALLY_SPENT_BUCKET) === true;
 // Demand-driven acquisition: minimal floor and demand-gated growth, off by
 // default. The floor branch is clamped to 0..1 by the runner.
-const demandDrivenGrowth = envFlag("TUXPOOL_DEMAND_DRIVEN_GROWTH");
+const demandDrivenGrowth =
+  readEnvBoolean(process.env.TUXPOOL_DEMAND_DRIVEN_GROWTH) === true;
 const branchFloor = envNumber("TUXPOOL_BRANCH_FLOOR");
+// Effective pool settings: valid env overrides win; the dispatcher also passes
+// the resolved provenance so a workflow-driven run reports config/default, not
+// the transport env it arrived over.
+const autoSpawnEnabledOverride = readEnvBoolean(process.env.TUXPOOL_AUTO_SPAWN_ENABLED);
+const autoSpawnEnabled = autoSpawnEnabledOverride ?? DEFAULT_AUTO_SPAWN_ENABLED;
+const autoSpawnEnabledSource = readSettingSource(
+  process.env.TUXPOOL_AUTO_SPAWN_ENABLED_SOURCE,
+  autoSpawnEnabledOverride === undefined ? "default" : "environment",
+);
+const maxTotalSlotsOverride = readEnvInteger(
+  process.env.TUXPOOL_AUTO_SPAWN_MAX_SLOTS,
+  MAX_TOTAL_SLOTS_MIN,
+  MAX_TOTAL_SLOTS_MAX,
+);
+const maxTotalSlots = maxTotalSlotsOverride ?? DEFAULT_MAX_TOTAL_SLOTS;
+const maxTotalSlotsSource = readSettingSource(
+  process.env.TUXPOOL_AUTO_SPAWN_MAX_SLOTS_SOURCE,
+  maxTotalSlotsOverride === undefined ? "default" : "environment",
+);
+const vpnTunnelCapOverride = readEnvInteger(
+  process.env.TUXPOOL_VPN_TUNNEL_CAP,
+  VPN_TUNNEL_CAP_MIN,
+  VPN_TUNNEL_CAP_MAX,
+);
+const vpnTunnelCap = vpnTunnelCapOverride ?? DEFAULT_VPN_TUNNEL_CAP;
+const vpnTunnelCapSource = readSettingSource(
+  process.env.TUXPOOL_VPN_TUNNEL_CAP_SOURCE,
+  vpnTunnelCapOverride === undefined ? "default" : "environment",
+);
+
+// Runner-owned egress selection: when no explicit TUXLER_PROXY pin was given,
+// the runner tries VPN Gate (non-US, then US) and falls back to the sweep feeds
+// before Tuxler login, and cleans up the tunnel supervisor at cycle end.
+let egress: RunnerEgressOptions | undefined;
+let vpnGateExits: VpnGateExitSource | undefined;
+if (proxy === undefined) {
+  const vpnSupervisor = createVpnTunnelSupervisor({
+    cap: vpnTunnelCap,
+    directEgressIp: () => fetchOwnEgressIp(),
+    log,
+  });
+  const vpnProvider = new VpnGateProviderClient({ log });
+  const sweepEgress = createSweepEgressSelector({
+    feeds: resolveSweepFeeds({ env: process.env }),
+    ...(exitFillPool === undefined ? {} : { pool: exitFillPool }),
+  });
+  vpnGateExits = {
+    provider: vpnProvider,
+    supervisor: vpnSupervisor,
+  };
+  egress = {
+    vpnGate: {
+      provider: vpnProvider,
+      supervisor: vpnSupervisor,
+    },
+    sweep: sweepEgress,
+    directEgressIp: () => fetchOwnEgressIp(),
+    loadExclusions: () =>
+      fetchPoolSnapshotExclusions({
+        poolUrl,
+        poolToken,
+        log,
+      }),
+  };
+}
 
 const roots = Number(arg("--roots", "10"));
 const branch = Number(arg("--branch", "10"));
@@ -243,6 +330,9 @@ log(
     `allowPartiallySpentBucket=${allowPartiallySpentBucket ? "on" : "off"} ` +
     `branchFloor=${Number.isFinite(branchFloor) ? branchFloor : "unset"} ` +
     `demandDrivenGrowth=${demandDrivenGrowth ? "on" : "off"} ` +
+    `autoSpawnEnabled=${autoSpawnEnabled} autoSpawnEnabledSource=${autoSpawnEnabledSource} ` +
+    `maxTotalSlots=${maxTotalSlots} maxTotalSlotsSource=${maxTotalSlotsSource} ` +
+    `vpnTunnelCap=${vpnTunnelCap} vpnTunnelCapSource=${vpnTunnelCapSource} ` +
     `forcedDemand=${forcedDemand} ` +
     `exitFillTimeBoxMs=${Number.isFinite(exitFillTimeBoxMs) && exitFillTimeBoxMs > 0 ? exitFillTimeBoxMs : "unset"} ` +
     `exitFillConcurrency=${Number.isFinite(exitFillConcurrency) && exitFillConcurrency > 0 ? exitFillConcurrency : "unset"}`,
@@ -275,6 +365,9 @@ const result = await runSlot({
   ...(allowPartiallySpentBucket ? { allowPartiallySpentBucket } : {}),
   ...(demandDrivenGrowth ? { demandDrivenGrowth } : {}),
   ...(Number.isFinite(branchFloor) ? { branchFloor } : {}),
+  vpnTunnelCap,
+  ...(egress === undefined ? {} : { egress }),
+  ...(vpnGateExits === undefined ? {} : { vpnGateExits }),
   ...(registry === undefined ? {} : { registry }),
   ...(proxy === undefined ? {} : { proxy }),
   ...(channel === undefined ? {} : { report: (report) => channel.report(report) }),

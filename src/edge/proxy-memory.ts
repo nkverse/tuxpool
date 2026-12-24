@@ -11,6 +11,9 @@ import {
   exitProxyKey,
   isExitSource,
   isValidProxyHost,
+  isValidProxyPort,
+  parseExitIdentity,
+  proxyKeyFromExitIdentity,
   type ExitRecord,
   type ExitSource,
   type ExitSourceSummary,
@@ -53,6 +56,7 @@ export function emptyExitLifetimeEvidence(): ExitLifetimeEvidence {
   return {
     tuxler: { sumMs: 0, samples: 0 },
     "p2p-residential": { sumMs: 0, samples: 0 },
+    vpngate: { sumMs: 0, samples: 0 },
   };
 }
 
@@ -118,7 +122,7 @@ export function readExitLifetimeRecords(value: unknown): ExitLifetimeRecords {
     if (typeof entry.ip !== "string" || entry.ip === "") continue;
     const port = finiteNumber(entry.port);
     const bornAt = finiteNumber(entry.bornAt);
-    if (port === null || !Number.isInteger(port) || port < 1 || port > 65_535) continue;
+    if (port === null || !isValidProxyPort(port)) continue;
     if (bornAt === null) continue;
     const diedAt = entry.diedAt === null ? null : finiteNumber(entry.diedAt);
     if (entry.diedAt !== null && diedAt === null) continue;
@@ -195,7 +199,7 @@ export function exitSourceSummaries(
     Pick<ExitRecord, "source"> & { live?: unknown } | { source?: unknown; live?: unknown }
   >,
 ): Record<ExitSource, ExitSourceSummary> {
-  const live: Record<ExitSource, number> = { tuxler: 0, "p2p-residential": 0 };
+  const live: Record<ExitSource, number> = { tuxler: 0, "p2p-residential": 0, vpngate: 0 };
   for (const exit of liveExits) {
     if ("live" in exit && exit.live === false) continue;
     const source: ExitSource = isExitSource(exit.source) ? exit.source : "tuxler";
@@ -325,6 +329,18 @@ function makeProxyKey(
   return `${protocol}:${host}:${port}`;
 }
 
+/** Parse one TCP port, optionally accepting 0 for a VPN Gate dial-detail port. */
+function readTcpPort(value: unknown, allowZero = false): number | null {
+  const port =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && value.trim() !== ""
+        ? Number(value)
+        : Number.NaN;
+  if (allowZero && port === 0) return 0;
+  return isValidProxyPort(port) ? port : null;
+}
+
 /** Parse a credential-free key, rejecting any credential-looking text. */
 export function parseProxyKey(
   key: string,
@@ -339,9 +355,48 @@ export function parseProxyKey(
   const portText = trimmed.slice(last + 1);
   if (protocol === null || !isValidProxyHost(host)) return null;
   if (!/^\d+$/.test(portText)) return null;
-  const port = Number(portText);
-  if (!Number.isInteger(port) || port < 1 || port > 65_535) return null;
+  const port = readTcpPort(portText);
+  if (port === null) return null;
   return { protocol, host, port };
+}
+
+/** One parsed proxy-memory key, dialable or VPN Gate node identity. */
+interface ParsedProxyMemoryKey {
+  /** Canonical stored key: `protocol:host:port` or `vpngate:<HostName>`. */
+  key: string;
+  protocol: ProxyProtocol;
+  host: string;
+  port: number;
+  vpngate: boolean;
+}
+
+/**
+ * Proxy memory stores ordinary proxy keys as `protocol:host:port`, and VPN Gate
+ * node identities as `vpngate:<HostName>` so a local tunnel port never splits a
+ * node's lifetime, verdict or registration history. One canonical parser backs
+ * every read/write path, delegating identity parsing to the protocol package.
+ */
+export function parseMemoryKey(key: string): ParsedProxyMemoryKey | null {
+  const trimmed = key.trim();
+  const identity = parseExitIdentity(trimmed);
+  if (identity !== null && identity.source === "vpngate") {
+    const canonical = proxyKeyFromExitIdentity(trimmed);
+    if (canonical === null) return null;
+    return {
+      key: canonical,
+      protocol: "socks5",
+      host: identity.host,
+      port: 0,
+      vpngate: true,
+    };
+  }
+  const parts = parseProxyKey(trimmed);
+  if (parts === null) return null;
+  return { ...parts, key: makeProxyKey(parts.protocol, parts.host, parts.port), vpngate: false };
+}
+
+function isVpngateRecord(record: Pick<StoredProxyRecord, "key" | "exitSource">): boolean {
+  return record.exitSource === "vpngate" || parseMemoryKey(record.key)?.vpngate === true;
 }
 
 function readVerdict(value: unknown): ProxyVerdict | null {
@@ -363,33 +418,40 @@ export function parseProxyVerdict(value: unknown): ProxyVerdictInput | null {
   const verdict = readVerdict(raw.verdict);
   if (verdict === null) return null;
 
-  let parts = typeof raw.key === "string" ? parseProxyKey(raw.key) : null;
-  if (parts === null) {
+  const rawKey = typeof raw.key === "string" ? raw.key.trim() : "";
+  const parsedKey = rawKey === "" ? null : parseMemoryKey(rawKey);
+  const vpngate = parsedKey?.vpngate === true;
+  let parts: { protocol: ProxyProtocol; host: string; port: number };
+  let key: string;
+  if (parsedKey !== null) {
+    const port = vpngate ? (readTcpPort(raw.port, true) ?? 0) : parsedKey.port;
+    parts = { protocol: parsedKey.protocol, host: parsedKey.host, port };
+    key = parsedKey.key;
+  } else {
     const protocol = parseProtocol(raw.protocol);
     const host = boundedString(raw.host);
-    const port = typeof raw.port === "number" ? raw.port : Number(raw.port);
-    if (
-      protocol !== null &&
-      host !== null &&
-      isValidProxyHost(host) &&
-      Number.isInteger(port) &&
-      port >= 1 &&
-      port <= 65_535
-    ) {
-      parts = { protocol, host, port };
+    const port = readTcpPort(raw.port);
+    if (protocol === null || host === null || !isValidProxyHost(host) || port === null) {
+      return null;
     }
+    parts = { protocol, host, port };
+    key = makeProxyKey(protocol, host, port);
   }
-  if (parts === null) return null;
   const username = boundedString(raw.username);
   const password = boundedString(raw.password);
+  const exitSource = isExitSource(raw.exitSource)
+    ? raw.exitSource
+    : vpngate
+      ? ("vpngate" as const)
+      : null;
   return {
     ...parts,
-    key: makeProxyKey(parts.protocol, parts.host, parts.port),
+    key,
     verdict,
     ...(username === null ? {} : { username }),
     ...(password === null ? {} : { password }),
     source: boundedString(raw.source),
-    ...(isExitSource(raw.exitSource) ? { exitSource: raw.exitSource } : {}),
+    ...(exitSource === null ? {} : { exitSource }),
     country: boundedString(raw.country, 64),
     asnOrg: boundedString(raw.asnOrg),
     asnClass: readAsnClass(raw.asnClass),
@@ -646,6 +708,9 @@ function collectProxyCandidates(
   const cooling: Array<{ key: string; cooldownUntil: number }> = [];
   for (const record of Object.values(records)) {
     if (now - record.lastSeen > settings.retentionMs) continue;
+    // A VPN Gate node is reachable only through its own runner's local tunnel,
+    // never as a dialable proxy candidate for another runner.
+    if (isVpngateRecord(record)) continue;
     if (!include(record)) continue;
     if (excludeKeys.has(record.key)) continue;
     const view = toView(record, settings, now);
@@ -701,6 +766,7 @@ export function proxyCandidatesForExitFill(
 const PROXY_FAILURE_OUTCOMES = new Set([
   "hosting-banned",
   "login-rejected",
+  "egress-tunnel-lost",
   "bucket-unreadable",
   "root-login-failed",
   "root-login-failure",
@@ -740,17 +806,20 @@ export function applyRunnerProxyOutcome(
   settings: ProxySettings,
   now: number,
 ): boolean {
-  const parts = parseProxyKey(key);
+  const parts = parseMemoryKey(key);
   if (parts === null) return false;
   const lower = outcome.trim().toLowerCase();
   if (lower === "success") {
     applyProxyVerdict(
       records,
       {
-        ...parts,
-        key: makeProxyKey(parts.protocol, parts.host, parts.port),
+        protocol: parts.protocol,
+        host: parts.host,
+        port: parts.port,
+        key: parts.key,
         verdict: "unbanned",
         source: "runner",
+        ...(parts.vpngate ? { exitSource: "vpngate" as const } : {}),
       },
       settings,
       now,
@@ -771,7 +840,7 @@ export function applyRunnerProxyOutcome(
     return false;
   }
 
-  const recordKey = makeProxyKey(parts.protocol, parts.host, parts.port);
+  const recordKey = parts.key;
   const existing = records[recordKey];
   const record: StoredProxyRecord =
     existing ??
@@ -781,6 +850,7 @@ export function applyRunnerProxyOutcome(
       protocol: parts.protocol,
       host: parts.host,
       port: parts.port,
+      exitSource: parts.vpngate ? "vpngate" : null,
       now,
     });
   record.lastSeen = now;
@@ -795,20 +865,21 @@ function readStoredRecord(value: unknown): StoredProxyRecord | null {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
   const raw = value as Record<string, unknown>;
   const key = boundedString(raw.key, 300);
-  const parts = key === null ? null : parseProxyKey(key);
+  const parts = key === null ? null : parseMemoryKey(key);
   if (parts === null) return null;
   const username = boundedString(raw.username);
   const password = boundedString(raw.password);
   const timestamp = (field: unknown): number | null =>
     typeof field === "number" && Number.isFinite(field) ? field : null;
   const numberOrNull = finiteNumber;
+  const port = parts.vpngate ? (readTcpPort(raw.port, true) ?? 0) : parts.port;
   const record: StoredProxyRecord = {
-    key: key!,
+    key: parts.key,
     source: boundedString(raw.source),
-    exitSource: isExitSource(raw.exitSource) ? raw.exitSource : null,
+    exitSource: isExitSource(raw.exitSource) ? raw.exitSource : parts.vpngate ? "vpngate" : null,
     protocol: parts.protocol,
     host: parts.host,
-    port: parts.port,
+    port,
     ...(username === null ? {} : { username }),
     ...(password === null ? {} : { password }),
     country: boundedString(raw.country, 64),
@@ -836,14 +907,17 @@ function ensureExitProxyRecord(
   if (key === null) return null;
   const existing = records[key];
   if (existing !== undefined) return existing;
-  const parts = parseProxyKey(key);
+  const parts = parseMemoryKey(key);
   if (parts === null) return null;
+  const port = parts.vpngate
+    ? (isValidProxyPort(exit.port) ? exit.port : 0)
+    : parts.port;
   const record = newStoredProxyRecord({
     key,
     exitSource: exit.source,
     protocol: parts.protocol,
     host: parts.host,
-    port: parts.port,
+    port,
     country: typeof exit.country === "string" ? exit.country : null,
     now,
   });
@@ -861,6 +935,9 @@ export function noteProxyExitBorn(
   const record = ensureExitProxyRecord(records, exit, now);
   if (record === null) return null;
   record.exitSource = exit.source;
+  if (parseMemoryKey(record.key)?.vpngate === true && isValidProxyPort(exit.port)) {
+    record.port = exit.port;
+  }
   record.bornAt = bornAt;
   record.diedAt = null;
   record.lastSeen = now;
@@ -876,6 +953,9 @@ export function noteProxyExitDied(
   const record = ensureExitProxyRecord(records, exit, diedAt);
   if (record === null) return null;
   record.exitSource = exit.source;
+  if (parseMemoryKey(record.key)?.vpngate === true && isValidProxyPort(exit.port)) {
+    record.port = exit.port;
+  }
   if (record.bornAt === null) record.bornAt = exit.firstSeen;
   record.diedAt = diedAt;
   record.lastSeen = diedAt;

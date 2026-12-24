@@ -3,7 +3,11 @@ import { test } from "node:test";
 
 import { exitIdentity, type ExitRecord, type LeaseView } from "@tuxpool/protocol";
 import { leaseByExit } from "./exit-lease-model.ts";
-import { exitSourceDisplay, exitsHeldBySlot } from "./exit-source-model.ts";
+import {
+  EXIT_SOURCE_DESCRIPTORS,
+  exitSourceDisplay,
+  exitsHeldBySlot,
+} from "./exit-source-model.ts";
 
 function exit(over: Partial<ExitRecord>): ExitRecord {
   return {
@@ -69,6 +73,37 @@ test("a P2P residential Exit displays its tag with the feed name as secondary te
   );
 });
 
+test("a VPN Gate Exit displays the vpngate tag with no feed text", () => {
+  assert.deepEqual(
+    exitSourceDisplay(
+      exit({
+        source: "vpngate",
+        protocol: "socks5",
+        host: "node1.example.test",
+        ip: "198.51.100.30",
+        port: 41_001,
+      }),
+    ),
+    {
+      source: "vpngate",
+      label: "vpngate",
+      secondary: null,
+    },
+  );
+  assert.equal(
+    exitIdentity(
+      exit({
+        source: "vpngate",
+        protocol: "socks5",
+        host: "node1.example.test",
+        ip: "198.51.100.30",
+        port: 41_001,
+      }),
+    ),
+    "vpngate:node1.example.test",
+  );
+});
+
 test("a legacy Exit missing source falls back to tuxler", () => {
   const legacy = {
     ip: "198.51.100.20",
@@ -77,6 +112,19 @@ test("a legacy Exit missing source falls back to tuxler", () => {
   assert.equal(exitSourceDisplay(legacy).source, "tuxler");
   assert.equal(exitSourceDisplay(legacy).label, "tuxler");
   assert.equal(exitIdentity(legacy), "198.51.100.20:31020");
+});
+
+test("the source descriptor covers every Exit source with one label, color and feed rule", () => {
+  assert.deepEqual(EXIT_SOURCE_DESCRIPTORS.vpngate, {
+    source: "vpngate",
+    label: "vpngate",
+    displayLabel: "VPN Gate",
+    tagColor: "purple",
+    hasSecondaryFeed: false,
+  });
+  assert.equal(EXIT_SOURCE_DESCRIPTORS["p2p-residential"].tagColor, "blue");
+  assert.equal(EXIT_SOURCE_DESCRIPTORS["p2p-residential"].hasSecondaryFeed, true);
+  assert.equal(EXIT_SOURCE_DESCRIPTORS.tuxler.tagColor, "gray");
 });
 
 test("the Exit address is the namespaced identity so a P2P Lease joins its row", () => {

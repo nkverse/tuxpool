@@ -1266,3 +1266,81 @@ Checks: tuxpool `check:issues` and targeted tests 202/202 passed (including
 `scripts/live-proof.test.ts`, `src/edge/pool-object.test.ts`,
 `src/workflow-cadence.test.ts`); CPAA `queue-contract` 34/34, `proxy-providers`
 206/206, and `api/test/dispatchBatch.test.ts` 37/37 passed.
+
+## 24. Live ubuntu-latest proof of VPN Gate tunnel, egress, US exit, and cleanup (2026-12-24)
+
+Acceptance evidence for VPN Gate provider ticket 11, from a real dispatched `live-slot.yml`
+run on `ubuntu-latest`:
+
+https://github.com/nkverse/tuxpool/actions/runs/51501637243
+
+Dispatch:
+
+```bash
+gh workflow run live-slot.yml --ref vpngate/11-live-ubuntu-proof-vpngate \
+  -f roots=1 -f branch=1 -f country=US -f holdMinutes=4 -f rotateBelow=0 \
+  -f maxCycles=1 -f cycle=1 -f egressMode=vpngate
+```
+
+`egressMode=vpngate` skips the manual `Select egress proxy` sweep step so no
+`TUXLER_PROXY` pin is exported; the runner selects its own VPN Gate egress and runs its US
+exit leg. The job concluded `success`, and the post-run `Verify VPN Gate cleanup` step
+passed. Verbatim excerpt from `gh run view 51501637243 --log` (timestamps stripped):
+
+```
+runner config: branch=1 roots=1 holdMinutes=4 refillBudget=unset rotateBelow=0 probeIntervalMs=30000 proxy=direct allowPartiallySpentBucket=off branchFloor=0 demandDrivenGrowth=off autoSpawnEnabled=true autoSpawnEnabledSource=default maxTotalSlots=8 maxTotalSlotsSource=default vpnTunnelCap=32 vpnTunnelCapSource=default forcedDemand=0 exitFillTimeBoxMs=unset exitFillConcurrency=unset
+vpngate: list fresh nodes=95
+vpngate: tunnel vpngate:vpn537261568 ready on 127.0.0.1:46065
+egress: selected vpngate:vpn537261568 country=JP observedIp=220.147.116.46 verdict=unbanned bucketPolicy=fresh
+egress ip 220.147.116.46 · tier unknown · used 0/10 · reset 2026-12-24T13:28:06.000Z
+bucket allowance: 10 change(s)
+root 1/1: 2 ready, 2 leasable, 2 changes
+forest: 2 leasable, 2 unique IPs, 2 changes
+vpngate: list fresh nodes=95
+vpngate: refresh fresh online-us=1 last=1798083913228
+vpngate: US exits listed=95 us=1 eligible=1
+vpngate: tunnel vpngate:vpn814188017 ready on 127.0.0.1:43989
+exit-fill: holding vpngate:vpn814188017 ip=47.205.138.222 tunnel=127.0.0.1:43989
+exit-fill vpngate vpngate:vpn814188017 1/1 qualified ip=47.205.138.222 country=US asn="FRONTIER-FRTR - Verizon Business, US" class=consumer feed=vpngate
+reason=hold-complete
+unique_ips=105
+leasable=105
+changes_spent=18
+reset_at=2026-12-24T13:28:06.000Z
+leak check openvpn: none
+leak check microsocks: none
+leak check vpngate namespaces: none
+leak check vpngate temp configs: none
+leak check result: clean
+```
+
+**What it shows:**
+
+- **A real OpenVPN tunnel and local microsocks SOCKS5 endpoint came up on ubuntu-latest.**
+  `vpngate: tunnel vpngate:vpn537261568 ready on 127.0.0.1:46065` is the egress tunnel;
+  `vpngate: tunnel vpngate:vpn814188017 ready on 127.0.0.1:43989` is the concurrent US exit
+  tunnel. Readiness waits for OpenVPN `Initialization Sequence Completed`, applies the
+  VPN-pushed DNS servers inside the namespace, and requires a SOCKS request echo before a
+  tunnel is ready. The proof run exposed and fixed several tunnel runtime bugs on the way
+  to this evidence: the missing namespace resolver and VPN-pushed DNS, traffic leaking to
+  the host route before OpenVPN initialized, readiness echo host resolution, and the 15 s
+  apt install timeout.
+- **Runner-selected Tuxler login egress used a non-US VPN Gate node with a fresh bucket and
+  zero Changes spent by the login probe.** The runner config shows `proxy=direct` and the
+  `Select egress proxy` step was skipped, so no `TUXLER_PROXY` pin shadowed selection.
+  `egress: selected vpngate:vpn537261568 country=JP observedIp=220.147.116.46
+  verdict=unbanned bucketPolicy=fresh` and `egress ip 220.147.116.46 ... used 0/10` show a
+  fresh bucket before any build; the login-only probe spent no Change. The later
+  `changes_spent=18` is spent by tree builds and refills, not the login probe.
+- **The US exit leg proved echo and US consumer-ASN for a US VPN Gate exit.** The US list
+  showed `us=1 eligible=1`; `vpngate:vpn814188017` became ready, was held as
+  `ip=47.205.138.222`, and qualified with `country=US asn="FRONTIER-FRTR - Verizon
+  Business, US" class=consumer feed=vpngate`. The echo IP and consumer-ASN classification
+  are recorded on the qualified line.
+- **Post-run cleanup was complete.** After the Slot exited on `hold-complete`, the cleanup
+  step reported `none` for OpenVPN processes, microsocks processes, VPN Gate namespaces and
+  temporary configs, and `leak check result: clean`.
+
+**Cost:** 18 Tuxler Changes spent by the Slot's tree builds and refills (home bucket
+started at `used 0/10` with the same reset instant); 0 Changes by the VPN Gate login probe,
+VPN Gate US exit fill, P2P exit fill or cleanup. One live-slot run on ubuntu-latest.

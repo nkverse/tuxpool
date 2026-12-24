@@ -26,7 +26,7 @@ export const PROTOCOL_VERSION = 1;
  * release can prove the live object is running the code just deployed, instead
  * of an old instance kept alive by its sockets.
  */
-export const SNAPSHOT_SCHEMA = 9;
+export const SNAPSHOT_SCHEMA = 10;
 
 export type { RuntimeState, SlotIntent } from "./deadlines.ts";
 export {
@@ -68,16 +68,16 @@ export interface GatewayAddress {
 }
 
 /** Where an Exit came from. Consumers see it read-only. */
-export type ExitSource = "tuxler" | "p2p-residential";
+export type ExitSource = "tuxler" | "p2p-residential" | "vpngate";
 
 /** The canonical Exit source list, in the order the Cockpit shows it. */
-export const EXIT_SOURCES: readonly ExitSource[] = ["tuxler", "p2p-residential"];
+export const EXIT_SOURCES: readonly ExitSource[] = ["tuxler", "p2p-residential", "vpngate"];
 
-/** The upstream dial protocol of a `p2p-residential` Exit. */
+/** The upstream dial protocol of a `p2p-residential` or `vpngate` Exit. */
 export type ProxyProtocol = "socks5" | "http";
 
 export function isExitSource(value: unknown): value is ExitSource {
-  return value === "tuxler" || value === "p2p-residential";
+  return value === "tuxler" || value === "p2p-residential" || value === "vpngate";
 }
 
 export function isProxyProtocol(value: unknown): value is ProxyProtocol {
@@ -92,13 +92,41 @@ export function isValidProxyHost(host: string): boolean {
   return host !== "" && !/[\s/@\\]/.test(host) && /^[A-Za-z0-9._:-]+$/.test(host);
 }
 
+/** A VPN Gate HostName is a DNS-style node hostname, never a host:port pair. */
+export function isValidVpngateHost(host: string): boolean {
+  return (
+    typeof host === "string" &&
+    host.length > 0 &&
+    host.length <= 253 &&
+    isValidProxyHost(host) &&
+    !host.includes(":") &&
+    !host.includes("..") &&
+    /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(host)
+  );
+}
+
+/** One canonical TCP port validator shared by protocol and proxy memory. */
+export function isValidProxyPort(port: unknown): port is number {
+  return typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65_535;
+}
+
+/** The canonical credential-free identity of one VPN Gate node hostname. */
+export function vpngateExitIdentity(host: string): string | null {
+  const trimmed = typeof host === "string" ? host.trim() : "";
+  return isValidVpngateHost(trimmed) ? `vpngate:${trimmed}` : null;
+}
+
 /** A parsed, credential-free Exit identity. */
 export interface ParsedExitIdentity {
   source: ExitSource;
-  /** Null for a Tuxler `ip:port` identity; the upstream protocol for P2P. */
+  /**
+   * Null for a Tuxler `ip:port` identity and a VPN Gate hostname identity;
+   * the upstream protocol for P2P.
+   */
   protocol: ProxyProtocol | null;
   host: string;
-  port: number;
+  /** Null for a VPN Gate identity: its local tunnel port is never identity. */
+  port: number | null;
 }
 
 function readIdentityPort(text: string): number | null {
@@ -108,26 +136,32 @@ function readIdentityPort(text: string): number | null {
 }
 
 /**
- * The credential-free proxy key `protocol:host:port` for a P2P Exit, or null
- * for a Tuxler Exit and a malformed P2P record. This is the key proxy memory,
- * sweep candidates and Runner egress reports use, so role exclusion can compare
- * a free proxy across all three.
+ * The credential-free proxy key for a P2P Exit (`protocol:host:port`) or a
+ * VPN Gate Exit (`vpngate:<HostName>`), or null for a Tuxler Exit and a
+ * malformed proxy record. This is the key proxy memory, sweep candidates and
+ * Runner egress reports use, so role exclusion can compare a free proxy across
+ * all sources without a local tunnel port ever changing a node's identity.
  */
 export function exitProxyKey(
   record: Pick<ExitRecord, "source" | "protocol" | "host" | "port">,
 ): string | null {
+  if (record.source === "vpngate") {
+    const host = typeof record.host === "string" ? record.host : "";
+    return vpngateExitIdentity(host);
+  }
   if (record.source !== "p2p-residential") return null;
   if (!isProxyProtocol(record.protocol)) return null;
   const host = typeof record.host === "string" ? record.host.trim() : "";
   if (host === "" || !isValidProxyHost(host)) return null;
-  if (!Number.isInteger(record.port) || record.port < 1 || record.port > 65_535) return null;
+  if (!isValidProxyPort(record.port)) return null;
   return `${record.protocol}:${host}:${record.port}`;
 }
 
 /**
  * The credential-free identity used everywhere an Exit key is needed. A Tuxler
  * Exit keeps `ip:port`; a P2P residential Exit is namespaced as
- * `p2p:<protocol>:<host>:<port>` so it can never collide with a Tuxler key.
+ * `p2p:<protocol>:<host>:<port>` so it can never collide with a Tuxler key; a
+ * VPN Gate Exit is `vpngate:<HostName>`, independent of its local tunnel port.
  * A malformed P2P record uses `unknown` for its protocol rather than
  * fabricating `socks5`; the boundary rejects such records before storage.
  */
@@ -144,16 +178,37 @@ export function exitIdentity(
         : record.ip;
     return `p2p:${protocol}:${host}:${record.port}`;
   }
+  if (record.source === "vpngate") {
+    const key = exitProxyKey(record);
+    if (key !== null) return key;
+    const host =
+      typeof record.host === "string" && record.host.trim() !== ""
+        ? record.host.trim()
+        : record.ip;
+    return `vpngate:${host}`;
+  }
   return `${record.ip}:${record.port}`;
+}
+
+/**
+ * Strip a P2P or VPN Gate Exit identity back to its credential-free proxy key,
+ * or null for a Tuxler identity or malformed text.
+ */
+export function proxyKeyFromExitIdentity(identity: string): string | null {
+  const parsed = parseExitIdentity(identity);
+  if (parsed === null) return null;
+  if (parsed.source === "p2p-residential") {
+    if (parsed.protocol === null || parsed.port === null) return null;
+    return `${parsed.protocol}:${parsed.host}:${parsed.port}`;
+  }
+  if (parsed.source === "vpngate") return vpngateExitIdentity(parsed.host);
+  return null;
 }
 
 /** Strip a P2P Exit identity back to its credential-free proxy key, or null. */
 export function p2pProxyKeyFromExitIdentity(identity: string): string | null {
-  const parsed = parseExitIdentity(identity);
-  if (parsed === null || parsed.source !== "p2p-residential" || parsed.protocol === null) {
-    return null;
-  }
-  return `${parsed.protocol}:${parsed.host}:${parsed.port}`;
+  const key = proxyKeyFromExitIdentity(identity);
+  return key === null || key.startsWith("vpngate:") ? null : key;
 }
 
 /** Parse a credential-free Exit identity; malformed or credential-bearing text is rejected. */
@@ -171,6 +226,11 @@ export function parseExitIdentity(identity: string): ParsedExitIdentity | null {
     const port = readIdentityPort(rest.slice(last + 1));
     if (port === null) return null;
     return { source: "p2p-residential", protocol, host, port };
+  }
+  if (identity.startsWith("vpngate:")) {
+    const host = identity.slice("vpngate:".length);
+    if (!isValidVpngateHost(host)) return null;
+    return { source: "vpngate", protocol: null, host, port: null };
   }
   const last = identity.lastIndexOf(":");
   if (last <= 0) return null;
@@ -213,8 +273,8 @@ export interface Lease {
 
 /**
  * A Lease as the snapshot publishes it: no credential, plus its consumer and the
- * private credential-free Exit identity (`ip:port` or `p2p:<protocol>:<host>:<port>`)
- * the cockpit joins its rows on.
+ * private credential-free Exit identity (`ip:port`, `p2p:<protocol>:<host>:<port>`
+ * or `vpngate:<HostName>`) the cockpit joins its rows on.
  */
 export type LeaseView = Omit<Lease, "password"> & { consumer: string; exit: string };
 
@@ -265,9 +325,12 @@ export interface ExitRecord {
   source: ExitSource;
   /** Free-feed registry name for a P2P Exit; never holds credentials. */
   feed?: string | null;
-  /** Upstream proxy protocol for a P2P Exit. */
+  /** Upstream proxy protocol for a P2P Exit, or `socks5` for a VPN Gate local dial. */
   protocol?: ProxyProtocol;
-  /** Upstream proxy host for a P2P Exit; the identity never includes credentials. */
+  /**
+   * Upstream proxy host for a P2P Exit or the VPN Gate HostName for a vpngate
+   * Exit; the identity never includes credentials.
+   */
   host?: string | null;
   /** The runner's own egress IP — its bucket. */
   bucket: string | null;
@@ -298,16 +361,113 @@ export interface ExitRecord {
   lastSeen: number;
 }
 
+/** Why tunnel cleanup last ran, reported with the Slot view. */
+export interface SlotTunnelCleanupStatus {
+  state: "idle" | "running" | "done" | "failed";
+  at: number | null;
+  detail: string | null;
+}
+
+/** The tunnel supervisor's observable status summary for one Slot. */
+export interface SlotTunnelStatusSummary {
+  /** Tunnels currently starting or ready. */
+  active: number;
+  /** Active US exit tunnels (egress excluded). */
+  usExits: number;
+  /** True once the supervisor has stopped tearing down. */
+  stopped: boolean;
+  /** The active or last egress tunnel state, when one was opened. */
+  egress: {
+    identity: string;
+    state: string;
+    detail: string | null;
+  } | null;
+  /** Last tunnel cleanup result. */
+  cleanup: SlotTunnelCleanupStatus;
+}
+
+/** Named graceful skip when the host cannot run VPN tunnels. */
+export interface SlotTunnelSkip {
+  reason: string;
+  detail: string;
+}
+
+/** The most recent tunnel failure observed by the supervisor. */
+export interface SlotTunnelFailure {
+  identity: string;
+  reason: string;
+  detail: string;
+  at: number;
+}
+
+/** Per-slot VPN Gate tunnel health reported by the runner. */
+export interface SlotTunnelHealth {
+  /** Credential-free egress VPN Gate node, sweep fallback key, or `direct`. */
+  egressNode: string | null;
+  /** Active US VPN Gate exit tunnels held by this Slot. */
+  activeUsExitTunnels: number;
+  /** Epoch ms of the latest successful VPN Gate list refresh, or null. */
+  lastRefreshAt: number | null;
+  /** Online US VPN Gate nodes from the latest successful list refresh. */
+  onlineUsNodes: number;
+  /**
+   * Effective per-slot VPN tunnel cap. Optional so reports written before the
+   * field existed still load; the snapshot fills the effective cap.
+   */
+  cap?: number;
+  /** US exit share of the cap (cap minus the reserved egress tunnel). */
+  usExitCapacity?: number;
+  /** Tunnel supervisor status, when a supervisor reported one. */
+  status?: SlotTunnelStatusSummary | null;
+  /** Named graceful skip reason when VPN tunnels cannot run on this host. */
+  skip?: SlotTunnelSkip | null;
+  /** Most recent tunnel failure, or null when none was reported. */
+  lastFailure?: SlotTunnelFailure | null;
+}
+
+/** Snapshot tunnel health with the server-evaluated staleness for scale-up. */
+export interface SlotTunnelHealthView extends SlotTunnelHealth {
+  /** Effective per-slot VPN tunnel cap, from the report or stored config. */
+  cap: number;
+  /** US exit share of the cap. */
+  usExitCapacity: number;
+  /** Supervisor status, or null for a legacy view with no supervisor report. */
+  status: SlotTunnelStatusSummary | null;
+  /** Named graceful skip, or null when none. */
+  skip: SlotTunnelSkip | null;
+  /** Most recent tunnel failure, or null when none. */
+  lastFailure: SlotTunnelFailure | null;
+  /** True when the report or inventory refresh is older than five minutes. */
+  stale: boolean;
+}
+
+/** Pool-level auto-spawn reconciliation decision, named for the cockpit. */
+export interface AutoSpawnDecisionView {
+  reason: string;
+  desiredAutoSlots: number;
+  liveAutoSlots: number;
+  declaredSlots: number;
+  onlineUsNodes: number;
+  maxTotalSlots: number;
+  tunnelCap: number;
+}
+
 export interface SlotView {
   slot: string;
+  /** True for an ephemeral auto slot named `auto-<n>`; absent reads as false. */
+  auto?: boolean;
+  /** True while an auto slot is draining for removal; absent reads as false. */
+  retiring?: boolean;
+  /** The latest pool-level auto-spawn decision, when the snapshot carries it. */
+  autoSpawnDecision?: AutoSpawnDecisionView | null;
   /** Durable operator intent, independent of any runner. */
   desired: "running" | "stopped";
   /** The runner's own egress IP — its bucket. */
   bucket: string | null;
   /**
-   * The credential-free proxy key `protocol:host:port` currently used as this
-   * running Slot's Tuxler egress, or null when none is reported. Optional so
-   * snapshots written before the field existed still load.
+   * The credential-free proxy key `protocol:host:port` or `vpngate:<HostName>`
+   * currently used as this running Slot's Tuxler egress, or null when none is
+   * reported. Optional so snapshots written before the field existed still load.
    */
   egressProxyKey?: string | null;
   country: string | null;
@@ -354,6 +514,11 @@ export interface SlotView {
   spawnDecision?: SpawnDecisionView | null;
   /** Runner-minutes quota state a runner reported, or `null`. */
   runnerMinutes?: RunnerMinutesQuotaView | null;
+  /**
+   * VPN Gate tunnel health and inventory summary. Optional for older stored
+   * snapshots, which default to zero counts, no refresh and stale true.
+   */
+  tunnelHealth?: SlotTunnelHealthView;
   connectedAt: number | null;
   lastSeen: number;
   /** What the slot is actually doing now; independent of `desired`. */
@@ -401,16 +566,33 @@ export interface PoolCounts {
 }
 
 /**
- * The spawn caps, single-sourced: the pool config and the cockpit editor both
- * read these bounds and defaults instead of mirroring literals.
+ * The spawn caps and effective settings, single-sourced: the pool config and
+ * the cockpit editor both read these bounds and defaults instead of mirroring
+ * literals.
  */
-export const HARD_MAX_CONCURRENT_RUNNERS = 5;
+export const DEFAULT_AUTO_SPAWN_ENABLED = true;
+/** The one boolean validation and message shared by pool config and cockpit. */
+export function autoSpawnEnabledError(
+  value: unknown,
+  options: { optional?: boolean } = {},
+): string | null {
+  if (options.optional === true && value === undefined) return null;
+  return typeof value === "boolean" ? null : "defaults.autoSpawnEnabled must be a boolean";
+}
+export const DEFAULT_MAX_TOTAL_SLOTS = 8;
+export const MAX_TOTAL_SLOTS_MIN = 1;
+export const MAX_TOTAL_SLOTS_MAX = 50;
+export const DEFAULT_VPN_TUNNEL_CAP = 32;
+export const VPN_TUNNEL_CAP_MIN = 2;
+export const VPN_TUNNEL_CAP_MAX = 64;
 export const DEFAULT_RUNNER_MINUTES_CEILING = 720;
 export const DEFAULT_RUNNER_MINUTES_RESERVE = 55;
 export const DEFAULT_REFILL_BUDGET = 10;
 export const RUNNER_MINUTES_CEILING_MAX = 10_080;
 export const RUNNER_MINUTES_RESERVE_MAX = 1_440;
 export const REFILL_BUDGET_MAX = 50;
+/** A VPN Gate inventory report older than this is stale for scale-up decisions. */
+export const VPN_GATE_INVENTORY_STALE_MS = 5 * 60_000;
 
 /** Defaults for the credential-free proxy health memory in the Pool. */
 export const DEFAULT_PROXY_SETTINGS: ProxySettings = {
@@ -503,7 +685,7 @@ export interface ProxyHealthSummary {
   records: ProxyRecordView[];
   /**
    * Per-source live Exit counts and observed lifetime evidence. Optional so
-   * older snapshots without it still load; the server always emits both sources.
+   * older snapshots without it still load; the server always emits every source.
    */
   bySource?: Partial<Record<ExitSource, ExitSourceSummary>>;
 }
@@ -516,11 +698,22 @@ export interface PoolDefaults {
   holdMinutes: number;
   maxCycles: number;
   /**
-   * Hard concurrent-runner ceiling the spawn policy dispatches against,
-   * operator-configurable at or below five. Optional so a document written
-   * before the field existed still loads; absent means five.
+   * Auto-spawn enabled; operator-configurable. Optional so a document written
+   * before the field existed still loads; absent means true.
    */
-  maxConcurrentRunners?: number;
+  autoSpawnEnabled?: boolean;
+  /**
+   * Total slot ceiling the spawn policy dispatches against: declared slots plus
+   * live auto slots. Optional so a document written before the field existed
+   * still loads; absent means 8. Valid range is 1..50.
+   */
+  maxTotalSlots?: number;
+  /**
+   * Per-slot VPN tunnel cap, one tunnel reserved for VPN Gate egress. Optional
+   * so a document written before the field existed still loads; absent means
+   * 32. Valid range is 2..64.
+   */
+  vpnTunnelCap?: number;
   /** Daily runner-minutes backstop ceiling; absent means the provisional 720. */
   runnerMinutesCeilingMinutes?: number;
   /**
@@ -557,6 +750,22 @@ export interface PoolConfig {
   updatedAt: number;
 }
 
+/** Where an effective setting came from: stored config, environment or default. */
+export type SettingSource = "config" | "environment" | "default";
+
+/** One effective setting value with provenance. */
+export interface EffectiveSetting<T> {
+  value: T;
+  source: SettingSource;
+}
+
+/** Effective PoolConfig defaults, environment overrides applied. */
+export interface EffectivePoolDefaults {
+  autoSpawnEnabled: EffectiveSetting<boolean>;
+  maxTotalSlots: EffectiveSetting<number>;
+  vpnTunnelCap: EffectiveSetting<number>;
+}
+
 export interface PoolSnapshot {
   version: typeof PROTOCOL_VERSION;
   /** The Durable Object's snapshot contract; see `SNAPSHOT_SCHEMA`. */
@@ -571,6 +780,12 @@ export interface PoolSnapshot {
   commands: CommandRecord[];
   /** Effective pool config: defaults until the operator stores one. */
   config: PoolConfig;
+  /**
+   * Effective auto-spawn, total-slot and tunnel-cap settings with their source
+   * (stored config, environment override or built-in default). Optional so
+   * snapshots written before the field existed still load.
+   */
+  effectiveDefaults?: EffectivePoolDefaults;
   /** Credential-free proxy health counts and records. */
   proxyHealth: ProxyHealthSummary;
   /** `owner/repo` the slot workflow runs in; empty when the worker is unconfigured. */
@@ -763,6 +978,11 @@ export interface RunnerReport {
   spawnDecision?: SpawnDecisionView;
   /** Runner-minutes quota backstop state (ticket 01, additive). */
   runnerMinutes?: RunnerMinutesQuotaView;
+  /**
+   * VPN Gate inventory summary and tunnel health from the latest refresh and
+   * heartbeat. Optional so reports from older runners still load.
+   */
+  tunnelHealth?: SlotTunnelHealth;
   /**
    * Current consumer demand and pool-wide leasable exits from the latest pool
    * snapshot the runner received, plus whether demand exceeds the pool's

@@ -35,7 +35,7 @@ interface GatewayAddress {
 }
 
 /** Where an Exit came from. Consumers see it read-only. */
-type ExitSource = "tuxler" | "p2p-residential";
+type ExitSource = "tuxler" | "p2p-residential" | "vpngate";
 
 /** The upstream dial protocol of a `p2p-residential` Exit. */
 type ProxyProtocol = "socks5" | "http";
@@ -148,8 +148,76 @@ type RuntimeState =
   | "stopped"
   | "lost";
 
+interface SlotTunnelCleanupStatus {
+  state: "idle" | "running" | "done" | "failed";
+  at: number | null;
+  detail: string | null;
+}
+
+interface SlotTunnelStatusSummary {
+  active: number;
+  usExits: number;
+  stopped: boolean;
+  egress: {
+    identity: string;
+    state: string;
+    detail: string | null;
+  } | null;
+  cleanup: SlotTunnelCleanupStatus;
+}
+
+interface SlotTunnelSkip {
+  reason: string;
+  detail: string;
+}
+
+interface SlotTunnelFailure {
+  identity: string;
+  reason: string;
+  detail: string;
+  at: number;
+}
+
+interface SlotTunnelHealth {
+  egressNode: string | null;
+  activeUsExitTunnels: number;
+  lastRefreshAt: number | null;
+  onlineUsNodes: number;
+  cap?: number;
+  usExitCapacity?: number;
+  status?: SlotTunnelStatusSummary | null;
+  skip?: SlotTunnelSkip | null;
+  lastFailure?: SlotTunnelFailure | null;
+}
+
+interface SlotTunnelHealthView extends SlotTunnelHealth {
+  cap: number;
+  usExitCapacity: number;
+  status: SlotTunnelStatusSummary | null;
+  skip: SlotTunnelSkip | null;
+  lastFailure: SlotTunnelFailure | null;
+  stale: boolean;
+}
+
+/** Pool-level auto-spawn reconciliation decision, named for the cockpit. */
+interface AutoSpawnDecisionView {
+  reason: string;
+  desiredAutoSlots: number;
+  liveAutoSlots: number;
+  declaredSlots: number;
+  onlineUsNodes: number;
+  maxTotalSlots: number;
+  tunnelCap: number;
+}
+
 interface SlotView {
   slot: string;
+  /** True for an ephemeral auto slot named `auto-<n>`; absent reads as false. */
+  auto?: boolean;
+  /** True while an auto slot is draining for removal; absent reads as false. */
+  retiring?: boolean;
+  /** The latest pool-level auto-spawn decision, when the snapshot carries it. */
+  autoSpawnDecision?: AutoSpawnDecisionView | null;
   /** Durable operator intent, independent of any runner. */
   desired: "running" | "stopped";
   /** The runner's own egress IP — its bucket. */
@@ -197,6 +265,8 @@ interface SlotView {
   spawnDecision?: SpawnDecisionView | null;
   /** Runner-minutes quota state a runner reported, or `null`. */
   runnerMinutes?: RunnerMinutesQuotaView | null;
+  /** VPN Gate tunnel health and inventory summary; optional for older snapshots. */
+  tunnelHealth?: SlotTunnelHealthView;
   connectedAt: number | null;
   lastSeen: number;
   /** What the slot is actually doing now; independent of `desired`. */
@@ -250,8 +320,12 @@ interface PoolDefaults {
   branch: number;
   holdMinutes: number;
   maxCycles: number;
-  /** Hard concurrent-runner ceiling, at or below five; absent means five. */
-  maxConcurrentRunners?: number;
+  /** Auto-spawn enabled; absent means true. */
+  autoSpawnEnabled?: boolean;
+  /** Total slot ceiling, valid range 1..50; absent means 8. */
+  maxTotalSlots?: number;
+  /** Per-slot VPN tunnel cap, valid range 2..64; absent means 32. */
+  vpnTunnelCap?: number;
   /** Daily runner-minutes backstop ceiling; absent means 720. */
   runnerMinutesCeilingMinutes?: number;
   /** Per-cycle runner-minutes reserve; absent means 55. */
@@ -323,6 +397,19 @@ interface ProxyHealthSummary {
   bySource?: Partial<Record<ExitSource, ExitSourceSummary>>;
 }
 
+type SettingSource = "config" | "environment" | "default";
+
+interface EffectiveSetting<T> {
+  value: T;
+  source: SettingSource;
+}
+
+interface EffectivePoolDefaults {
+  autoSpawnEnabled: EffectiveSetting<boolean>;
+  maxTotalSlots: EffectiveSetting<number>;
+  vpnTunnelCap: EffectiveSetting<number>;
+}
+
 interface PoolConfig {
   /** Ordered inventory; the supervisor fills exactly these slots. */
   slots: string[];
@@ -335,7 +422,7 @@ interface PoolConfig {
 interface PoolSnapshot {
   version: 1;
   /** The Durable Object's snapshot contract; see `SNAPSHOT_SCHEMA` in the protocol. */
-  schema: 9;
+  schema: 10;
   now: number;
   exits: ExitRecord[];
   slots: SlotView[];
@@ -346,6 +433,8 @@ interface PoolSnapshot {
   commands: CommandRecord[];
   /** Effective pool config: defaults until the operator stores one. */
   config: PoolConfig;
+  /** Effective settings with provenance; absent on older snapshots. */
+  effectiveDefaults?: EffectivePoolDefaults;
   /** Credential-free proxy health counts and records. */
   proxyHealth: ProxyHealthSummary;
   /** `owner/repo` the slot workflow runs in; empty when the worker is unconfigured. */
@@ -515,6 +604,8 @@ interface RunnerReport {
   spawnDecision?: SpawnDecisionView;
   /** Runner-minutes quota backstop state (ticket 01, additive). */
   runnerMinutes?: RunnerMinutesQuotaView;
+  /** VPN Gate inventory summary and tunnel health from the latest refresh. */
+  tunnelHealth?: SlotTunnelHealth;
   /**
    * Current consumer demand and pool-wide leasable exits from the latest pool
    * snapshot the runner received, plus whether demand exceeds the pool's

@@ -49,26 +49,93 @@ test("the runner's recycle output matches the live-evidence workflow's guard", (
   );
 });
 
-test("both slot workflows sweep an egress proxy before the runner and do not shadow it", () => {
-  for (const name of ["slot.yml", "live-slot.yml"]) {
-    const text = readFileSync(join(here, "..", ".github", "workflows", name), "utf8");
-    const sweep = text.indexOf("- name: Select egress proxy");
-    const runner = text.indexOf("- id: run");
-    assert.ok(sweep !== -1, `${name} must have a Select egress proxy step`);
-    assert.ok(runner !== -1, `${name} must have a runner step`);
-    assert.ok(sweep < runner, `${name} must sweep the egress proxy before the runner`);
-    const step = text.slice(sweep, runner);
-    assert.match(step, /TUXLER_USERNAME:\s*\$\{\{\s*secrets\.TUXLER_USERNAME\s*\}\}/);
-    assert.match(step, /TUXLER_PASSWD:\s*\$\{\{\s*secrets\.TUXLER_PASSWD\s*\}\}/);
-    assert.match(step, /npm run probe:sweep -- --write-env/);
-  }
-  const slotRunStep = runStep(readFileSync(workflow, "utf8"));
+test("the production slot workflow lets the runner select egress without a pre-run sweep", () => {
+  const text = readFileSync(workflow, "utf8");
+  const runner = text.indexOf("- id: run");
+  assert.ok(runner !== -1, "slot.yml must have a runner step");
+  const sweep = text.indexOf("- name: Select egress proxy");
+  assert.equal(
+    sweep,
+    -1,
+    "slot.yml must not rely on a separate Select egress proxy step; the runner selects egress",
+  );
+  assert.doesNotMatch(
+    text.slice(0, runner),
+    /npm run probe:sweep/,
+    "slot.yml must not pre-run the manual probe:sweep selector",
+  );
+  const slotRunStep = runStep(text);
   assert.doesNotMatch(
     slotRunStep,
     /^\s*TUXLER_PROXY:/m,
-    "slot.yml's runner env must not define TUXLER_PROXY: it would override the " +
-      "proxy exported to GITHUB_ENV by the sweep step",
+    "slot.yml's runner env must not pin TUXLER_PROXY and bypass runner selection",
   );
+  const script = readFileSync(join(here, "..", "scripts", "runner.mts"), "utf8");
+  for (const needle of [
+    "VpnGateProviderClient",
+    "createVpnTunnelSupervisor",
+    "createSweepEgressSelector",
+    "fetchPoolSnapshotExclusions",
+    "{ egress }",
+  ]) {
+    assert.ok(
+      script.includes(needle),
+      `scripts/runner.mts must wire runner-owned egress selection (${needle})`,
+    );
+  }
+});
+
+test("the manual live-slot workflow keeps its Select egress proxy step and does not shadow it", () => {
+  const text = readFileSync(join(here, "..", ".github", "workflows", "live-slot.yml"), "utf8");
+  const sweep = text.indexOf("- name: Select egress proxy");
+  const runner = text.indexOf("- id: run");
+  assert.ok(sweep !== -1, "live-slot.yml must keep its Select egress proxy step");
+  assert.ok(runner !== -1, "live-slot.yml must have a runner step");
+  assert.ok(sweep < runner, "live-slot.yml must sweep the egress proxy before the runner");
+  const step = text.slice(sweep, runner);
+  assert.match(step, /TUXLER_USERNAME:\s*\$\{\{\s*secrets\.TUXLER_USERNAME\s*\}\}/);
+  assert.match(step, /TUXLER_PASSWD:\s*\$\{\{\s*secrets\.TUXLER_PASSWD\s*\}\}/);
+  assert.match(step, /npm run probe:sweep -- --write-env/);
+});
+
+test("the manual live-slot workflow can switch to runner-selected VPN Gate egress for the live proof", () => {
+  const text = readFileSync(join(here, "..", ".github", "workflows", "live-slot.yml"), "utf8");
+  assert.match(
+    text,
+    /egressMode:[\s\S]*?default:\s*"sweep"/,
+    "live-slot.yml must define egressMode with the manual sweep default",
+  );
+  const sweep = text.indexOf("- name: Select egress proxy");
+  const runner = text.indexOf("- id: run");
+  assert.ok(sweep !== -1 && runner !== -1 && sweep < runner);
+  const sweepStep = text.slice(sweep, runner);
+  assert.match(
+    sweepStep,
+    /if:\s*(?:\$\{\{\s*)?inputs\.egressMode\s*!=\s*'vpngate'\s*(?:\}\})?/,
+    "the manual sweep step must be skipped in vpngate mode so no TUXLER_PROXY pin shadows runner selection",
+  );
+  const runStepText = text.slice(runner);
+  assert.doesNotMatch(
+    runStepText.slice(0, runStepText.indexOf("run: |")),
+    /^\s*TUXLER_PROXY:/m,
+    "the runner step must not pin TUXLER_PROXY in vpngate mode",
+  );
+  assert.match(
+    text,
+    /-f egressMode="\$\{\{\s*inputs\.egressMode\s*\}\}"/,
+    "live-slot.yml must carry egressMode through its recycle dispatch",
+  );
+  const cleanup = text.indexOf("- name: Verify VPN Gate cleanup");
+  assert.ok(cleanup > runner, "live-slot.yml must verify cleanup after the runner");
+  const cleanupStep = text.slice(cleanup);
+  assert.match(
+    cleanupStep,
+    /if:\s*always\(\)\s*&&\s*inputs\.egressMode\s*==\s*'vpngate'/,
+    "cleanup evidence must run even when the runner failed",
+  );
+  for (const needle of ["pgrep -a -x openvpn", "pgrep -a -x microsocks", "ip netns list", "tpx-*"]) {
+    assert.ok(cleanupStep.includes(needle), `cleanup evidence must check ${needle}`);
+  }
 });
 
 test("the slot workflow never re-dispatches itself", () => {
@@ -210,8 +277,12 @@ test("both slot workflows default rollout flags off and forward configured value
 
 test("the runner config echo reports the demand-driven rollout flags", () => {
   const script = readFileSync(join(here, "..", "scripts", "runner.mts"), "utf8");
-  assert.ok(script.includes('envFlag("TUXPOOL_DEMAND_DRIVEN_GROWTH")'));
-  assert.ok(script.includes('envFlag("TUXPOOL_ALLOW_PARTIALLY_SPENT_BUCKET")'));
+  assert.ok(
+    script.includes("readEnvBoolean(process.env.TUXPOOL_DEMAND_DRIVEN_GROWTH)"),
+  );
+  assert.ok(
+    script.includes("readEnvBoolean(process.env.TUXPOOL_ALLOW_PARTIALLY_SPENT_BUCKET)"),
+  );
   assert.ok(script.includes('envNumber("TUXPOOL_BRANCH_FLOOR")'));
 });
 
@@ -238,5 +309,74 @@ test("the runner reads and echoes exit-fill budget env overrides and injects the
   assert.ok(
     script.indexOf("runner config:") < script.indexOf("await runSlot("),
     "the exit-fill budget echo is emitted before the slot starts",
+  );
+});
+
+test("the slot workflow passes the effective settings and tunnel cap to the runner", () => {
+  const text = readFileSync(workflow, "utf8");
+  const env = runStep(text);
+  for (const [input, envName, fallback] of [
+    ["autoSpawnEnabled", "TUXPOOL_AUTO_SPAWN_ENABLED", "true"],
+    ["maxTotalSlots", "TUXPOOL_AUTO_SPAWN_MAX_SLOTS", "8"],
+    ["vpnTunnelCap", "TUXPOOL_VPN_TUNNEL_CAP", "32"],
+  ] as const) {
+    assert.match(
+      text,
+      new RegExp(`${input}:[\\s\\S]*?default:\\s*"${fallback}"`),
+      `slot.yml must define ${input} with the default ${fallback}`,
+    );
+    assert.match(
+      env,
+      new RegExp(`^\\s*${envName}:\\s*\\$\\{\\{\\s*inputs\\.${input}\\s*\\}\\}\\s*$`, "m"),
+      `slot.yml must hand inputs.${input} to the runner as ${envName}`,
+    );
+  }
+  for (const [input, envName] of [
+    ["autoSpawnEnabledSource", "TUXPOOL_AUTO_SPAWN_ENABLED_SOURCE"],
+    ["maxTotalSlotsSource", "TUXPOOL_AUTO_SPAWN_MAX_SLOTS_SOURCE"],
+    ["vpnTunnelCapSource", "TUXPOOL_VPN_TUNNEL_CAP_SOURCE"],
+  ] as const) {
+    assert.match(
+      text,
+      new RegExp(`${input}:`),
+      `slot.yml must accept the ${input} dispatch input`,
+    );
+    assert.match(
+      env,
+      new RegExp(`^\\s*${envName}:\\s*\\$\\{\\{\\s*inputs\\.${input}\\s*\\}\\}\\s*$`, "m"),
+      `slot.yml must hand inputs.${input} to the runner as ${envName}`,
+    );
+  }
+});
+
+test("the slot workflow accepts auto-<n> slot names without changing declared slot inputs", () => {
+  const text = readFileSync(workflow, "utf8");
+  const env = runStep(text);
+  assert.match(
+    env,
+    /TUXPOOL_SLOT:\s*\$\{\{\s*startsWith\(inputs\.slot,\s*'auto-'\)\s*&&\s*inputs\.slot\s*\|\|\s*format\('slot-\{0\}',\s*inputs\.slot\)\s*\}\}/,
+    "slot.yml must keep auto-0 as auto-0 while still prefixing declared slot indexes",
+  );
+});
+
+test("the runner reads, echoes and passes the effective settings from the environment", () => {
+  const script = readFileSync(join(here, "..", "scripts", "runner.mts"), "utf8");
+  for (const envName of [
+    "TUXPOOL_AUTO_SPAWN_ENABLED",
+    "TUXPOOL_AUTO_SPAWN_MAX_SLOTS",
+    "TUXPOOL_VPN_TUNNEL_CAP",
+  ]) {
+    assert.ok(script.includes(envName), `scripts/runner.mts must read ${envName}`);
+  }
+  assert.ok(script.includes("autoSpawnEnabled=${"), "the runner config echo must report autoSpawnEnabled");
+  assert.ok(script.includes("maxTotalSlots=${"), "the runner config echo must report maxTotalSlots");
+  assert.ok(script.includes("vpnTunnelCap=${"), "the runner config echo must report vpnTunnelCap");
+  assert.ok(
+    script.includes("vpnTunnelCapSource="),
+    "the runner config echo must report the effective source",
+  );
+  assert.ok(
+    script.indexOf("runner config:") < script.indexOf("await runSlot("),
+    "the effective settings echo is emitted before the slot starts",
   );
 });

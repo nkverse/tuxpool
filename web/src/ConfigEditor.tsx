@@ -15,6 +15,7 @@ import {
 import { Link } from "@astryxdesign/core/Link";
 import { List, ListItem } from "@astryxdesign/core/List";
 import { NumberInput } from "@astryxdesign/core/NumberInput";
+import { Switch } from "@astryxdesign/core/Switch";
 import { Heading, Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { useToast } from "@astryxdesign/core/Toast";
@@ -55,7 +56,11 @@ import {
   spawnCapBoundsText,
   spawnCapFieldError,
 } from "./config-editor-model.ts";
-import type { PoolConfig, ProxyHealthSummary } from "@tuxpool/protocol";
+import {
+  autoSpawnEnabledError,
+  type PoolConfig,
+  type ProxyHealthSummary,
+} from "@tuxpool/protocol";
 import { REQUEST_TIMED_OUT_REASON, requestErrorText } from "./request-model.ts";
 import { CONFIG_NARROW_QUERY } from "./table-view.ts";
 import { useRequest, type RequestController } from "./use-request.ts";
@@ -142,9 +147,14 @@ const SPAWN_CAP_ROWS: ReadonlyArray<{
   units?: string;
 }> = [
   {
-    field: "maxConcurrentRunners",
-    label: "Max concurrent runners",
-    testId: "config-default-max-concurrent-runners",
+    field: "maxTotalSlots",
+    label: "Max total slots",
+    testId: "config-default-max-total-slots",
+  },
+  {
+    field: "vpnTunnelCap",
+    label: "VPN tunnel cap",
+    testId: "config-default-vpn-tunnel-cap",
   },
   {
     field: "runnerMinutesCeilingMinutes",
@@ -283,13 +293,17 @@ export function ConfigEditor({ config, proxyHealth }: ConfigEditorProps) {
     return { saved: false, reason };
   }
 
-  async function handleSave(field: "country" | BoundsField | SpawnCapField) {
+  async function handleSave(
+    field: "country" | "autoSpawnEnabled" | BoundsField | SpawnCapField,
+  ) {
     const invalid =
       field === "country"
         ? null
-        : isSpawnCapField(field)
-          ? spawnCapFieldError(field, draft[field])
-          : boundsError("defaults", { [field]: draft[field] });
+        : field === "autoSpawnEnabled"
+          ? autoSpawnEnabledError(draft.autoSpawnEnabled)
+          : isSpawnCapField(field)
+            ? spawnCapFieldError(field, draft[field])
+            : boundsError("defaults", { [field]: draft[field] });
     if (invalid !== null) {
       setValidationError({ section: "Defaults", message: invalid });
       announce(invalid, "assertive");
@@ -299,6 +313,8 @@ export function ConfigEditor({ config, proxyHealth }: ConfigEditorProps) {
     const written = { ...defaultsDraft(config) };
     if (field === "country") {
       written.country = draft.country;
+    } else if (field === "autoSpawnEnabled") {
+      written.autoSpawnEnabled = draft.autoSpawnEnabled;
     } else {
       written[field] = draft[field];
     }
@@ -604,6 +620,24 @@ export function ConfigEditor({ config, proxyHealth }: ConfigEditorProps) {
             </SettingsRow>
           ))}
 
+          <SettingsRow
+            label="Auto-spawn enabled"
+            editTestId="config-default-auto-spawn-enabled"
+            value={draft.autoSpawnEnabled ? "On" : "Off"}
+            isExpanded={expandedRow === "autoSpawnEnabled"}
+            onEdit={() => setExpandedRow("autoSpawnEnabled")}
+            onSave={() => void handleSave("autoSpawnEnabled")}
+            onCancel={handleCancel}
+            isSaving={saveRequest.isPending}>
+            <Switch
+              label="Auto-spawn enabled"
+              value={draft.autoSpawnEnabled}
+              onChange={checked => updateDraft({ autoSpawnEnabled: checked })}
+              description="Create auto slots for VPN Gate capacity beyond declared slots."
+              data-testid="config-default-auto-spawn-enabled"
+            />
+          </SettingsRow>
+
           {SPAWN_CAP_ROWS.map(({ field, label, testId, units }) => (
             <SettingsRow
               key={field}
@@ -619,11 +653,7 @@ export function ConfigEditor({ config, proxyHealth }: ConfigEditorProps) {
                 label={label}
                 value={draft[field]}
                 onChange={value => updateCap(field, value)}
-                description={
-                  field === "maxConcurrentRunners"
-                    ? `${spawnCapBoundsText(field)} (hard maximum)`
-                    : spawnCapBoundsText(field)
-                }
+                description={spawnCapBoundsText(field)}
                 status={capFieldStatus(field)}
                 units={units}
                 isIntegerOnly

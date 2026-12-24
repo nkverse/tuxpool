@@ -25,7 +25,12 @@ import type {
   PoolSnapshot,
   ServerMessage,
 } from "../src/pool/protocol.ts";
-import { exitIdentity, parseExitIdentity, verifyLeaseToken } from "../src/pool/protocol.ts";
+import {
+  SNAPSHOT_SCHEMA,
+  exitIdentity,
+  parseExitIdentity,
+  verifyLeaseToken,
+} from "../src/pool/protocol.ts";
 import type { ExitRecord, RegisterResult } from "../src/pool/registry.ts";
 
 function arg(name: string, fallback = ""): string {
@@ -1460,8 +1465,14 @@ async function main(): Promise<void> {
     if (initial.updatedAt === 0) {
       assert.deepEqual(initial, defaultDoc);
       const freshSnapshot = await api<PoolSnapshot>("/v1/snapshot");
+      assert.equal(freshSnapshot.schema, SNAPSHOT_SCHEMA);
       assert.deepEqual(freshSnapshot.config.defaults, defaultDoc.defaults);
-      ok("a pool with no stored config reports the documented start defaults");
+      assert.deepEqual(freshSnapshot.effectiveDefaults, {
+        autoSpawnEnabled: { value: true, source: "default" },
+        maxTotalSlots: { value: 8, source: "default" },
+        vpnTunnelCap: { value: 32, source: "default" },
+      });
+      ok("a pool with no stored config reports the documented start defaults and effective sources");
     } else {
       console.log("  --  defaults check skipped: this pool already has a config");
     }
@@ -1483,10 +1494,9 @@ async function main(): Promise<void> {
     assert.deepEqual(await readConfig(), stored);
     ok("PUT stores the complete document and GET reads it back");
     assert.deepEqual(stored.proxies, defaultDoc.proxies);
-    assert.equal(
-      stored.defaults.maxConcurrentRunners,
-      defaultDoc.defaults.maxConcurrentRunners,
-    );
+    assert.equal(stored.defaults.autoSpawnEnabled, defaultDoc.defaults.autoSpawnEnabled);
+    assert.equal(stored.defaults.maxTotalSlots, defaultDoc.defaults.maxTotalSlots);
+    assert.equal(stored.defaults.vpnTunnelCap, defaultDoc.defaults.vpnTunnelCap);
     ok("an older config document without optional blocks loads with defaults");
 
     // Each invalid field is refused with one stable message and changes nothing.
@@ -1498,6 +1508,11 @@ async function main(): Promise<void> {
     const duplicate = await putConfig({ ...stored, slots: ["slot-0", "slot-0"] });
     assert.equal(duplicate.status, 400);
     assert.deepEqual(await duplicate.json(), { error: 'duplicate slot name "slot-0"' });
+    const declaredAuto = await putConfig({ ...stored, slots: ["slot-0", "auto-0"] });
+    assert.equal(declaredAuto.status, 400);
+    assert.deepEqual(await declaredAuto.json(), {
+      error: 'invalid slot name "auto-0": must match slot-[a-z0-9-]{1,24}',
+    });
     const badRoots = await putConfig({
       ...stored,
       defaults: { ...stored.defaults, roots: 11 },
@@ -1619,6 +1634,163 @@ async function main(): Promise<void> {
     );
     ok("config save auto-cleans stale slots absent from config");
     staleRunner.ws.close();
+
+    // An ephemeral auto slot connects and appears in the snapshot marked auto,
+    // remaining absent from operator config inventory.
+    const autoRunner = await socket({ role: "runner", slot: "auto-0", runId: "run-auto" });
+    await waitFor(autoRunner.state, (m) => m.type === "hello", "auto runner hello");
+    const withAuto = await waitForSnapshot(
+      (snapshot) => snapshot.slots.some((slot) => slot.slot === "auto-0" && slot.auto === true),
+      "the auto slot with its auto marker",
+    );
+    assert.equal(withAuto.schema, SNAPSHOT_SCHEMA);
+    assert.equal(
+      withAuto.config.slots.includes("auto-0"),
+      false,
+      "the auto slot never enters operator config inventory",
+    );
+    assert.equal(
+      withAuto.slots.find((slot) => slot.slot === "auto-0")?.autoSpawnDecision?.reason,
+      "auto-spawn-seed-missing",
+      "the slot view carries the named auto-spawn reason",
+    );
+    ok("an auto slot appears marked in the snapshot and stays out of config inventory");
+
+    // An auto slot is controllable like any Slot: rotate, drain and stop are
+    // accepted for its auto-<n> name, operator drain/stop records suppression,
+    // other live auto slots stay untouched, and declared inventory stays clean.
+    autoRunner.ws.send(
+      JSON.stringify({
+        type: "report",
+        report: {
+          slot: "auto-0",
+          bucket: "198.51.100.40",
+          country: "US",
+          phase: "holding",
+          leasable: 0,
+          uniqueIps: 0,
+          changesSpent: 0,
+          allowance: 50,
+          runId: "run-auto",
+          gateway: { host: "127.0.0.1", port: 41_200 },
+        },
+      }),
+    );
+    const autoHolding = await waitForSnapshot(
+      (snapshot) =>
+        snapshot.slots.some(
+          (slot) => slot.slot === "auto-0" && slot.runtime === "holding",
+        ),
+      "the auto slot holding report",
+    );
+    const autoView = autoHolding.slots.find((slot) => slot.slot === "auto-0");
+    for (const action of ["rotate", "drain", "stop"] as const) {
+      assert.equal(
+        autoView?.actions.find((entry) => entry.action === action)?.enabled,
+        true,
+        `the auto slot exposes an enabled ${action} control`,
+      );
+    }
+    const autoSecond = await socket({ role: "runner", slot: "auto-1", runId: "run-auto-1" });
+    await waitFor(autoSecond.state, (m) => m.type === "hello", "second auto runner hello");
+    await waitForSnapshot(
+      (snapshot) => snapshot.slots.some((slot) => slot.slot === "auto-1" && slot.auto === true),
+      "the second auto slot in the snapshot",
+    );
+
+    const rotateAuto = await control({ action: "rotate", slot: "auto-0" });
+    assert.equal(rotateAuto.status, "delivered");
+    const rotateDelivery = (await waitFor(
+      autoRunner.state,
+      (m) => m.type === "command" && m.command.id === rotateAuto.id,
+      "auto rotate command delivery",
+    )) as Extract<ServerMessage, { type: "command" }>;
+    assert.equal(rotateDelivery.command.action, "rotate");
+    autoRunner.ws.send(
+      JSON.stringify({ type: "ack", id: rotateAuto.id, ok: true, result: "rotated" }),
+    );
+    await waitFor(
+      autoRunner.state,
+      (m) => m.type === "snapshot" || m.type === "pong",
+      "auto rotate acknowledgement",
+    );
+    const afterRotate = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(
+      afterRotate.slots.find((slot) => slot.slot === "slot-0")?.autoSpawnDecision?.reason,
+      "auto-spawn-seed-missing",
+      "a rotate does not set auto-spawn suppression",
+    );
+
+    const drainAuto = await control({ action: "drain", slot: "auto-0" });
+    assert.equal(drainAuto.status, "delivered");
+    await waitFor(
+      autoRunner.state,
+      (m) => m.type === "command" && m.command.id === drainAuto.id,
+      "auto drain command delivery",
+    );
+    const drainingSnapshot = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(
+      drainingSnapshot.slots.find((slot) => slot.slot === "auto-0")?.retiring,
+      true,
+      "operator drain retires the auto slot",
+    );
+    assert.equal(
+      drainingSnapshot.slots.find((slot) => slot.slot === "slot-0")?.autoSpawnDecision?.reason,
+      "auto-spawn-suppressed-operator-drain",
+      "operator drain records its suppression reason",
+    );
+    assert.equal(
+      drainingSnapshot.slots.find((slot) => slot.slot === "auto-1")?.retiring,
+      false,
+      "another live auto slot is not drained solely by suppression",
+    );
+
+    const stopAuto = await control({ action: "stop", slot: "auto-0" });
+    assert.equal(stopAuto.status, "delivered");
+    await waitFor(
+      autoRunner.state,
+      (m) => m.type === "command" && m.command.id === stopAuto.id,
+      "auto stop command delivery",
+    );
+    const stoppedSnapshot = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(
+      stoppedSnapshot.slots.some((slot) => slot.slot === "auto-0"),
+      false,
+      "operator stop removes the auto slot",
+    );
+    assert.equal(
+      stoppedSnapshot.slots.some(
+        (slot) => slot.slot === "auto-1" && slot.retiring === false,
+      ),
+      true,
+      "other live auto slots remain after stop suppression",
+    );
+    assert.equal(
+      stoppedSnapshot.slots.find((slot) => slot.slot === "slot-0")?.autoSpawnDecision?.reason,
+      "auto-spawn-suppressed-operator-stop",
+      "operator stop records its suppression reason",
+    );
+    assert.equal(stoppedSnapshot.config.slots.includes("auto-0"), false);
+    assert.equal(stoppedSnapshot.config.slots.includes("auto-1"), false);
+    ok("auto slot rotate, drain and stop work and record suppression without touching other auto slots");
+
+    const beforeClear = await readConfig();
+    const cleared = await putConfig({
+      ...beforeClear,
+      defaults: { ...beforeClear.defaults, maxTotalSlots: 9 },
+    });
+    assert.equal(cleared.status, 200);
+    const afterClear = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(
+      afterClear.slots.find((slot) => slot.slot === "slot-0")?.autoSpawnDecision?.reason,
+      "auto-spawn-seed-missing",
+      "changing Max total slots clears auto-spawn suppression",
+    );
+    const clearedStop = await putConfig(beforeClear);
+    assert.equal(clearedStop.status, 200);
+    ok("changing Max total slots clears auto-spawn suppression");
+    autoSecond.ws.close();
+    autoRunner.ws.close();
 
     extraRunner.ws.send(
       JSON.stringify({ type: "ack", id: stopCommand.command.id, ok: true, result: "stopped" }),
@@ -1783,7 +1955,7 @@ async function main(): Promise<void> {
       "consumer hello",
     )) as Extract<ServerMessage, { type: "hello" }>;
     assert.equal(consumerHello.role, "consumer");
-    assert.equal(consumerHello.snapshot.schema, 9);
+    assert.equal(consumerHello.snapshot.schema, SNAPSHOT_SCHEMA);
     assert.deepEqual(consumerHello.snapshot.exits, [], "a consumer never sees a relay port");
     assert.deepEqual(consumerHello.snapshot.leases, []);
     assert.equal(consumerHello.snapshot.counts.leased, 0);
@@ -1873,7 +2045,7 @@ async function main(): Promise<void> {
     ok("two consumers never hold the same Exit at once");
 
     const withLeases = await api<PoolSnapshot>("/v1/snapshot");
-    assert.equal(withLeases.schema, 9);
+    assert.equal(withLeases.schema, SNAPSHOT_SCHEMA);
     assert.equal(withLeases.counts.leased, withLeases.leases.length);
     assert.ok(withLeases.leases.length >= 4);
     assert.ok(
@@ -1886,7 +2058,7 @@ async function main(): Promise<void> {
       ),
       "the snapshot carries Leases with their usernames and without their tokens",
     );
-    ok("the snapshot carries the Lease list, each username and a leased count at schema 9");
+    ok(`the snapshot carries the Lease list, each username and a leased count at schema ${SNAPSHOT_SCHEMA}`);
 
     await api<RegisterResult>("/v1/register", { record: leaseExit(5) });
     const fullTwo = await waitForLeases(consumerTwo.state, 2, "consumer two's second Lease");
@@ -2422,6 +2594,456 @@ async function main(): Promise<void> {
     sourceRunner.ws.close();
   }
   // --- end source-labeled Exits and namespaced P2P identities --------------
+
+  // --- VPN Gate Exit source and hostname identity -------------------------
+  if (!isLoopbackPool) {
+    console.log("  --  VPN Gate source checks skipped: they need a loopback pool");
+  } else {
+    const vpngateSlot = `edge-vpngate-${octet()}`;
+    const vpngateGateway = {
+      host: "127.0.0.1",
+      port: 46_000 + Math.floor(Math.random() * 800),
+    };
+    const vpngateRunner = await socket({
+      role: "runner",
+      slot: vpngateSlot,
+      runId: "run-vpngate",
+    });
+    await waitFor(vpngateRunner.state, (m) => m.type === "hello", "vpngate runner hello");
+    const vpngateReportAt = Date.now();
+    vpngateRunner.ws.send(
+      JSON.stringify({
+        type: "report",
+        report: {
+          slot: vpngateSlot,
+          bucket: "203.0.113.9",
+          country: "US",
+          phase: "holding",
+          leasable: 4,
+          uniqueIps: 4,
+          changesSpent: 0,
+          allowance: 50,
+          runId: "run-vpngate",
+          gateway: vpngateGateway,
+          tunnelHealth: {
+            egressNode: "vpngate:edge-egress.opengw.net",
+            activeUsExitTunnels: 2,
+            lastRefreshAt: vpngateReportAt,
+            onlineUsNodes: 6,
+            cap: 16,
+            usExitCapacity: 15,
+            status: {
+              active: 3,
+              usExits: 2,
+              stopped: false,
+              egress: {
+                identity: "vpngate:edge-egress.opengw.net",
+                state: "ready",
+                detail: null,
+              },
+              cleanup: { state: "done", at: vpngateReportAt, detail: "stopped 1 tunnel(s)" },
+            },
+            skip: null,
+            lastFailure: {
+              identity: "vpngate:edge-dead.opengw.net",
+              reason: "openvpn-exited",
+              detail: "openvpn exit 1",
+              at: vpngateReportAt - 1_000,
+            },
+          },
+        },
+      }),
+    );
+    const healthSnapshot = await waitForSnapshot(
+      (snapshot) =>
+        snapshot.slots.some(
+          (slot) =>
+            slot.slot === vpngateSlot &&
+            slot.gateway !== null &&
+            slot.tunnelHealth?.onlineUsNodes === 6 &&
+            slot.tunnelHealth?.stale === false,
+        ),
+      "the VPN Gate runner to report its Gateway and tunnel health",
+    );
+    assert.equal(healthSnapshot.schema, SNAPSHOT_SCHEMA);
+    const healthView = healthSnapshot.slots.find((slot) => slot.slot === vpngateSlot)
+      ?.tunnelHealth;
+    assert.deepEqual(healthView, {
+      egressNode: "vpngate:edge-egress.opengw.net",
+      activeUsExitTunnels: 2,
+      lastRefreshAt: vpngateReportAt,
+      onlineUsNodes: 6,
+      cap: 16,
+      usExitCapacity: 15,
+      status: {
+        active: 3,
+        usExits: 2,
+        stopped: false,
+        egress: {
+          identity: "vpngate:edge-egress.opengw.net",
+          state: "ready",
+          detail: null,
+        },
+        cleanup: { state: "done", at: vpngateReportAt, detail: "stopped 1 tunnel(s)" },
+      },
+      skip: null,
+      lastFailure: {
+        identity: "vpngate:edge-dead.opengw.net",
+        reason: "openvpn-exited",
+        detail: "openvpn exit 1",
+        at: vpngateReportAt - 1_000,
+      },
+      stale: false,
+    });
+    vpngateRunner.ws.send(
+      JSON.stringify({
+        type: "report",
+        report: {
+          slot: vpngateSlot,
+          bucket: "203.0.113.9",
+          country: "US",
+          phase: "holding",
+          leasable: 4,
+          uniqueIps: 4,
+          changesSpent: 0,
+          allowance: 50,
+          runId: "run-vpngate",
+          gateway: vpngateGateway,
+          tunnelHealth: {
+            egressNode: "vpngate:edge-egress.opengw.net",
+            activeUsExitTunnels: 2,
+            lastRefreshAt: Date.now() - 6 * 60_000,
+            onlineUsNodes: 6,
+          },
+        },
+      }),
+    );
+    const staleHealth = await waitForSnapshot(
+      (snapshot) =>
+        snapshot.slots.some(
+          (slot) => slot.slot === vpngateSlot && slot.tunnelHealth?.stale === true,
+        ),
+      "an old VPN Gate inventory report to read stale",
+    );
+    assert.deepEqual(
+      staleHealth.slots.find((slot) => slot.slot === vpngateSlot)?.tunnelHealth,
+      {
+        egressNode: "vpngate:edge-egress.opengw.net",
+        activeUsExitTunnels: 2,
+        lastRefreshAt: staleHealth.slots.find((slot) => slot.slot === vpngateSlot)
+          ?.tunnelHealth?.lastRefreshAt,
+        onlineUsNodes: 6,
+        cap: 32,
+        usExitCapacity: 31,
+        status: null,
+        skip: null,
+        lastFailure: null,
+        stale: true,
+      },
+      "a legacy report without the new fields loads effective defaults and reads stale",
+    );
+    ok("Snapshot exposes VPN Gate tunnel health and marks an old report stale");
+
+    const vpngateNow = Date.now();
+    const vpngateHost = `edge-node-${octet()}-${octet()}.opengw.net`;
+    const vpngateKey = `vpngate:${vpngateHost}`;
+    const vpngateIp = ip(162);
+    const vpngatePort = 36_000 + Math.floor(Math.random() * 400);
+    const vpngateBase = {
+      ip: vpngateIp,
+      port: vpngatePort,
+      slot: vpngateSlot,
+      source: "vpngate",
+      protocol: "socks5",
+      host: vpngateHost,
+      country: "United States",
+      city: null,
+      bucket: "203.0.113.9",
+      live: true,
+      requestedCountry: "US",
+      relayCountryIso: "US",
+      registryCountry: "US",
+      probedCountry: "US",
+      probedIp: vpngateIp,
+      probeOk: true,
+      lastProbeAt: vpngateNow,
+      probeExpiresAt: vpngateNow + 2 * 60_000,
+      firstSeen: vpngateNow,
+      lastSeen: vpngateNow,
+    };
+    const beforeVpngate = await api<PoolSnapshot>("/v1/snapshot");
+    const vpngateBefore = beforeVpngate.proxyHealth.bySource?.vpngate;
+    assert.ok(vpngateBefore !== undefined, "the Snapshot emits the vpngate summary");
+    await api<RegisterResult>("/v1/register", { record: vpngateBase });
+    const registeredVpngate = await waitForSnapshot(
+      (snapshot) =>
+        snapshot.exits.some((record) => exitIdentity(record) === vpngateKey),
+      "the VPN Gate Exit to appear by hostname identity",
+    );
+    const vpngateView = registeredVpngate.exits.find(
+      (record) => exitIdentity(record) === vpngateKey,
+    );
+    assert.equal(vpngateView?.source, "vpngate");
+    assert.equal(vpngateView?.protocol, "socks5");
+    assert.equal(vpngateView?.host, vpngateHost);
+    assert.equal(vpngateView?.ip, vpngateIp);
+    assert.equal(vpngateView?.live, true);
+    assert.deepEqual(parseExitIdentity(vpngateKey), {
+      source: "vpngate",
+      protocol: null,
+      host: vpngateHost,
+      port: null,
+    });
+    assert.equal(
+      registeredVpngate.proxyHealth.bySource?.vpngate?.live,
+      vpngateBefore.live + 1,
+      "a registered VPN Gate Exit increments the vpngate live count",
+    );
+    ok("Snapshot accepts a vpngate Exit on its vpngate:<HostName> identity");
+
+    const movedPort = vpngatePort + 1;
+    await api<RegisterResult>("/v1/register", {
+      record: { ...vpngateBase, port: movedPort, lastProbeAt: vpngateNow + 1 },
+    });
+    const movedSnapshot = await waitForSnapshot(
+      (snapshot) =>
+        snapshot.exits.some(
+          (record) =>
+            exitIdentity(record) === vpngateKey && record.port === movedPort,
+        ),
+      "the VPN Gate Exit to refresh after a local tunnel port change",
+    );
+    assert.equal(
+      movedSnapshot.exits.filter((record) => record.source === "vpngate" && record.host === vpngateHost).length,
+      1,
+      "a local tunnel port change keeps one VPN Gate identity",
+    );
+    ok("a changing local tunnel port never changes VPN Gate identity or dedupe");
+
+    for (const record of [
+      { ...vpngateBase, host: undefined },
+      { ...vpngateBase, host: "bad host" },
+      { ...vpngateBase, host: "edge-user@node.example.test" },
+      { ...vpngateBase, host: "node.example.test:1080" },
+      { ...vpngateBase, protocol: "http" },
+      { ...vpngateBase, source: "other" },
+    ]) {
+      const response = await fetch(`${url}/v1/register`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ record }),
+      });
+      assert.equal(response.status, 400, `malformed vpngate record must be refused: ${JSON.stringify(record)}`);
+    }
+    ok("registration refuses malformed VPN Gate hostname identities and protocols");
+
+    // Global duplicate-IP rule: Tuxler, P2P and another VPN Gate record each
+    // reject a VPN Gate newcomer on the echoed address.
+    const tuxlerDupIp = ip(163);
+    await api<RegisterResult>("/v1/register", {
+      record: exit({
+        ip: tuxlerDupIp,
+        port: vpngatePort,
+        slot: vpngateSlot,
+        country: "United States",
+        requestedCountry: "US",
+        relayCountryIso: "US",
+        registryCountry: "US",
+        probedCountry: "US",
+        probedIp: tuxlerDupIp,
+        probeOk: true,
+        lastProbeAt: vpngateNow,
+        probeExpiresAt: vpngateNow + 2 * 60_000,
+        live: false,
+        firstSeen: vpngateNow - 500,
+        lastSeen: vpngateNow - 500,
+      }),
+    });
+    const dupOverTuxler = await api<RegisterResult>("/v1/register", {
+      record: { ...vpngateBase, ip: tuxlerDupIp, host: `tuxler-dup-${octet()}.opengw.net`, firstSeen: vpngateNow },
+    });
+    assert.equal(dupOverTuxler.status, "shadowed");
+    assert.equal(dupOverTuxler.evicted[0]?.source, "vpngate");
+
+    const p2pDupIp = ip(164);
+    const p2pDupHost = "duplicate.example.test";
+    await api<RegisterResult>("/v1/register", {
+      record: {
+        ip: p2pDupIp,
+        port: vpngatePort,
+        slot: vpngateSlot,
+        source: "p2p-residential",
+        protocol: "socks5",
+        host: p2pDupHost,
+        feed: "stormsia",
+        country: "United States",
+        city: null,
+        bucket: "203.0.113.9",
+        live: true,
+        requestedCountry: "US",
+        relayCountryIso: "US",
+        registryCountry: "US",
+        probedCountry: "US",
+        probedIp: p2pDupIp,
+        probeOk: true,
+        lastProbeAt: vpngateNow,
+        probeExpiresAt: vpngateNow + 2 * 60_000,
+        firstSeen: vpngateNow - 500,
+        lastSeen: vpngateNow - 500,
+      },
+    });
+    const dupOverP2p = await api<RegisterResult>("/v1/register", {
+      record: { ...vpngateBase, ip: p2pDupIp, host: `p2p-dup-${octet()}.opengw.net`, firstSeen: vpngateNow },
+    });
+    assert.equal(dupOverP2p.status, "shadowed");
+    assert.equal(dupOverP2p.evicted[0]?.source, "vpngate");
+
+    const vpngateDupIp = ip(165);
+    const firstVpngateHost = `first-dup-${octet()}.opengw.net`;
+    await api<RegisterResult>("/v1/register", {
+      record: { ...vpngateBase, ip: vpngateDupIp, host: firstVpngateHost, firstSeen: vpngateNow - 500, lastSeen: vpngateNow - 500 },
+    });
+    const secondVpngateHost = `second-dup-${octet()}.opengw.net`;
+    const dupOverVpngate = await api<RegisterResult>("/v1/register", {
+      record: { ...vpngateBase, ip: vpngateDupIp, host: secondVpngateHost, firstSeen: vpngateNow },
+    });
+    assert.equal(dupOverVpngate.status, "shadowed");
+    assert.equal(dupOverVpngate.evicted[0]?.host, secondVpngateHost);
+    const dupSnapshot = await waitForSnapshot(
+      (snapshot) =>
+        snapshot.exits.filter((record) => record.ip === tuxlerDupIp).length === 1 &&
+        snapshot.exits.filter((record) => record.ip === p2pDupIp).length === 1 &&
+        snapshot.exits.filter((record) => record.ip === vpngateDupIp).length === 1,
+      "cross-source duplicate IPs to settle",
+    );
+    assert.equal(
+      dupSnapshot.exits.some((record) => record.host === secondVpngateHost),
+      false,
+    );
+    ok("a VPN Gate IP duplicates Tuxler, P2P and another VPN Gate record");
+
+    // Clean the other live records so the consumer Lease must land on the main
+    // VPN Gate Exit with source vpngate.
+    await api("/v1/unregister", {
+      ip: tuxlerDupIp,
+      port: vpngatePort,
+      slot: vpngateSlot,
+    });
+    await api("/v1/unregister", {
+      ip: p2pDupIp,
+      port: vpngatePort,
+      slot: vpngateSlot,
+      identity: `p2p:socks5:${p2pDupHost}:${vpngatePort}`,
+    });
+    await api("/v1/unregister", {
+      ip: vpngateDupIp,
+      port: vpngatePort,
+      slot: vpngateSlot,
+      identity: `vpngate:${firstVpngateHost}`,
+    });
+    const vpngateConsumer = await consumerSocket();
+    await waitFor(vpngateConsumer.state, (m) => m.type === "hello", "vpngate consumer hello");
+    vpngateConsumer.ws.send(
+      JSON.stringify({ type: "demand", parallel: 1, country: "US" }),
+    );
+    const vpngateLeases = await waitForLeases(
+      vpngateConsumer.state,
+      1,
+      "the VPN Gate Lease",
+    );
+    const vpngateLeaseSnapshot = await waitForSnapshot(
+      (snapshot) => snapshot.leases.some((lease) => lease.exit === vpngateKey),
+      "the VPN Gate Lease in the Snapshot",
+    );
+    const vpngateLease = vpngateLeaseSnapshot.leases.find(
+      (lease) => lease.exit === vpngateKey,
+    );
+    assert.equal(vpngateLease?.source, "vpngate");
+    assert.equal(vpngateLease?.exitIp, vpngateIp);
+    assert.equal(vpngateLeases[0]?.source, "vpngate");
+    assert.equal(vpngateLeases[0]?.exitIp, vpngateIp);
+    if (leaseSecret !== "") {
+      const claims = await verifyLeaseToken(leaseSecret, vpngateLeases[0]?.password ?? "", {
+        slot: vpngateSlot,
+        exits: new Set([vpngateKey]),
+        username: vpngateLeases[0]?.username ?? "",
+      });
+      assert.equal(claims?.lease, vpngateLeases[0]?.id);
+    }
+    ok("a registered VPN Gate Exit is leasable and its Lease carries source vpngate");
+    vpngateConsumer.ws.close();
+
+    await api<{ ok: boolean; updated: number }>("/v1/proxy-verdicts", {
+      key: vpngateKey,
+      verdict: "unbanned",
+      source: "edge-check",
+      country: "US",
+      asnOrg: "Comcast",
+      asnClass: "consumer",
+    });
+    const vpngateMemorySnapshot = await waitForSnapshot(
+      (snapshot) =>
+        snapshot.proxyHealth.records.some(
+          (record) => record.key === vpngateKey && record.exitSource === "vpngate",
+        ),
+      "the VPN Gate proxy memory record",
+    );
+    const vpngateMemory = vpngateMemorySnapshot.proxyHealth.records.find(
+      (record) => record.key === vpngateKey,
+    );
+    assert.equal(vpngateMemory?.source, "edge-check");
+    assert.equal(vpngateMemory?.exitSource, "vpngate");
+    assert.equal(vpngateMemory?.lastVerdict, "unbanned");
+    const vpngateSweep = await api<{ records: Array<{ key: string }> }>("/v1/proxy-candidates");
+    assert.equal(
+      vpngateSweep.records.some((record) => record.key.startsWith("vpngate:")),
+      false,
+      "sweep candidates never include a VPN Gate node",
+    );
+    const vpngateFill = await fetch(`${url}/v1/exit-fill-candidates`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(vpngateFill.status, 200);
+    const vpngateFillBody = (await vpngateFill.json()) as {
+      records: Array<{ key: string }>;
+    };
+    assert.equal(
+      vpngateFillBody.records.some((record) => record.key.startsWith("vpngate:")),
+      false,
+      "exit-fill candidates never include a VPN Gate node",
+    );
+    ok("VPN Gate proxy memory records verdicts while candidates never offer it as a dialable proxy");
+
+    const vpngateSamplesBeforeDeath =
+      vpngateMemorySnapshot.proxyHealth.bySource?.vpngate?.lifetimeSamples ?? 0;
+    await api("/v1/unregister", {
+      ip: vpngateIp,
+      port: movedPort,
+      slot: vpngateSlot,
+      identity: vpngateKey,
+    });
+    const afterVpngate = await waitForSnapshot(
+      (snapshot) =>
+        !snapshot.exits.some((record) => exitIdentity(record) === vpngateKey) &&
+        (snapshot.proxyHealth.bySource?.vpngate?.lifetimeSamples ?? 0) >=
+          vpngateSamplesBeforeDeath + 1,
+      "the VPN Gate Exit death and lifetime sample",
+    );
+    const vpngateAfter = afterVpngate.proxyHealth.bySource?.vpngate;
+    assert.equal(vpngateAfter?.live, vpngateBefore.live);
+    assert.equal(vpngateAfter?.lifetimeSamples, vpngateSamplesBeforeDeath + 1);
+    assert.ok((vpngateAfter?.averageLifetimeMs ?? 0) > 0);
+    assert.equal(
+      afterVpngate.proxyHealth.records.some(
+        (record) => record.key === vpngateKey && record.exitSource === "vpngate",
+      ),
+      true,
+      "proxy memory survives the VPN Gate Exit death",
+    );
+    ok("VPN Gate Exit lifetime and per-source summary survive death");
+    vpngateRunner.ws.close();
+  }
+  // --- end VPN Gate Exit source and hostname identity ----------------------
 
   // --- Lease loss and expiry -----------------------------------------------
   // Each reason is driven over the real Worker: an Exit that leaves the
@@ -3409,9 +4031,12 @@ async function main(): Promise<void> {
     const beforeLifetime = (await api<PoolSnapshot>("/v1/snapshot")).proxyHealth.bySource;
     const tuxlerBefore = beforeLifetime?.tuxler;
     const p2pBefore = beforeLifetime?.["p2p-residential"];
+    const vpngateLifetimeBefore = beforeLifetime?.vpngate;
     assert.ok(
-      tuxlerBefore !== undefined && p2pBefore !== undefined,
-      "the Snapshot always emits both per-source summaries",
+      tuxlerBefore !== undefined &&
+        p2pBefore !== undefined &&
+        vpngateLifetimeBefore !== undefined,
+      "the Snapshot always emits every per-source summary",
     );
 
     const tuxlerLifetimeRecord = exit({

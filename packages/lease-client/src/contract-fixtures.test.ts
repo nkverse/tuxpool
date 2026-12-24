@@ -21,6 +21,7 @@ import type { ClientMessage, ServerMessage } from "./types.ts";
 interface ContractFixtures {
   lease: ServerMessage;
   leaseLost: ServerMessage;
+  snapshot: ServerMessage;
   demand: ClientMessage;
   runnerReport: ClientMessage;
   runnerReportChannelDown: ClientMessage;
@@ -105,6 +106,26 @@ async function connectWithFixtureDemand() {
   const client = await connecting;
   return { client, socket };
 }
+
+test("the snapshot fixture is schema 10 with vpngate, auto slots, config defaults and tunnel health", () => {
+  const message: ServerMessage = fixtures.snapshot;
+  assert.equal(message.type, "snapshot");
+  if (message.type !== "snapshot") return;
+  const snapshot = message.snapshot;
+  assert.equal(snapshot.schema, 10);
+  assert.equal(snapshot.proxyHealth.bySource?.vpngate?.live, 1);
+  assert.equal(snapshot.config.defaults.autoSpawnEnabled, true);
+  assert.equal(snapshot.config.defaults.maxTotalSlots, 8);
+  assert.equal(snapshot.config.defaults.vpnTunnelCap, 32);
+  assert.equal(snapshot.slots.find((slot) => slot.slot === "auto-0")?.auto, true);
+  assert.deepEqual(snapshot.slots.find((slot) => slot.slot === "slot-1")?.tunnelHealth, {
+    egressNode: "vpngate:egress.opengw.net",
+    activeUsExitTunnels: 2,
+    lastRefreshAt: 1_759_999_900_000,
+    onlineUsNodes: 32,
+    stale: false,
+  });
+});
 
 test("the demand fixture is declared verbatim on hello", async () => {
   const { client, socket } = await connectWithFixtureDemand();

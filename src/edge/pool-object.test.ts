@@ -1438,6 +1438,202 @@ test("a dispatch forwards configured demand-driven rollout flags; defaults keep 
   }
 });
 
+test("environment overrides change effective settings and dispatch inputs with sources", async () => {
+  const overrideEnv = {
+    ...env,
+    GITHUB_DISPATCH_TOKEN: "dispatch-token",
+    GITHUB_API_BASE: "https://github.test",
+    TUXPOOL_AUTO_SPAWN_ENABLED: "false",
+    TUXPOOL_AUTO_SPAWN_MAX_SLOTS: "2",
+    TUXPOOL_VPN_TUNNEL_CAP: "16",
+  };
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-b"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
+      slots: { "slot-b": lostSlot("slot-b") },
+      desired: { "slot-b": { state: "running", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, overrideEnv as never);
+  await settle();
+  const snapshot = pool.snapshot();
+  assert.deepEqual(snapshot.effectiveDefaults, {
+    autoSpawnEnabled: { value: false, source: "environment" },
+    maxTotalSlots: { value: 2, source: "environment" },
+    vpnTunnelCap: { value: 16, source: "environment" },
+  });
+  assert.equal(snapshot.config.defaults.autoSpawnEnabled, true, "stored config is untouched");
+  assert.equal(snapshot.config.defaults.maxTotalSlots, 8);
+  assert.equal(snapshot.config.defaults.vpnTunnelCap, 32);
+
+  let inputs: Record<string, string> | undefined;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { inputs?: Record<string, string> };
+    inputs = body.inputs;
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+  try {
+    await pool.alarm();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.equal(inputs?.autoSpawnEnabled, "false");
+  assert.equal(inputs?.maxTotalSlots, "2");
+  assert.equal(inputs?.vpnTunnelCap, "16");
+  assert.equal(inputs?.autoSpawnEnabledSource, "environment");
+  assert.equal(inputs?.maxTotalSlotsSource, "environment");
+  assert.equal(inputs?.vpnTunnelCapSource, "environment");
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-b");
+  assert.equal(slot?.spawnDecision?.outcome, "approved");
+  assert.equal(slot?.spawnDecision?.maxConcurrentRunners, 2);
+});
+
+test("the effective total slot ceiling refuses a spawn at the environment ceiling", async () => {
+  const overrideEnv = {
+    ...env,
+    GITHUB_DISPATCH_TOKEN: "dispatch-token",
+    GITHUB_API_BASE: "https://github.test",
+    TUXPOOL_AUTO_SPAWN_MAX_SLOTS: "2",
+  };
+  const observations = [
+    ...Array.from({ length: 8 }, () => ({ at: NOW, outcome: "fresh" as const })),
+    ...Array.from({ length: 2 }, () => ({ at: NOW, outcome: "duplicate" as const })),
+  ];
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-a", "slot-b", "slot-c"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
+      slots: {
+        "slot-a": holdingSlot("slot-a"),
+        "slot-b": holdingSlot("slot-b"),
+        "slot-c": lostSlot("slot-c"),
+      },
+      desired: {
+        "slot-a": { state: "running", updatedAt: NOW },
+        "slot-b": { state: "running", updatedAt: NOW },
+        "slot-c": { state: "running", updatedAt: NOW },
+      },
+      rootYieldObservations: observations,
+    }),
+    [runnerSocketFor("slot-a"), runnerSocketFor("slot-b")],
+  );
+  const pool = new PoolObject(fake.ctx, overrideEnv as never);
+  await settle();
+  const stub = stubDispatchFetch();
+  try {
+    await pool.alarm();
+  } finally {
+    stub.restore();
+  }
+  assert.deepEqual(stub.calls, []);
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-c");
+  assert.equal(slot?.spawnDecision?.outcome, "refused");
+  assert.equal(slot?.spawnDecision?.reason, "concurrency-cap-reached");
+  assert.equal(slot?.spawnDecision?.maxConcurrentRunners, 2);
+});
+
+test("a fresh pool reports effective default sources and dispatches the default tunnel cap", async () => {
+  const freshEnv = {
+    ...env,
+    GITHUB_DISPATCH_TOKEN: "dispatch-token",
+    GITHUB_API_BASE: "https://github.test",
+  };
+  const fake = fakeContext(
+    storedState({
+      slots: { "slot-a": lostSlot("slot-a") },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, freshEnv as never);
+  await settle();
+  assert.deepEqual(pool.snapshot().effectiveDefaults, {
+    autoSpawnEnabled: { value: true, source: "default" },
+    maxTotalSlots: { value: 8, source: "default" },
+    vpnTunnelCap: { value: 32, source: "default" },
+  });
+
+  let inputs: Record<string, string> | undefined;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { inputs?: Record<string, string> };
+    inputs = body.inputs;
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+  try {
+    await pool.alarm();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.equal(inputs?.vpnTunnelCap, "32");
+  assert.equal(inputs?.vpnTunnelCapSource, "default");
+  assert.equal(inputs?.autoSpawnEnabledSource, "default");
+  assert.equal(inputs?.maxTotalSlotsSource, "default");
+});
+
+test("a legacy stored config loads the new defaults with a default source", async () => {
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-a"],
+        defaults: { country: "DE", roots: 10, branch: 10, holdMinutes: 30, maxCycles: 500 },
+        updatedAt: 7,
+      },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const snapshot = pool.snapshot();
+  assert.equal(snapshot.config.defaults.autoSpawnEnabled, true);
+  assert.equal(snapshot.config.defaults.maxTotalSlots, 8);
+  assert.equal(snapshot.config.defaults.vpnTunnelCap, 32);
+  assert.deepEqual(snapshot.effectiveDefaults, {
+    autoSpawnEnabled: { value: true, source: "default" },
+    maxTotalSlots: { value: 8, source: "default" },
+    vpnTunnelCap: { value: 32, source: "default" },
+  });
+});
+
+test("saving the new defaults stores them and reports config as their source", async () => {
+  const fake = fakeContext(storedState({}));
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const current = pool.config();
+  const requested: PoolConfig = {
+    ...current,
+    defaults: {
+      ...current.defaults,
+      autoSpawnEnabled: false,
+      maxTotalSlots: 12,
+      vpnTunnelCap: 48,
+    },
+  };
+  const response = await pool.fetch(
+    new Request("https://pool/config", {
+      method: "PUT",
+      headers: { "content-type": "application/json", "x-pool-role": "ui" },
+      body: JSON.stringify(requested),
+    }),
+  );
+  assert.equal(response.status, 200);
+  const saved = (await response.json()) as PoolConfig;
+  assert.equal(saved.defaults.autoSpawnEnabled, false);
+  assert.equal(saved.defaults.maxTotalSlots, 12);
+  assert.equal(saved.defaults.vpnTunnelCap, 48);
+  assert.deepEqual(pool.snapshot().effectiveDefaults, {
+    autoSpawnEnabled: { value: false, source: "config" },
+    maxTotalSlots: { value: 12, source: "config" },
+    vpnTunnelCap: { value: 48, source: "config" },
+  });
+});
+
 test("a hung dispatch times out and the same pass still dispatches the next slot", async (t) => {
   const dispatchEnv = {
     ...env,
@@ -1675,7 +1871,7 @@ test("a baseline spawn at zero inventory is approved, decided in the snapshot, a
   assert.equal(slot?.spawnDecision?.reason, "inventory-below-demand");
   assert.equal(slot?.spawnDecision?.concurrentRunners, 0);
   assert.equal(slot?.spawnDecision?.baselineConcurrentRunners, 2);
-  assert.equal(slot?.spawnDecision?.maxConcurrentRunners, 5);
+  assert.equal(slot?.spawnDecision?.maxConcurrentRunners, 8);
   assert.equal(slot?.spawnDecision?.inventory, 0);
   assert.equal(slot?.spawnDecision?.demand, 0);
   assert.equal(slot?.spawnDecision?.freshYield?.healthy, false);
@@ -1685,8 +1881,14 @@ test("a baseline spawn at zero inventory is approved, decided in the snapshot, a
     ceilingMinutes: 720,
     headroomMinutes: 665,
   });
-  assert.equal(pool.snapshot().config.defaults.maxConcurrentRunners, 5);
-  assert.equal(pool.snapshot().config.defaults.runnerMinutesCeilingMinutes, 720);
+  assert.equal(pool.snapshot().config.defaults.maxTotalSlots, 8);
+  assert.equal(pool.snapshot().config.defaults.autoSpawnEnabled, true);
+  assert.equal(pool.snapshot().config.defaults.vpnTunnelCap, 32);
+  assert.deepEqual(pool.snapshot().effectiveDefaults, {
+    autoSpawnEnabled: { value: true, source: "config" },
+    maxTotalSlots: { value: 8, source: "config" },
+    vpnTunnelCap: { value: 32, source: "config" },
+  });
 });
 
 test("inventory above demand refuses the replacement as speculative and dispatches nothing", async () => {
@@ -1893,18 +2095,54 @@ test("roots registering fresh and duplicate feed the yield signal the decision s
   assert.equal(slot?.spawnDecision?.outcome, "approved");
 });
 
-test("at five concurrent runners the next spawn is refused at the hard cap", async () => {
-  const names = ["slot-a", "slot-b", "slot-c", "slot-d", "slot-e", "slot-f"];
+test("seven concurrent runners approve the eighth under the default total ceiling", async () => {
+  const names = ["slot-a", "slot-b", "slot-c", "slot-d", "slot-e", "slot-f", "slot-g", "slot-h"];
+  const observations = [
+    ...Array.from({ length: 8 }, () => ({ at: NOW, outcome: "fresh" as const })),
+    ...Array.from({ length: 2 }, () => ({ at: NOW, outcome: "duplicate" as const })),
+  ];
   const fake = fakeContext(
     storedState({
       config: { slots: names, defaults: defaultPoolConfig(0).defaults, updatedAt: 1 },
       slots: Object.fromEntries([
-        ...names.slice(0, 5).map((slot) => [slot, holdingSlot(slot)]),
-        ["slot-f", lostSlot("slot-f")],
+        ...names.slice(0, 7).map((slot) => [slot, holdingSlot(slot)]),
+        ["slot-h", lostSlot("slot-h")],
+      ]),
+      desired: Object.fromEntries(names.map((slot) => [slot, { state: "running", updatedAt: NOW }])),
+      rootYieldObservations: observations,
+    }),
+    names.slice(0, 7).map(runnerSocketFor),
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  await settle();
+
+  const stub = stubDispatchFetch();
+  try {
+    await pool.alarm();
+  } finally {
+    stub.restore();
+  }
+
+  assert.equal(stub.calls.length, 1, "the eighth slot dispatches under the default ceiling");
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-h");
+  assert.equal(slot?.spawnDecision?.outcome, "approved");
+  assert.equal(slot?.spawnDecision?.reason, "fresh-yield-healthy");
+  assert.equal(slot?.spawnDecision?.concurrentRunners, 7);
+  assert.equal(slot?.spawnDecision?.maxConcurrentRunners, 8);
+});
+
+test("at eight concurrent runners the next spawn is refused at the total ceiling", async () => {
+  const names = ["slot-a", "slot-b", "slot-c", "slot-d", "slot-e", "slot-f", "slot-g", "slot-h", "slot-i"];
+  const fake = fakeContext(
+    storedState({
+      config: { slots: names, defaults: defaultPoolConfig(0).defaults, updatedAt: 1 },
+      slots: Object.fromEntries([
+        ...names.slice(0, 8).map((slot) => [slot, holdingSlot(slot)]),
+        ["slot-i", lostSlot("slot-i")],
       ]),
       desired: Object.fromEntries(names.map((slot) => [slot, { state: "running", updatedAt: NOW }])),
     }),
-    names.slice(0, 5).map(runnerSocketFor),
+    names.slice(0, 8).map(runnerSocketFor),
   );
   const pool = new PoolObject(fake.ctx, dispatchEnv as never);
   await settle();
@@ -1917,10 +2155,40 @@ test("at five concurrent runners the next spawn is refused at the hard cap", asy
   }
 
   assert.deepEqual(stub.calls, []);
-  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-f");
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-i");
   assert.equal(slot?.spawnDecision?.outcome, "refused");
   assert.equal(slot?.spawnDecision?.reason, "concurrency-cap-reached");
-  assert.equal(slot?.spawnDecision?.concurrentRunners, 5);
+  assert.equal(slot?.spawnDecision?.concurrentRunners, 8);
+  assert.equal(slot?.spawnDecision?.maxConcurrentRunners, 8);
+});
+
+test("ordinary Tuxler dispatch still refuses low fresh yield under the new ceiling", async () => {
+  const names = ["slot-a", "slot-b", "slot-c", "slot-d", "slot-e", "slot-f", "slot-g", "slot-h"];
+  const fake = fakeContext(
+    storedState({
+      config: { slots: names, defaults: defaultPoolConfig(0).defaults, updatedAt: 1 },
+      slots: Object.fromEntries([
+        ...names.slice(0, 7).map((slot) => [slot, holdingSlot(slot)]),
+        ["slot-h", lostSlot("slot-h")],
+      ]),
+      desired: Object.fromEntries(names.map((slot) => [slot, { state: "running", updatedAt: NOW }])),
+    }),
+    names.slice(0, 7).map(runnerSocketFor),
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  await settle();
+
+  const stub = stubDispatchFetch();
+  try {
+    await pool.alarm();
+  } finally {
+    stub.restore();
+  }
+
+  assert.deepEqual(stub.calls, []);
+  const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-h");
+  assert.equal(slot?.spawnDecision?.outcome, "refused");
+  assert.equal(slot?.spawnDecision?.reason, "yield-too-low");
 });
 
 test("a reserve that would breach the ceiling paces the spawn with the backstop reason", async () => {
@@ -2713,10 +2981,59 @@ test("an old record with no probe fields loads unverified", async () => {
   assert.equal((await pool.list())[0]?.live, false);
 });
 
-test("the snapshot reports schema 9", () => {
+test("the snapshot reports schema 10", () => {
   const fake = fakeContext(undefined);
   const pool = new PoolObject(fake.ctx, env as never);
-  assert.equal(pool.snapshot().schema, 9);
+  assert.equal(pool.snapshot().schema, 10);
+});
+
+test("a legacy stored document loads defaults for every schema 10 field", async () => {
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-legacy"],
+        defaults: { country: "DE", roots: 10, branch: 10, holdMinutes: 30, maxCycles: 500 },
+        updatedAt: 7,
+      },
+      slots: { "slot-legacy": storedView("slot-legacy") },
+      desired: { "slot-legacy": { state: "running", updatedAt: NOW } },
+    }),
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  const snapshot = pool.snapshot();
+  assert.equal(snapshot.schema, 10);
+  assert.equal(snapshot.config.defaults.autoSpawnEnabled, true);
+  assert.equal(snapshot.config.defaults.maxTotalSlots, 8);
+  assert.equal(snapshot.config.defaults.vpnTunnelCap, 32);
+  assert.deepEqual(snapshot.effectiveDefaults, {
+    autoSpawnEnabled: { value: true, source: "default" },
+    maxTotalSlots: { value: 8, source: "default" },
+    vpnTunnelCap: { value: 32, source: "default" },
+  });
+  const slot = snapshot.slots.find((entry) => entry.slot === "slot-legacy");
+  assert.equal(slot?.auto, false);
+  assert.equal(slot?.retiring, false);
+  assert.equal(slot?.egressProxyKey, null);
+  assert.deepEqual(slot?.tunnelHealth, {
+    egressNode: null,
+    activeUsExitTunnels: 0,
+    lastRefreshAt: null,
+    onlineUsNodes: 0,
+    cap: 32,
+    usExitCapacity: 31,
+    status: null,
+    skip: null,
+    lastFailure: null,
+    stale: true,
+  });
+  assert.equal(slot?.autoSpawnDecision?.reason, "auto-spawn-seed-missing");
+  assert.deepEqual(snapshot.proxyHealth.bySource?.vpngate, {
+    live: 0,
+    averageLifetimeMs: null,
+    lifetimeSamples: 0,
+  });
 });
 
 test("register refuses a record without a relay host and stores nothing", async () => {
@@ -2956,6 +3273,204 @@ test("a report carries the gateway onto the slot and into the snapshot", async (
   );
 });
 
+test("a report carries VPN Gate tunnel health into the snapshot as fresh", async () => {
+  const runner = runnerSocket("slot-a");
+  const fake = fakeContext(
+    storedState({
+      slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-slot-a" }) },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const refreshedAt = Date.now();
+
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", {
+        tunnelHealth: {
+          egressNode: "vpngate:egress.opengw.net",
+          activeUsExitTunnels: 2,
+          lastRefreshAt: refreshedAt,
+          onlineUsNodes: 7,
+        },
+      }),
+    }),
+  );
+
+  assert.deepEqual(pool.snapshot().slots.find((slot) => slot.slot === "slot-a")?.tunnelHealth, {
+    egressNode: "vpngate:egress.opengw.net",
+    activeUsExitTunnels: 2,
+    lastRefreshAt: refreshedAt,
+    onlineUsNodes: 7,
+    cap: 32,
+    usExitCapacity: 31,
+    status: null,
+    skip: null,
+    lastFailure: null,
+    stale: false,
+  });
+});
+
+test("a report carries tunnel cap, status, skip and last failure into the snapshot", async () => {
+  const runner = runnerSocket("slot-a");
+  const fake = fakeContext(
+    storedState({
+      slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-slot-a" }) },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const refreshedAt = Date.now();
+  const failedAt = refreshedAt - 5_000;
+
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", {
+        tunnelHealth: {
+          egressNode: "vpngate:egress.opengw.net",
+          activeUsExitTunnels: 1,
+          lastRefreshAt: refreshedAt,
+          onlineUsNodes: 9,
+          cap: 16,
+          usExitCapacity: 15,
+          status: {
+            active: 2,
+            usExits: 1,
+            stopped: false,
+            egress: {
+              identity: "vpngate:egress.opengw.net",
+              state: "ready",
+              detail: null,
+            },
+            cleanup: { state: "done", at: failedAt, detail: "stopped 1 tunnel(s)" },
+          },
+          skip: null,
+          lastFailure: {
+            identity: "vpngate:dead.opengw.net",
+            reason: "openvpn-exited",
+            detail: "openvpn exit 1",
+            at: failedAt,
+          },
+        },
+      }),
+    }),
+  );
+
+  assert.deepEqual(pool.snapshot().slots.find((slot) => slot.slot === "slot-a")?.tunnelHealth, {
+    egressNode: "vpngate:egress.opengw.net",
+    activeUsExitTunnels: 1,
+    lastRefreshAt: refreshedAt,
+    onlineUsNodes: 9,
+    cap: 16,
+    usExitCapacity: 15,
+    status: {
+      active: 2,
+      usExits: 1,
+      stopped: false,
+      egress: {
+        identity: "vpngate:egress.opengw.net",
+        state: "ready",
+        detail: null,
+      },
+      cleanup: { state: "done", at: failedAt, detail: "stopped 1 tunnel(s)" },
+    },
+    skip: null,
+    lastFailure: {
+      identity: "vpngate:dead.opengw.net",
+      reason: "openvpn-exited",
+      detail: "openvpn exit 1",
+      at: failedAt,
+    },
+    stale: false,
+  });
+});
+
+test("a legacy stored slot view loads default tunnel health and an old report reads stale", async () => {
+  const legacy = new PoolObject(
+    fakeContext(
+      storedState({
+        slots: { "slot-legacy": storedView("slot-legacy") },
+        desired: { "slot-legacy": { state: "running", updatedAt: NOW } },
+      }),
+    ).ctx,
+    env as never,
+  );
+  await settle();
+  assert.deepEqual(
+    legacy.snapshot().slots.find((slot) => slot.slot === "slot-legacy")?.tunnelHealth,
+    {
+      egressNode: null,
+      activeUsExitTunnels: 0,
+      lastRefreshAt: null,
+      onlineUsNodes: 0,
+      cap: 32,
+      usExitCapacity: 31,
+      status: null,
+      skip: null,
+      lastFailure: null,
+      stale: true,
+    },
+    "an older stored view loads defaults and never reads as fresh",
+  );
+
+  const oldHealth = {
+    egressNode: "vpngate:old.opengw.net",
+    activeUsExitTunnels: 3,
+    lastRefreshAt: NOW - 6 * MINUTE,
+    onlineUsNodes: 9,
+  };
+  const staleReport = new PoolObject(
+    fakeContext(
+      storedState({
+        slots: {
+          "slot-old": storedView("slot-old", {
+            lastSeen: NOW - 6 * MINUTE,
+            tunnelHealth: oldHealth,
+          }),
+          "slot-old-refresh": storedView("slot-old-refresh", {
+            lastSeen: NOW,
+            tunnelHealth: oldHealth,
+          }),
+        },
+        desired: {
+          "slot-old": { state: "running", updatedAt: NOW },
+          "slot-old-refresh": { state: "running", updatedAt: NOW },
+        },
+      }),
+    ).ctx,
+    env as never,
+  );
+  await settle();
+  const snapshot = staleReport.snapshot();
+  const oldExpected = {
+    ...oldHealth,
+    cap: 32,
+    usExitCapacity: 31,
+    status: null,
+    skip: null,
+    lastFailure: null,
+    stale: true,
+  };
+  assert.deepEqual(
+    snapshot.slots.find((slot) => slot.slot === "slot-old")?.tunnelHealth,
+    oldExpected,
+    "a report older than five minutes is stale for scale-up",
+  );
+  assert.deepEqual(
+    snapshot.slots.find((slot) => slot.slot === "slot-old-refresh")?.tunnelHealth,
+    oldExpected,
+    "an old VPN Gate refresh is stale even when the socket reported recently",
+  );
+});
+
 test("a report without a gateway is accepted and leaves the address empty", async () => {
   const runner = runnerSocket("slot-a");
   const fake = fakeContext(
@@ -3139,7 +3654,7 @@ test("a consumer demand receives one signed Lease per live Exit and the snapshot
     "two Leases from one Slot are unique under (host, port, username)",
   );
 
-  assert.equal(snapshot.schema, 9);
+  assert.equal(snapshot.schema, 10);
   assert.equal(snapshot.leases.length, 2);
   assert.equal(snapshot.counts.leased, 2);
   assert.deepEqual(
@@ -5620,6 +6135,7 @@ test("an old config without a proxies block loads with defaults in the snapshot"
     bySource: {
       tuxler: { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
       "p2p-residential": { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
+      vpngate: { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
     },
   });
 });
@@ -5758,6 +6274,7 @@ test("older runner reports and malformed proxy fields are still accepted without
     bySource: {
       tuxler: { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
       "p2p-residential": { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
+      vpngate: { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
     },
   });
   await pool.webSocketMessage(
@@ -6752,6 +7269,352 @@ test("P2P validation refuses missing protocol, credential-bearing host or feed, 
   assert.equal(pool.snapshot().exits[0]?.source, "tuxler");
 });
 
+test("a VPN Gate Exit registers on its hostname identity, ignores local tunnel port changes and leases with source vpngate", async () => {
+  const consumer = consumerSocket("consumer-vpngate");
+  const runner = runnerSocket("slot-a");
+  const gateway = { host: "127.0.0.1", port: 41_000 };
+  const fake = leaseFixture(consumer, runner, {}, { gateway, holdUntil: NOW + MINUTE });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+
+  const first = await pool.fetch(
+    registerRequest(vpngateRecord("public-vpn-1.opengw.net", "198.51.100.120", 41_001)),
+  );
+  assert.equal(first.status, 200);
+  let snapshot = pool.snapshot();
+  const exit = snapshot.exits.find((record) => record.ip === "198.51.100.120");
+  assert.equal(exit?.source, "vpngate");
+  assert.equal(exit?.protocol, "socks5");
+  assert.equal(exit?.host, "public-vpn-1.opengw.net");
+  assert.equal(exit?.port, 41_001);
+  assert.equal(exit?.live, true);
+  assert.equal(exit !== undefined ? exitIdentity(exit) : "", "vpngate:public-vpn-1.opengw.net");
+  const lease = snapshot.leases[0];
+  assert.equal(lease?.source, "vpngate");
+  assert.equal(lease?.exit, "vpngate:public-vpn-1.opengw.net");
+  assert.equal(lease?.exitIp, "198.51.100.120");
+  assert.equal(sentLeases(consumer)[0]?.source, "vpngate");
+  const claims = await verifyLeaseToken(env.LEASE_SECRET, sentLeases(consumer)[0]?.password ?? "", {
+    slot: "slot-a",
+    exits: new Set(["vpngate:public-vpn-1.opengw.net"]),
+    username: sentLeases(consumer)[0]?.username ?? "",
+  });
+  assert.equal(claims?.lease, lease?.id);
+
+  const moved = await pool.fetch(
+    registerRequest(vpngateRecord("public-vpn-1.opengw.net", "198.51.100.120", 41_099)),
+  );
+  assert.equal(moved.status, 200);
+  snapshot = pool.snapshot();
+  assert.equal(snapshot.exits.length, 1, "a local tunnel port change keeps one Exit");
+  assert.equal(snapshot.exits[0]?.port, 41_099);
+  assert.equal(exitIdentity(snapshot.exits[0]!), "vpngate:public-vpn-1.opengw.net");
+  assert.equal(snapshot.leases[0]?.exit, "vpngate:public-vpn-1.opengw.net");
+});
+
+test("a dead VPN Gate tunnel unregister records lifetime death and ends its Lease with lease-lost", async () => {
+  const consumer = consumerSocket("consumer-vpngate-death");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {});
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+
+  const record = vpngateRecord("dead-vpngate.opengw.net", "198.51.100.129", 41_006, {
+    firstSeen: NOW - 2_000,
+    lastSeen: NOW,
+  });
+  const registered = await pool.fetch(registerRequest(record));
+  assert.equal(registered.status, 200);
+  const [lease] = sentLeases(consumer);
+  assert.equal(lease?.source, "vpngate");
+  assert.equal(lease?.exitIp, "198.51.100.129");
+
+  const removed = await pool.unregister({
+    ip: "198.51.100.129",
+    port: 41_006,
+    slot: "slot-a",
+    identity: "vpngate:dead-vpngate.opengw.net",
+    probe: {
+      probeFailure: "the VPN Gate tunnel died",
+      probeOk: false,
+      lastProbeAt: Date.now(),
+      probeExpiresAt: Date.now(),
+    },
+  });
+  assert.equal(removed, true);
+  const snapshot = pool.snapshot();
+  assert.equal(snapshot.exits.some((exit) => exit.source === "vpngate"), false);
+  assert.equal(snapshot.leases.length, 0, "the dead exit's Lease is gone");
+  assert.deepEqual(
+    sentLosses(consumer).find((loss) => loss.id === lease?.id),
+    { id: lease?.id, reason: "dead" },
+    "the consumer heard lease-lost for the dead tunnel",
+  );
+  const summary = snapshot.proxyHealth.bySource?.vpngate;
+  assert.equal(summary?.live, 0);
+  assert.equal(summary?.lifetimeSamples, 1, "the death recorded one lifetime sample");
+});
+
+test("VPN Gate registration refuses malformed hostname identities and protocols", async () => {
+  const consumer = consumerSocket("consumer-vpngate-invalid");
+  const runner = runnerSocket("slot-a");
+  const fake = leaseFixture(consumer, runner, {});
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const base = vpngateRecord("public-vpn-1.opengw.net", "198.51.100.121", 41_001);
+  const refused: Array<Record<string, unknown>> = [
+    { ...base, host: undefined },
+    { ...base, host: "" },
+    { ...base, host: "bad host" },
+    { ...base, host: "user@node.example.test" },
+    { ...base, host: "node.example.test:1080" },
+    { ...base, protocol: undefined },
+    { ...base, protocol: "http" },
+  ];
+  for (const record of refused) {
+    const response = await pool.fetch(registerRequest(record));
+    assert.equal(response.status, 400, `must refuse ${JSON.stringify(record)}`);
+  }
+  assert.deepEqual(pool.snapshot().exits, []);
+});
+
+test("a VPN Gate Exit duplicates Tuxler, P2P and another VPN Gate record on the echoed IP", async () => {
+  const fake = fakeContext(storedState());
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const tuxler = liveRecord({
+    ip: "198.51.100.122",
+    port: 30_122,
+    slot: "slot-a",
+    firstSeen: NOW - 5_000,
+  });
+  assert.equal((await pool.fetch(registerRequest(tuxler))).status, 200);
+
+  const duplicate = await pool.fetch(
+    registerRequest(
+      vpngateRecord("duplicate-vpngate.opengw.net", "198.51.100.122", 41_001),
+    ),
+  );
+  assert.equal(duplicate.status, 200);
+  const duplicateBody = (await duplicate.json()) as RegisterResult;
+  assert.equal(duplicateBody.status, "shadowed");
+  assert.equal(duplicateBody.evicted[0]?.source, "vpngate");
+  assert.deepEqual(
+    pool.snapshot().exits.map((record) => record.source),
+    ["tuxler"],
+  );
+
+  const p2pIp = "198.51.100.123";
+  assert.equal(
+    (
+      await pool.fetch(
+        registerRequest(p2pRecord("192.0.2.123", p2pIp, { firstSeen: NOW - 4_000 })),
+      )
+    ).status,
+    200,
+  );
+  const vpnGateOverP2p = await pool.fetch(
+    registerRequest(vpngateRecord("p2p-duplicate.opengw.net", p2pIp, 41_002)),
+  );
+  const vpnGateOverP2pBody = (await vpnGateOverP2p.json()) as RegisterResult;
+  assert.equal(vpnGateOverP2pBody.status, "shadowed", "P2P held IP rejects a VPN Gate duplicate");
+
+  const vpngateIp = "198.51.100.124";
+  assert.equal(
+    (
+      await pool.fetch(
+        registerRequest(
+          vpngateRecord("first-vpngate.opengw.net", vpngateIp, 41_003, {
+            firstSeen: NOW - 3_000,
+          }),
+        ),
+      )
+    ).status,
+    200,
+  );
+  const secondVpnGate = await pool.fetch(
+    registerRequest(vpngateRecord("second-vpngate.opengw.net", vpngateIp, 41_004)),
+  );
+  const secondBody = (await secondVpnGate.json()) as RegisterResult;
+  assert.equal(secondBody.status, "shadowed", "another VPN Gate Exit on the IP is a duplicate");
+  assert.equal(
+    pool.snapshot().exits.some((record) => record.host === "second-vpngate.opengw.net"),
+    false,
+  );
+});
+
+test("VPN Gate lifetime, verdicts and summaries use vpngate while proxy candidates never offer it", async () => {
+  const consumer = consumerSocket("consumer-vpngate-memory");
+  const runner = runnerSocket("slot-a");
+  const gateway = { host: "127.0.0.1", port: 41_000 };
+  const fake = leaseFixture(consumer, runner, {}, { gateway, holdUntil: NOW + MINUTE });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const bornAt = Date.now() - 5_000;
+  const node = vpngateRecord("memory-vpngate.opengw.net", "198.51.100.125", 41_005, {
+    firstSeen: bornAt,
+    lastSeen: bornAt,
+  });
+  assert.equal((await pool.fetch(registerRequest(node))).status, 200);
+
+  await pool.fetch(
+    proxyVerdictRequest({
+      verdicts: [
+        proxyKeyBody("vpngate:memory-vpngate.opengw.net", {
+          exitSource: "vpngate",
+          country: "US",
+          asnClass: "consumer",
+          verdict: "unbanned",
+        }),
+      ],
+    }),
+  );
+  const snapshot = pool.snapshot();
+  assert.equal(snapshot.proxyHealth.bySource?.vpngate?.live, 1);
+  const memory = snapshot.proxyHealth.records.find(
+    (record) => record.key === "vpngate:memory-vpngate.opengw.net",
+  );
+  assert.equal(memory?.exitSource, "vpngate");
+  assert.equal(memory?.lastVerdict, "unbanned");
+  assert.equal(memory?.status, "known-good");
+
+  const sweep = await pool.fetch(new Request("https://pool/proxy-candidates"));
+  const sweepBody = (await sweep.json()) as { records: Array<{ key: string }> };
+  assert.equal(
+    sweepBody.records.some((record) => record.key.startsWith("vpngate:")),
+    false,
+  );
+  const exitFill = await exitFillCandidates(pool);
+  assert.equal(
+    exitFill.records.some((record) => record.key.startsWith("vpngate:")),
+    false,
+  );
+
+  await pool.unregister({
+    ip: "198.51.100.125",
+    port: 41_005,
+    slot: "slot-a",
+    identity: "vpngate:memory-vpngate.opengw.net",
+  });
+  const after = pool.snapshot().proxyHealth.bySource?.vpngate;
+  assert.equal(after?.live, 0);
+  assert.equal(after?.lifetimeSamples, 1);
+  assert.equal(typeof after?.averageLifetimeMs, "number");
+});
+
+test("a VPN Gate node reported as running egress is not leasable or registered as an Exit", async () => {
+  const consumer = consumerSocket("consumer-vpngate-egress");
+  const runner = runnerSocket("slot-a");
+  const gateway = { host: "127.0.0.1", port: 41_000 };
+  const fake = leaseFixture(consumer, runner, {}, { gateway, holdUntil: NOW + MINUTE });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const node = vpngateRecord("egress-vpngate.opengw.net", "198.51.100.126", 41_006, {
+    live: false,
+  });
+  assert.equal((await pool.fetch(registerRequest(node))).status, 200);
+  assert.equal(pool.snapshot().counts.leasable, 1);
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  const [lease] = sentLeases(consumer);
+  assert.equal(lease?.source, "vpngate");
+
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", {
+        gateway,
+        holdUntil: NOW + MINUTE,
+        egressProxyKey: "vpngate:egress-vpngate.opengw.net",
+      }),
+    }),
+  );
+  const exhaustion = await pool.fetch(
+    registerRequest(vpngateRecord("egress-vpngate.opengw.net", "198.51.100.127", 41_007)),
+  );
+  assert.equal(exhaustion.status, 409, "a running egress node cannot register as another Exit");
+});
+
+test("a reported VPN Gate egress identity is refused as a Lease and exit-fill candidate while the Slot runs", async () => {
+  const consumer = consumerSocket("consumer-vpngate-egress-role");
+  const runner = runnerSocket("slot-a");
+  const gateway = { host: "127.0.0.1", port: 41_000 };
+  const fake = leaseFixture(consumer, runner, {}, { gateway, holdUntil: NOW + MINUTE });
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const identity = "vpngate:egress-role-vpngate.opengw.net";
+  assert.equal(
+    (await pool.fetch(
+      registerRequest(vpngateRecord("egress-role-vpngate.opengw.net", "198.51.100.140", 41_008)),
+    )).status,
+    200,
+  );
+  assert.equal(pool.snapshot().counts.leasable, 1);
+
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", {
+        gateway,
+        holdUntil: NOW + MINUTE,
+        egressProxyKey: identity,
+      }),
+    }),
+  );
+  assert.equal(
+    pool.snapshot().slots.find((slot) => slot.slot === "slot-a")?.egressProxyKey,
+    identity,
+  );
+  assert.equal(pool.snapshot().counts.leasable, 0, "the running egress node is not leasable");
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 1 }),
+  );
+  assert.deepEqual(sentLeases(consumer), [], "no Lease is issued for the running egress node");
+
+  const exitFill = await exitFillCandidates(pool);
+  assert.equal(
+    exitFill.records.some((record) => record.key === identity),
+    false,
+    "exit-fill never offers the running VPN Gate egress node",
+  );
+  assert.equal(
+    exitFill.excluded?.includes(identity),
+    true,
+    "the running VPN Gate egress identity is named in the exit-fill exclusions",
+  );
+  const refused = await pool.fetch(
+    registerRequest(vpngateRecord("egress-role-vpngate.opengw.net", "198.51.100.141", 41_009)),
+  );
+  assert.equal(refused.status, 409);
+
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", {
+        gateway,
+        holdUntil: NOW + MINUTE,
+        egressProxyKey: null,
+      }),
+    }),
+  );
+  assert.equal(sentLeases(consumer).length, 1, "clearing the egress restores lease supply");
+  assert.equal(sentLeases(consumer)[0]?.source, "vpngate");
+});
+
 test("per-source live counts and lifetime evidence update on birth and death, and survive a reload", async () => {
   const fake = fakeContext(storedState());
   const pool = new PoolObject(fake.ctx, env as never);
@@ -6794,6 +7657,7 @@ test("per-source live counts and lifetime evidence update on birth and death, an
   assert.deepEqual(summary, {
     tuxler: { live: 1, averageLifetimeMs: null, lifetimeSamples: 0 },
     "p2p-residential": { live: 1, averageLifetimeMs: null, lifetimeSamples: 0 },
+    vpngate: { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
   });
   const p2pProxy = (fake.state().proxies as Record<string, Record<string, unknown>>)[
     "socks5:lifetime.example.test:1080"
@@ -6835,11 +7699,13 @@ test("legacy stored state without lifetime fields loads empty evidence defaults"
   assert.deepEqual(bySource, {
     tuxler: { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
     "p2p-residential": { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
+    vpngate: { live: 0, averageLifetimeMs: null, lifetimeSamples: 0 },
   });
   const stored = fake.state();
   assert.deepEqual(stored.exitLifetimes, {
     tuxler: { sumMs: 0, samples: 0 },
     "p2p-residential": { sumMs: 0, samples: 0 },
+    vpngate: { sumMs: 0, samples: 0 },
   });
 });
 
@@ -6941,6 +7807,37 @@ function p2pRecord(
     protocol: "socks5",
     host: proxyHost,
     feed: "stormsia",
+    country: "United States",
+    city: null,
+    bucket: "203.0.113.9",
+    live: true,
+    requestedCountry: "US",
+    relayCountryIso: "US",
+    registryCountry: "US",
+    probedCountry: "US",
+    probedIp: exitIp,
+    probeOk: true,
+    lastProbeAt: NOW,
+    probeExpiresAt: NOW + MINUTE,
+    firstSeen: NOW,
+    lastSeen: NOW,
+    ...over,
+  };
+}
+
+function vpngateRecord(
+  host: string,
+  exitIp: string,
+  port: number,
+  over: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    ip: exitIp,
+    port,
+    slot: "slot-a",
+    source: "vpngate",
+    protocol: "socks5",
+    host,
     country: "United States",
     city: null,
     bucket: "203.0.113.9",
@@ -8213,4 +9110,896 @@ test("qualified P2P proxy memory survives a Slot Cycle and a Pool reload for the
   const snapshotText = JSON.stringify(snapshot);
   assert.equal(snapshotText.includes("cycle-user"), false, "snapshot memory stays credential-free");
   assert.equal(snapshotText.includes("cycle-pass"), false, "snapshot memory stays credential-free");
+});
+
+// ---------------------------------------------------------------------------
+// Auto slot runtime and seed-gated auto-spawn (vpngate 08).
+// ---------------------------------------------------------------------------
+
+function captureDispatchFetch(): {
+  calls: Array<{ url: string; inputs: Record<string, string> | null }>;
+  restore: () => void;
+} {
+  const calls: Array<{ url: string; inputs: Record<string, string> | null }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    let inputs: Record<string, string> | null = null;
+    try {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+        inputs?: Record<string, string>;
+      };
+      inputs = parsed.inputs ?? null;
+    } catch {
+      inputs = null;
+    }
+    calls.push({ url: String(input), inputs });
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+  return { calls, restore: () => { globalThis.fetch = originalFetch; } };
+}
+
+interface AutoSeedFixtureOptions {
+  slots?: string[];
+  desired?: "running" | "stopped";
+  onlineUsNodes?: number;
+  lastRefreshAt?: number;
+  tunnelHealth?: boolean;
+  defaults?: Partial<PoolConfig["defaults"]>;
+}
+
+function autoSeedFixture(options: AutoSeedFixtureOptions = {}) {
+  const slots = options.slots ?? ["slot-0"];
+  const slot = slots[0] ?? "slot-0";
+  const runner = runnerSocket(slot);
+  const now = Date.now();
+  const config: PoolConfig = {
+    slots,
+    defaults: {
+      ...defaultPoolConfig(0).defaults,
+      ...options.defaults,
+    },
+    updatedAt: 1,
+  };
+  const tunnelHealth =
+    options.tunnelHealth === false
+      ? undefined
+      : {
+          egressNode: "vpngate:egress.opengw.net",
+          activeUsExitTunnels: 1,
+          lastRefreshAt: options.lastRefreshAt ?? now,
+          onlineUsNodes: options.onlineUsNodes ?? 32,
+        };
+  const fake = fakeContext(
+    storedState({
+      config,
+      slots: {
+        [slot]: storedView(slot, {
+          ownerSocketId: `socket-${slot}`,
+          gateway: { host: "127.0.0.1", port: 41_000 },
+          ...(tunnelHealth === undefined ? {} : { tunnelHealth }),
+        }),
+      },
+      desired: {
+        [slot]: { state: options.desired ?? "running", updatedAt: now },
+      },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  return { pool, fake, runner, slot };
+}
+
+test("a fresh running declared seed report dispatches auto-0 through the workflow path without touching config inventory", async () => {
+  const { pool, fake, slot } = autoSeedFixture({ onlineUsNodes: 32 });
+  await settle();
+  const stub = captureDispatchFetch();
+  try {
+    await pool.alarm();
+  } finally {
+    stub.restore();
+  }
+
+  assert.equal(stub.calls.length, 1, "one auto slot is dispatched beyond the one declared slot");
+  assert.match(stub.calls[0]?.url ?? "", /\/actions\/workflows\/[^/]+\/dispatches$/);
+  assert.equal(stub.calls[0]?.inputs?.slot, "auto-0");
+  assert.equal(stub.calls[0]?.inputs?.autoSpawnEnabled, "true");
+  assert.equal(stub.calls[0]?.inputs?.maxTotalSlots, "8");
+  assert.equal(stub.calls[0]?.inputs?.vpnTunnelCap, "32");
+  const snapshot = pool.snapshot();
+  assert.deepEqual(snapshot.config.slots, [slot], "auto slots never enter operator config inventory");
+  const auto = snapshot.slots.find((entry) => entry.slot === "auto-0");
+  assert.equal(auto?.auto, true);
+  assert.equal(auto?.desired, "running");
+  assert.equal(auto?.runtime, "awaiting-supervisor");
+  assert.equal(auto?.spawnDecision?.outcome, "approved");
+  assert.equal(auto?.spawnDecision?.reason, "auto-spawn-capacity");
+  assert.equal(
+    snapshot.commands.some(
+      (command) => command.action === "start" && command.slot === "auto-0" && command.issuedBy === "alarm",
+    ),
+    true,
+  );
+  assert.equal(
+    "auto-0" in (fake.state().slots as Record<string, unknown>),
+    true,
+    "the auto slot runtime view is persisted",
+  );
+});
+
+test("no fresh seed from a running declared slot creates no auto slot", async () => {
+  const cases: Array<{
+    name: string;
+    options: AutoSeedFixtureOptions;
+    reason: string;
+  }> = [
+    {
+      name: "missing report",
+      options: { tunnelHealth: false },
+      reason: "auto-spawn-seed-missing",
+    },
+    {
+      name: "stale report",
+      options: { lastRefreshAt: Date.now() - 6 * MINUTE },
+      reason: "auto-spawn-seed-stale",
+    },
+    {
+      name: "stopped declared seed",
+      options: { desired: "stopped", onlineUsNodes: 200 },
+      reason: "auto-spawn-seed-stopped",
+    },
+    {
+      name: "disabled auto-spawn",
+      options: { defaults: { autoSpawnEnabled: false }, onlineUsNodes: 200 },
+      reason: "auto-spawn-disabled",
+    },
+  ];
+  for (const entry of cases) {
+    const { pool } = autoSeedFixture(entry.options);
+    await settle();
+    const stub = captureDispatchFetch();
+    try {
+      await pool.alarm();
+    } finally {
+      stub.restore();
+    }
+    assert.deepEqual(stub.calls, [], `${entry.name}: no auto slot is dispatched`);
+    const snapshot = pool.snapshot();
+    assert.equal(
+      snapshot.slots.some((slot) => slot.slot.startsWith("auto-")),
+      false,
+      `${entry.name}: no auto slot exists`,
+    );
+    assert.equal(
+      snapshot.slots.find((slot) => slot.slot === "slot-0")?.autoSpawnDecision?.reason,
+      entry.reason,
+      `${entry.name}: named reason`,
+    );
+  }
+});
+
+test("auto slot count reserves stopped declared slots and never exceeds the total ceiling", async () => {
+  const now = Date.now();
+  const runner = runnerSocket("slot-0");
+  const config: PoolConfig = {
+    slots: ["slot-0", "slot-1"],
+    defaults: { ...defaultPoolConfig(0).defaults, maxTotalSlots: 8 },
+    updatedAt: 1,
+  };
+  const fake = fakeContext(
+    storedState({
+      config,
+      slots: {
+        "slot-0": storedView("slot-0", {
+          ownerSocketId: "socket-slot-0",
+          tunnelHealth: {
+            egressNode: "vpngate:egress.opengw.net",
+            activeUsExitTunnels: 1,
+            lastRefreshAt: now,
+            onlineUsNodes: 100,
+          },
+        }),
+        "slot-1": storedView("slot-1", {
+          connected: false,
+          runtime: "stopped",
+          ownerSocketId: null,
+        }),
+      },
+      desired: {
+        "slot-0": { state: "running", updatedAt: now },
+        "slot-1": { state: "stopped", updatedAt: now },
+      },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  await settle();
+  const stub = captureDispatchFetch();
+  try {
+    await pool.alarm();
+  } finally {
+    stub.restore();
+  }
+  // online 100 => ceil(100/31) = 4 total slots; 2 declared (one stopped) => 2 auto.
+  assert.deepEqual(
+    stub.calls.map((call) => call.inputs?.slot),
+    ["auto-0", "auto-1"],
+  );
+  assert.equal(pool.snapshot().config.slots.includes("slot-1"), true, "stopped declared slot stays declared");
+
+  const cappedRunner = runnerSocket("slot-0");
+  const capped = fakeContext(
+    storedState({
+      config: {
+        ...config,
+        defaults: { ...defaultPoolConfig(0).defaults, maxTotalSlots: 2 },
+      },
+      slots: {
+        "slot-0": storedView("slot-0", {
+          ownerSocketId: "socket-slot-0",
+          tunnelHealth: {
+            egressNode: "vpngate:egress.opengw.net",
+            activeUsExitTunnels: 1,
+            lastRefreshAt: now,
+            onlineUsNodes: 200,
+          },
+        }),
+        "slot-1": storedView("slot-1", { connected: false, runtime: "stopped" }),
+      },
+      desired: {
+        "slot-0": { state: "running", updatedAt: now },
+        "slot-1": { state: "stopped", updatedAt: now },
+      },
+    }),
+    [cappedRunner],
+  );
+  const cappedPool = new PoolObject(capped.ctx, dispatchEnv as never);
+  await settle();
+  const cappedStub = captureDispatchFetch();
+  try {
+    await cappedPool.alarm();
+  } finally {
+    cappedStub.restore();
+  }
+  assert.deepEqual(cappedStub.calls, [], "two declared slots already fill the ceiling of two");
+});
+
+test("auto slots remain in snapshots across a Durable Object reload while alive", async () => {
+  const { pool, fake } = autoSeedFixture({ onlineUsNodes: 32 });
+  await settle();
+  const stub = captureDispatchFetch();
+  try {
+    await pool.alarm();
+  } finally {
+    stub.restore();
+  }
+  assert.equal(pool.snapshot().slots.some((entry) => entry.slot === "auto-0" && entry.auto === true), true);
+
+  const reloaded = new PoolObject(fake.ctx, dispatchEnv as never);
+  await settle();
+  const auto = reloaded.snapshot().slots.find((entry) => entry.slot === "auto-0");
+  assert.equal(auto?.auto, true);
+  assert.equal(auto?.desired, "running");
+  assert.deepEqual(reloaded.snapshot().config.slots, ["slot-0"]);
+});
+
+test("auto-capacity dispatch bypasses demand and yield gates but paces on the runner-minutes backstop", async () => {
+  const { pool } = autoSeedFixture({ onlineUsNodes: 32 });
+  await settle();
+  // A live Exit above zero demand plus no yield signal would refuse an ordinary Tuxler spawn.
+  await pool.register(
+    liveRecord({
+      ip: "198.51.100.60",
+      port: 30_060,
+      slot: "slot-0",
+      firstSeen: Date.now(),
+      lastSeen: Date.now(),
+      probeExpiresAt: Date.now() + MINUTE,
+    }) as never,
+  );
+  const stub = captureDispatchFetch();
+  try {
+    await pool.alarm();
+  } finally {
+    stub.restore();
+  }
+  assert.equal(stub.calls.length, 1, "auto capacity ignores speculative and low-yield refusals");
+  const auto = pool.snapshot().slots.find((entry) => entry.slot === "auto-0");
+  assert.equal(auto?.spawnDecision?.outcome, "approved");
+  assert.equal(auto?.spawnDecision?.reason, "auto-spawn-capacity");
+
+  const today = new Date().toISOString().slice(0, 10);
+  const pacedRunner = runnerSocket("slot-0");
+  const now = Date.now();
+  const pacedFake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-0"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
+      slots: {
+        "slot-0": storedView("slot-0", {
+          ownerSocketId: "socket-slot-0",
+          gateway: { host: "127.0.0.1", port: 41_000 },
+          tunnelHealth: {
+            egressNode: "vpngate:egress.opengw.net",
+            activeUsExitTunnels: 1,
+            lastRefreshAt: now,
+            onlineUsNodes: 32,
+          },
+        }),
+      },
+      desired: { "slot-0": { state: "running", updatedAt: now } },
+      spawnLedger: { day: today, consumedMinutes: 700, reservations: [] },
+    }),
+    [pacedRunner],
+  );
+  const pacedPool = new PoolObject(pacedFake.ctx, dispatchEnv as never);
+  await settle();
+  const pacedStub = captureDispatchFetch();
+  try {
+    await pacedPool.alarm();
+  } finally {
+    pacedStub.restore();
+  }
+  assert.deepEqual(pacedStub.calls, [], "the daily backstop paces the auto dispatch");
+  const pacedAuto = pacedPool.snapshot().slots.find((entry) => entry.slot === "auto-0");
+  assert.equal(pacedAuto?.spawnDecision?.outcome, "paced");
+  assert.equal(pacedAuto?.spawnDecision?.reason, "runner-minutes-backstop");
+});
+
+test("surplus auto slots drain gracefully before removal while declared slots are never auto-drained", async () => {
+  const consumer = consumerSocket("consumer-1");
+  const autoRunner = fakeSocket({
+    role: "runner",
+    slot: "auto-0",
+    runId: "auto-run-1",
+    socketId: "socket-auto-0",
+  });
+  const declaredRunner = runnerSocket("slot-0");
+  const holdUntil = Date.now() + 10 * MINUTE;
+  const config: PoolConfig = {
+    slots: ["slot-0"],
+    defaults: defaultPoolConfig(0).defaults,
+    updatedAt: 1,
+  };
+  const fake = fakeContext(
+    storedState({
+      config,
+      slots: {
+        "slot-0": storedView("slot-0", {
+          runtime: "stopped",
+          connected: false,
+          ownerSocketId: null,
+        }),
+        "auto-0": storedView("auto-0", {
+          ownerSocketId: "socket-auto-0",
+          gateway: { host: "127.0.0.1", port: 41_000 },
+          holdUntil,
+          runId: "auto-run-1",
+        }),
+      },
+      desired: {
+        "slot-0": { state: "stopped", updatedAt: NOW },
+        "auto-0": { state: "running", updatedAt: NOW },
+      },
+      exits: {
+        "198.51.100.70:30070": liveRecord({
+          ip: "198.51.100.70",
+          port: 30_070,
+          slot: "auto-0",
+          firstSeen: NOW,
+          lastSeen: NOW,
+        }),
+      },
+    }),
+    [consumer, autoRunner, declaredRunner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "demand", parallel: 2 }),
+  );
+  const [lease] = sentLeases(consumer);
+  assert.ok(lease !== undefined, "the auto slot supplies a lease while it is serving");
+
+  await pool.alarm();
+
+  const drains = autoRunner.sent
+    .map((raw) => JSON.parse(raw) as { type?: string; command?: { action?: string; id?: string } })
+    .filter((message) => message.type === "command" && message.command?.action === "drain");
+  assert.equal(drains.length, 1, "the surplus auto slot receives a graceful drain command");
+  const afterAlarm = pool.snapshot();
+  assert.deepEqual(sentLosses(consumer), [], "starting the drain breaks no lease");
+  assert.equal(afterAlarm.leases.some((entry) => entry.id === lease.id), true);
+  const retiring = afterAlarm.slots.find((entry) => entry.slot === "auto-0");
+  assert.equal(retiring?.auto, true);
+  assert.equal(retiring?.retiring, true);
+  assert.equal(retiring?.spawnDecision?.reason, "auto-spawn-seed-stopped");
+  assert.equal(
+    declaredRunner.sent.some((raw) => {
+      const message = JSON.parse(raw) as { type?: string; command?: { action?: string } };
+      return message.type === "command" && message.command?.action === "drain";
+    }),
+    false,
+    "a declared slot is never auto-drained",
+  );
+
+  // A retiring slot is offered no new Lease even before the runner acknowledges.
+  await pool.register(
+    liveRecord({
+      ip: "198.51.100.71",
+      port: 30_071,
+      slot: "auto-0",
+      firstSeen: NOW,
+      lastSeen: NOW,
+    }) as never,
+  );
+  assert.equal(sentLeases(consumer).length, 1, "the retiring auto slot takes no new lease");
+
+  const drainId = drains[0]?.command?.id;
+  assert.ok(drainId !== undefined);
+  await pool.webSocketMessage(
+    autoRunner as unknown as WebSocket,
+    JSON.stringify({ type: "ack", id: drainId, ok: true, result: "draining" }),
+  );
+  const drainingSnapshot = pool.snapshot();
+  const draining = drainingSnapshot.slots.find((entry) => entry.slot === "auto-0");
+  assert.equal(draining?.runtime, "draining");
+  assert.equal(
+    drainingSnapshot.leases.some((entry) => entry.id === lease.id),
+    true,
+    "the draining auto slot keeps its existing lease",
+  );
+  assert.deepEqual(sentLosses(consumer), []);
+
+  await pool.webSocketMessage(
+    consumer as unknown as WebSocket,
+    JSON.stringify({ type: "release", id: lease.id }),
+  );
+  assert.equal(pool.snapshot().leases.length, 0);
+
+  await pool.webSocketClose(autoRunner as unknown as WebSocket);
+  autoRunner.closed = true;
+  await pool.alarm();
+  const finalSnapshot = pool.snapshot();
+  assert.equal(
+    finalSnapshot.slots.some((entry) => entry.slot === "auto-0"),
+    false,
+    "the auto slot is removed after its drain completes",
+  );
+  assert.equal(
+    finalSnapshot.slots.some((entry) => entry.slot === "slot-0"),
+    true,
+    "the declared slot remains",
+  );
+  assert.equal(finalSnapshot.config.slots.includes("auto-0"), false);
+  assert.deepEqual(sentLosses(consumer), [], "removal after the lease ended reported no lease loss");
+});
+
+test("surplus and disabled auto-spawn paths name their drain reason and stop auto-spawn", async () => {
+  const auto0 = fakeSocket({
+    role: "runner",
+    slot: "auto-0",
+    runId: "auto-run-0",
+    socketId: "socket-auto-0",
+  });
+  const auto1 = fakeSocket({
+    role: "runner",
+    slot: "auto-1",
+    runId: "auto-run-1",
+    socketId: "socket-auto-1",
+  });
+  const seed = runnerSocket("slot-0");
+  const now = Date.now();
+  const config: PoolConfig = {
+    slots: ["slot-0"],
+    defaults: defaultPoolConfig(0).defaults,
+    updatedAt: 1,
+  };
+  const fake = fakeContext(
+    storedState({
+      config,
+      slots: {
+        "slot-0": storedView("slot-0", {
+          ownerSocketId: "socket-slot-0",
+          gateway: { host: "127.0.0.1", port: 41_000 },
+          tunnelHealth: {
+            egressNode: "vpngate:egress.opengw.net",
+            activeUsExitTunnels: 1,
+            lastRefreshAt: now,
+            onlineUsNodes: 32,
+          },
+        }),
+        "auto-0": storedView("auto-0", {
+          ownerSocketId: "socket-auto-0",
+          gateway: { host: "127.0.0.1", port: 41_001 },
+        }),
+        "auto-1": storedView("auto-1", {
+          ownerSocketId: "socket-auto-1",
+          gateway: { host: "127.0.0.1", port: 41_002 },
+        }),
+      },
+      desired: {
+        "slot-0": { state: "running", updatedAt: now },
+        "auto-0": { state: "running", updatedAt: now },
+        "auto-1": { state: "running", updatedAt: now },
+      },
+    }),
+    [seed, auto0, auto1],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+
+  await pool.alarm();
+  const first = pool.snapshot();
+  const surplus = first.slots.find((entry) => entry.slot === "auto-1");
+  assert.equal(surplus?.spawnDecision?.reason, "auto-spawn-surplus");
+  assert.equal(
+    auto1.sent.some((raw) => (JSON.parse(raw) as { type?: string }).type === "command"),
+    true,
+    "the surplus auto slot receives a drain",
+  );
+  assert.equal(
+    auto0.sent.some((raw) => (JSON.parse(raw) as { type?: string }).type === "command"),
+    false,
+    "the wanted auto slot is left alone",
+  );
+
+  const disabled: PoolConfig = {
+    ...config,
+    defaults: { ...config.defaults, autoSpawnEnabled: false },
+  };
+  const response = await pool.fetch(
+    new Request("https://pool/config", {
+      method: "PUT",
+      headers: { "content-type": "application/json", "x-pool-role": "ui" },
+      body: JSON.stringify(disabled),
+    }),
+  );
+  assert.equal(response.status, 200);
+  const afterDisable = pool.snapshot();
+  assert.equal(afterDisable.config.slots.includes("auto-0"), false);
+  const disabled0 = afterDisable.slots.find((entry) => entry.slot === "auto-0");
+  assert.equal(disabled0?.spawnDecision?.reason, "auto-spawn-disabled");
+  assert.equal(
+    auto0.sent.some((raw) => (JSON.parse(raw) as { type?: string }).type === "command"),
+    true,
+    "disabling auto-spawn drains a live auto slot",
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Auto-slot operator controls and auto-spawn suppression (vpngate 09).
+// ---------------------------------------------------------------------------
+
+interface AutoControlFixtureOptions {
+  onlineUsNodes?: number;
+  includeAuto?: boolean;
+  suppression?: unknown;
+}
+
+function autoControlFixture(options: AutoControlFixtureOptions = {}) {
+  const now = Date.now();
+  const seedRunner = runnerSocketFor("slot-0");
+  const auto0 = fakeSocket({
+    role: "runner",
+    slot: "auto-0",
+    runId: "auto-run-0",
+    socketId: "socket-auto-0",
+  });
+  const auto1 = fakeSocket({
+    role: "runner",
+    slot: "auto-1",
+    runId: "auto-run-1",
+    socketId: "socket-auto-1",
+  });
+  const includeAuto = options.includeAuto !== false;
+  const slots: Record<string, unknown> = {
+    "slot-0": storedView("slot-0", {
+      ownerSocketId: "socket-slot-0",
+      gateway: { host: "127.0.0.1", port: 41_000 },
+      tunnelHealth: {
+        egressNode: "vpngate:egress.opengw.net",
+        activeUsExitTunnels: 1,
+        lastRefreshAt: now,
+        onlineUsNodes: options.onlineUsNodes ?? 64,
+      },
+    }),
+  };
+  const desired: Record<string, unknown> = {
+    "slot-0": { state: "running", updatedAt: now },
+  };
+  if (includeAuto) {
+    slots["auto-0"] = storedView("auto-0", {
+      ownerSocketId: "socket-auto-0",
+      gateway: { host: "127.0.0.1", port: 41_001 },
+      runId: "auto-run-0",
+    });
+    slots["auto-1"] = storedView("auto-1", {
+      ownerSocketId: "socket-auto-1",
+      gateway: { host: "127.0.0.1", port: 41_002 },
+      runId: "auto-run-1",
+    });
+    desired["auto-0"] = { state: "running", updatedAt: now };
+    desired["auto-1"] = { state: "running", updatedAt: now };
+  }
+  const fake = fakeContext(
+    storedState({
+      config: {
+        slots: ["slot-0"],
+        defaults: defaultPoolConfig(0).defaults,
+        updatedAt: 1,
+      },
+      slots,
+      desired,
+      ...(options.suppression === undefined
+        ? {}
+        : { autoSpawnSuppression: options.suppression }),
+    }),
+    includeAuto ? [seedRunner, auto0, auto1] : [seedRunner],
+  );
+  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  return { pool, fake, seedRunner, auto0, auto1 };
+}
+
+test("operator stop of an auto slot removes it, records suppression and leaves other live auto slots untouched", async () => {
+  const { pool, fake, auto0, auto1 } = autoControlFixture();
+  await settle();
+
+  const stop = await pool.command({ action: "stop", slot: "auto-0" }, "ui");
+  assert.equal(stop.status, "delivered");
+  const snapshot = pool.snapshot();
+  assert.equal(
+    snapshot.slots.some((entry) => entry.slot === "auto-0"),
+    false,
+    "stopping an auto slot removes it",
+  );
+  assert.equal(
+    snapshot.slots.some((entry) => entry.slot === "auto-1" && entry.retiring === false),
+    true,
+    "another live auto slot is not removed solely by the suppression",
+  );
+  assert.equal(
+    snapshot.slots.find((entry) => entry.slot === "auto-1")?.runtime,
+    "holding",
+  );
+  assert.equal(snapshot.config.slots.includes("auto-0"), false);
+  assert.equal(snapshot.config.slots.includes("auto-1"), false);
+  assert.equal(
+    snapshot.slots.find((entry) => entry.slot === "slot-0")?.autoSpawnDecision?.reason,
+    "auto-spawn-suppressed-operator-stop",
+    "the suppression and its named reason are visible in the snapshot",
+  );
+  assert.deepEqual(
+    (fake.state().autoSpawnSuppression as { reason?: string; slot?: string } | undefined)?.reason,
+    "operator-stop",
+  );
+  assert.equal(
+    auto0.sent.some((raw) => {
+      const message = JSON.parse(raw) as {
+        type?: string;
+        command?: { action?: string; slot?: string };
+      };
+      return (
+        message.type === "command" &&
+        message.command?.action === "stop" &&
+        message.command?.slot === "auto-0"
+      );
+    }),
+    true,
+    "the connected auto slot runner receives its stop",
+  );
+
+  const stub = captureDispatchFetch();
+  let reloadedReason: string | undefined;
+  try {
+    await pool.alarm();
+    const reloaded = new PoolObject(fake.ctx, dispatchEnv as never);
+    await settle();
+    reloadedReason = reloaded
+      .snapshot()
+      .slots.find((entry) => entry.slot === "slot-0")?.autoSpawnDecision?.reason;
+  } finally {
+    stub.restore();
+  }
+  assert.deepEqual(stub.calls, [], "no replacement auto slot is dispatched while suppressed");
+  assert.equal(
+    auto1.sent.some((raw) => {
+      const message = JSON.parse(raw) as { type?: string };
+      return message.type === "command";
+    }),
+    false,
+    "other live auto slots receive no drain from suppression alone",
+  );
+  assert.equal(
+    reloadedReason,
+    "auto-spawn-suppressed-operator-stop",
+    "suppression persists across a Durable Object reload",
+  );
+});
+
+test("operator drain of an auto slot drains it, records suppression and creates no replacement", async () => {
+  const { pool, auto0, auto1 } = autoControlFixture();
+  await settle();
+
+  const drain = await pool.command({ action: "drain", slot: "auto-0" }, "ui");
+  assert.equal(drain.status, "delivered");
+  const afterDrain = pool.snapshot();
+  const draining = afterDrain.slots.find((entry) => entry.slot === "auto-0");
+  assert.equal(draining?.retiring, true);
+  assert.equal(draining?.spawnDecision?.reason, "auto-spawn-suppressed-operator-drain");
+  assert.equal(
+    afterDrain.slots.find((entry) => entry.slot === "slot-0")?.autoSpawnDecision?.reason,
+    "auto-spawn-suppressed-operator-drain",
+  );
+  assert.equal(
+    afterDrain.slots.find((entry) => entry.slot === "auto-1")?.retiring,
+    false,
+    "the other live auto slot is untouched",
+  );
+  const auto0Commands = auto0.sent
+    .map((raw) => JSON.parse(raw) as { type?: string; command?: { action?: string; id?: string } })
+    .filter((message) => message.type === "command");
+  assert.equal(auto0Commands.length, 1);
+  assert.equal(auto0Commands[0]?.command?.action, "drain");
+  assert.equal(
+    auto1.sent.some((raw) => (JSON.parse(raw) as { type?: string }).type === "command"),
+    false,
+  );
+
+  const stub = captureDispatchFetch();
+  try {
+    await pool.alarm();
+  } finally {
+    stub.restore();
+  }
+  assert.deepEqual(stub.calls, [], "drain suppression blocks a replacement auto slot");
+
+  const drainId = auto0Commands[0]?.command?.id;
+  assert.ok(drainId !== undefined);
+  await pool.webSocketMessage(
+    auto0 as unknown as WebSocket,
+    JSON.stringify({ type: "ack", id: drainId, ok: true, result: "draining" }),
+  );
+  auto0.closed = true;
+  await pool.alarm();
+  const finalSnapshot = pool.snapshot();
+  assert.equal(
+    finalSnapshot.slots.some((entry) => entry.slot === "auto-0"),
+    false,
+    "the drained auto slot is removed after the runner leaves",
+  );
+  assert.equal(
+    finalSnapshot.slots.some((entry) => entry.slot === "auto-1" && entry.retiring === false),
+    true,
+  );
+  assert.equal(finalSnapshot.config.slots.includes("auto-0"), false);
+  assert.equal(finalSnapshot.config.slots.includes("auto-1"), false);
+});
+
+test("operator rotate is accepted for an auto slot without setting suppression", async () => {
+  const { pool, fake, auto0 } = autoControlFixture();
+  await settle();
+
+  const rotate = await pool.command(
+    { action: "rotate", slot: "auto-0", arg: "198.51.100.7" },
+    "ui",
+  );
+  assert.equal(rotate.status, "delivered");
+  assert.equal(
+    auto0.sent.some((raw) => {
+      const message = JSON.parse(raw) as {
+        type?: string;
+        command?: { action?: string; slot?: string; arg?: string };
+      };
+      return (
+        message.type === "command" &&
+        message.command?.action === "rotate" &&
+        message.command?.slot === "auto-0" &&
+        message.command?.arg === "198.51.100.7"
+      );
+    }),
+    true,
+  );
+  assert.equal(fake.state().autoSpawnSuppression ?? null, null);
+  const snapshot = pool.snapshot();
+  assert.equal(snapshot.slots.some((entry) => entry.slot === "auto-0" && entry.auto === true), true);
+  assert.equal(snapshot.config.slots.includes("auto-0"), false);
+  assert.equal(
+    snapshot.slots.find((entry) => entry.slot === "slot-0")?.autoSpawnDecision?.reason,
+    "auto-spawn-capacity",
+  );
+});
+
+test("toggling auto-spawn off and on or changing max total slots clears suppression and reconciles again", async () => {
+  const { pool } = autoControlFixture({
+    onlineUsNodes: 64,
+    includeAuto: false,
+    suppression: { reason: "operator-stop", slot: "auto-0", at: NOW },
+  });
+  await settle();
+
+  const stub = captureDispatchFetch();
+  try {
+    await pool.alarm();
+    assert.equal(stub.calls.length, 0, "suppressed auto-spawn creates nothing");
+
+    const current = pool.config();
+    const disable = await pool.fetch(
+      new Request("https://pool/config", {
+        method: "PUT",
+        headers: { "content-type": "application/json", "x-pool-role": "ui" },
+        body: JSON.stringify({
+          ...current,
+          defaults: { ...current.defaults, autoSpawnEnabled: false },
+        }),
+      }),
+    );
+    assert.equal(disable.status, 200);
+    await pool.alarm();
+    assert.equal(stub.calls.length, 0, "disabled auto-spawn creates nothing");
+
+    const enable = await pool.fetch(
+      new Request("https://pool/config", {
+        method: "PUT",
+        headers: { "content-type": "application/json", "x-pool-role": "ui" },
+        body: JSON.stringify({
+          ...current,
+          defaults: { ...current.defaults, autoSpawnEnabled: true },
+        }),
+      }),
+    );
+    assert.equal(enable.status, 200);
+    await pool.alarm();
+    assert.deepEqual(
+      stub.calls.map((call) => call.inputs?.slot),
+      ["auto-0", "auto-1"],
+      "toggling auto-spawn off and on clears suppression and reconciliation creates auto slots again",
+    );
+    assert.deepEqual(pool.snapshot().config.slots, ["slot-0"]);
+
+    const stop = await pool.command({ action: "stop", slot: "auto-0" }, "ui");
+    assert.equal(stop.status, "acked");
+    await pool.alarm();
+    assert.equal(
+      pool.snapshot().slots.find((entry) => entry.slot === "slot-0")?.autoSpawnDecision?.reason,
+      "auto-spawn-suppressed-operator-stop",
+    );
+    const callsBeforeCeiling = stub.calls.length;
+    await pool.alarm();
+    assert.equal(stub.calls.length, callsBeforeCeiling, "no replacement while suppressed");
+
+    const ceiling = await pool.fetch(
+      new Request("https://pool/config", {
+        method: "PUT",
+        headers: { "content-type": "application/json", "x-pool-role": "ui" },
+        body: JSON.stringify({
+          ...current,
+          defaults: {
+            ...current.defaults,
+            autoSpawnEnabled: true,
+            maxTotalSlots: 9,
+          },
+        }),
+      }),
+    );
+    assert.equal(ceiling.status, 200);
+    await pool.alarm();
+    assert.equal(stub.calls.length, callsBeforeCeiling + 1);
+    assert.equal(stub.calls[callsBeforeCeiling]?.inputs?.slot, "auto-0");
+    const snapshot = pool.snapshot();
+    assert.equal(
+      snapshot.slots.find((entry) => entry.slot === "slot-0")?.autoSpawnDecision?.reason ===
+        "auto-spawn-suppressed-operator-stop",
+      false,
+      "changing max total slots clears suppression",
+    );
+    assert.equal(snapshot.config.slots.includes("auto-0"), false);
+    assert.equal(snapshot.config.slots.includes("auto-1"), false);
+  } finally {
+    stub.restore();
+  }
 });
