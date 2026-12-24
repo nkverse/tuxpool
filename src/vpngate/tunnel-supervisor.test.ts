@@ -714,6 +714,29 @@ test("the tunnel namespace receives DNS resolver config and cleanup removes it",
   }
 });
 
+test("the namespace resolver adopts VPN-pushed DNS servers", async () => {
+  const h = await setupHarness({ env: { FAKE_VPN_OPENVPN_DNS: "10.9.8.7" } });
+  try {
+    const supervisor = h.makeSupervisor({ cap: 2 });
+    const result = await supervisor.acquireUsExit(h.node());
+    assert.equal(result.status, "ready");
+    const tees = spawnEvents(h.log()).filter(
+      (entry) =>
+        entry.command === "sudo" &&
+        entry.args !== undefined &&
+        entry.args.join(" ").includes("tee /etc/netns/") &&
+        entry.args.join(" ").endsWith("/resolv.conf"),
+    );
+    assert.equal(
+      tees.some((entry) => (entry.input ?? "").includes("nameserver 10.9.8.7")),
+      true,
+      "the namespace resolver contains the DNS server pushed by OpenVPN",
+    );
+  } finally {
+    await h.close();
+  }
+});
+
 test("cycle-end cleanup stops both children, deletes the namespace and removes temp configs", async () => {
   const h = await setupHarness();
   try {

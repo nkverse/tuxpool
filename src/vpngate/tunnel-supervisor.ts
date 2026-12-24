@@ -244,8 +244,10 @@ interface TunnelResources {
   nsIp: string | null;
   addressIndex: number | null;
   dnsDir: string | null;
+  dnsApplied: boolean;
   tempDir: string | null;
   openvpnReady: boolean;
+  openvpnDns: string[];
   openvpn: RunningChild | null;
   microsocks: RunningChild | null;
   forwarder: VpnTunnelHostForwarder | null;
@@ -647,8 +649,10 @@ export class VpnTunnelSupervisor {
         nsIp: null,
         addressIndex: null,
         dnsDir: null,
+        dnsApplied: false,
         tempDir: null,
         openvpnReady: false,
+        openvpnDns: [],
         openvpn: null,
         microsocks: null,
         forwarder: null,
@@ -1325,17 +1329,7 @@ export class VpnTunnelSupervisor {
       );
     }
     resources.dnsDir = dir;
-    const write = await this.runCommand(
-      "sudo",
-      ["-n", "tee", `${dir}/resolv.conf`],
-      { input: "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" },
-    );
-    if (!write.ok) {
-      throw new TunnelFailure(
-        "network-setup-failed",
-        `writing namespace DNS resolver failed: ${describeFailure(write)}`,
-      );
-    }
+    await this.writeNamespaceResolver(dir, ["1.1.1.1", "8.8.8.8"]);
     if (this.debug) {
       const check = await this.runCommand("sudo", [
         "-n",
@@ -1349,6 +1343,24 @@ export class VpnTunnelSupervisor {
       this.log(
         `vpngate: namespace ${namespace} resolv.conf check ok=${check.ok} ` +
           `stdout="${clampDetail(check.stdout)}" stderr="${clampDetail(check.stderr)}"`,
+      );
+    }
+  }
+
+  private async writeNamespaceResolver(
+    dir: string,
+    servers: readonly string[],
+  ): Promise<void> {
+    const input = `${servers.map((server) => `nameserver ${server}`).join("\n")}\n`;
+    const write = await this.runCommand(
+      "sudo",
+      ["-n", "tee", `${dir}/resolv.conf`],
+      { input },
+    );
+    if (!write.ok) {
+      throw new TunnelFailure(
+        "network-setup-failed",
+        `writing namespace DNS resolver failed: ${describeFailure(write)}`,
       );
     }
   }
@@ -1441,6 +1453,12 @@ export class VpnTunnelSupervisor {
         stdout += text;
         if (stdout.includes("Initialization Sequence Completed")) {
           record.resources.openvpnReady = true;
+        }
+        for (const match of stdout.matchAll(/dhcp-option DNS ([0-9a-fA-F:.]+)/g)) {
+          const server = match[1] ?? "";
+          if (net.isIP(server) !== 0 && !record.resources.openvpnDns.includes(server)) {
+            record.resources.openvpnDns.push(server);
+          }
         }
       }
       if (!this.debug) return;
@@ -1542,6 +1560,17 @@ export class VpnTunnelSupervisor {
         continue;
       }
       try {
+        if (
+          !record.resources.dnsApplied &&
+          record.resources.dnsDir !== null &&
+          record.resources.openvpnDns.length > 0
+        ) {
+          await this.writeNamespaceResolver(
+            record.resources.dnsDir,
+            record.resources.openvpnDns,
+          );
+          record.resources.dnsApplied = true;
+        }
         await this.probeReadiness(
           endpoint,
           Math.max(1, Math.min(this.readinessAttemptTimeoutMs, remaining)),

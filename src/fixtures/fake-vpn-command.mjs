@@ -74,8 +74,16 @@ if (program === "openvpn" || program === "microsocks") {
   process.on("SIGINT", () => stop("SIGINT"));
   process.on("SIGHUP", () => stop("SIGHUP"));
   log({ event: "spawn", command, args, pid: process.pid, program });
-  if (program === "openvpn" && process.env.FAKE_VPN_OPENVPN_NO_INIT !== "1") {
-    process.stdout.write("Initialization Sequence Completed\n");
+  if (program === "openvpn") {
+    const pushedDns = process.env.FAKE_VPN_OPENVPN_DNS;
+    if (pushedDns !== undefined && pushedDns !== "") {
+      process.stdout.write(
+        `PUSH: Received control message: 'PUSH_REPLY,dhcp-option DNS ${pushedDns},redirect-gateway def1'\n`,
+      );
+    }
+    if (process.env.FAKE_VPN_OPENVPN_NO_INIT !== "1") {
+      process.stdout.write("Initialization Sequence Completed\n");
+    }
   }
   const exitEnv =
     program === "openvpn"
