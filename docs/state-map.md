@@ -28,10 +28,11 @@ is an actor; if every value is legal, it is a field.**
 
 ## 1. Server state: authoritative
 
-All of it is one document under storage key `"pool"` (`src/edge/pool-object.ts`, read by `load` and
+All of it is one document under storage key `"pool"` (`src/pool/core.ts`, read by `load` and
 written by `persist`), rewritten whole on every persist. One instance named `pool`
-(`src/edge/index.ts`), one writer, serialized by `blockConcurrencyWhile` in the `PoolObject`
-constructor.
+(`src/edge/index.ts`), one writer, serialized by the runtime adapter's critical section in the
+`PoolCore` constructor (`blockConcurrencyWhile` in the Cloudflare adapter at
+`src/edge/pool-object.ts`).
 
 The published snapshot contract is schema 10 (`SNAPSHOT_SCHEMA` in
 `packages/protocol/src/index.ts`). It covers the `vpngate` Exit source and its
@@ -220,7 +221,7 @@ must make true.
 1. **Ownership checks**: the guards that protect a slot's model (a report naming another slot,
    an acknowledgement from a socket that did not receive the command, a second runner on a held
    slot) are enforced in the slot's own actor. The boundary guards live in
-   `src/edge/pool-object.ts`: `countryRefusal` at `/v1/register`, the caller's window clamped in
+   `src/pool/core.ts`: `countryRefusal` at `/v1/register`, the caller's window clamped in
    `prune`, and a server-stamped `updatedAt` on every config write. Exit identity is namespaced
    per source, but duplicate IP detection is global: `reconcile` groups records by `ip` alone, so
    the Pool never holds or hands out the same residential IP from two sources.
