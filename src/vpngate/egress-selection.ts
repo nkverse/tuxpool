@@ -309,8 +309,8 @@ export async function selectRunnerEgress(
             continue;
           }
           input.log(
-            `egress: selected ${identity} observedIp=${result.observedIp ?? "?"} ` +
-              `verdict=${result.verdict}`,
+            `egress: selected ${identity} country=${node.countryCode} ` +
+              `observedIp=${result.observedIp ?? "?"} verdict=${result.verdict} bucketPolicy=fresh`,
           );
           return {
             kind: "vpngate",

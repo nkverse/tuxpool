@@ -22,6 +22,7 @@ import {
   type ChildProcess,
   type SpawnOptions,
 } from "node:child_process";
+import dns from "node:dns/promises";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import net from "node:net";
@@ -181,7 +182,7 @@ export interface VpnTunnelSupervisorOptions {
   /** Directory for per-tunnel temp configs; defaults to the OS temp directory. */
   tempRoot?: string;
   /** SOCKS CONNECT target used to prove the tunnel carries a request. */
-  readinessTarget?: { host: string; port: number };
+  readinessTarget?: { host: string; port: number; path?: string };
   /** Total readiness window; defaults to 20 s. */
   readinessTimeoutMs?: number;
   /** Wait between readiness attempts; defaults to 250 ms. */
@@ -190,6 +191,8 @@ export interface VpnTunnelSupervisorOptions {
   readinessAttemptTimeoutMs?: number;
   /** Timeout for preflight and namespace commands; defaults to 15 s. */
   commandTimeoutMs?: number;
+  /** Timeout for the on-demand apt-get update and install; defaults to 180 s. */
+  installTimeoutMs?: number;
   /** Time a child gets after SIGTERM before SIGKILL; defaults to 2 s. */
   stopTimeoutMs?: number;
   /** Test seam for the loopback host-side forwarder. */
@@ -238,7 +241,10 @@ interface TunnelResources {
   hostInterface: string | null;
   nsIp: string | null;
   addressIndex: number | null;
+  dnsDir: string | null;
   tempDir: string | null;
+  openvpnReady: boolean;
+  openvpnDns: string[];
   openvpn: RunningChild | null;
   microsocks: RunningChild | null;
   forwarder: VpnTunnelHostForwarder | null;
@@ -283,12 +289,14 @@ const SIGNAL_NUMBERS: Record<VpnTunnelSignal, number> = {
   SIGINT: 2,
   SIGTERM: 15,
 };
-const DEFAULT_READINESS_HOST = "1.1.1.1";
+const DEFAULT_READINESS_HOST = "api.ipify.org";
 const DEFAULT_READINESS_PORT = 80;
+const DEFAULT_READINESS_PATH = "/";
 const DEFAULT_READINESS_TIMEOUT_MS = 20_000;
 const DEFAULT_READINESS_RETRY_MS = 250;
 const DEFAULT_READINESS_ATTEMPT_TIMEOUT_MS = 3_000;
 const DEFAULT_COMMAND_TIMEOUT_MS = 15_000;
+const DEFAULT_INSTALL_TIMEOUT_MS = 180_000;
 const DEFAULT_STOP_TIMEOUT_MS = 2_000;
 const MAX_CAPTURE_CHARS = 4096;
 const MAX_DETAIL_CHARS = 400;
@@ -450,11 +458,12 @@ export class VpnTunnelSupervisor {
   private readonly log: (line: string) => void;
   private readonly now: () => number;
   private readonly tempRoot: string;
-  private readonly readinessTarget: { host: string; port: number };
+  private readonly readinessTarget: { host: string; port: number; path: string };
   private readonly readinessTimeoutMs: number;
   private readonly readinessRetryMs: number;
   private readonly readinessAttemptTimeoutMs: number;
   private readonly commandTimeoutMs: number;
+  private readonly installTimeoutMs: number;
   private readonly stopTimeoutMs: number;
   private readonly startForwarder: (
     target: { host: string; port: number },
@@ -486,9 +495,10 @@ export class VpnTunnelSupervisor {
     this.log = options.log ?? (() => {});
     this.now = options.now ?? Date.now;
     this.tempRoot = options.tempRoot ?? os.tmpdir();
-    this.readinessTarget = options.readinessTarget ?? {
-      host: DEFAULT_READINESS_HOST,
-      port: DEFAULT_READINESS_PORT,
+    this.readinessTarget = {
+      host: options.readinessTarget?.host ?? DEFAULT_READINESS_HOST,
+      port: options.readinessTarget?.port ?? DEFAULT_READINESS_PORT,
+      path: options.readinessTarget?.path ?? DEFAULT_READINESS_PATH,
     };
     this.readinessTimeoutMs = positiveOr(
       options.readinessTimeoutMs,
@@ -500,6 +510,7 @@ export class VpnTunnelSupervisor {
       DEFAULT_READINESS_ATTEMPT_TIMEOUT_MS,
     );
     this.commandTimeoutMs = positiveOr(options.commandTimeoutMs, DEFAULT_COMMAND_TIMEOUT_MS);
+    this.installTimeoutMs = positiveOr(options.installTimeoutMs, DEFAULT_INSTALL_TIMEOUT_MS);
     this.stopTimeoutMs = positiveOr(options.stopTimeoutMs, DEFAULT_STOP_TIMEOUT_MS);
     this.startForwarder = options.startForwarder ?? startLoopbackForwarder;
     this.syncCommand =
@@ -631,7 +642,10 @@ export class VpnTunnelSupervisor {
         hostInterface: null,
         nsIp: null,
         addressIndex: null,
+        dnsDir: null,
         tempDir: null,
+        openvpnReady: false,
+        openvpnDns: [],
         openvpn: null,
         microsocks: null,
         forwarder: null,
@@ -831,6 +845,13 @@ export class VpnTunnelSupervisor {
           // Best effort on process exit.
         }
       }
+      if (resources.dnsDir !== null) {
+        try {
+          this.syncCommand("sudo", ["-n", "rm", "-rf", resources.dnsDir]);
+        } catch {
+          // Best effort on process exit.
+        }
+      }
       if (resources.tempDir !== null) {
         try {
           fsSync.rmSync(resources.tempDir, { recursive: true, force: true });
@@ -890,11 +911,19 @@ export class VpnTunnelSupervisor {
     }
     if (missing.length === 0) return { ready: true };
 
-    const update = await this.runCommand("sudo", ["-n", "apt-get", "update", "-qq"]);
+    const installOptions = { timeoutMs: this.installTimeoutMs };
+    const update = await this.runCommand(
+      "sudo",
+      ["-n", "apt-get", "update", "-qq"],
+      installOptions,
+    );
     const install = await this.runCommand(
       "sudo",
       ["-n", "apt-get", "install", "-y", "-qq", "openvpn", "microsocks"],
-      { env: { ...process.env, DEBIAN_FRONTEND: "noninteractive" } },
+      {
+        ...installOptions,
+        env: { ...process.env, DEBIAN_FRONTEND: "noninteractive" },
+      },
     );
     if (!update.ok || !install.ok) {
       const failed = !update.ok ? update : install;
@@ -925,13 +954,22 @@ export class VpnTunnelSupervisor {
   private runCommand(
     command: string,
     args: string[],
-    options: { env?: NodeJS.ProcessEnv } = {},
+    options: { env?: NodeJS.ProcessEnv; input?: string; timeoutMs?: number } = {},
   ): Promise<CommandResult> {
+    const timeoutMs = options.timeoutMs ?? this.commandTimeoutMs;
     let child: ChildProcess;
     try {
-      const spawnOptions: SpawnOptions = { stdio: ["ignore", "pipe", "pipe"] };
+      const spawnOptions: SpawnOptions = {
+        stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+      };
       if (options.env !== undefined) spawnOptions.env = options.env;
       child = this.spawn(command, args, spawnOptions);
+      if (options.input !== undefined) {
+        child.stdin?.on("error", () => {
+          // The child may exit before reading all input; close handles status.
+        });
+        child.stdin?.end(options.input);
+      }
     } catch (error) {
       return Promise.resolve({
         ok: false,
@@ -984,9 +1022,9 @@ export class VpnTunnelSupervisor {
           signal: "SIGKILL",
           stdout,
           stderr,
-          error: `${command} timed out after ${this.commandTimeoutMs} ms`,
+          error: `${command} timed out after ${timeoutMs} ms`,
         });
-      }, this.commandTimeoutMs);
+      }, timeoutMs);
     });
   }
 
@@ -1173,6 +1211,13 @@ export class VpnTunnelSupervisor {
       "allow established return traffic",
     );
 
+    // A network namespace has its own loopback, so the host's
+    // systemd-resolved stub at 127.0.0.53 is unreachable inside it. ip netns
+    // exec bind-mounts /etc/netns/<namespace>/resolv.conf over /etc/resolv.conf
+    // when present; without it hostname dials through microsocks fail with a
+    // generic SOCKS5 CONNECT error even though IP readiness passes.
+    await this.configureNamespaceDns(resources, namespace);
+
     resources.openvpn = this.spawnTunnelChild(
       "sudo",
       [
@@ -1186,6 +1231,11 @@ export class VpnTunnelSupervisor {
         tempDir,
         "--config",
         configPath,
+        // VPN Gate's generated configs omit redirect-gateway; without it the
+        // namespace default route via the host veth stays in use and the local
+        // SOCKS endpoint would exit on the runner's own IP instead of the node.
+        "--redirect-gateway",
+        "def1",
       ],
       "openvpn",
       record,
@@ -1196,6 +1246,14 @@ export class VpnTunnelSupervisor {
       throw new TunnelFailure(
         "openvpn-failed",
         `could not start openvpn: ${clampDetail(messageOf(error))}`,
+      );
+    }
+
+    await this.waitForOpenvpnInit(record);
+    if (record.resources.dnsDir !== null && record.resources.openvpnDns.length > 0) {
+      await this.writeNamespaceResolver(
+        record.resources.dnsDir,
+        record.resources.openvpnDns,
       );
     }
 
@@ -1259,6 +1317,40 @@ export class VpnTunnelSupervisor {
     return endpoint;
   }
 
+  private async configureNamespaceDns(
+    resources: TunnelResources,
+    namespace: string,
+  ): Promise<void> {
+    const dir = `/etc/netns/${namespace}`;
+    const mkdir = await this.runCommand("sudo", ["-n", "mkdir", "-p", dir]);
+    if (!mkdir.ok) {
+      throw new TunnelFailure(
+        "network-setup-failed",
+        `creating namespace DNS directory failed: ${describeFailure(mkdir)}`,
+      );
+    }
+    resources.dnsDir = dir;
+    await this.writeNamespaceResolver(dir, ["1.1.1.1", "8.8.8.8"]);
+  }
+
+  private async writeNamespaceResolver(
+    dir: string,
+    servers: readonly string[],
+  ): Promise<void> {
+    const input = `${servers.map((server) => `nameserver ${server}`).join("\n")}\n`;
+    const write = await this.runCommand(
+      "sudo",
+      ["-n", "tee", `${dir}/resolv.conf`],
+      { input },
+    );
+    if (!write.ok) {
+      throw new TunnelFailure(
+        "network-setup-failed",
+        `writing namespace DNS resolver failed: ${describeFailure(write)}`,
+      );
+    }
+  }
+
   private async detectHostInterface(): Promise<string> {
     if (this.hostInterface !== null) return this.hostInterface;
     const result = await this.runCommand("ip", ["route", "show", "default"]);
@@ -1317,7 +1409,7 @@ export class VpnTunnelSupervisor {
   ): RunningChild {
     let child: ChildProcess;
     try {
-      child = this.spawn(command, args, { stdio: ["ignore", "ignore", "pipe"] });
+      child = this.spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
     } catch (error) {
       throw new TunnelFailure(
         label === "openvpn" ? "openvpn-failed" : "microsocks-failed",
@@ -1339,9 +1431,25 @@ export class VpnTunnelSupervisor {
     started.catch(() => {});
     const running: RunningChild = { child, exited, started, exitInfo: null };
     let stderr = "";
-    child.stderr?.on("data", (chunk: Buffer | string) => {
-      if (stderr.length < MAX_CAPTURE_CHARS) stderr += chunk.toString();
-    });
+    let stdout = "";
+    const onOutput = (source: "stdout" | "stderr", chunk: Buffer | string): void => {
+      const text = chunk.toString();
+      if (source === "stderr" && stderr.length < MAX_CAPTURE_CHARS) stderr += text;
+      if (source === "stdout" && label === "openvpn" && stdout.length < MAX_CAPTURE_CHARS) {
+        stdout += text;
+        if (stdout.includes("Initialization Sequence Completed")) {
+          record.resources.openvpnReady = true;
+        }
+        for (const match of stdout.matchAll(/dhcp-option DNS ([0-9a-fA-F:.]+)/g)) {
+          const server = match[1] ?? "";
+          if (net.isIP(server) !== 0 && !record.resources.openvpnDns.includes(server)) {
+            record.resources.openvpnDns.push(server);
+          }
+        }
+      }
+    };
+    child.stdout?.on("data", (chunk: Buffer | string) => onOutput("stdout", chunk));
+    child.stderr?.on("data", (chunk: Buffer | string) => onOutput("stderr", chunk));
     const finish = (exit: ChildExit): void => {
       if (running.exitInfo !== null) return;
       const full: ChildExit = {
@@ -1398,6 +1506,37 @@ export class VpnTunnelSupervisor {
     });
   }
 
+  private async waitForOpenvpnInit(record: TunnelRecord): Promise<void> {
+    const timeoutMs = this.readinessTimeoutMs;
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (record.resources.openvpnReady) return;
+      if (this.stopped || record.resources.cleaning) {
+        throw new TunnelFailure(
+          "readiness-timeout",
+          "the supervisor stopped during OpenVPN initialization",
+        );
+      }
+      if (record.childExit !== null) {
+        const { label, exit } = record.childExit;
+        throw new TunnelFailure(
+          label === "openvpn" ? "openvpn-exited" : "microsocks-exited",
+          formatChildExit(label, exit),
+        );
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new TunnelFailure(
+          "readiness-timeout",
+          `OpenVPN initialization did not complete within ${timeoutMs} ms`,
+        );
+      }
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.max(1, Math.min(this.readinessRetryMs, remaining))),
+      );
+    }
+  }
+
   private async waitForReadiness(
     record: TunnelRecord,
     endpoint: VpnTunnelEndpoint,
@@ -1444,14 +1583,23 @@ export class VpnTunnelSupervisor {
     endpoint: VpnTunnelEndpoint,
     timeoutMs: number,
   ): Promise<void> {
+    // Resolve the echo hostname on the host before handing an IP to microsocks:
+    // the namespace resolver is new and may still be waiting for the tunnel,
+    // while the readiness check only needs to prove the tunnel's egress IP.
+    let targetHost = this.readinessTarget.host;
+    if (net.isIP(targetHost) === 0) {
+      const resolved = await dns.lookup(targetHost, { family: 4 });
+      targetHost = resolved.address;
+    }
     const socket = await connectViaProxy(
       { protocol: "socks5", host: endpoint.host, port: endpoint.port },
-      this.readinessTarget,
+      { host: targetHost, port: this.readinessTarget.port },
       timeoutMs,
     );
     await new Promise<void>((resolve, reject) => {
       let settled = false;
       let timer: NodeJS.Timeout | null = null;
+      let raw = "";
       const cleanup = (): void => {
         if (timer !== null) clearTimeout(timer);
         socket.off("data", onData);
@@ -1474,7 +1622,18 @@ export class VpnTunnelSupervisor {
         reject(error);
       };
       const onData = (chunk: Buffer): void => {
-        if (chunk.length > 0) succeed();
+        raw += chunk.toString("utf8");
+        const split = raw.indexOf("\r\n\r\n");
+        if (split === -1) return;
+        const body = raw.slice(split + 4);
+        const trace = /(?:^|\n)ip=([^\s]+)/.exec(body);
+        const observed = trace !== null && net.isIP(trace[1]!.trim()) !== 0
+          ? trace[1]!.trim()
+          : net.isIP(body.trim()) !== 0
+            ? body.trim()
+            : null;
+        if (observed === null) return;
+        succeed();
       };
       const onError = (error: Error): void => fail(error);
       const onEnd = (): void => fail(new Error("the readiness target closed without a response"));
@@ -1489,7 +1648,7 @@ export class VpnTunnelSupervisor {
       socket.once("end", onEnd);
       socket.once("close", onClose);
       socket.write(
-        `GET / HTTP/1.0\r\nHost: ${this.readinessTarget.host}\r\nConnection: close\r\n\r\n`,
+        `GET ${this.readinessTarget.path} HTTP/1.0\r\nHost: ${this.readinessTarget.host}\r\nConnection: close\r\n\r\n`,
       );
     });
   }
@@ -1564,6 +1723,16 @@ export class VpnTunnelSupervisor {
           if (resources.hostVeth !== null) {
             await this.runCommand("sudo", ["-n", "ip", "link", "del", resources.hostVeth]);
           }
+        }
+      }
+      if (resources.dnsDir !== null) {
+        const dnsDir = resources.dnsDir;
+        resources.dnsDir = null;
+        const result = await this.runCommand("sudo", ["-n", "rm", "-rf", dnsDir]);
+        if (!result.ok) {
+          this.log(
+            `vpngate: removing namespace DNS directory ${dnsDir} failed (${describeFailure(result)})`,
+          );
         }
       }
       if (resources.tempDir !== null) {

@@ -29,6 +29,7 @@ interface LogEntry {
   program?: string;
   signal?: string;
   code?: number;
+  input?: string;
 }
 
 interface SpawnRecord {
@@ -139,6 +140,7 @@ function readLog(file: string): LogEntry[] {
 interface HarnessOptions {
   env?: Record<string, string>;
   refuseProxy?: boolean;
+  targetBody?: string;
 }
 
 interface Harness {
@@ -169,7 +171,7 @@ async function setupHarness(options: HarnessOptions = {}): Promise<Harness> {
   const targetServer = http.createServer((request, response) => {
     targetRequests.push(`${request.method ?? "GET"} ${request.url ?? "/"}`);
     response.writeHead(200, { "content-type": "text/plain" });
-    response.end("ok");
+    response.end(options.targetBody ?? "192.0.2.10");
   });
   await new Promise<void>((resolve) => targetServer.listen(0, "127.0.0.1", resolve));
   const targetAddress = targetServer.address();
@@ -234,7 +236,7 @@ async function setupHarness(options: HarnessOptions = {}): Promise<Harness> {
       tempRoot,
       lifecycle: null,
       startForwarder,
-      readinessTarget: { host: "ready.example.test", port: 80 },
+      readinessTarget: { host: "192.0.2.10", port: 80 },
       readinessTimeoutMs: 800,
       readinessRetryMs: 10,
       readinessAttemptTimeoutMs: 150,
@@ -355,6 +357,11 @@ test("a configured node starts OpenVPN and microsocks and is ready only after SO
     const configPath = openvpnArgs[openvpnArgs.indexOf("--config") + 1]!;
     assert.ok(configPath.startsWith(h.tempRoot), "the decoded config lives under tempRoot");
     assert.equal(fs.readFileSync(configPath, "utf8"), node.openVpnConfig);
+    assert.ok(
+      openvpnArgs.includes("--redirect-gateway") &&
+        openvpnArgs[openvpnArgs.indexOf("--redirect-gateway") + 1] === "def1",
+      "OpenVPN pushes all namespace traffic through the VPN Gate tunnel",
+    );
 
     const microsocksArgs = microsocks.args ?? [];
     const microsocksHost = microsocksArgs[microsocksArgs.indexOf("-i") + 1]!;
@@ -366,7 +373,7 @@ test("a configured node starts OpenVPN and microsocks and is ready only after SO
     assert.equal(h.proxies.length, 1);
     const proxy = h.proxies[0]!;
     assert.ok(proxy.requests.length >= 1, "the local SOCKS endpoint carried a CONNECT");
-    assert.deepEqual(proxy.requests[0], { host: "ready.example.test", port: 80 });
+    assert.deepEqual(proxy.requests[0], { host: "192.0.2.10", port: 80 });
     assert.ok(
       h.targetRequests.some((request) => request.startsWith("GET ")),
       "the readiness request reached the target through the fake node",
@@ -483,6 +490,27 @@ test("missing binaries trigger an install attempt before a tunnel starts", async
   }
 });
 
+test("the package install command gets its own longer timeout", async () => {
+  const h = await setupHarness({
+    env: {
+      FAKE_VPN_BINARIES: "",
+      FAKE_VPN_INSTALL: "ok",
+      FAKE_VPN_INSTALL_DELAY_MS: "180",
+    },
+  });
+  try {
+    const supervisor = h.makeSupervisor({
+      cap: 2,
+      commandTimeoutMs: 40,
+      installTimeoutMs: 2_000,
+    });
+    const result = await supervisor.acquireUsExit(h.node());
+    assert.equal(result.status, "ready");
+  } finally {
+    await h.close();
+  }
+});
+
 test("unavailable install, sudo or tun returns a named skip without failing the cycle", async () => {
   const installHarness = await setupHarness({
     env: { FAKE_VPN_BINARIES: "", FAKE_VPN_INSTALL: "fail" },
@@ -541,6 +569,49 @@ test("unavailable install, sudo or tun returns a named skip without failing the 
     assert.equal(supervisor.status().skip?.reason, "tun-unavailable");
   } finally {
     await tunHarness.close();
+  }
+});
+
+test("readiness waits for OpenVPN initialization instead of accepting the host route", async () => {
+  const h = await setupHarness({
+    env: { FAKE_VPN_OPENVPN_NO_INIT: "1" },
+  });
+  try {
+    const supervisor = h.makeSupervisor({
+      cap: 2,
+      readinessTimeoutMs: 160,
+      readinessRetryMs: 10,
+      readinessAttemptTimeoutMs: 80,
+    });
+    const result = await supervisor.acquireUsExit(h.node("us1.vpngate.net"));
+    assert.equal(result.status, "failed");
+    if (result.status === "failed") {
+      assert.equal(result.reason, "readiness-timeout");
+      assert.match(result.detail, /OpenVPN initialization/i);
+    }
+    assert.equal(supervisor.status().active, 0);
+    assert.deepEqual(listFiles(h.tempRoot), []);
+  } finally {
+    await h.close();
+  }
+});
+
+test("readiness accepts a node exit IP that differs from the listed address", async () => {
+  const h = await setupHarness({ targetBody: "203.0.113.99" });
+  try {
+    const supervisor = h.makeSupervisor({
+      cap: 2,
+      readinessTimeoutMs: 400,
+      readinessRetryMs: 10,
+      readinessAttemptTimeoutMs: 80,
+    });
+    const result = await supervisor.acquireUsExit(h.node("us1.vpngate.net"));
+    assert.equal(result.status, "ready");
+    if (result.status !== "ready") return;
+    assert.equal(h.targetRequests.length > 0, true);
+    assert.equal(supervisor.status().active, 1);
+  } finally {
+    await h.close();
   }
 });
 
@@ -603,6 +674,64 @@ test("an OpenVPN child that exits before readiness is a named observable failure
     const ops = namespaceOps(h.log());
     assert.deepEqual(ops.del, ops.add);
     assert.deepEqual(listFiles(h.tempRoot), []);
+  } finally {
+    await h.close();
+  }
+});
+
+test("the tunnel namespace receives DNS resolver config and cleanup removes it", async () => {
+  const h = await setupHarness();
+  try {
+    const supervisor = h.makeSupervisor({ cap: 2 });
+    const result = await supervisor.acquireUsExit(h.node());
+    assert.equal(result.status, "ready");
+    if (result.status !== "ready") return;
+    const namespace = result.tunnel.namespace;
+    const resolvPath = `/etc/netns/${namespace}/resolv.conf`;
+    const tee = spawnEvents(h.log()).find(
+      (entry) =>
+        entry.command === "sudo" &&
+        entry.args !== undefined &&
+        entry.args.join(" ").includes(`tee ${resolvPath}`),
+    );
+    assert.ok(tee !== undefined, "the namespace resolver config was written with sudo");
+    assert.match(
+      tee.input ?? "",
+      /nameserver 1\.1\.1\.1/,
+      "the namespace resolver names a public DNS server reachable through the tunnel",
+    );
+
+    await supervisor.stop();
+    const removed = spawnEvents(h.log()).some(
+      (entry) =>
+        entry.command === "sudo" &&
+        entry.args !== undefined &&
+        entry.args.join(" ").includes(`rm -rf /etc/netns/${namespace}`),
+    );
+    assert.equal(removed, true, "cleanup removes the namespace resolver directory");
+  } finally {
+    await h.close();
+  }
+});
+
+test("the namespace resolver adopts VPN-pushed DNS servers", async () => {
+  const h = await setupHarness({ env: { FAKE_VPN_OPENVPN_DNS: "10.9.8.7" } });
+  try {
+    const supervisor = h.makeSupervisor({ cap: 2 });
+    const result = await supervisor.acquireUsExit(h.node());
+    assert.equal(result.status, "ready");
+    const tees = spawnEvents(h.log()).filter(
+      (entry) =>
+        entry.command === "sudo" &&
+        entry.args !== undefined &&
+        entry.args.join(" ").includes("tee /etc/netns/") &&
+        entry.args.join(" ").endsWith("/resolv.conf"),
+    );
+    assert.equal(
+      tees.some((entry) => (entry.input ?? "").includes("nameserver 10.9.8.7")),
+      true,
+      "the namespace resolver contains the DNS server pushed by OpenVPN",
+    );
   } finally {
     await h.close();
   }

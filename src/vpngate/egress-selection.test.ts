@@ -516,6 +516,32 @@ test("a VPN Gate candidate passing the login-only fresh-bucket probe is selected
   assert.deepEqual([...(probeHarness.probeOptions[0]?.excludeIps ?? [])], ["203.0.113.9"]);
 });
 
+test("the selected VPN Gate egress log records the node country and fresh-bucket policy", async () => {
+  const de = node();
+  const supervisor = supervisorHarness();
+  const logs: string[] = [];
+  const outcome = await selectRunnerEgress({
+    email: "e",
+    password: "p",
+    ownIp: OWN_IP,
+    excludeIps: new Set(),
+    excludeKeys: new Set(),
+    log: (line) => logs.push(line),
+    vpnGate: {
+      provider: providerFor(listResult([de])),
+      supervisor: supervisor.supervisor,
+      probe: async (candidate) => okProbe(candidate, { observedIp: de.address }),
+    },
+    sweep: null,
+  });
+  assert.equal(outcome.kind, "vpngate");
+  const selected = logs.find((line) => line.startsWith("egress: selected vpngate:de1.vpngate.net"));
+  assert.ok(selected !== undefined, "the selected egress is logged");
+  assert.match(selected, /\bcountry=DE\b/);
+  assert.match(selected, /\bobservedIp=192\.0\.2\.10\b/);
+  assert.match(selected, /\bbucketPolicy=fresh\b/);
+});
+
 test("each failing VPN Gate probe check rejects the candidate with its named verdict", async () => {
   const cases: Array<{
     name: string;

@@ -44,9 +44,25 @@ function programIn(namespaceArgs) {
 }
 
 const program = command === "sudo" && args[0] === "-n" ? programIn(args.slice(1)) : programIn(args);
+const isTee = command === "sudo" && args[0] === "-n" && args[1] === "tee";
+let teeInput;
+if (isTee) {
+  try {
+    teeInput = fs.readFileSync(0, "utf8");
+  } catch {
+    teeInput = "";
+  }
+}
 
 if (program !== "openvpn" && program !== "microsocks") {
-  log({ event: "spawn", command, args, pid: process.pid, program });
+  log({
+    event: "spawn",
+    command,
+    args,
+    pid: process.pid,
+    program,
+    ...(isTee ? { input: teeInput } : {}),
+  });
 }
 
 if (program === "openvpn" || program === "microsocks") {
@@ -58,6 +74,17 @@ if (program === "openvpn" || program === "microsocks") {
   process.on("SIGINT", () => stop("SIGINT"));
   process.on("SIGHUP", () => stop("SIGHUP"));
   log({ event: "spawn", command, args, pid: process.pid, program });
+  if (program === "openvpn") {
+    const pushedDns = process.env.FAKE_VPN_OPENVPN_DNS;
+    if (pushedDns !== undefined && pushedDns !== "") {
+      process.stdout.write(
+        `PUSH: Received control message: 'PUSH_REPLY,dhcp-option DNS ${pushedDns},redirect-gateway def1'\n`,
+      );
+    }
+    if (process.env.FAKE_VPN_OPENVPN_NO_INIT !== "1") {
+      process.stdout.write("Initialization Sequence Completed\n");
+    }
+  }
   const exitEnv =
     program === "openvpn"
       ? "FAKE_VPN_OPENVPN_EXIT_AFTER_MS"
@@ -85,6 +112,10 @@ if (program === "openvpn" || program === "microsocks") {
   process.exit(process.env.FAKE_VPN_SUDO === "fail" ? 1 : 0);
 } else if (command === "sudo" && args[0] === "-n" && args[1] === "apt-get") {
   if (args.includes("install")) {
+    const delay = Number(process.env.FAKE_VPN_INSTALL_DELAY_MS ?? "0");
+    if (Number.isFinite(delay) && delay > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
     if (process.env.FAKE_VPN_INSTALL === "fail") {
       process.stderr.write("fake apt install refused\n");
       process.exit(1);
@@ -106,6 +137,9 @@ if (program === "openvpn" || program === "microsocks") {
   process.exit(process.env.FAKE_VPN_SYSCTL_FAIL === "1" ? 1 : 0);
 } else if (command === "sudo" && args[0] === "-n" && args[1] === "iptables") {
   process.exit(process.env.FAKE_VPN_IPTABLES_FAIL === "1" ? 1 : 0);
+} else if (isTee) {
+  process.stdout.write(teeInput ?? "");
+  process.exit(0);
 } else if (command === "ip" && args[0] === "route" && args[1] === "show") {
   const hostInterface = process.env.FAKE_VPN_HOST_IFACE ?? "eth0";
   process.stdout.write(`default via 10.0.0.1 dev ${hostInterface} proto dhcp src 10.0.0.2\n`);

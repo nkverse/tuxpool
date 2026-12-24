@@ -98,6 +98,46 @@ test("the manual live-slot workflow keeps its Select egress proxy step and does 
   assert.match(step, /npm run probe:sweep -- --write-env/);
 });
 
+test("the manual live-slot workflow can switch to runner-selected VPN Gate egress for the live proof", () => {
+  const text = readFileSync(join(here, "..", ".github", "workflows", "live-slot.yml"), "utf8");
+  assert.match(
+    text,
+    /egressMode:[\s\S]*?default:\s*"sweep"/,
+    "live-slot.yml must define egressMode with the manual sweep default",
+  );
+  const sweep = text.indexOf("- name: Select egress proxy");
+  const runner = text.indexOf("- id: run");
+  assert.ok(sweep !== -1 && runner !== -1 && sweep < runner);
+  const sweepStep = text.slice(sweep, runner);
+  assert.match(
+    sweepStep,
+    /if:\s*(?:\$\{\{\s*)?inputs\.egressMode\s*!=\s*'vpngate'\s*(?:\}\})?/,
+    "the manual sweep step must be skipped in vpngate mode so no TUXLER_PROXY pin shadows runner selection",
+  );
+  const runStepText = text.slice(runner);
+  assert.doesNotMatch(
+    runStepText.slice(0, runStepText.indexOf("run: |")),
+    /^\s*TUXLER_PROXY:/m,
+    "the runner step must not pin TUXLER_PROXY in vpngate mode",
+  );
+  assert.match(
+    text,
+    /-f egressMode="\$\{\{\s*inputs\.egressMode\s*\}\}"/,
+    "live-slot.yml must carry egressMode through its recycle dispatch",
+  );
+  const cleanup = text.indexOf("- name: Verify VPN Gate cleanup");
+  assert.ok(cleanup > runner, "live-slot.yml must verify cleanup after the runner");
+  const cleanupStep = text.slice(cleanup);
+  assert.match(
+    cleanupStep,
+    /if:\s*always\(\)\s*&&\s*inputs\.egressMode\s*==\s*'vpngate'/,
+    "cleanup evidence must run even when the runner failed",
+  );
+  for (const needle of ["pgrep -a -x openvpn", "pgrep -a -x microsocks", "ip netns list", "tpx-*"]) {
+    assert.ok(cleanupStep.includes(needle), `cleanup evidence must check ${needle}`);
+  }
+});
+
 test("the slot workflow never re-dispatches itself", () => {
   const text = readFileSync(workflow, "utf8");
 

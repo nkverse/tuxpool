@@ -342,6 +342,54 @@ test("ranks US nodes, skips the active egress node, opens up to the exit share a
     false,
     "the active egress node is never logged as an exit candidate",
   );
+  const qualifiedLine = logs.find(
+    (line) => line.includes("exit-fill vpngate vpngate:us-high.vpngate.net") && line.includes("qualified"),
+  );
+  assert.ok(qualifiedLine !== undefined, "the qualified US exit is logged");
+  assert.match(qualifiedLine, /\bip=198\.51\.100\.21\b/);
+  assert.match(qualifiedLine, /\bcountry=US\b/);
+  assert.match(qualifiedLine, /\bclass=consumer\b/);
+  assert.match(qualifiedLine, /asn="[^"]*Comcast/);
+});
+
+test("records the US exit leg as could not run when no US node is online", async () => {
+  const supervisor = fakeSupervisor();
+  const memory = poolClient();
+  const logs: string[] = [];
+  const outcome = await runExitFillPass({
+    client: memory.client,
+    egressProxyKey: null,
+    echo: async () => {
+      throw new Error("echo must not run without an online US node");
+    },
+    lookup: lookupUsConsumer,
+    ownIps: new Set([OWN_IP]),
+    heldTuxlerIps: () => new Set(),
+    heldExitIps: () => new Set(),
+    heldProxyKeys: () => new Set(),
+    feeds: [],
+    endpoint: parseProbeEndpoint("http://127.0.0.1/"),
+    timeoutMs: 1_000,
+    signal: new AbortController().signal,
+    log: (line) => logs.push(line),
+    onQualified: () => true,
+    vpnGate: {
+      provider: providerFor(
+        listResult([
+          node({ hostname: "de-only.vpngate.net", country: "Germany", countryCode: "DE" }),
+        ]),
+      ),
+      supervisor: supervisor.supervisor,
+      activeEgressIdentity: null,
+    },
+  });
+  assert.equal(outcome.qualified, 0);
+  assert.equal(supervisor.acquired.length, 0);
+  assert.equal(
+    logs.some((line) => line.includes("US exit leg could not run") && line.includes("no online US node")),
+    true,
+    "an empty US supply is recorded as could not run, never as a pass",
+  );
 });
 
 test("each qualification failure prevents registration with a named verdict and releases its tunnel", async () => {

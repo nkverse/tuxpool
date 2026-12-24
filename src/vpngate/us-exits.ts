@@ -231,7 +231,14 @@ export async function runVpnGateUsExitPass(
     `vpngate: US exits listed=${nodes.length} us=${ranked.length} eligible=${eligible.length}` +
       (excludedCount > 0 ? ` excluded=${excludedCount}` : ""),
   );
-  if (eligible.length === 0) return outcome;
+  if (ranked.length === 0) {
+    log(`vpngate: US exit leg could not run (no online US node in ${nodes.length} listed)`);
+    return outcome;
+  }
+  if (eligible.length === 0) {
+    log("vpngate: US exit leg could not run (all online US nodes are excluded as the active egress)");
+    return outcome;
+  }
 
   for (let index = 0; index < eligible.length; index += 1) {
     if (signal?.aborted) {
@@ -394,7 +401,8 @@ export async function runVpnGateUsExitPass(
       outcome.qualified += 1;
       log(
         `exit-fill vpngate ${identity} ${index + 1}/${eligible.length} ` +
-          `qualified ip=${result.qualified.echoedIp} feed=vpngate`,
+          `qualified ip=${result.qualified.echoedIp} country=${result.qualified.registryCountry || "US"} ` +
+          `asn="${result.qualified.asnOrg ?? "?"}" class=${result.qualified.asnClass} feed=vpngate`,
       );
       await emitVerdict({
         node,
