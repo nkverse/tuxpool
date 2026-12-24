@@ -28,6 +28,7 @@ import {
   redactSecrets,
   sessionCookieHeader,
 } from "./lib/pool-session.mts";
+import { isAutoSlotName } from "../src/pool/spawn-policy.ts";
 
 const SLOT_PATTERN = /^slot-[a-z0-9-]{1,24}$/;
 const COUNTRY_PATTERN = /^(?:any|[A-Za-z]{2})$/;
@@ -91,10 +92,10 @@ export function parseCommandArgs(args: readonly string[]): ParseResult {
   if (slot === undefined || slot === "") {
     return { kind: "error", message: "slot is required" };
   }
-  if (!SLOT_PATTERN.test(slot)) {
+  if (!SLOT_PATTERN.test(slot) && !isAutoSlotName(slot)) {
     return {
       kind: "error",
-      message: `invalid slot name "${slot}": must match slot-[a-z0-9-]{1,24}`,
+      message: `invalid slot name "${slot}": must match slot-[a-z0-9-]{1,24} or auto-<n>`,
     };
   }
   if (extra.length > 0) {

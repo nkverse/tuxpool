@@ -319,6 +319,7 @@ let wranglerExit: { code: number | null; signal: string | null } | null = null;
 let wranglerLog = "";
 let stubDispatches = 0;
 let runner: WebSocket | null = null;
+let autoRunner: WebSocket | null = null;
 let consumer: WebSocket | null = null;
 /** The Lease the consumer socket holds, so the browser step can release it. */
 let consumerLease: { id: string; exit: string } | null = null;
@@ -730,7 +731,14 @@ async function stopWrangler(): Promise<void> {
 }
 
 interface SeedSnapshot {
-  slots: { slot: string; runtime: string; connected: boolean; desired: string }[];
+  slots: {
+    slot: string;
+    auto?: boolean;
+    runtime: string;
+    connected: boolean;
+    desired: string;
+    tunnelHealth?: { onlineUsNodes: number; egressNode: string | null };
+  }[];
   exits: { ip: string; port: number; source?: string; feed?: string | null }[];
 }
 
@@ -787,6 +795,7 @@ async function seedPool(): Promise<void> {
     }, ACK_DELAY_MS);
   });
 
+  const seededAt = Date.now();
   socket.send(
     JSON.stringify({
       type: "report",
@@ -802,13 +811,18 @@ async function seedPool(): Promise<void> {
         runId: RUN_ID,
         // The allocator issues a Lease only for a Slot that published a Gateway.
         gateway: { host: "127.0.0.1", port: await freePort() },
+        tunnelHealth: {
+          egressNode: "vpngate:egress-vpngate-1.opengw.net",
+          activeUsExitTunnels: 1,
+          lastRefreshAt: seededAt,
+          onlineUsNodes: 7,
+        },
       },
     }),
   );
 
   // The fixture's probe stamps are taken at import, before the cockpit build;
   // stamp fresh evidence at register time so the exit starts live and verified.
-  const seededAt = Date.now();
   await api("/v1/register", {
     record: {
       ...EXIT,
@@ -846,12 +860,48 @@ async function seedPool(): Promise<void> {
     },
   });
 
+  // Seed one live ephemeral auto slot through the runner socket path: it is
+  // absent from config.slots and carries the auto marker the cockpit shows.
+  const autoTicket = await api<{ ticket: string }>("/v1/ticket", {
+    role: "runner",
+    slot: "auto-0",
+    runId: "scenario-auto-run",
+  });
+  const autoSocket = new WebSocket(
+    `${base.replace(/^http/, "ws")}/v1/socket?ticket=${encodeURIComponent(autoTicket.ticket)}`,
+  );
+  autoRunner = autoSocket;
+  await new Promise<void>((resolve, reject) => {
+    autoSocket.addEventListener("open", () => resolve(), { once: true });
+    autoSocket.addEventListener("error", () => reject(new Error("auto runner socket failed")), {
+      once: true,
+    });
+  });
+  autoSocket.send(
+    JSON.stringify({
+      type: "report",
+      report: {
+        slot: "auto-0",
+        bucket: EXIT.bucket,
+        country: EXIT.country,
+        phase: "holding",
+        leasable: 0,
+        uniqueIps: 0,
+        changesSpent: 0,
+        allowance: 50,
+        runId: "scenario-auto-run",
+        gateway: { host: "127.0.0.1", port: await freePort() },
+      },
+    }),
+  );
+
   // The socket report and the HTTP register reach the same Durable Object; wait
   // until the snapshot the browser will read already has the seeded rows.
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
     const snapshot = await api<SeedSnapshot>("/v1/snapshot");
     const slot = snapshot.slots.find(entry => entry.slot === SLOT);
+    const autoSlot = snapshot.slots.find(entry => entry.slot === "auto-0");
     const exit = snapshot.exits.find(
       entry => entry.ip === EXIT.ip && entry.port === EXIT.port,
     );
@@ -874,6 +924,10 @@ async function seedPool(): Promise<void> {
     if (
       slot?.connected === true &&
       slot.runtime === "holding" &&
+      slot.tunnelHealth?.onlineUsNodes === 7 &&
+      autoSlot?.auto === true &&
+      autoSlot.connected === true &&
+      autoSlot.runtime === "holding" &&
       exit !== undefined &&
       child !== undefined &&
       p2p !== undefined &&
@@ -1570,6 +1624,55 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     await assertSourceSummaryRows();
   }
 
+  if (!production) {
+    await browserWait(
+      '[data-testid="slot-row-auto-0"]',
+      "the Slots table did not render the auto slot row",
+      20_000,
+    );
+    await browserWait(
+      '[data-testid="slot-auto-marker-auto-0"]',
+      "the auto slot row is missing its auto marker",
+      20_000,
+    );
+    assert.equal(
+      (await browserText('[data-testid="slot-auto-marker-auto-0"]')).trim().toLowerCase(),
+      "auto",
+      "the auto marker text changed",
+    );
+    await ab(["find", "testid", "slot-row-auto-0", "click"]);
+    await browserWait(
+      '[data-testid="slot-detail-kind"]',
+      "the auto slot inspector did not render its kind",
+      20_000,
+    );
+    assert.equal(
+      (await browserText('[data-testid="slot-detail-kind"]')).trim(),
+      "Auto slot",
+      "the auto slot is not distinguishable in the inspector",
+    );
+    for (const control of ["drain-auto-0", "stop-auto-0", "open-exits-rotate"]) {
+      await browserWait(
+        `[data-testid="${control}"]`,
+        `the auto slot inspector is missing its ${control} control`,
+        20_000,
+      );
+    }
+    for (const control of ["drain-auto-0", "stop-auto-0"]) {
+      await browserWaitFn(
+        `document.querySelector('[data-testid="${control}"]') !== null && document.querySelector('[data-testid="${control}"]')?.getAttribute('aria-disabled') !== 'true'`,
+        10_000,
+        `the auto slot ${control} control is not enabled`,
+      );
+    }
+    await ab(["find", "testid", `slot-row-${SLOT}`, "click"]);
+    await browserWait(
+      `[data-testid="desired-${SLOT}"]`,
+      "the inspector did not return to the declared slot",
+      20_000,
+    );
+  }
+
   }
 
   async function stepExitsTable(): Promise<void> {
@@ -2128,6 +2231,37 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       "vpngate",
       `the slot inspector VPN Gate exit source is incomplete: ${JSON.stringify(vpnHeld)}`,
     );
+    const egressNode = (
+      await browserText('[data-testid="slot-detail-egress-node"]')
+    ).trim();
+    assert.equal(
+      egressNode,
+      "vpngate:egress-vpngate-1.opengw.net",
+      `the slot inspector egress node is incomplete: ${JSON.stringify(egressNode)}`,
+    );
+    const exitTunnels = (
+      await browserText('[data-testid="slot-detail-exit-tunnels"]')
+    ).trim();
+    assert.equal(
+      exitTunnels,
+      "1",
+      `the slot inspector exit tunnel count is incomplete: ${JSON.stringify(exitTunnels)}`,
+    );
+    const lastRefresh = (
+      await browserText('[data-testid="slot-detail-last-refresh"]')
+    ).trim();
+    assert.ok(
+      lastRefresh !== "" && lastRefresh !== "—",
+      `the slot inspector last refresh is missing: ${JSON.stringify(lastRefresh)}`,
+    );
+    const onlineUs = (
+      await browserText('[data-testid="slot-detail-online-us"]')
+    ).trim();
+    assert.equal(
+      onlineUs,
+      "7",
+      `the slot inspector online US count is incomplete: ${JSON.stringify(onlineUs)}`,
+    );
   }
   stamp("open slot inspector", inspectorStart);
 
@@ -2563,6 +2697,91 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     );
     await ab(["find", "role", "button", "click", "--name", "Cancel"]);
     stamp("row opens the inspector", rowActionStart);
+
+    // Auto slots are controllable like any slot while alive: rotate opens the
+    // exit-scoped rotate flow, drain marks it retiring, and stop removes it
+    // and records the named auto-spawn suppression visible in the inspector.
+    const autoControlStart = Date.now();
+    await ab(["find", "testid", "slot-row-auto-0", "click"]);
+    await browserWait(
+      '[data-testid="slot-detail-kind"]',
+      "the auto slot inspector did not open for its controls",
+      20_000,
+    );
+    await ab(["find", "testid", "open-exits-rotate", "click"]);
+    await browserWait(
+      '[data-testid="exit-slot-filter"]',
+      "the auto slot rotate link did not open the Exits destination",
+      20_000,
+    );
+    const autoRotateFilter = await browserText('[data-testid="exit-slot-filter"]');
+    assert.ok(
+      autoRotateFilter.includes("auto-0"),
+      `the exit slot filter was not preset to auto-0: ${autoRotateFilter}`,
+    );
+    await ab(["find", "testid", "destination-slots", "click"]);
+    await browserWait(
+      '[data-testid="slot-row-auto-0"]',
+      "the Slots destination did not return after the auto rotate link",
+      20_000,
+    );
+    await ab(["find", "testid", "slot-row-auto-0", "click"]);
+    await browserWait(
+      '[data-testid="drain-auto-0"]',
+      "the auto slot inspector did not reopen for drain",
+      20_000,
+    );
+    await ab(["find", "testid", "drain-auto-0", "click"]);
+    await browserWaitFn(
+      `document.querySelector('[data-testid="command-status-auto-0"]')?.textContent?.includes('delivered') === true`,
+      15_000,
+      "the auto slot drain never showed delivered",
+    );
+    const retiringSnapshot = await api<{
+      slots: Array<{ slot: string; retiring?: boolean; spawnDecision?: { reason?: string } | null }>;
+    }>("/v1/snapshot");
+    const retiringAuto = retiringSnapshot.slots.find(entry => entry.slot === "auto-0");
+    assert.equal(retiringAuto?.retiring, true, "the auto slot did not enter the retiring state");
+    assert.equal(
+      retiringAuto?.spawnDecision?.reason,
+      "auto-spawn-suppressed-operator-drain",
+      "the auto slot drain did not record its suppression reason",
+    );
+    await ab(["find", "testid", "stop-auto-0", "click"]);
+    await browserWait(
+      '[data-testid="confirm-stop"]',
+      "the auto slot stop confirmation did not open",
+      20_000,
+    );
+    const autoStopDialog = await browserText('[data-testid="confirm-stop"]');
+    assert.ok(
+      autoStopDialog.includes("auto slot is removed"),
+      `the auto stop dialog does not explain removal: ${autoStopDialog.replace(/\s+/g, " ")}`,
+    );
+    await ab(["find", "role", "button", "click", "--name", "Stop slot"]);
+    await browserWaitFn(
+      `document.querySelector('[data-testid="slot-row-auto-0"]') === null`,
+      15_000,
+      "stopping the auto slot did not remove its row",
+    );
+    await ab(["find", "testid", `slot-row-${SLOT}`, "click"]);
+    await browserWait(
+      '[data-testid="slot-detail-auto-spawn"]',
+      "the declared slot inspector did not render after stopping the auto slot",
+      20_000,
+    );
+    const suppressedText = await browserText('[data-testid="slot-detail-auto-spawn"]');
+    assert.ok(
+      suppressedText.includes("auto-spawn-suppressed-operator-stop"),
+      `the cockpit does not show the auto-spawn suppression reason: ${suppressedText}`,
+    );
+    const afterAutoStop = await api<{
+      config: { slots: string[] };
+      slots: Array<{ slot: string; auto?: boolean }>;
+    }>("/v1/snapshot");
+    assert.equal(afterAutoStop.config.slots.includes("auto-0"), false);
+    assert.equal(afterAutoStop.config.slots.includes("auto-1"), false);
+    stamp("auto slot rotate, drain, stop and suppression are controllable", autoControlStart);
   }
   }
 
@@ -3469,6 +3688,11 @@ async function cleanupAll(): Promise<string[]> {
   if (runner !== null) {
     runner.close();
     runner = null;
+  }
+
+  if (autoRunner !== null) {
+    autoRunner.close();
+    autoRunner = null;
   }
 
   if (consumer !== null) {

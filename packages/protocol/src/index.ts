@@ -26,7 +26,7 @@ export const PROTOCOL_VERSION = 1;
  * release can prove the live object is running the code just deployed, instead
  * of an old instance kept alive by its sockets.
  */
-export const SNAPSHOT_SCHEMA = 9;
+export const SNAPSHOT_SCHEMA = 10;
 
 export type { RuntimeState, SlotIntent } from "./deadlines.ts";
 export {
@@ -350,8 +350,43 @@ export interface ExitRecord {
   lastSeen: number;
 }
 
+/** Per-slot VPN Gate tunnel health reported by the runner. */
+export interface SlotTunnelHealth {
+  /** Credential-free egress VPN Gate node, sweep fallback key, or `direct`. */
+  egressNode: string | null;
+  /** Active US VPN Gate exit tunnels held by this Slot. */
+  activeUsExitTunnels: number;
+  /** Epoch ms of the latest successful VPN Gate list refresh, or null. */
+  lastRefreshAt: number | null;
+  /** Online US VPN Gate nodes from the latest successful list refresh. */
+  onlineUsNodes: number;
+}
+
+/** Snapshot tunnel health with the server-evaluated staleness for scale-up. */
+export interface SlotTunnelHealthView extends SlotTunnelHealth {
+  /** True when the report or inventory refresh is older than five minutes. */
+  stale: boolean;
+}
+
+/** Pool-level auto-spawn reconciliation decision, named for the cockpit. */
+export interface AutoSpawnDecisionView {
+  reason: string;
+  desiredAutoSlots: number;
+  liveAutoSlots: number;
+  declaredSlots: number;
+  onlineUsNodes: number;
+  maxTotalSlots: number;
+  tunnelCap: number;
+}
+
 export interface SlotView {
   slot: string;
+  /** True for an ephemeral auto slot named `auto-<n>`; absent reads as false. */
+  auto?: boolean;
+  /** True while an auto slot is draining for removal; absent reads as false. */
+  retiring?: boolean;
+  /** The latest pool-level auto-spawn decision, when the snapshot carries it. */
+  autoSpawnDecision?: AutoSpawnDecisionView | null;
   /** Durable operator intent, independent of any runner. */
   desired: "running" | "stopped";
   /** The runner's own egress IP — its bucket. */
@@ -406,6 +441,11 @@ export interface SlotView {
   spawnDecision?: SpawnDecisionView | null;
   /** Runner-minutes quota state a runner reported, or `null`. */
   runnerMinutes?: RunnerMinutesQuotaView | null;
+  /**
+   * VPN Gate tunnel health and inventory summary. Optional for older stored
+   * snapshots, which default to zero counts, no refresh and stale true.
+   */
+  tunnelHealth?: SlotTunnelHealthView;
   connectedAt: number | null;
   lastSeen: number;
   /** What the slot is actually doing now; independent of `desired`. */
@@ -470,6 +510,8 @@ export const DEFAULT_REFILL_BUDGET = 10;
 export const RUNNER_MINUTES_CEILING_MAX = 10_080;
 export const RUNNER_MINUTES_RESERVE_MAX = 1_440;
 export const REFILL_BUDGET_MAX = 50;
+/** A VPN Gate inventory report older than this is stale for scale-up decisions. */
+export const VPN_GATE_INVENTORY_STALE_MS = 5 * 60_000;
 
 /** Defaults for the credential-free proxy health memory in the Pool. */
 export const DEFAULT_PROXY_SETTINGS: ProxySettings = {
@@ -855,6 +897,11 @@ export interface RunnerReport {
   spawnDecision?: SpawnDecisionView;
   /** Runner-minutes quota backstop state (ticket 01, additive). */
   runnerMinutes?: RunnerMinutesQuotaView;
+  /**
+   * VPN Gate inventory summary and tunnel health from the latest refresh and
+   * heartbeat. Optional so reports from older runners still load.
+   */
+  tunnelHealth?: SlotTunnelHealth;
   /**
    * Current consumer demand and pool-wide leasable exits from the latest pool
    * snapshot the runner received, plus whether demand exceeds the pool's

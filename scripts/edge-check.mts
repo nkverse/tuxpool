@@ -25,7 +25,12 @@ import type {
   PoolSnapshot,
   ServerMessage,
 } from "../src/pool/protocol.ts";
-import { exitIdentity, parseExitIdentity, verifyLeaseToken } from "../src/pool/protocol.ts";
+import {
+  SNAPSHOT_SCHEMA,
+  exitIdentity,
+  parseExitIdentity,
+  verifyLeaseToken,
+} from "../src/pool/protocol.ts";
 import type { ExitRecord, RegisterResult } from "../src/pool/registry.ts";
 
 function arg(name: string, fallback = ""): string {
@@ -1460,6 +1465,7 @@ async function main(): Promise<void> {
     if (initial.updatedAt === 0) {
       assert.deepEqual(initial, defaultDoc);
       const freshSnapshot = await api<PoolSnapshot>("/v1/snapshot");
+      assert.equal(freshSnapshot.schema, SNAPSHOT_SCHEMA);
       assert.deepEqual(freshSnapshot.config.defaults, defaultDoc.defaults);
       assert.deepEqual(freshSnapshot.effectiveDefaults, {
         autoSpawnEnabled: { value: true, source: "default" },
@@ -1502,6 +1508,11 @@ async function main(): Promise<void> {
     const duplicate = await putConfig({ ...stored, slots: ["slot-0", "slot-0"] });
     assert.equal(duplicate.status, 400);
     assert.deepEqual(await duplicate.json(), { error: 'duplicate slot name "slot-0"' });
+    const declaredAuto = await putConfig({ ...stored, slots: ["slot-0", "auto-0"] });
+    assert.equal(declaredAuto.status, 400);
+    assert.deepEqual(await declaredAuto.json(), {
+      error: 'invalid slot name "auto-0": must match slot-[a-z0-9-]{1,24}',
+    });
     const badRoots = await putConfig({
       ...stored,
       defaults: { ...stored.defaults, roots: 11 },
@@ -1623,6 +1634,163 @@ async function main(): Promise<void> {
     );
     ok("config save auto-cleans stale slots absent from config");
     staleRunner.ws.close();
+
+    // An ephemeral auto slot connects and appears in the snapshot marked auto,
+    // remaining absent from operator config inventory.
+    const autoRunner = await socket({ role: "runner", slot: "auto-0", runId: "run-auto" });
+    await waitFor(autoRunner.state, (m) => m.type === "hello", "auto runner hello");
+    const withAuto = await waitForSnapshot(
+      (snapshot) => snapshot.slots.some((slot) => slot.slot === "auto-0" && slot.auto === true),
+      "the auto slot with its auto marker",
+    );
+    assert.equal(withAuto.schema, SNAPSHOT_SCHEMA);
+    assert.equal(
+      withAuto.config.slots.includes("auto-0"),
+      false,
+      "the auto slot never enters operator config inventory",
+    );
+    assert.equal(
+      withAuto.slots.find((slot) => slot.slot === "auto-0")?.autoSpawnDecision?.reason,
+      "auto-spawn-seed-missing",
+      "the slot view carries the named auto-spawn reason",
+    );
+    ok("an auto slot appears marked in the snapshot and stays out of config inventory");
+
+    // An auto slot is controllable like any Slot: rotate, drain and stop are
+    // accepted for its auto-<n> name, operator drain/stop records suppression,
+    // other live auto slots stay untouched, and declared inventory stays clean.
+    autoRunner.ws.send(
+      JSON.stringify({
+        type: "report",
+        report: {
+          slot: "auto-0",
+          bucket: "198.51.100.40",
+          country: "US",
+          phase: "holding",
+          leasable: 0,
+          uniqueIps: 0,
+          changesSpent: 0,
+          allowance: 50,
+          runId: "run-auto",
+          gateway: { host: "127.0.0.1", port: 41_200 },
+        },
+      }),
+    );
+    const autoHolding = await waitForSnapshot(
+      (snapshot) =>
+        snapshot.slots.some(
+          (slot) => slot.slot === "auto-0" && slot.runtime === "holding",
+        ),
+      "the auto slot holding report",
+    );
+    const autoView = autoHolding.slots.find((slot) => slot.slot === "auto-0");
+    for (const action of ["rotate", "drain", "stop"] as const) {
+      assert.equal(
+        autoView?.actions.find((entry) => entry.action === action)?.enabled,
+        true,
+        `the auto slot exposes an enabled ${action} control`,
+      );
+    }
+    const autoSecond = await socket({ role: "runner", slot: "auto-1", runId: "run-auto-1" });
+    await waitFor(autoSecond.state, (m) => m.type === "hello", "second auto runner hello");
+    await waitForSnapshot(
+      (snapshot) => snapshot.slots.some((slot) => slot.slot === "auto-1" && slot.auto === true),
+      "the second auto slot in the snapshot",
+    );
+
+    const rotateAuto = await control({ action: "rotate", slot: "auto-0" });
+    assert.equal(rotateAuto.status, "delivered");
+    const rotateDelivery = (await waitFor(
+      autoRunner.state,
+      (m) => m.type === "command" && m.command.id === rotateAuto.id,
+      "auto rotate command delivery",
+    )) as Extract<ServerMessage, { type: "command" }>;
+    assert.equal(rotateDelivery.command.action, "rotate");
+    autoRunner.ws.send(
+      JSON.stringify({ type: "ack", id: rotateAuto.id, ok: true, result: "rotated" }),
+    );
+    await waitFor(
+      autoRunner.state,
+      (m) => m.type === "snapshot" || m.type === "pong",
+      "auto rotate acknowledgement",
+    );
+    const afterRotate = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(
+      afterRotate.slots.find((slot) => slot.slot === "slot-0")?.autoSpawnDecision?.reason,
+      "auto-spawn-seed-missing",
+      "a rotate does not set auto-spawn suppression",
+    );
+
+    const drainAuto = await control({ action: "drain", slot: "auto-0" });
+    assert.equal(drainAuto.status, "delivered");
+    await waitFor(
+      autoRunner.state,
+      (m) => m.type === "command" && m.command.id === drainAuto.id,
+      "auto drain command delivery",
+    );
+    const drainingSnapshot = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(
+      drainingSnapshot.slots.find((slot) => slot.slot === "auto-0")?.retiring,
+      true,
+      "operator drain retires the auto slot",
+    );
+    assert.equal(
+      drainingSnapshot.slots.find((slot) => slot.slot === "slot-0")?.autoSpawnDecision?.reason,
+      "auto-spawn-suppressed-operator-drain",
+      "operator drain records its suppression reason",
+    );
+    assert.equal(
+      drainingSnapshot.slots.find((slot) => slot.slot === "auto-1")?.retiring,
+      false,
+      "another live auto slot is not drained solely by suppression",
+    );
+
+    const stopAuto = await control({ action: "stop", slot: "auto-0" });
+    assert.equal(stopAuto.status, "delivered");
+    await waitFor(
+      autoRunner.state,
+      (m) => m.type === "command" && m.command.id === stopAuto.id,
+      "auto stop command delivery",
+    );
+    const stoppedSnapshot = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(
+      stoppedSnapshot.slots.some((slot) => slot.slot === "auto-0"),
+      false,
+      "operator stop removes the auto slot",
+    );
+    assert.equal(
+      stoppedSnapshot.slots.some(
+        (slot) => slot.slot === "auto-1" && slot.retiring === false,
+      ),
+      true,
+      "other live auto slots remain after stop suppression",
+    );
+    assert.equal(
+      stoppedSnapshot.slots.find((slot) => slot.slot === "slot-0")?.autoSpawnDecision?.reason,
+      "auto-spawn-suppressed-operator-stop",
+      "operator stop records its suppression reason",
+    );
+    assert.equal(stoppedSnapshot.config.slots.includes("auto-0"), false);
+    assert.equal(stoppedSnapshot.config.slots.includes("auto-1"), false);
+    ok("auto slot rotate, drain and stop work and record suppression without touching other auto slots");
+
+    const beforeClear = await readConfig();
+    const cleared = await putConfig({
+      ...beforeClear,
+      defaults: { ...beforeClear.defaults, maxTotalSlots: 9 },
+    });
+    assert.equal(cleared.status, 200);
+    const afterClear = await api<PoolSnapshot>("/v1/snapshot");
+    assert.equal(
+      afterClear.slots.find((slot) => slot.slot === "slot-0")?.autoSpawnDecision?.reason,
+      "auto-spawn-seed-missing",
+      "changing Max total slots clears auto-spawn suppression",
+    );
+    const clearedStop = await putConfig(beforeClear);
+    assert.equal(clearedStop.status, 200);
+    ok("changing Max total slots clears auto-spawn suppression");
+    autoSecond.ws.close();
+    autoRunner.ws.close();
 
     extraRunner.ws.send(
       JSON.stringify({ type: "ack", id: stopCommand.command.id, ok: true, result: "stopped" }),
@@ -1787,7 +1955,7 @@ async function main(): Promise<void> {
       "consumer hello",
     )) as Extract<ServerMessage, { type: "hello" }>;
     assert.equal(consumerHello.role, "consumer");
-    assert.equal(consumerHello.snapshot.schema, 9);
+    assert.equal(consumerHello.snapshot.schema, SNAPSHOT_SCHEMA);
     assert.deepEqual(consumerHello.snapshot.exits, [], "a consumer never sees a relay port");
     assert.deepEqual(consumerHello.snapshot.leases, []);
     assert.equal(consumerHello.snapshot.counts.leased, 0);
@@ -1877,7 +2045,7 @@ async function main(): Promise<void> {
     ok("two consumers never hold the same Exit at once");
 
     const withLeases = await api<PoolSnapshot>("/v1/snapshot");
-    assert.equal(withLeases.schema, 9);
+    assert.equal(withLeases.schema, SNAPSHOT_SCHEMA);
     assert.equal(withLeases.counts.leased, withLeases.leases.length);
     assert.ok(withLeases.leases.length >= 4);
     assert.ok(
@@ -1890,7 +2058,7 @@ async function main(): Promise<void> {
       ),
       "the snapshot carries Leases with their usernames and without their tokens",
     );
-    ok("the snapshot carries the Lease list, each username and a leased count at schema 9");
+    ok(`the snapshot carries the Lease list, each username and a leased count at schema ${SNAPSHOT_SCHEMA}`);
 
     await api<RegisterResult>("/v1/register", { record: leaseExit(5) });
     const fullTwo = await waitForLeases(consumerTwo.state, 2, "consumer two's second Lease");
@@ -2442,6 +2610,7 @@ async function main(): Promise<void> {
       runId: "run-vpngate",
     });
     await waitFor(vpngateRunner.state, (m) => m.type === "hello", "vpngate runner hello");
+    const vpngateReportAt = Date.now();
     vpngateRunner.ws.send(
       JSON.stringify({
         type: "report",
@@ -2456,16 +2625,71 @@ async function main(): Promise<void> {
           allowance: 50,
           runId: "run-vpngate",
           gateway: vpngateGateway,
+          tunnelHealth: {
+            egressNode: "vpngate:edge-egress.opengw.net",
+            activeUsExitTunnels: 2,
+            lastRefreshAt: vpngateReportAt,
+            onlineUsNodes: 6,
+          },
         },
       }),
     );
-    await waitForSnapshot(
+    const healthSnapshot = await waitForSnapshot(
       (snapshot) =>
         snapshot.slots.some(
-          (slot) => slot.slot === vpngateSlot && slot.gateway !== null,
+          (slot) =>
+            slot.slot === vpngateSlot &&
+            slot.gateway !== null &&
+            slot.tunnelHealth?.onlineUsNodes === 6 &&
+            slot.tunnelHealth?.stale === false,
         ),
-      "the VPN Gate runner to report its Gateway",
+      "the VPN Gate runner to report its Gateway and tunnel health",
     );
+    assert.equal(healthSnapshot.schema, SNAPSHOT_SCHEMA);
+    const healthView = healthSnapshot.slots.find((slot) => slot.slot === vpngateSlot)
+      ?.tunnelHealth;
+    assert.deepEqual(healthView, {
+      egressNode: "vpngate:edge-egress.opengw.net",
+      activeUsExitTunnels: 2,
+      lastRefreshAt: vpngateReportAt,
+      onlineUsNodes: 6,
+      stale: false,
+    });
+    vpngateRunner.ws.send(
+      JSON.stringify({
+        type: "report",
+        report: {
+          slot: vpngateSlot,
+          bucket: "203.0.113.9",
+          country: "US",
+          phase: "holding",
+          leasable: 4,
+          uniqueIps: 4,
+          changesSpent: 0,
+          allowance: 50,
+          runId: "run-vpngate",
+          gateway: vpngateGateway,
+          tunnelHealth: {
+            egressNode: "vpngate:edge-egress.opengw.net",
+            activeUsExitTunnels: 2,
+            lastRefreshAt: Date.now() - 6 * 60_000,
+            onlineUsNodes: 6,
+          },
+        },
+      }),
+    );
+    const staleHealth = await waitForSnapshot(
+      (snapshot) =>
+        snapshot.slots.some(
+          (slot) => slot.slot === vpngateSlot && slot.tunnelHealth?.stale === true,
+        ),
+      "an old VPN Gate inventory report to read stale",
+    );
+    assert.equal(
+      staleHealth.slots.find((slot) => slot.slot === vpngateSlot)?.tunnelHealth?.stale,
+      true,
+    );
+    ok("Snapshot exposes VPN Gate tunnel health and marks an old report stale");
 
     const vpngateNow = Date.now();
     const vpngateHost = `edge-node-${octet()}-${octet()}.opengw.net`;

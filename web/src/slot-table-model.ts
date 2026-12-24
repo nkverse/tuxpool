@@ -19,6 +19,12 @@ import {
 
 export type SlotRowModel = {
   slot: string;
+  /** True for an ephemeral auto slot named auto-<n>. */
+  auto: boolean;
+  /** Operator-facing kind wording that distinguishes auto from declared slots. */
+  kindLabel: string;
+  /** True while an auto slot is draining for removal. */
+  retiring: boolean;
   /** The snapshot's raw runtime, for the table and the filter. */
   runtime: RuntimeState;
   /** The server's wording for `runtime`; never decided here. */
@@ -55,10 +61,20 @@ export type SlotRowModel = {
   channelLabel: string | null;
   /** The latest spawn decision: outcome, named reason, concurrency, inventory vs demand. */
   spawnDecisionLabel: string | null;
+  /** The pool-level auto-spawn decision with its named reason and counts. */
+  autoSpawnDecisionLabel: string | null;
   /** The fresh-yield signal behind the decision, or `null` when none was carried. */
   freshYieldLabel: string | null;
   /** Runner-minutes backstop wording (consumed, reserved, ceiling, headroom). */
   runnerMinutesLabel: string | null;
+  /** Egress VPN Gate node or fallback identity, or `—` when none reported. */
+  egressNodeLabel: string;
+  /** Active US VPN Gate exit tunnels, or `—` when no tunnel health was reported. */
+  exitTunnelsLabel: string;
+  /** How long ago the VPN Gate list last refreshed, or `—`. */
+  lastRefreshLabel: string;
+  /** Online US VPN Gate nodes from the latest refresh, or `—`. */
+  onlineUsLabel: string;
   /** How long the slot has been in this runtime state. */
   waitedLabel: string;
   /** Time remaining on the published runtime window, or `null` when it has none. */
@@ -132,6 +148,12 @@ export function slotRowModel(
     spawnDecision === null
       ? null
       : `${spawnDecision.outcome} · ${spawnDecision.reason} · ${spawnDecision.concurrentRunners} concurrent · inventory ${spawnDecision.inventory} vs demand ${spawnDecision.demand}`;
+  const autoSpawn = slot.autoSpawnDecision ?? null;
+  const autoSpawnDecisionLabel =
+    autoSpawn === null
+      ? null
+      : `${autoSpawn.reason} · desired ${autoSpawn.desiredAutoSlots} auto · ${autoSpawn.liveAutoSlots} live · ${autoSpawn.declaredSlots} declared · ${autoSpawn.onlineUsNodes} US nodes · max ${autoSpawn.maxTotalSlots} · cap ${autoSpawn.tunnelCap}`;
+  const auto = slot.auto === true;
   const freshYield = spawnDecision?.freshYield ?? null;
   const freshYieldLabel =
     freshYield === null
@@ -142,9 +164,22 @@ export function slotRowModel(
     runnerMinutes === null
       ? null
       : `${runnerMinutes.consumedMinutes} consumed · ${runnerMinutes.reservedMinutes} reserved · ceiling ${runnerMinutes.ceilingMinutes} · headroom ${runnerMinutes.headroomMinutes} min`;
+  const tunnelHealth = slot.tunnelHealth ?? null;
+  const egressNodeLabel = tunnelHealth?.egressNode ?? NONE;
+  const exitTunnelsLabel =
+    tunnelHealth === null ? NONE : String(tunnelHealth.activeUsExitTunnels);
+  const lastRefreshLabel =
+    tunnelHealth === null || tunnelHealth.lastRefreshAt === null
+      ? NONE
+      : `${formatAge(Math.max(0, now - tunnelHealth.lastRefreshAt))} ago`;
+  const onlineUsLabel =
+    tunnelHealth === null ? NONE : String(tunnelHealth.onlineUsNodes);
 
   return {
     slot: slot.slot,
+    auto,
+    kindLabel: auto ? "Auto slot" : "Declared slot",
+    retiring: slot.retiring === true,
     runtime: slot.runtime,
     runtimeLabel: slot.runtimeLabel,
     runtimeTone: slot.runtimeTone,
@@ -173,8 +208,13 @@ export function slotRowModel(
     gatewayLabel,
     channelLabel,
     spawnDecisionLabel,
+    autoSpawnDecisionLabel,
     freshYieldLabel,
     runnerMinutesLabel,
+    egressNodeLabel,
+    exitTunnelsLabel,
+    lastRefreshLabel,
+    onlineUsLabel,
     waitedLabel: formatAge(now - slot.runtimeSince),
     deadlineLabel:
       slot.runtimeDeadlineAt === null
@@ -211,6 +251,9 @@ export function deriveSlotRows(
     const presentation = runtimePresentation("awaiting-supervisor");
     return {
       slot: name,
+      auto: false,
+      retiring: false,
+      autoSpawnDecision: null,
       desired: "running",
       bucket: null,
       country: null,

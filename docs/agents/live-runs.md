@@ -108,10 +108,11 @@ duplicate looks like nothing happening.
   production where a direct bearer read may be refused. The default output prints an
   `Exits by source` table with exit and lease counts and the `proxyHealth.bySource` live
   count, average lifetime (`ms` under one second, `s` above or `no samples`), and lifetime
-  sample count for `tuxler` and `p2p-residential`, then slots (`slot`, `connected`,
-  `leasable`, `gateway`, `runId`) and leases (`id`, `slot`, `source`, `exitIp`,
-  `consumer`, `username`). `--json` prints the raw snapshot body unchanged. The token
-  and cookie are never printed.
+  sample count for `tuxler`, `p2p-residential` and `vpngate`, then slots (`slot`,
+  `connected`, `leasable`, `gateway`, `runId`) and leases (`id`, `slot`, `source`,
+  `exitIp`, `consumer`, `username`). `--json` prints the raw snapshot body unchanged,
+  including `tunnelHealth`, `effectiveDefaults` and auto slot markers. The token and
+  cookie are never printed.
 - `npm run pool:command -- <action> <slot> [arg]` is the write tool for the same
   authenticated Pool: actions are `start` (optional country or `any`), `stop`, `drain`,
   and `rotate` (optional exit IP). It logs in with `POST /v1/session`, sends
@@ -122,9 +123,10 @@ duplicate looks like nothing happening.
 - Measuring per-source counts and lifetimes during a live run: run `npm run pool:snapshot`
   at the start and end of the hold, or periodically, and record the timestamp with the
   `Exits by source` rows. For raw values, `npm run pool:snapshot -- --json` carries
-  `proxyHealth.bySource.tuxler` and `proxyHealth.bySource["p2p-residential"]` with
-  `live`, `averageLifetimeMs` and `lifetimeSamples`, and `exits[].source` gives exit
-  counts. Report the sample count with the averages; a live count alone is a
+  `proxyHealth.bySource.tuxler`, `proxyHealth.bySource["p2p-residential"]` and
+  `proxyHealth.bySource.vpngate` with `live`, `averageLifetimeMs` and
+  `lifetimeSamples`, and `exits[].source` gives exit counts. Report the sample count
+  with the averages; a live count alone is a
   point-in-time snapshot, not a lifetime comparison.
 - `npm run relay:status -- --routes --metrics --version` reads `RELAY_TOKEN` on the relay host
   and curls the loopback admin listener, so the token never reaches this machine. It takes the

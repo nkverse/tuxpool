@@ -16,6 +16,7 @@ import type { ClientMessage, ServerMessage } from "./index.ts";
 interface ContractFixtures {
   lease: ServerMessage;
   leaseLost: ServerMessage;
+  snapshot: ServerMessage;
   demand: ClientMessage;
   runnerReport: ClientMessage;
   runnerReportChannelDown: ClientMessage;
@@ -25,6 +26,33 @@ interface ContractFixtures {
 const fixtures = JSON.parse(
   readFileSync(new URL("./fixtures/contract.json", import.meta.url), "utf8"),
 ) as ContractFixtures;
+
+test("the snapshot fixture describes schema 10 with vpngate, auto slots, config defaults and tunnel health", () => {
+  const message: ServerMessage = fixtures.snapshot;
+  assert.equal(message.type, "snapshot");
+  if (message.type !== "snapshot") return;
+  const snapshot = message.snapshot;
+  assert.equal(snapshot.schema, 10);
+  assert.equal(snapshot.proxyHealth.bySource?.vpngate?.live, 1);
+  assert.equal(snapshot.proxyHealth.bySource?.vpngate?.lifetimeSamples, 1);
+  assert.equal(snapshot.config.slots.includes("auto-0"), false);
+  assert.equal(snapshot.config.defaults.autoSpawnEnabled, true);
+  assert.equal(snapshot.config.defaults.maxTotalSlots, 8);
+  assert.equal(snapshot.config.defaults.vpnTunnelCap, 32);
+  assert.deepEqual(snapshot.effectiveDefaults, {
+    autoSpawnEnabled: { value: true, source: "config" },
+    maxTotalSlots: { value: 8, source: "config" },
+    vpnTunnelCap: { value: 32, source: "config" },
+  });
+  assert.equal(snapshot.slots.find((slot) => slot.slot === "auto-0")?.auto, true);
+  assert.deepEqual(snapshot.slots.find((slot) => slot.slot === "slot-1")?.tunnelHealth, {
+    egressNode: "vpngate:egress.opengw.net",
+    activeUsExitTunnels: 2,
+    lastRefreshAt: 1_759_999_900_000,
+    onlineUsNodes: 32,
+    stale: false,
+  });
+});
 
 test("the consumer demand fixture has no source field, so a consumer cannot filter by source", () => {
   const message: ClientMessage = fixtures.demand;

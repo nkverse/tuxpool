@@ -10,13 +10,21 @@ _Avoid_: worker, node, agent
 
 **Auto slot**:
 An ephemeral **slot**, named `auto-<n>`, that the **pool** creates, drains and removes to
-cover exit capacity beyond the operator-declared **slots**.
+cover exit capacity beyond the operator-declared **slots**. It is absent from operator config
+inventory and marked as an auto slot in the **pool** snapshot and cockpit.
 _Avoid_: dynamic slot, extra runner, worker
 
 **Auto-spawn**:
 The **pool** act of creating an **auto slot** when the eligible US **VPN Gate nodes** reported
 by runners exceed operator-declared **slot** capacity, up to the ceiling.
 _Avoid_: autoscale, dynamic scaling
+
+**Auto-spawn suppression**:
+A persistent **pool** pause on creating or re-dispatching **auto slots**, recorded with a named
+reason when the operator stops or drains an **auto slot** and cleared when auto-spawn is toggled
+off and on or the maximum total slots setting changes. Other live **auto slots** stay while
+suppressed.
+_Avoid_: freeze, lockout
 
 **Pool**:
 The whole set of operator-declared **slots** and **auto slots**, together with the **exits**
@@ -64,6 +72,12 @@ The connection a **slot** opens to one **VPN Gate node** so traffic can leave fr
 node's address. It is not the **Tunnel** to the **Gateway relay**.
 _Avoid_: tunnel (unqualified), forward
 
+**Tunnel health**:
+The per-**slot** VPN Gate inventory summary in the snapshot: egress **VPN Gate node** or
+fallback identity, active US exit tunnels, last successful list refresh, online US node
+count and a stale flag when the report or refresh is older than five minutes.
+_Avoid_: tunnel status, inventory
+
 **Exit-fill**:
 The background **runner** step that tries **VPN Gate nodes** first, then Pool proxy memory and
 the sweep feeds, proves **US** consumer-ASN candidates through the IP echo and
@@ -72,8 +86,9 @@ the **slot**'s **gateway**.
 _Avoid_: proxy sweep, pool fill
 
 **Proxy key**:
-The credential-free `protocol:host:port` identity of a free proxy used by Pool proxy memory,
-role exclusion, sweep candidates and runner egress reports.
+The credential-free `protocol:host:port` identity of a free proxy or `vpngate:<HostName>`
+identity of a **VPN Gate node** used by Pool proxy memory, role exclusion, sweep candidates and
+runner egress reports.
 _Avoid_: proxy URL, proxy address
 
 **Egress proxy key**:

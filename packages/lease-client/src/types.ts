@@ -148,8 +148,36 @@ type RuntimeState =
   | "stopped"
   | "lost";
 
+interface SlotTunnelHealth {
+  egressNode: string | null;
+  activeUsExitTunnels: number;
+  lastRefreshAt: number | null;
+  onlineUsNodes: number;
+}
+
+interface SlotTunnelHealthView extends SlotTunnelHealth {
+  stale: boolean;
+}
+
+/** Pool-level auto-spawn reconciliation decision, named for the cockpit. */
+interface AutoSpawnDecisionView {
+  reason: string;
+  desiredAutoSlots: number;
+  liveAutoSlots: number;
+  declaredSlots: number;
+  onlineUsNodes: number;
+  maxTotalSlots: number;
+  tunnelCap: number;
+}
+
 interface SlotView {
   slot: string;
+  /** True for an ephemeral auto slot named `auto-<n>`; absent reads as false. */
+  auto?: boolean;
+  /** True while an auto slot is draining for removal; absent reads as false. */
+  retiring?: boolean;
+  /** The latest pool-level auto-spawn decision, when the snapshot carries it. */
+  autoSpawnDecision?: AutoSpawnDecisionView | null;
   /** Durable operator intent, independent of any runner. */
   desired: "running" | "stopped";
   /** The runner's own egress IP — its bucket. */
@@ -197,6 +225,8 @@ interface SlotView {
   spawnDecision?: SpawnDecisionView | null;
   /** Runner-minutes quota state a runner reported, or `null`. */
   runnerMinutes?: RunnerMinutesQuotaView | null;
+  /** VPN Gate tunnel health and inventory summary; optional for older snapshots. */
+  tunnelHealth?: SlotTunnelHealthView;
   connectedAt: number | null;
   lastSeen: number;
   /** What the slot is actually doing now; independent of `desired`. */
@@ -352,7 +382,7 @@ interface PoolConfig {
 interface PoolSnapshot {
   version: 1;
   /** The Durable Object's snapshot contract; see `SNAPSHOT_SCHEMA` in the protocol. */
-  schema: 9;
+  schema: 10;
   now: number;
   exits: ExitRecord[];
   slots: SlotView[];
@@ -534,6 +564,8 @@ interface RunnerReport {
   spawnDecision?: SpawnDecisionView;
   /** Runner-minutes quota backstop state (ticket 01, additive). */
   runnerMinutes?: RunnerMinutesQuotaView;
+  /** VPN Gate inventory summary and tunnel health from the latest refresh. */
+  tunnelHealth?: SlotTunnelHealth;
   /**
    * Current consumer demand and pool-wide leasable exits from the latest pool
    * snapshot the runner received, plus whether demand exceeds the pool's

@@ -257,6 +257,7 @@ function isOfferable(
     slot.connected &&
     slot.gateway !== null &&
     slot.runtime !== "draining" &&
+    slot.retiring !== true &&
     (slot.holdUntil === null || slot.holdUntil > now)
   );
 }

@@ -17,7 +17,7 @@ import {
 function snapshot(overrides: Record<string, unknown> = {}): PoolSnapshot {
   return {
     version: 1,
-    schema: 9,
+    schema: 10,
     now: Date.parse("2026-12-23T15:57:39.704Z"),
     exits: [
       { source: "tuxler", slot: "slot-0" },
@@ -101,7 +101,7 @@ test("sourceRows tolerates an old snapshot without bySource", () => {
 
 test("formatSnapshot includes per-source stats, slots and leases with source", () => {
   const output = formatSnapshot(snapshot());
-  assert.match(output, /Snapshot at 2026-12-23T15:57:39\.704Z, schema 9/);
+  assert.match(output, /Snapshot at 2026-12-23T15:57:39\.704Z, schema 10/);
   assert.match(output, /Exits by source/);
   assert.match(output, /tuxler\s+1\s+1\s+1\s+185\.5 s\s+36/);
   assert.match(output, /p2p-residential\s+2\s+0\s+2\s+no samples\s+0/);

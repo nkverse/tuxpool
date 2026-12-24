@@ -21,6 +21,240 @@
     "id": "lease-1",
     "reason": "dead"
   },
+  "snapshot": {
+    "type": "snapshot",
+    "snapshot": {
+      "version": 1,
+      "schema": 10,
+      "now": 1760000000000,
+      "exits": [
+        {
+          "ip": "203.0.113.50",
+          "port": 41001,
+          "country": "United States",
+          "city": "Ashburn",
+          "slot": "slot-1",
+          "source": "vpngate",
+          "protocol": "socks5",
+          "host": "public-vpn-1.opengw.net",
+          "bucket": "198.51.100.9",
+          "live": true,
+          "firstSeen": 1759999000000,
+          "lastSeen": 1760000000000
+        }
+      ],
+      "slots": [
+        {
+          "slot": "slot-1",
+          "auto": false,
+          "retiring": false,
+          "autoSpawnDecision": {
+            "reason": "auto-spawn-capacity",
+            "desiredAutoSlots": 1,
+            "liveAutoSlots": 1,
+            "declaredSlots": 1,
+            "onlineUsNodes": 32,
+            "maxTotalSlots": 8,
+            "tunnelCap": 32
+          },
+          "desired": "running",
+          "bucket": "198.51.100.9",
+          "egressProxyKey": "vpngate:egress.opengw.net",
+          "country": "DE",
+          "connected": true,
+          "leasable": 4,
+          "uniqueIps": 4,
+          "changesSpent": 11,
+          "allowance": 6,
+          "runId": "run-123",
+          "gateway": {
+            "host": "gw.tuxpool.test",
+            "port": 1080
+          },
+          "gatewayReason": null,
+          "holdUntil": 1760003600000,
+          "tunnelHealth": {
+            "egressNode": "vpngate:egress.opengw.net",
+            "activeUsExitTunnels": 2,
+            "lastRefreshAt": 1759999900000,
+            "onlineUsNodes": 32,
+            "stale": false
+          },
+          "connectedAt": 1759999000000,
+          "lastSeen": 1760000000000,
+          "runtime": "holding",
+          "runtimeLabel": "holding",
+          "runtimeTone": "success",
+          "runtimeSince": 1759999100000,
+          "runtimeDeadlineMs": 1800000,
+          "runtimeDeadlineAt": 1760003600000,
+          "actions": [
+            {
+              "action": "start",
+              "enabled": false,
+              "label": "Start",
+              "reason": "slot is already running"
+            },
+            {
+              "action": "stop",
+              "enabled": true,
+              "label": "Stop",
+              "reason": null
+            },
+            {
+              "action": "drain",
+              "enabled": true,
+              "label": "Drain",
+              "reason": null
+            },
+            {
+              "action": "rotate",
+              "enabled": true,
+              "label": "Rotate",
+              "reason": null
+            }
+          ]
+        },
+        {
+          "slot": "auto-0",
+          "auto": true,
+          "retiring": false,
+          "autoSpawnDecision": {
+            "reason": "auto-spawn-capacity",
+            "desiredAutoSlots": 1,
+            "liveAutoSlots": 1,
+            "declaredSlots": 1,
+            "onlineUsNodes": 32,
+            "maxTotalSlots": 8,
+            "tunnelCap": 32
+          },
+          "desired": "running",
+          "bucket": "198.51.100.10",
+          "egressProxyKey": null,
+          "country": "US",
+          "connected": true,
+          "leasable": 0,
+          "uniqueIps": 0,
+          "changesSpent": 0,
+          "allowance": 50,
+          "runId": "run-auto-1",
+          "gateway": {
+            "host": "gw.tuxpool.test",
+            "port": 1081
+          },
+          "gatewayReason": null,
+          "holdUntil": 1760003600000,
+          "tunnelHealth": {
+            "egressNode": null,
+            "activeUsExitTunnels": 0,
+            "lastRefreshAt": null,
+            "onlineUsNodes": 0,
+            "stale": true
+          },
+          "connectedAt": 1759999200000,
+          "lastSeen": 1760000000000,
+          "runtime": "holding",
+          "runtimeLabel": "holding",
+          "runtimeTone": "success",
+          "runtimeSince": 1759999200000,
+          "runtimeDeadlineMs": 1800000,
+          "runtimeDeadlineAt": 1760003600000,
+          "actions": [
+            {
+              "action": "start",
+              "enabled": false,
+              "label": "Start",
+              "reason": "slot is already running"
+            },
+            {
+              "action": "stop",
+              "enabled": true,
+              "label": "Stop",
+              "reason": null
+            },
+            {
+              "action": "drain",
+              "enabled": true,
+              "label": "Drain",
+              "reason": null
+            },
+            {
+              "action": "rotate",
+              "enabled": true,
+              "label": "Rotate",
+              "reason": null
+            }
+          ]
+        }
+      ],
+      "leases": [],
+      "counts": {
+        "exits": 1,
+        "uniqueIps": 1,
+        "leasable": 1,
+        "demand": 0,
+        "slots": 2,
+        "connectedSlots": 2,
+        "leased": 0,
+        "leaseErrors": 0,
+        "duplicatesRemoved": 0,
+        "leasesIssued": 0,
+        "leasesExpiredWhileHeld": 0,
+        "leasesEndedByDemandReduction": 0,
+        "leasesEndedByLoss": 0,
+        "leasesReleased": 0
+      },
+      "commands": [],
+      "config": {
+        "slots": ["slot-1"],
+        "defaults": {
+          "country": "DE",
+          "roots": 10,
+          "branch": 2,
+          "holdMinutes": 30,
+          "maxCycles": 500,
+          "autoSpawnEnabled": true,
+          "maxTotalSlots": 8,
+          "vpnTunnelCap": 32,
+          "runnerMinutesCeilingMinutes": 720,
+          "runnerMinutesReserveMinutes": 55,
+          "refillBudget": 10,
+          "allowPartiallySpentBucket": false,
+          "demandDrivenGrowth": false,
+          "branchFloor": 0
+        },
+        "proxies": {
+          "knownGoodTtlMs": 86400000,
+          "hardCooldownMs": 86400000,
+          "softCooldownMs": 3600000,
+          "runnerFailureCooldownMs": 86400000,
+          "retentionMs": 604800000,
+          "maxRecords": 500
+        },
+        "updatedAt": 1759999000000
+      },
+      "effectiveDefaults": {
+        "autoSpawnEnabled": { "value": true, "source": "config" },
+        "maxTotalSlots": { "value": 8, "source": "config" },
+        "vpnTunnelCap": { "value": 32, "source": "config" }
+      },
+      "proxyHealth": {
+        "counts": {
+          "knownGood": 0,
+          "cooling": 0,
+          "untested": 0
+        },
+        "total": 0,
+        "records": [],
+        "bySource": {
+          "tuxler": { "live": 0, "averageLifetimeMs": null, "lifetimeSamples": 0 },
+          "p2p-residential": { "live": 0, "averageLifetimeMs": null, "lifetimeSamples": 0 },
+          "vpngate": { "live": 1, "averageLifetimeMs": 45000, "lifetimeSamples": 1 }
+        }
+      },
+      "repo": "owner/repo"
+    }
+  },
   "demand": {
     "type": "demand",
     "parallel": 3,

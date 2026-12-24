@@ -7,7 +7,7 @@ import { computeTotals } from "./totals.ts";
 function snapshot(over: Partial<PoolSnapshot> = {}): PoolSnapshot {
   return {
     version: 1,
-    schema: 9,
+    schema: 10,
     now: 1_700_000_000_000,
     exits: [],
     slots: [],

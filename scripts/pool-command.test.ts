@@ -40,6 +40,16 @@ test("parseCommandArgs accepts each action with its valid arguments", () => {
     kind: "run",
     command: { action: "rotate", slot: "slot-0" },
   });
+  for (const action of ["start", "stop", "drain", "rotate"]) {
+    assert.deepEqual(parseCommandArgs([action, "auto-0"]), {
+      kind: "run",
+      command: { action, slot: "auto-0" },
+    });
+    assert.deepEqual(parseCommandArgs([action, "auto-12"]), {
+      kind: "run",
+      command: { action, slot: "auto-12" },
+    });
+  }
 });
 
 test("parseCommandArgs returns help for --help and -h", () => {
@@ -57,7 +67,19 @@ test("parseCommandArgs rejects bad action, slot, arg counts and values", () => {
   assert.match(error([]), /missing action and slot/);
   assert.match(error(["restart", "slot-0"]), /unknown action/);
   assert.match(error(["start"]), /slot is required/);
-  for (const bad of ["Slot-0", "slot-", "slot_0", "slot 0", "edge-slot-0", `slot-${"a".repeat(25)}`]) {
+  for (const bad of [
+    "Slot-0",
+    "slot-",
+    "slot_0",
+    "slot 0",
+    "edge-slot-0",
+    `slot-${"a".repeat(25)}`,
+    "auto-",
+    "auto-01",
+    "auto--1",
+    "auto-x",
+    "Auto-0",
+  ]) {
     assert.match(error(["stop", bad]), /invalid slot name/);
   }
   assert.match(error(["stop", "slot-0", "US"]), /stop takes no arg/);
