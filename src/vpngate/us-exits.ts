@@ -9,7 +9,9 @@
  * held open by the caller for the Slot Gateway to dial; this module never
  * registers an Exit itself, so qualification stays ahead of registration.
  */
+import { exitIdentity, parseExitIdentity, vpngateExitIdentity } from "@tuxpool/protocol";
 import type { ExitFillQualified } from "../tuxler/exit-fill.ts";
+import { oneLine } from "../oneline.ts";
 import type { SweepVerdict } from "../tuxler/sweep.ts";
 import type { AsnClass } from "../tuxler/validate.ts";
 import { vpnGateSweepCandidate, type VpnGateListClient } from "./egress-selection.ts";
@@ -19,6 +21,7 @@ import type {
   VpnTunnel,
   VpnTunnelAcquireResult,
   VpnTunnelHealth,
+  VpnTunnelSupervisorStatus,
 } from "./tunnel-supervisor.ts";
 
 /** Named outcomes of one VPN Gate US exit attempt. */
@@ -69,6 +72,7 @@ export interface VpnGateExitSupervisor {
   acquireUsExit(node: VpnGateNode): Promise<VpnTunnelAcquireResult>;
   release(target: string | VpnTunnel): Promise<boolean>;
   cleanup?(): Promise<void>;
+  status?(): VpnTunnelSupervisorStatus;
   addTunnelDownListener?(
     listener: (health: VpnTunnelHealth, detail: string) => void,
   ): () => void;
@@ -121,10 +125,6 @@ export interface VpnGateUsExitPassOutcome {
   qualified: number;
   rejected: number;
   skipReason?: string;
-}
-
-function oneLine(text: string): string {
-  return text.replace(/\s+/g, " ").trim().slice(0, 240);
 }
 
 async function releaseTunnel(
@@ -208,18 +208,30 @@ export async function runVpnGateUsExitPass(
       );
     }
   }
-  const egress = options.activeEgressIdentity?.trim().toLowerCase() ?? null;
+  const canonicalHostKey = (raw: string): string | null => {
+    const identity = raw.trim();
+    if (identity === "") return null;
+    const parsed = parseExitIdentity(identity);
+    if (parsed !== null && parsed.source === "vpngate") return parsed.host.toLowerCase();
+    return identity.toLowerCase();
+  };
+  const egress = (() => {
+    const raw = options.activeEgressIdentity;
+    if (raw === undefined || raw === null) return null;
+    const key = raw.trim();
+    if (key === "") return null;
+    return canonicalHostKey(key);
+  })();
   const excluded = new Set(
     [...(options.excludedIdentities?.() ?? [])].flatMap((raw) => {
-      const key = raw.trim().toLowerCase();
-      if (key === "") return [];
-      return key.startsWith("vpngate:") ? [key.slice("vpngate:".length)] : [key];
+      const host = canonicalHostKey(raw);
+      return host === null ? [] : [host];
     }),
   );
   const isEgressNode = (node: VpnGateNode): boolean => {
     if (egress === null) return false;
     const host = node.hostname.trim().toLowerCase();
-    return egress === `vpngate:${host}` || egress === host;
+    return egress === host;
   };
   const eligible = ranked.filter((node) => {
     const host = node.hostname.trim().toLowerCase();
@@ -246,7 +258,15 @@ export async function runVpnGateUsExitPass(
       return outcome;
     }
     const node = eligible[index]!;
-    const identity = `vpngate:${node.hostname}`;
+    const identity =
+      vpngateExitIdentity(node.hostname) ??
+      exitIdentity({
+        ip: "",
+        port: 0,
+        source: "vpngate",
+        protocol: "socks5",
+        host: node.hostname,
+      });
 
     let acquired: VpnTunnelAcquireResult;
     try {

@@ -182,7 +182,6 @@ export interface AutoSeedEvaluation {
  */
 export function evaluateAutoSeed(
   facts: readonly AutoSeedSlotFact[],
-  _now: number,
 ): AutoSeedEvaluation {
   const declared = facts.filter((fact) => fact.declared);
   const running = declared.filter((fact) => fact.desiredRunning);

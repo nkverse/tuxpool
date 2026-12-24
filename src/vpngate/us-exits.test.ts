@@ -635,6 +635,71 @@ test("VPN Gate US candidates are attempted before P2P memory and sweep feeds whi
   assert.equal(memory.verdicts[0]?.verdict, "unbanned");
 });
 
+test("a timing-out VPN Gate phase does not suppress P2P memory or sweep feed contribution", async () => {
+  const vpngateNode = node({ hostname: "us-slow.vpngate.net" });
+  const supervisor = fakeSupervisor({ capacity: 4 });
+  const memory = poolClient([candidateRecord("socks5", 91)]);
+  const feeds: SweepFeed[] = [{ name: "stormsia", url: "https://stormsia.example/list.txt" }];
+  const qualified: ExitFillQualified[] = [];
+  const logs: string[] = [];
+  const outcome = await runExitFillPass({
+    client: memory.client,
+    egressProxyKey: null,
+    echo: async ({ candidate, signal }) => {
+      if (candidate?.source === "vpngate") {
+        await new Promise<never>((_, reject) => {
+          if (signal?.aborted === true) {
+            reject(new Error("aborted"));
+            return;
+          }
+          signal?.addEventListener("abort", () => reject(new Error("aborted")), {
+            once: true,
+          });
+        });
+      }
+      return {
+        kind: "ok",
+        ip: candidate?.proxy.host === "192.0.2.91" ? "198.51.100.61" : "198.51.100.62",
+        country: "US",
+      };
+    },
+    lookup: lookupUsConsumer,
+    ownIps: new Set([OWN_IP]),
+    heldTuxlerIps: () => new Set(),
+    heldExitIps: () => new Set(),
+    heldProxyKeys: () => new Set(),
+    feeds,
+    feedFetch: (async () => new Response("socks5://192.0.2.90:1090\n", { status: 200 })) as typeof fetch,
+    endpoint: parseProbeEndpoint("http://127.0.0.1/"),
+    timeoutMs: 200,
+    timeBoxMs: 60,
+    signal: new AbortController().signal,
+    log: (line) => logs.push(line),
+    onQualified: async (result) => {
+      qualified.push(result);
+      return true;
+    },
+    vpnGate: {
+      provider: providerFor(listResult([vpngateNode])),
+      supervisor: supervisor.supervisor,
+      activeEgressIdentity: null,
+    },
+  });
+
+  assert.equal(outcome.status, "time-box");
+  assert.equal(outcome.qualified, 2, "P2P memory and sweep feed still contribute");
+  assert.deepEqual(
+    qualified.map((entry) => entry.candidate.source ?? "unknown"),
+    ["stormsia", "stormsia"],
+    "both P2P contributions are kept while VPN Gate timed out",
+  );
+  assert.equal(qualified.some((entry) => entry.vpnGate !== undefined), false);
+  assert.equal(
+    logs.some((line) => line.includes("vpngate phase hit its time box")),
+    true,
+  );
+});
+
 test("a supervisor skip falls back to P2P memory without failing the pass", async () => {
   const supervisor = fakeSupervisor({
     outcomes: {

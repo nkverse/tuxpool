@@ -21,11 +21,14 @@ import {
   type SweepFeed,
 } from "../tuxler/sweep.ts";
 import { formatProxyKey, formatProxyLabel, type ProxyConfig } from "../tuxler/proxy.ts";
+import { exitIdentity, exitProxyKey } from "@tuxpool/protocol";
+import { oneLine } from "../oneline.ts";
 import { rankUsVpnGateNodes, rankVpnGateNodes, type VpnGateListResult, type VpnGateNode } from "./provider.ts";
 import type {
   VpnTunnel,
   VpnTunnelAcquireResult,
   VpnTunnelHealth,
+  VpnTunnelSupervisorStatus,
 } from "./tunnel-supervisor.ts";
 
 /** The slice of the VPN Gate provider client egress selection needs. */
@@ -36,8 +39,11 @@ export interface VpnGateListClient {
 /** The slice of the Slot tunnel supervisor egress selection needs. */
 export interface EgressTunnelSupervisor {
   acquireEgress(node: VpnGateNode): Promise<VpnTunnelAcquireResult>;
+  /** Shared supervisor surface so the runner can reuse one supervisor for exits. */
+  acquireUsExit(node: VpnGateNode): Promise<VpnTunnelAcquireResult>;
   release(target: string | VpnTunnel): Promise<boolean>;
   cleanup(): Promise<void>;
+  status?(): VpnTunnelSupervisorStatus;
   addTunnelDownListener?(
     listener: (health: VpnTunnelHealth, detail: string) => void,
   ): () => void;
@@ -135,6 +141,8 @@ export interface SelectRunnerEgressInput {
   log: (line: string) => void;
   vpnGate?: VpnGateEgressOptions | null;
   sweep?: SweepEgressSelector | null;
+  /** Observes the cycle-start list fetch so inventory and exit-fill can reuse it. */
+  onList?: (list: VpnGateListResult) => Promise<void> | void;
 }
 
 /** Resolve a configured or default runner direct egress IP. */
@@ -164,7 +172,9 @@ export function vpnGateSweepCandidate(node: VpnGateNode, tunnel: VpnTunnel): Swe
   return {
     proxy,
     // The credential-free node identity, never the local loopback tunnel port.
-    url: `vpngate:${node.hostname}`,
+    url:
+      exitProxyKey({ source: "vpngate", protocol: "socks5", host: node.hostname, port: 0 }) ??
+      exitIdentity({ ip: "", port: 0, source: "vpngate", protocol: "socks5", host: node.hostname }),
     proxyUrl: formatProxyLabel(proxy),
     protocol: "socks5",
     country: node.country,
@@ -175,10 +185,6 @@ export function vpnGateSweepCandidate(node: VpnGateNode, tunnel: VpnTunnel): Swe
     asnClass: "unclassifiable",
     source: "vpngate",
   };
-}
-
-function oneLine(text: string): string {
-  return text.replace(/\s+/g, " ").trim().slice(0, 240);
 }
 
 /**
@@ -202,6 +208,17 @@ export async function selectRunnerEgress(
       fallbackReason = `fetch-failed: ${error instanceof Error ? error.message : String(error)}`;
       input.log(`egress: vpngate list fetch failed (${oneLine(fallbackReason)})`);
     }
+    if (list !== null && input.onList !== undefined) {
+      try {
+        await input.onList(list);
+      } catch (error) {
+        input.log(
+          `egress: vpngate list observer failed (${oneLine(
+            error instanceof Error ? error.message : String(error),
+          )})`,
+        );
+      }
+    }
     if (list !== null) {
       if (list.error !== null || list.outcome !== "fresh") {
         fallbackReason =
@@ -214,7 +231,13 @@ export async function selectRunnerEgress(
         fallbackReason = "no-passing-candidate";
         const ordered = orderVpnGateEgressNodes(list.nodes);
         for (const node of ordered) {
-          const identity = `vpngate:${node.hostname}`;
+          const identity = exitIdentity({
+            ip: "",
+            port: 0,
+            source: "vpngate",
+            protocol: "socks5",
+            host: node.hostname,
+          });
           if (input.excludeKeys.has(identity)) {
             rejections.push({
               identity,

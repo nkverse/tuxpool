@@ -354,6 +354,35 @@ function validateSnapshotSchema10(snapshot: Record<string, unknown>): void {
     if (typeof health.stale !== "boolean") {
       fail(label, `slots[${index}].tunnelHealth.stale is not a boolean`);
     }
+    if (
+      typeof health.cap !== "number" ||
+      !Number.isInteger(health.cap) ||
+      health.cap < 2 ||
+      health.cap > 64
+    ) {
+      fail(label, `slots[${index}].tunnelHealth.cap is not an integer between 2 and 64`);
+    }
+    if (!isNonNegativeNumber(health.usExitCapacity)) {
+      fail(label, `slots[${index}].tunnelHealth.usExitCapacity is not a non-negative number`);
+    }
+    if (health.status !== null) {
+      if (!isRecord(health.status)) {
+        fail(label, `slots[${index}].tunnelHealth.status is not an object or null`);
+      } else if (
+        !isNonNegativeNumber(health.status.active) ||
+        !isNonNegativeNumber(health.status.usExits) ||
+        typeof health.status.stopped !== "boolean" ||
+        !isRecord(health.status.cleanup)
+      ) {
+        fail(label, `slots[${index}].tunnelHealth.status is malformed`);
+      }
+    }
+    if (health.skip !== null && !isRecord(health.skip)) {
+      fail(label, `slots[${index}].tunnelHealth.skip is not an object or null`);
+    }
+    if (health.lastFailure !== null && !isRecord(health.lastFailure)) {
+      fail(label, `slots[${index}].tunnelHealth.lastFailure is not an object or null`);
+    }
   }
 }
 

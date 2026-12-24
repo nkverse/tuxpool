@@ -113,6 +113,9 @@ function supervisorHarness(
     released,
     cleanupCalls: 0,
     supervisor: {
+      async acquireUsExit(nodeValue) {
+        return { status: "refused", reason: "invalid-node", detail: `no exit tunnel for ${nodeValue.hostname}` };
+      },
       async acquireEgress(nodeValue) {
         acquired.push(nodeValue.hostname);
         return outcome(nodeValue);

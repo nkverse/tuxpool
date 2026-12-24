@@ -34,6 +34,7 @@ import {
   VPN_TUNNEL_CAP_MAX,
   VPN_TUNNEL_CAP_MIN,
   exitProxyKey,
+  parseExitIdentity,
 } from "@tuxpool/protocol";
 
 import type { TunnelSpawn } from "../tunnel.ts";
@@ -135,6 +136,12 @@ interface VpnTunnelStatusEntry extends VpnTunnelHealth {
   active: boolean;
 }
 
+export interface VpnTunnelCleanupState {
+  state: "idle" | "running" | "done" | "failed";
+  at: number | null;
+  detail: string | null;
+}
+
 export interface VpnTunnelSupervisorStatus {
   cap: number;
   /** Number of tunnel slots permanently reserved for VPN Gate egress. */
@@ -154,6 +161,8 @@ export interface VpnTunnelSupervisorStatus {
     at: number;
   } | null;
   stopped: boolean;
+  /** Last cleanup or release result observed by the supervisor. */
+  cleanup: VpnTunnelCleanupState;
 }
 
 export interface VpnTunnelHostForwarder {
@@ -208,6 +217,12 @@ export interface VpnTunnelSupervisorOptions {
   syncCommand?: VpnTunnelSyncCommand;
   /** Observes a formerly ready tunnel whose OpenVPN or microsocks child died. */
   onTunnelDown?: (health: VpnTunnelHealth, detail: string) => void;
+  /**
+   * The runner's direct public egress IP (or a resolver for it). Readiness
+   * rejects a response that comes back on this address so a host-route leak is
+   * never accepted as a tunnel that exits through the node.
+   */
+  directEgressIp?: string | (() => string | Promise<string>);
 }
 
 interface CommandResult {
@@ -482,6 +497,12 @@ export class VpnTunnelSupervisor {
   private environmentPromise: Promise<EnvironmentOutcome> | null = null;
   private skip: { reason: VpnTunnelSkipReason; detail: string } | null = null;
   private lastFailure: VpnTunnelSupervisorStatus["lastFailure"] = null;
+  private cleanupState: VpnTunnelCleanupState = { state: "idle", at: null, detail: null };
+  private readonly directEgressOption:
+    | string
+    | (() => string | Promise<string>)
+    | undefined;
+  private directEgressPromise: Promise<string | null> | null = null;
   private hostInterface: string | null = null;
   private forwardingEnabled = false;
   private stopped = false;
@@ -518,6 +539,7 @@ export class VpnTunnelSupervisor {
       ((command, args) => {
         nodeSpawnSync(command, args, { stdio: "ignore" });
       });
+    this.directEgressOption = options.directEgressIp;
     this.onSignalExit =
       options.onSignalExit ??
       ((signal) => {
@@ -734,6 +756,7 @@ export class VpnTunnelSupervisor {
       skip: this.skip === null ? null : { ...this.skip },
       lastFailure: this.lastFailure === null ? null : { ...this.lastFailure },
       stopped: this.stopped,
+      cleanup: { ...this.cleanupState },
     };
   }
 
@@ -746,9 +769,15 @@ export class VpnTunnelSupervisor {
     }
     this.stopped = true;
     this.detachLifecycle();
+    this.cleanupState = { state: "running", at: null, detail: null };
     const records = [...this.records.values()];
     await Promise.all(records.map((record) => this.stopResources(record, "stopped")));
     this.records.clear();
+    this.cleanupState = {
+      state: "done",
+      at: this.now(),
+      detail: `stopped ${records.length} tunnel(s)`,
+    };
   }
 
   /** Alias for cycle-end cleanup. */
@@ -763,7 +792,8 @@ export class VpnTunnelSupervisor {
     }
     const raw = target.trim();
     if (raw === "") return null;
-    const hostname = raw.startsWith("vpngate:") ? raw.slice("vpngate:".length) : raw;
+    const parsed = parseExitIdentity(raw);
+    const hostname = parsed !== null && parsed.source === "vpngate" ? parsed.host : raw;
     const key = hostname.toLowerCase();
     return key === "" ? null : key;
   }
@@ -820,12 +850,11 @@ export class VpnTunnelSupervisor {
   private cleanupSync(): void {
     this.stopped = true;
     this.detachLifecycle();
+    let count = 0;
     for (const record of this.records.values()) {
-      const resources = record.resources;
-      record.state = "stopped";
-      record.endpoint = null;
-      resources.cleaning = true;
-      for (const running of [resources.openvpn, resources.microsocks]) {
+      const plan = this.takeTeardownPlan(record, "stopped");
+      count += 1;
+      for (const running of [plan.openvpn, plan.microsocks]) {
         if (running === null) continue;
         try {
           if (running.exitInfo === null) running.child.kill("SIGKILL");
@@ -834,43 +863,89 @@ export class VpnTunnelSupervisor {
         }
       }
       try {
-        resources.forwarder?.closeSync?.();
+        plan.forwarder?.closeSync?.();
       } catch {
         // Best effort on process exit.
       }
-      for (const rule of [...resources.iptablesRules].reverse()) {
+      for (const rule of plan.rules) {
         try {
           this.syncCommand("sudo", ["-n", "iptables", ...deleteRuleArgs(rule)]);
         } catch {
           // Best effort on process exit.
         }
       }
-      if (resources.dnsDir !== null) {
+      if (plan.dnsDir !== null) {
         try {
-          this.syncCommand("sudo", ["-n", "rm", "-rf", resources.dnsDir]);
+          this.syncCommand("sudo", ["-n", "rm", "-rf", plan.dnsDir]);
         } catch {
           // Best effort on process exit.
         }
       }
-      if (resources.tempDir !== null) {
+      if (plan.tempDir !== null) {
         try {
-          fsSync.rmSync(resources.tempDir, { recursive: true, force: true });
+          fsSync.rmSync(plan.tempDir, { recursive: true, force: true });
         } catch {
           // Best effort on process exit.
         }
       }
-      if (resources.createdNamespace && resources.namespace !== null) {
+      if (plan.namespace !== null) {
         try {
-          this.syncCommand("sudo", ["-n", "ip", "netns", "del", resources.namespace]);
+          this.syncCommand("sudo", ["-n", "ip", "netns", "del", plan.namespace]);
         } catch {
           // Best effort on process exit.
         }
       }
-      if (resources.addressIndex !== null) {
-        this.usedAddresses.delete(resources.addressIndex);
+      if (plan.addressIndex !== null) {
+        this.usedAddresses.delete(plan.addressIndex);
       }
     }
     this.records.clear();
+    this.cleanupState = {
+      state: "done",
+      at: this.now(),
+      detail: `stopped ${count} tunnel(s)`,
+    };
+  }
+
+  /** Atomically take one record's resources for either teardown path. */
+  private takeTeardownPlan(
+    record: TunnelRecord,
+    finalState: VpnTunnelState,
+  ): {
+    openvpn: RunningChild | null;
+    microsocks: RunningChild | null;
+    forwarder: VpnTunnelHostForwarder | null;
+    rules: string[][];
+    namespace: string | null;
+    hostVeth: string | null;
+    dnsDir: string | null;
+    tempDir: string | null;
+    addressIndex: number | null;
+  } {
+    record.state = finalState;
+    record.endpoint = null;
+    const resources = record.resources;
+    resources.cleaning = true;
+    const plan = {
+      openvpn: resources.openvpn,
+      microsocks: resources.microsocks,
+      forwarder: resources.forwarder,
+      rules: [...resources.iptablesRules].reverse(),
+      namespace: resources.createdNamespace ? resources.namespace : null,
+      hostVeth: resources.hostVeth,
+      dnsDir: resources.dnsDir,
+      tempDir: resources.tempDir,
+      addressIndex: resources.addressIndex,
+    };
+    resources.openvpn = null;
+    resources.microsocks = null;
+    resources.forwarder = null;
+    resources.iptablesRules = [];
+    resources.createdNamespace = false;
+    resources.dnsDir = null;
+    resources.tempDir = null;
+    resources.addressIndex = null;
+    return plan;
   }
 
   private ensureEnvironment(): Promise<EnvironmentOutcome> {
@@ -1563,10 +1638,16 @@ export class VpnTunnelSupervisor {
         );
       }
       try {
-        await this.probeReadiness(
+        const observed = await this.probeReadiness(
           endpoint,
           Math.max(1, Math.min(this.readinessAttemptTimeoutMs, remaining)),
         );
+        const direct = await this.readDirectEgressIp();
+        if (direct !== null && observed === direct) {
+          throw new Error(
+            `the readiness response exited on the runner's direct egress IP ${observed}`,
+          );
+        }
         if (record.childExit !== null) continue;
         return;
       } catch (error) {
@@ -1579,10 +1660,30 @@ export class VpnTunnelSupervisor {
     }
   }
 
+  private readDirectEgressIp(): Promise<string | null> {
+    if (this.directEgressOption === undefined) return Promise.resolve(null);
+    if (this.directEgressPromise === null) {
+      const option = this.directEgressOption;
+      this.directEgressPromise = (async () => {
+        try {
+          const raw = typeof option === "function" ? await option() : option;
+          const trimmed = typeof raw === "string" ? raw.trim() : "";
+          return trimmed === "" ? null : trimmed;
+        } catch (error) {
+          this.log(
+            `vpngate: direct egress IP unavailable for readiness check (${clampDetail(messageOf(error))})`,
+          );
+          return null;
+        }
+      })();
+    }
+    return this.directEgressPromise;
+  }
+
   private async probeReadiness(
     endpoint: VpnTunnelEndpoint,
     timeoutMs: number,
-  ): Promise<void> {
+  ): Promise<string> {
     // Resolve the echo hostname on the host before handing an IP to microsocks:
     // the namespace resolver is new and may still be waiting for the tunnel,
     // while the readiness check only needs to prove the tunnel's egress IP.
@@ -1596,7 +1697,7 @@ export class VpnTunnelSupervisor {
       { host: targetHost, port: this.readinessTarget.port },
       timeoutMs,
     );
-    await new Promise<void>((resolve, reject) => {
+    return new Promise<string>((resolve, reject) => {
       let settled = false;
       let timer: NodeJS.Timeout | null = null;
       let raw = "";
@@ -1607,12 +1708,12 @@ export class VpnTunnelSupervisor {
         socket.off("end", onEnd);
         socket.off("close", onClose);
       };
-      const succeed = (): void => {
+      const succeed = (observed: string): void => {
         if (settled) return;
         settled = true;
         cleanup();
         socket.destroy();
-        resolve();
+        resolve(observed);
       };
       const fail = (error: Error): void => {
         if (settled) return;
@@ -1633,7 +1734,7 @@ export class VpnTunnelSupervisor {
             ? body.trim()
             : null;
         if (observed === null) return;
-        succeed();
+        succeed(observed);
       };
       const onError = (error: Error): void => fail(error);
       const onEnd = (): void => fail(new Error("the readiness target closed without a response"));
@@ -1655,47 +1756,33 @@ export class VpnTunnelSupervisor {
 
   private stopResources(record: TunnelRecord, finalState: VpnTunnelState): Promise<void> {
     if (record.cleanupPromise !== null) return record.cleanupPromise;
-    record.state = finalState;
-    record.endpoint = null;
     const resources = record.resources;
     resources.cleaning = true;
     const run = async (): Promise<void> => {
-      const openvpn = resources.openvpn;
-      const microsocks = resources.microsocks;
-      resources.openvpn = null;
-      resources.microsocks = null;
-      if (openvpn !== null) {
+      const plan = this.takeTeardownPlan(record, finalState);
+      for (const [label, running] of [
+        ["openvpn", plan.openvpn],
+        ["microsocks", plan.microsocks],
+      ] as const) {
+        if (running === null) continue;
         try {
-          await stopRunningChild(openvpn, this.stopTimeoutMs);
+          await stopRunningChild(running, this.stopTimeoutMs);
         } catch (error) {
           this.log(
-            `vpngate: stopping openvpn for ${record.identity} failed (${clampDetail(messageOf(error))})`,
+            `vpngate: stopping ${label} for ${record.identity} failed (${clampDetail(messageOf(error))})`,
           );
         }
       }
-      if (microsocks !== null) {
+      if (plan.forwarder !== null) {
         try {
-          await stopRunningChild(microsocks, this.stopTimeoutMs);
-        } catch (error) {
-          this.log(
-            `vpngate: stopping microsocks for ${record.identity} failed (${clampDetail(messageOf(error))})`,
-          );
-        }
-      }
-      const forwarder = resources.forwarder;
-      resources.forwarder = null;
-      if (forwarder !== null) {
-        try {
-          await forwarder.close();
+          await plan.forwarder.close();
         } catch (error) {
           this.log(
             `vpngate: closing the host endpoint for ${record.identity} failed (${clampDetail(messageOf(error))})`,
           );
         }
       }
-      const rules = resources.iptablesRules;
-      resources.iptablesRules = [];
-      for (const rule of [...rules].reverse()) {
+      for (const rule of plan.rules) {
         const result = await this.runCommand("sudo", [
           "-n",
           "iptables",
@@ -1707,54 +1794,53 @@ export class VpnTunnelSupervisor {
           );
         }
       }
-      if (resources.createdNamespace && resources.namespace !== null) {
-        resources.createdNamespace = false;
+      if (plan.namespace !== null) {
         const result = await this.runCommand("sudo", [
           "-n",
           "ip",
           "netns",
           "del",
-          resources.namespace,
+          plan.namespace,
         ]);
         if (!result.ok) {
           this.log(
-            `vpngate: deleting namespace ${resources.namespace} failed (${describeFailure(result)})`,
+            `vpngate: deleting namespace ${plan.namespace} failed (${describeFailure(result)})`,
           );
-          if (resources.hostVeth !== null) {
-            await this.runCommand("sudo", ["-n", "ip", "link", "del", resources.hostVeth]);
+          if (plan.hostVeth !== null) {
+            await this.runCommand("sudo", ["-n", "ip", "link", "del", plan.hostVeth]);
           }
         }
       }
-      if (resources.dnsDir !== null) {
-        const dnsDir = resources.dnsDir;
-        resources.dnsDir = null;
-        const result = await this.runCommand("sudo", ["-n", "rm", "-rf", dnsDir]);
+      if (plan.dnsDir !== null) {
+        const result = await this.runCommand("sudo", ["-n", "rm", "-rf", plan.dnsDir]);
         if (!result.ok) {
           this.log(
-            `vpngate: removing namespace DNS directory ${dnsDir} failed (${describeFailure(result)})`,
+            `vpngate: removing namespace DNS directory ${plan.dnsDir} failed (${describeFailure(result)})`,
           );
         }
       }
-      if (resources.tempDir !== null) {
-        const tempDir = resources.tempDir;
-        resources.tempDir = null;
+      if (plan.tempDir !== null) {
         try {
-          await fs.rm(tempDir, { recursive: true, force: true });
+          await fs.rm(plan.tempDir, { recursive: true, force: true });
         } catch (error) {
           this.log(
             `vpngate: removing temp config for ${record.identity} failed (${clampDetail(messageOf(error))})`,
           );
         }
       }
-      if (resources.addressIndex !== null) {
-        this.usedAddresses.delete(resources.addressIndex);
-        resources.addressIndex = null;
+      if (plan.addressIndex !== null) {
+        this.usedAddresses.delete(plan.addressIndex);
       }
+      this.cleanupState = {
+        state: "done",
+        at: this.now(),
+        detail: `cleaned ${record.identity} (${finalState})`,
+      };
     };
     record.cleanupPromise = run().catch((error: unknown) => {
-      this.log(
-        `vpngate: cleanup for ${record.identity} failed (${clampDetail(messageOf(error))})`,
-      );
+      const detail = `cleanup for ${record.identity} failed (${clampDetail(messageOf(error))})`;
+      this.cleanupState = { state: "failed", at: this.now(), detail };
+      this.log(`vpngate: ${detail}`);
     });
     return record.cleanupPromise;
   }

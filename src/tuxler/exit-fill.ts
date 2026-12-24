@@ -12,7 +12,9 @@
  */
 import net from "node:net";
 
+import { exitIdentity, isValidProxyPort } from "@tuxpool/protocol";
 import type { ExitRecord, ProxyCandidateRecord } from "../pool/protocol.ts";
+import { oneLine } from "../oneline.ts";
 import type { ProbeEndpoint, ProbeResult } from "../tree.ts";
 import {
   ECHO_DEFAULT_URL,
@@ -156,10 +158,6 @@ export interface ExitFillPassOptions {
   signal: AbortSignal;
   onQualified: (qualified: ExitFillQualified) => Promise<boolean> | boolean;
   log?: (line: string) => void;
-}
-
-function oneLine(text: string): string {
-  return text.replace(/\s+/g, " ").trim().slice(0, 240);
 }
 
 /** Remove any proxy credential text from an error or detail before it is logged. */
@@ -346,25 +344,56 @@ interface Accepted extends ExitFillQualified {
   ok: true;
 }
 
-function rejected(verdict: SweepVerdict, detail: string): Rejected {
-  return { ok: false, verdict, detail, asnOrg: null, asnClass: null };
-}
+type QualificationFailureCode =
+  | "protocol"
+  | "address"
+  | "echo-error"
+  | "echo-not-ok"
+  | "echo-invalid-ip"
+  | "echo-non-us"
+  | "own-ip"
+  | "held-tuxler-ip"
+  | "held-exit-ip"
+  | "registry-error"
+  | "registry-hosted"
+  | "registry-not-us"
+  | "registry-unclassifiable"
+  | "asn-not-consumer";
 
-async function qualifyCandidate(
+type QualificationCoreResult =
+  | {
+      status: "ok";
+      echoedIp: string;
+      registryCountry: string;
+      asnOrg: string | null;
+      asnClass: AsnClass;
+    }
+  | { status: "aborted" }
+  | {
+      status: "fail";
+      code: QualificationFailureCode;
+      detail: string;
+      echoKind?: ProbeResult["kind"];
+      echoCountry?: string | null;
+      asnOrg?: string | null;
+      asnClass?: AsnClass | null;
+    };
+
+/**
+ * The shared echo, duplicate, registry and ASN proof both P2P and VPN Gate
+ * candidates pass; callers only map the named failure into their own verdict
+ * vocabulary. A candidate passes only through a US consumer-ASN exit.
+ */
+async function qualifyShared(
   candidate: SweepCandidate,
   options: ExitFillPassOptions,
-): Promise<Accepted | Rejected | { aborted: true }> {
+): Promise<QualificationCoreResult> {
   const proxy = candidate.proxy;
   if (proxy.protocol !== "socks5" && proxy.protocol !== "http") {
-    return rejected("error", "unsupported proxy protocol");
+    return { status: "fail", code: "protocol", detail: "unsupported proxy protocol" };
   }
-  if (
-    proxy.host.trim() === "" ||
-    !Number.isInteger(proxy.port) ||
-    proxy.port < 1 ||
-    proxy.port > 65_535
-  ) {
-    return rejected("error", "proxy address is malformed");
+  if (proxy.host.trim() === "" || !isValidProxyPort(proxy.port)) {
+    return { status: "fail", code: "address", detail: "proxy address is malformed" };
   }
   let echoResult: ProbeResult;
   try {
@@ -376,39 +405,60 @@ async function qualifyCandidate(
       signal: options.signal,
     });
   } catch (error) {
-    if (options.signal.aborted) return { aborted: true };
-    return rejected("error", `echo failed: ${errorDetail(error, proxy)}`);
+    if (options.signal.aborted) return { status: "aborted" };
+    return {
+      status: "fail",
+      code: "echo-error",
+      detail: `echo failed: ${errorDetail(error, proxy)}`,
+    };
   }
-  if (options.signal.aborted) return { aborted: true };
+  if (options.signal.aborted) return { status: "aborted" };
   const decoded = decodeEchoResult(echoResult, proxy);
   if (decoded.status === "not-ok") {
-    return rejected(
-      decoded.kind === "mismatch" ? "mismatch" : "error",
-      `reachability echo ${decoded.kind}: ${decoded.detail ?? "no detail"}`,
-    );
+    return {
+      status: "fail",
+      code: "echo-not-ok",
+      detail: `reachability echo ${decoded.kind}: ${decoded.detail ?? "no detail"}`,
+      echoKind: decoded.kind,
+      echoCountry: decoded.country,
+    };
   }
   if (decoded.status === "invalid-ip") {
-    return rejected("mismatch", "the echo named no valid exit IP");
+    return {
+      status: "fail",
+      code: "echo-invalid-ip",
+      detail: "the echo named no valid exit IP",
+    };
   }
   if (decoded.status === "non-us") {
-    return rejected(
-      "mismatch",
-      `echoed country ${decoded.country ?? "missing"} is not US`,
-    );
+    return {
+      status: "fail",
+      code: "echo-non-us",
+      detail: `echoed country ${decoded.country ?? "missing"} is not US`,
+    };
   }
   const echoedIp = decoded.ip;
   const echoedCountry = decoded.country;
   if (options.ownIps.has(echoedIp)) {
-    return rejected(
-      "mismatch",
-      `echoed exit IP ${echoedIp} equals the runner's own egress IP`,
-    );
+    return {
+      status: "fail",
+      code: "own-ip",
+      detail: `echoed exit IP ${echoedIp} equals the runner's own egress IP`,
+    };
   }
   if (options.heldTuxlerIps().has(echoedIp)) {
-    return rejected(
-      "mismatch",
-      `echoed exit IP ${echoedIp} duplicates a Tuxler Exit held by the slot`,
-    );
+    return {
+      status: "fail",
+      code: "held-tuxler-ip",
+      detail: `echoed exit IP ${echoedIp} duplicates a Tuxler Exit held by the slot`,
+    };
+  }
+  if (options.heldExitIps?.().has(echoedIp) === true) {
+    return {
+      status: "fail",
+      code: "held-exit-ip",
+      detail: `echoed exit IP ${echoedIp} duplicates a P2P or VPN Gate Exit held by the slot`,
+    };
   }
   let verdict;
   try {
@@ -419,30 +469,33 @@ async function qualifyCandidate(
       requiredCountry: EXIT_FILL_COUNTRY,
     });
   } catch (error) {
-    return rejected("error", `registry lookup failed: ${redactSecrets(String(error), proxy)}`);
+    return {
+      status: "fail",
+      code: "registry-error",
+      detail: `registry lookup failed: ${redactSecrets(String(error), proxy)}`,
+    };
   }
   if (!verdict.accepted) {
-    const reason = verdict.reason;
     const detail = redactSecrets(verdict.detail, proxy);
-    if (reason === "hosting") {
+    if (verdict.reason === "hosting") {
       return {
-        ok: false,
-        verdict: "banned",
+        status: "fail",
+        code: "registry-hosted",
         detail,
         asnOrg: verdict.detail,
         asnClass: "hosting",
       };
     }
-    if (reason === "not-us") {
-      return rejected("mismatch", detail);
+    if (verdict.reason === "not-us") {
+      return { status: "fail", code: "registry-not-us", detail };
     }
-    return rejected("error", detail);
+    return { status: "fail", code: "registry-unclassifiable", detail };
   }
   const asnClass = classifyAsn(verdict.asn);
   if (asnClass !== "consumer") {
     return {
-      ok: false,
-      verdict: asnClass === "hosting" ? "banned" : "error",
+      status: "fail",
+      code: "asn-not-consumer",
       detail: `AS${verdict.asn.asn} is ${asnClass}, not consumer residential`,
       asnOrg: verdict.asn.name,
       asnClass,
@@ -450,12 +503,60 @@ async function qualifyCandidate(
   }
   const registryCountry = verdict.asn.country?.trim().toUpperCase() ?? "";
   return {
-    ok: true,
-    candidate,
+    status: "ok",
     echoedIp,
     registryCountry,
     asnOrg: verdict.asn.name,
     asnClass,
+  };
+}
+
+function p2pVerdictForFailure(failure: Extract<QualificationCoreResult, { status: "fail" }>): SweepVerdict {
+  switch (failure.code) {
+    case "protocol":
+    case "address":
+    case "echo-error":
+    case "registry-error":
+    case "registry-unclassifiable":
+      return "error";
+    case "echo-not-ok":
+      return failure.echoKind === "mismatch" ? "mismatch" : "error";
+    case "echo-invalid-ip":
+    case "echo-non-us":
+    case "own-ip":
+    case "held-tuxler-ip":
+    case "held-exit-ip":
+    case "registry-not-us":
+      return "mismatch";
+    case "registry-hosted":
+      return "banned";
+    case "asn-not-consumer":
+      return failure.asnClass === "hosting" ? "banned" : "error";
+  }
+}
+
+async function qualifyCandidate(
+  candidate: SweepCandidate,
+  options: ExitFillPassOptions,
+): Promise<Accepted | Rejected | { aborted: true }> {
+  const result = await qualifyShared(candidate, options);
+  if (result.status === "aborted") return { aborted: true };
+  if (result.status === "fail") {
+    return {
+      ok: false,
+      verdict: p2pVerdictForFailure(result),
+      detail: result.detail,
+      asnOrg: result.asnOrg ?? null,
+      asnClass: result.asnClass ?? null,
+    };
+  }
+  return {
+    ok: true,
+    candidate,
+    echoedIp: result.echoedIp,
+    registryCountry: result.registryCountry,
+    asnOrg: result.asnOrg,
+    asnClass: result.asnClass,
   };
 }
 
@@ -474,115 +575,78 @@ async function qualifyVpnGateCandidate(
   candidate: SweepCandidate,
   options: ExitFillPassOptions,
 ): Promise<VpnGateExitQualifyResult> {
-  const proxy = candidate.proxy;
-  let echoResult: ProbeResult;
-  try {
-    echoResult = await options.echo({
-      candidate,
-      proxy,
-      endpoint: options.endpoint,
-      timeoutMs: options.timeoutMs,
-      signal: options.signal,
-    });
-  } catch (error) {
-    if (options.signal.aborted) return { aborted: true };
-    return vpnGateReject("echo-failed", "error", `echo failed: ${errorDetail(error, proxy)}`);
-  }
-  if (options.signal.aborted) return { aborted: true };
-  const decoded = decodeEchoResult(echoResult, proxy);
-  if (decoded.status === "not-ok") {
-    const detail = `reachability echo ${decoded.kind}: ${decoded.detail ?? "no detail"}`;
-    if (
-      decoded.kind === "mismatch" &&
-      decoded.country !== null &&
-      decoded.country.toUpperCase() !== EXIT_FILL_COUNTRY
-    ) {
-      return vpnGateReject("non-us-echo", "mismatch", detail);
+  const result = await qualifyShared(candidate, options);
+  if (result.status === "aborted") return { aborted: true };
+  if (result.status === "fail") {
+    const meta = {
+      ...(result.asnOrg === undefined || result.asnOrg === null ? {} : { asnOrg: result.asnOrg }),
+      ...(result.asnClass === undefined || result.asnClass === null
+        ? {}
+        : { asnClass: result.asnClass }),
+    };
+    switch (result.code) {
+      case "protocol":
+      case "address":
+      case "echo-error":
+        return vpnGateReject("echo-failed", "error", result.detail, meta);
+      case "echo-not-ok":
+        if (
+          result.echoKind === "mismatch" &&
+          result.echoCountry !== null &&
+          result.echoCountry !== undefined &&
+          result.echoCountry.toUpperCase() !== EXIT_FILL_COUNTRY
+        ) {
+          return vpnGateReject("non-us-echo", "mismatch", result.detail, meta);
+        }
+        return vpnGateReject("echo-failed", "error", result.detail, meta);
+      case "echo-invalid-ip":
+        return vpnGateReject("echo-failed", "error", result.detail, meta);
+      case "echo-non-us":
+        return vpnGateReject("non-us-echo", "mismatch", result.detail, meta);
+      case "own-ip":
+        return vpnGateReject("own-egress-ip", "mismatch", result.detail, meta);
+      case "held-tuxler-ip":
+      case "held-exit-ip":
+        return vpnGateReject("duplicate-ip", "mismatch", result.detail, meta);
+      case "registry-error":
+        return vpnGateReject("registry-error", "error", result.detail, meta);
+      case "registry-hosted":
+        return vpnGateReject("hosting-asn", "banned", result.detail, meta);
+      case "registry-not-us":
+        return vpnGateReject("non-us-registry", "mismatch", result.detail, meta);
+      case "registry-unclassifiable":
+        return vpnGateReject("unclassifiable-asn", "error", result.detail, {
+          ...meta,
+          asnClass: "unclassifiable",
+        });
+      case "asn-not-consumer":
+        return vpnGateReject(
+          result.asnClass === "hosting" ? "hosting-asn" : "unclassifiable-asn",
+          result.asnClass === "hosting" ? "banned" : "error",
+          result.detail,
+          meta,
+        );
     }
-    return vpnGateReject("echo-failed", "error", detail);
   }
-  if (decoded.status === "invalid-ip") {
-    return vpnGateReject("echo-failed", "error", "the echo named no valid exit IP");
-  }
-  if (decoded.status === "non-us") {
-    return vpnGateReject(
-      "non-us-echo",
-      "mismatch",
-      `echoed country ${decoded.country ?? "missing"} is not US`,
-    );
-  }
-  const echoedIp = decoded.ip;
-  const echoedCountry = decoded.country;
-  if (options.ownIps.has(echoedIp)) {
-    return vpnGateReject(
-      "own-egress-ip",
-      "mismatch",
-      `echoed exit IP ${echoedIp} equals the runner's own egress IP`,
-    );
-  }
-  if (options.heldTuxlerIps().has(echoedIp)) {
-    return vpnGateReject(
-      "duplicate-ip",
-      "mismatch",
-      `echoed exit IP ${echoedIp} duplicates a Tuxler Exit held by the slot`,
-    );
-  }
-  if (options.heldExitIps?.().has(echoedIp) === true) {
-    return vpnGateReject(
-      "duplicate-ip",
-      "mismatch",
-      `echoed exit IP ${echoedIp} duplicates a P2P or VPN Gate Exit held by the slot`,
-    );
-  }
-  let verdict;
-  try {
-    verdict = await validateExit({
-      ip: echoedIp,
-      countryIso: echoedCountry,
-      lookup: options.lookup,
-      requiredCountry: EXIT_FILL_COUNTRY,
-    });
-  } catch (error) {
-    return vpnGateReject(
-      "registry-error",
-      "error",
-      `registry lookup failed: ${redactSecrets(String(error), proxy)}`,
-    );
-  }
-  if (!verdict.accepted) {
-    const detail = redactSecrets(verdict.detail, proxy);
-    if (verdict.reason === "hosting") {
-      return vpnGateReject("hosting-asn", "banned", detail, {
-        asnOrg: verdict.detail,
-        asnClass: "hosting",
-      });
-    }
-    if (verdict.reason === "not-us") {
-      return vpnGateReject("non-us-registry", "mismatch", detail);
-    }
-    return vpnGateReject("unclassifiable-asn", "error", detail, {
-      asnClass: "unclassifiable",
-    });
-  }
-  const asnClass = classifyAsn(verdict.asn);
-  if (asnClass !== "consumer") {
-    return vpnGateReject(
-      asnClass === "hosting" ? "hosting-asn" : "unclassifiable-asn",
-      asnClass === "hosting" ? "banned" : "error",
-      `AS${verdict.asn.asn} is ${asnClass}, not consumer residential`,
-      { asnOrg: verdict.asn.name, asnClass },
-    );
-  }
-  const registryCountry = verdict.asn.country?.trim().toUpperCase() ?? "";
   return {
     ok: true,
     qualified: {
       candidate,
-      echoedIp,
-      registryCountry,
-      asnOrg: verdict.asn.name,
-      asnClass,
-      vpnGate: { node, tunnel, identity: `vpngate:${node.hostname}` },
+      echoedIp: result.echoedIp,
+      registryCountry: result.registryCountry,
+      asnOrg: result.asnOrg,
+      asnClass: result.asnClass,
+      vpnGate: {
+        node,
+        tunnel,
+        identity: exitIdentity({
+          ip: "",
+          port: 0,
+          source: "vpngate",
+          protocol: "socks5",
+          host: node.hostname,
+        }),
+      },
     },
   };
 }
@@ -629,7 +693,6 @@ export async function runExitFillPass(
     1,
     Math.floor(options.concurrency ?? EXIT_FILL_DEFAULT_CONCURRENCY),
   );
-  const deadline = clock() + timeBoxMs;
   const log = options.log;
   const outcome: ExitFillPassOutcome = {
     status: "completed",
@@ -645,41 +708,46 @@ export async function runExitFillPass(
       log?.("exit-fill: verdict report failed");
     }
   };
-
-  // The pass time box is a real deadline signal, not only a loop check: a slow
-  // candidate fetch, echo or feed fetch is aborted when the box expires while a
-  // parent stop still reports as aborted rather than time-box.
-  const deadlineController = new AbortController();
-  let deadlineFired = false;
-  const timer = setTimeout(() => {
-    deadlineFired = true;
-    deadlineController.abort();
-  }, timeBoxMs);
-  const passSignal = AbortSignal.any([options.signal, deadlineController.signal]);
-  const passOptions: ExitFillPassOptions = { ...options, signal: passSignal };
   const parentAborted = (): boolean => options.signal.aborted;
-  const raceAbort = <T>(promise: Promise<T>): Promise<T> =>
-    new Promise<T>((resolve, reject) => {
-      if (passSignal.aborted) {
-        reject(new Error("exit-fill pass aborted"));
-        return;
-      }
-      const onAbort = (): void => reject(new Error("exit-fill pass aborted"));
-      passSignal.addEventListener("abort", onAbort, { once: true });
-      promise.then(
-        (value) => {
-          passSignal.removeEventListener("abort", onAbort);
-          resolve(value);
-        },
-        (error: unknown) => {
-          passSignal.removeEventListener("abort", onAbort);
-          reject(error);
-        },
-      );
-    });
 
-  try {
-    if (options.vpnGate !== undefined) {
+  // Each source phase gets its own deadline signal and time box: a slow or
+  // timing-out VPN Gate phase can never cancel or starve the P2P memory and
+  // sweep phase, and a parent stop still reports as aborted rather than time-box.
+  const makePhase = () => {
+    const controller = new AbortController();
+    let deadlineFired = false;
+    const timer = setTimeout(() => {
+      deadlineFired = true;
+      controller.abort();
+    }, timeBoxMs);
+    const signal = AbortSignal.any([options.signal, controller.signal]);
+    const phaseOptions: ExitFillPassOptions = { ...options, signal };
+    const race = <T>(promise: Promise<T>): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        if (signal.aborted) {
+          reject(new Error("exit-fill phase aborted"));
+          return;
+        }
+        const onAbort = (): void => reject(new Error("exit-fill phase aborted"));
+        signal.addEventListener("abort", onAbort, { once: true });
+        promise.then(
+          (value) => {
+            signal.removeEventListener("abort", onAbort);
+            resolve(value);
+          },
+          (error: unknown) => {
+            signal.removeEventListener("abort", onAbort);
+            reject(error);
+          },
+        );
+      });
+    return { signal, options: phaseOptions, race, deadlineFired: () => deadlineFired, clear: () => clearTimeout(timer) };
+  };
+
+  let vpnTimedOut = false;
+  if (options.vpnGate !== undefined) {
+    const phase = makePhase();
+    try {
       const reportVpnGateVerdict = async (
         report: VpnGateExitVerdictReport,
       ): Promise<void> => {
@@ -707,21 +775,30 @@ export async function runExitFillPass(
         });
       };
       try {
-        const vpnGate = await runVpnGateUsExitPass({
-          provider: options.vpnGate.provider,
-          supervisor: options.vpnGate.supervisor,
-          activeEgressIdentity: options.vpnGate.activeEgressIdentity ?? null,
-          ...(options.vpnGate.excludedIdentities === undefined
-            ? {}
-            : { excludedIdentities: options.vpnGate.excludedIdentities }),
-          ...(options.vpnGate.onList === undefined ? {} : { onList: options.vpnGate.onList }),
-          qualify: (input) =>
-            qualifyVpnGateCandidate(input.node, input.tunnel, input.candidate, passOptions),
-          onQualified: options.onQualified,
-          onVerdict: reportVpnGateVerdict,
-          signal: passSignal,
-          ...(log === undefined ? {} : { log }),
-        });
+        const vpnGate = await phase.race(
+          runVpnGateUsExitPass({
+            provider: options.vpnGate.provider,
+            supervisor: options.vpnGate.supervisor,
+            activeEgressIdentity: options.vpnGate.activeEgressIdentity ?? null,
+            ...(options.vpnGate.excludedIdentities === undefined
+              ? {}
+              : { excludedIdentities: options.vpnGate.excludedIdentities }),
+            ...(options.vpnGate.onList === undefined ? {} : { onList: options.vpnGate.onList }),
+            qualify: (input) =>
+              phase.race(
+                qualifyVpnGateCandidate(
+                  input.node,
+                  input.tunnel,
+                  input.candidate,
+                  phase.options,
+                ),
+              ),
+            onQualified: options.onQualified,
+            onVerdict: reportVpnGateVerdict,
+            signal: phase.signal,
+            ...(log === undefined ? {} : { log }),
+          }),
+        );
         outcome.candidates += vpnGate.candidates;
         outcome.probed += vpnGate.probed;
         outcome.qualified += vpnGate.qualified;
@@ -730,27 +807,39 @@ export async function runExitFillPass(
           outcome.status = "aborted";
           return outcome;
         }
-        if (deadlineFired || passSignal.aborted) {
-          outcome.status = "time-box";
-          return outcome;
+        if (phase.deadlineFired() || phase.signal.aborted) {
+          vpnTimedOut = true;
         }
       } catch (error) {
         if (parentAborted()) {
           outcome.status = "aborted";
           return outcome;
         }
-        if (deadlineFired) {
-          outcome.status = "time-box";
-          return outcome;
+        if (phase.deadlineFired() || phase.signal.aborted) {
+          vpnTimedOut = true;
+          log?.("exit-fill: vpngate phase hit its time box; continuing with P2P and sweep feeds");
+        } else {
+          log?.(
+            `exit-fill: vpngate phase failed (${
+              error instanceof Error ? error.message : String(error)
+            })`,
+          );
         }
-        log?.(
-          `exit-fill: vpngate phase failed (${
-            error instanceof Error ? error.message : String(error)
-          })`,
-        );
       }
+    } finally {
+      phase.clear();
     }
+  }
+  if (parentAborted()) {
+    outcome.status = "aborted";
+    return outcome;
+  }
 
+  const phase = makePhase();
+  const { signal: passSignal, options: passOptions, race: raceAbort } = phase;
+  const deadline = clock() + timeBoxMs;
+  const deadlineFired = (): boolean => phase.deadlineFired();
+  try {
     let response: PoolProxyResponse;
     try {
       response = await raceAbort(
@@ -761,7 +850,7 @@ export async function runExitFillPass(
         outcome.status = "aborted";
         return outcome;
       }
-      if (deadlineFired) {
+      if (deadlineFired()) {
         outcome.status = "time-box";
         return outcome;
       }
@@ -770,14 +859,14 @@ export async function runExitFillPass(
           error instanceof Error ? error.message : String(error)
         })`,
       );
-      outcome.status = "unavailable";
+      outcome.status = vpnTimedOut ? "time-box" : "unavailable";
       return outcome;
     }
     if (parentAborted()) {
       outcome.status = "aborted";
       return outcome;
     }
-    if (deadlineFired) {
+    if (deadlineFired()) {
       outcome.status = "time-box";
       return outcome;
     }
@@ -826,7 +915,7 @@ export async function runExitFillPass(
     let timedOut = false;
     const noteAbort = (): void => {
       if (parentAborted()) aborted = true;
-      else if (deadlineFired || passSignal.aborted) timedOut = true;
+      else if (deadlineFired() || passSignal.aborted) timedOut = true;
     };
     const probedKeys = new Set<string>();
     const probeBatch = async (batch: readonly SweepCandidate[]): Promise<void> => {
@@ -917,7 +1006,7 @@ export async function runExitFillPass(
     // the feed fallback is fetched: no feed work may jump ahead of memory.
     if (memoryCandidates.length > 0) {
       if (clock() >= deadline) {
-        outcome.status = "time-box";
+        outcome.status = vpnTimedOut ? "time-box" : "time-box";
         return outcome;
       }
       await probeBatch(memoryCandidates);
@@ -943,7 +1032,7 @@ export async function runExitFillPass(
           });
           if (parentAborted()) {
             aborted = true;
-          } else if (deadlineFired) {
+          } else if (deadlineFired()) {
             timedOut = true;
           } else {
             const usableFeed = fetched.candidates.filter((candidate) => {
@@ -969,10 +1058,10 @@ export async function runExitFillPass(
     }
 
     if (parentAborted() || aborted) outcome.status = "aborted";
-    else if (timedOut || deadlineFired) outcome.status = "time-box";
+    else if (timedOut || deadlineFired() || vpnTimedOut) outcome.status = "time-box";
     return outcome;
   } finally {
-    clearTimeout(timer);
+    phase.clear();
   }
 }
 

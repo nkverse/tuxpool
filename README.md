@@ -92,8 +92,10 @@ npm run prod:check                              # post-deploy gate
 
 Config deltas on this branch: `SLOT_AWAITING_TIMEOUT_MS=600000` ships in
 `wrangler.jsonc` `vars` (no manual step); the pool config gains optional
-`PoolDefaults` fields: `maxConcurrentRunners` (hard max 5, baseline 2
-without yield confidence), `runnerMinutesCeilingMinutes` (720),
+`PoolDefaults` fields: `maxTotalSlots` (default 8, range 1..50, replacing the
+earlier hard cap of 5 concurrent runners while keeping the baseline of 2
+without yield confidence), `vpnTunnelCap` (default 32, range 2..64),
+`autoSpawnEnabled` (default true), `runnerMinutesCeilingMinutes` (720),
 `runnerMinutesReserveMinutes` (55 floor, derived up from each dispatch's
 hold), `refillBudget` (10), all defaulted when
 absent from a stored config. Refused spawns are named in the cockpit
@@ -147,13 +149,19 @@ not an input.
 - **VPN Gate and auto slots:** `vpngate` is an Exit source identified by
   `vpngate:<HostName>` and dialled through the holding runner's local tunnel
   SOCKS5 proxy. Runners report per-slot `tunnelHealth` with the egress node or
-  fallback identity, active US exit tunnels, last list refresh, online US nodes
-  and a server-evaluated staleness flag. Config defaults expose
-  `autoSpawnEnabled` (default true, env `TUXPOOL_AUTO_SPAWN_ENABLED`),
-  `maxTotalSlots` (default 8, range 1..50, env `TUXPOOL_AUTO_SPAWN_MAX_SLOTS`)
-  and `vpnTunnelCap` (default 32, range 2..64, env `TUXPOOL_VPN_TUNNEL_CAP`);
-  the snapshot publishes stored defaults plus `effectiveDefaults` with source
-  provenance. The pool reconciles ephemeral `auto-<n>` slots from fresh
+  fallback identity, active US exit tunnels, last list refresh, online US nodes,
+  effective tunnel cap and US exit share, supervisor status, named skip, last
+  failure, last cleanup result and a server-evaluated staleness flag. Config
+  defaults expose `autoSpawnEnabled` (default true, env
+  `TUXPOOL_AUTO_SPAWN_ENABLED`), `maxTotalSlots` (default 8, range 1..50, env
+  `TUXPOOL_AUTO_SPAWN_MAX_SLOTS`) and `vpnTunnelCap` (default 32, range 2..64,
+  env `TUXPOOL_VPN_TUNNEL_CAP`); the snapshot publishes stored defaults plus
+  `effectiveDefaults` with source provenance. The pool's dispatch passes the
+  effective values to the slot workflow plus provenance inputs
+  `TUXPOOL_AUTO_SPAWN_ENABLED_SOURCE`, `TUXPOOL_AUTO_SPAWN_MAX_SLOTS_SOURCE`
+  and `TUXPOOL_VPN_TUNNEL_CAP_SOURCE` (`config`, `environment` or `default`)
+  so the runner's startup config log reports the same origin as the snapshot.
+  The pool reconciles ephemeral `auto-<n>` slots from fresh
   runner-reported US VPN Gate inventory, marks them `auto` in the snapshot,
   drains surplus or unseeded slots gracefully, and suppresses auto-spawn on
   operator stop or drain of an auto slot until auto-spawn is toggled or the

@@ -2630,6 +2630,26 @@ async function main(): Promise<void> {
             activeUsExitTunnels: 2,
             lastRefreshAt: vpngateReportAt,
             onlineUsNodes: 6,
+            cap: 16,
+            usExitCapacity: 15,
+            status: {
+              active: 3,
+              usExits: 2,
+              stopped: false,
+              egress: {
+                identity: "vpngate:edge-egress.opengw.net",
+                state: "ready",
+                detail: null,
+              },
+              cleanup: { state: "done", at: vpngateReportAt, detail: "stopped 1 tunnel(s)" },
+            },
+            skip: null,
+            lastFailure: {
+              identity: "vpngate:edge-dead.opengw.net",
+              reason: "openvpn-exited",
+              detail: "openvpn exit 1",
+              at: vpngateReportAt - 1_000,
+            },
           },
         },
       }),
@@ -2653,6 +2673,26 @@ async function main(): Promise<void> {
       activeUsExitTunnels: 2,
       lastRefreshAt: vpngateReportAt,
       onlineUsNodes: 6,
+      cap: 16,
+      usExitCapacity: 15,
+      status: {
+        active: 3,
+        usExits: 2,
+        stopped: false,
+        egress: {
+          identity: "vpngate:edge-egress.opengw.net",
+          state: "ready",
+          detail: null,
+        },
+        cleanup: { state: "done", at: vpngateReportAt, detail: "stopped 1 tunnel(s)" },
+      },
+      skip: null,
+      lastFailure: {
+        identity: "vpngate:edge-dead.opengw.net",
+        reason: "openvpn-exited",
+        detail: "openvpn exit 1",
+        at: vpngateReportAt - 1_000,
+      },
       stale: false,
     });
     vpngateRunner.ws.send(
@@ -2685,9 +2725,22 @@ async function main(): Promise<void> {
         ),
       "an old VPN Gate inventory report to read stale",
     );
-    assert.equal(
-      staleHealth.slots.find((slot) => slot.slot === vpngateSlot)?.tunnelHealth?.stale,
-      true,
+    assert.deepEqual(
+      staleHealth.slots.find((slot) => slot.slot === vpngateSlot)?.tunnelHealth,
+      {
+        egressNode: "vpngate:edge-egress.opengw.net",
+        activeUsExitTunnels: 2,
+        lastRefreshAt: staleHealth.slots.find((slot) => slot.slot === vpngateSlot)
+          ?.tunnelHealth?.lastRefreshAt,
+        onlineUsNodes: 6,
+        cap: 32,
+        usExitCapacity: 31,
+        status: null,
+        skip: null,
+        lastFailure: null,
+        stale: true,
+      },
+      "a legacy report without the new fields loads effective defaults and reads stale",
     );
     ok("Snapshot exposes VPN Gate tunnel health and marks an old report stale");
 

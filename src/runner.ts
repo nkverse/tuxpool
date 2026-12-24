@@ -22,6 +22,7 @@ import { IpLedger } from "./ip-ledger.ts";
 import type { CommandInbox } from "./pool/command-inbox.ts";
 import {
   DEFAULT_PROXY_SETTINGS,
+  DEFAULT_VPN_TUNNEL_CAP,
   exitIdentity,
   type BucketDayCounter,
   type ExitRecord,
@@ -79,7 +80,7 @@ import {
   type EgressSelection,
   type RunnerEgressOptions,
 } from "./vpngate/egress-selection.ts";
-import type { VpnGateListResult, VpnGateNode } from "./vpngate/provider.ts";
+import { rankUsVpnGateNodes, type VpnGateListResult, type VpnGateNode } from "./vpngate/provider.ts";
 import type { VpnTunnel } from "./vpngate/tunnel-supervisor.ts";
 import type { VpnGateExitSource } from "./vpngate/us-exits.ts";
 
@@ -569,6 +570,12 @@ async function runSlotCore(
     });
   if (options.inbox !== undefined) options.inbox.setPushListener(signalWake);
 
+  /** VPN Gate inventory from the latest successful provider fetch. */
+  let vpnGateOnlineUsNodes = 0;
+  let vpnGateLastRefreshAt: number | null = null;
+  /** Cycle-start list captured during egress selection, reused by exit-fill. */
+  const vpnGateCycleStartLists: VpnGateListResult[] = [];
+
   // ---- Egress selection (ticket 05) ----
   //
   // Selection happens before any Tuxler login and is fixed for the whole Cycle.
@@ -637,7 +644,22 @@ async function runSlotCore(
       log,
       ...(options.egress.vpnGate === undefined ? {} : { vpnGate: options.egress.vpnGate }),
       ...(options.egress.sweep === undefined ? {} : { sweep: options.egress.sweep }),
+      onList: (list) => {
+        vpnGateCycleStartLists.push(list);
+      },
     });
+  }
+  const initialList = vpnGateCycleStartLists.at(-1) ?? null;
+  if (initialList !== null) {
+    const rankedUs = rankUsVpnGateNodes(initialList.nodes);
+    if (initialList.outcome === "fresh" || initialList.lastGoodAt !== null) {
+      vpnGateLastRefreshAt = initialList.lastGoodAt ?? Date.now();
+      vpnGateOnlineUsNodes = rankedUs.length;
+    }
+    log(
+      `vpngate: cycle-start list ${initialList.outcome} online-us=${rankedUs.length} ` +
+        `last=${vpnGateLastRefreshAt ?? "never"}`,
+    );
   }
   const proxy: ProxyConfig | undefined = egressSelection.proxy;
   const egressIdentity = egressSelection.identity;
@@ -652,20 +674,35 @@ async function runSlotCore(
   let egressLoginRejected = false;
   const vpnGateSupervisor = options.egress?.vpnGate?.supervisor;
   const vpnGateExitSource: VpnGateExitSource | null = (() => {
+    let source: VpnGateExitSource | null = null;
     if (options.vpnGateExits !== undefined && options.vpnGateExits !== null) {
-      return options.vpnGateExits;
+      source = options.vpnGateExits;
+    } else {
+      const egressVpnGate = options.proxy === undefined ? options.egress?.vpnGate : undefined;
+      if (egressVpnGate === undefined || egressVpnGate === null) return null;
+      if (typeof egressVpnGate.supervisor.acquireUsExit !== "function") return null;
+      source = {
+        provider: egressVpnGate.provider,
+        supervisor: egressVpnGate.supervisor,
+      };
     }
-    const egressVpnGate = options.egress?.vpnGate;
-    if (egressVpnGate === undefined || egressVpnGate === null) return null;
-    const candidate = egressVpnGate.supervisor as unknown as Partial<
-      VpnGateExitSource["supervisor"]
-    >;
-    if (typeof candidate.acquireUsExit !== "function") return null;
+    const provider = source.provider;
     return {
-      provider: egressVpnGate.provider,
-      supervisor: egressVpnGate.supervisor as unknown as VpnGateExitSource["supervisor"],
+      ...source,
+      provider: {
+        async fetchList(): Promise<VpnGateListResult> {
+          const initial = vpnGateCycleStartLists.shift();
+          if (initial !== undefined) return initial;
+          return provider.fetchList();
+        },
+      },
     };
   })();
+  const tunnelSupervisor = vpnGateExitSource?.supervisor ?? vpnGateSupervisor;
+  const readTunnelSupervisorStatus = () => {
+    const status = tunnelSupervisor?.status;
+    return typeof status === "function" ? status.call(tunnelSupervisor) : null;
+  };
   if (
     egressSelection.kind === "vpngate" &&
     egressSelection.tunnel !== undefined &&
@@ -811,9 +848,6 @@ async function runSlotCore(
   let hostingBanned = false;
   const heldP2pExits = new Map<string, HeldP2pExit>();
   const heldVpnGateExits = new Map<string, HeldVpnGateExit>();
-  /** VPN Gate inventory from the latest successful provider fetch. */
-  let vpnGateOnlineUsNodes = 0;
-  let vpnGateLastRefreshAt: number | null = null;
   /** When the last VPN Gate refresh pass started, for the hold cadence. */
   let vpnGateRefreshAttemptAt = Date.now();
   /** Node identities cooled after death so a refill moves to the next node. */
@@ -1036,12 +1070,39 @@ async function runSlotCore(
         // The same deadline the hold loop uses; a Lease must not outlive it.
         holdUntil,
         // VPN Gate inventory and tunnel health for the cockpit and scale-up.
-        tunnelHealth: {
-          egressNode: tunnelEgressNode(),
-          activeUsExitTunnels: heldVpnGateExits.size,
-          lastRefreshAt: vpnGateLastRefreshAt,
-          onlineUsNodes: vpnGateOnlineUsNodes,
-        },
+        tunnelHealth: (() => {
+          const supervisorStatus = readTunnelSupervisorStatus();
+          const tunnelCap =
+            supervisorStatus?.cap ?? options.vpnTunnelCap ?? DEFAULT_VPN_TUNNEL_CAP;
+          return {
+            egressNode: tunnelEgressNode(),
+            activeUsExitTunnels: supervisorStatus?.usExits ?? heldVpnGateExits.size,
+            lastRefreshAt: vpnGateLastRefreshAt,
+            onlineUsNodes: vpnGateOnlineUsNodes,
+            cap: tunnelCap,
+            usExitCapacity:
+              supervisorStatus?.usExitCapacity ?? Math.max(1, tunnelCap - 1),
+            status:
+              supervisorStatus === null
+                ? null
+                : {
+                    active: supervisorStatus.active,
+                    usExits: supervisorStatus.usExits,
+                    stopped: supervisorStatus.stopped,
+                    egress:
+                      supervisorStatus.egress === null
+                        ? null
+                        : {
+                            identity: supervisorStatus.egress.identity,
+                            state: supervisorStatus.egress.state,
+                            detail: supervisorStatus.egress.detail,
+                          },
+                    cleanup: supervisorStatus.cleanup,
+                  },
+            skip: supervisorStatus?.skip ?? null,
+            lastFailure: supervisorStatus?.lastFailure ?? null,
+          };
+        })(),
         demand: poolDemand.demand,
         poolLeasable: poolDemand.leasable,
         demandExceedsLeasable: poolDemand.demandExceedsLeasable,
@@ -2312,28 +2373,42 @@ async function runSlotCore(
     return endEgressEnded(egressLost !== null ? "egress-tunnel-lost" : "login-rejected");
   }
 
+  interface HeldProbeExit {
+    identity: string;
+    record: ExitRecord;
+    probeFailure: string | null;
+    probeFailures: number;
+  }
+
+  /** Shared dead-exit unregister with the probe expiry window. */
+  const unregisterRetiredHeldExit = async (
+    held: HeldProbeExit,
+    failure: string,
+  ): Promise<void> => {
+    if (options.registry === undefined) return;
+    const lastProbeAt = held.record.lastProbeAt ?? null;
+    await unregisterExit(
+      {
+        ip: held.record.ip,
+        port: held.record.port,
+        slot: slotName,
+        identity: held.identity,
+        probe: {
+          probeFailure: failure,
+          probeOk: false,
+          lastProbeAt,
+          probeExpiresAt:
+            lastProbeAt === null ? null : lastProbeAt + p2pProbeExpiryWindow(),
+        },
+      },
+      held.identity,
+    );
+  };
+
   /** Mark one P2P Exit dead, remove its dialer, unregister it as dead and refill. */
   const retireP2pExit = async (held: HeldP2pExit, failure: string): Promise<void> => {
     heldP2pExits.delete(held.identity);
-    if (options.registry !== undefined) {
-      const lastProbeAt = held.record.lastProbeAt ?? null;
-      await unregisterExit(
-        {
-          ip: held.record.ip,
-          port: held.record.port,
-          slot: slotName,
-          identity: held.identity,
-          probe: {
-            probeFailure: failure,
-            probeOk: false,
-            lastProbeAt,
-            probeExpiresAt:
-              lastProbeAt === null ? null : lastProbeAt + p2pProbeExpiryWindow(),
-          },
-        },
-        held.identity,
-      );
-    }
+    await unregisterRetiredHeldExit(held, failure);
     log(`p2p probe: ${held.identity} dead (${failure})`);
     requestExitFillRefill();
   };
@@ -2379,25 +2454,7 @@ async function runSlotCore(
   ): Promise<void> => {
     if (heldVpnGateExits.get(held.identity) !== held) return;
     heldVpnGateExits.delete(held.identity);
-    const lastProbeAt = held.record.lastProbeAt ?? null;
-    if (options.registry !== undefined) {
-      await unregisterExit(
-        {
-          ip: held.record.ip,
-          port: held.record.port,
-          slot: slotName,
-          identity: held.identity,
-          probe: {
-            probeFailure: failure,
-            probeOk: false,
-            lastProbeAt,
-            probeExpiresAt:
-              lastProbeAt === null ? null : lastProbeAt + p2pProbeExpiryWindow(),
-          },
-        },
-        held.identity,
-      );
-    }
+    await unregisterRetiredHeldExit(held, failure);
     if (vpnGateExitSource !== null) {
       try {
         await vpnGateExitSource.supervisor.release(held.tunnel);
@@ -2436,7 +2493,15 @@ async function runSlotCore(
     );
     if (list.outcome !== "fresh") return;
     const listed = new Set(
-      rankedUs.map((entry) => `vpngate:${entry.hostname.trim().toLowerCase()}`),
+      rankedUs.map((entry) =>
+        exitIdentity({
+          ip: "",
+          port: 0,
+          source: "vpngate",
+          protocol: "socks5",
+          host: entry.hostname.trim().toLowerCase(),
+        }),
+      ),
     );
     for (const held of [...heldVpnGateExits.values()]) {
       if (listed.has(held.identity.toLowerCase())) continue;
@@ -2444,85 +2509,23 @@ async function runSlotCore(
     }
   };
 
-  /** Probe every held VPN Gate Exit through its tunnel with the P2P rule. */
-  const probeHeldVpnGateExits = async (): Promise<number> => {
-    const heldList = [...heldVpnGateExits.values()];
-    if (heldList.length === 0) return 0;
-    const echo = options.exitFillProbe ?? options.exitFillEcho ?? defaultExitFillEcho;
-    const endpoint = resolveExitFillEndpoint();
-    const results = await mapLimit(heldList, 4, (held) =>
-      probeP2pExit({
-        record: held.record,
-        proxy: held.tunnel.proxy,
-        echo,
-        endpoint,
-        timeoutMs: P2P_PROBE_TIMEOUT_MS,
-      }),
-    );
-    const counts = { ok: 0, mismatch: 0, tunnel: 0, timeout: 0, endpoint: 0 };
-    for (const result of results) counts[result.kind] += 1;
-    const outage =
-      results.length > 0 &&
-      results.every((result) => result.kind === "endpoint" || result.kind === "timeout");
-    let removed = 0;
-    for (let index = 0; index < heldList.length; index += 1) {
-      const held = heldList[index]!;
-      const result = results[index]!;
-      const probedAt = Date.now();
-      if (result.kind === "ok") {
-        held.probeFailures = 0;
-        held.probeFailure = null;
-        held.record = {
-          ...held.record,
-          probeOk: true,
-          probeFailure: null,
-          lastProbeAt: probedAt,
-          probedIp: result.ip ?? held.record.ip,
-          probedCountry: result.country ?? EXIT_FILL_COUNTRY,
-          lastSeen: probedAt,
-        };
-        continue;
-      }
-      held.probeFailure = result.detail ?? `probe ${result.kind}`;
-      held.record = {
-        ...held.record,
-        probeOk: true,
-        probeFailure: null,
-        lastProbeAt: probedAt,
-        lastSeen: probedAt,
-      };
-      if (outage) continue;
-      const definitive =
-        result.kind === "mismatch" || result.kind === "tunnel" || result.kind === "timeout";
-      if (!definitive) continue;
-      held.probeFailures += 1;
-      if (held.probeFailures < 2) continue;
-      removed += 1;
-      await retireVpnGateExit(held, held.probeFailure ?? "probe retired");
-    }
-    const outageNote = outage ? " · endpoint outage, nothing retired" : "";
-    const removedNote = removed > 0 ? ` · ${removed} retired` : "";
-    log(
-      `vpngate probe: ${heldList.length} probed, ${counts.ok} ok, ` +
-        `${counts.mismatch + counts.tunnel + (outage ? 0 : counts.timeout)} definitive, ` +
-        `${counts.timeout} timeout, ${counts.endpoint} endpoint${outageNote}${removedNote}`,
-    );
-    return removed;
-  };
-
   /**
-   * Probe every held P2P Exit through its upstream proxy with the same cadence
-   * and two-consecutive-definitive-failure rule as Tuxler Exits.
+   * Probe one list of held exit-fill Exits through their dial proxies with the
+   * shared two-consecutive-definitive-failure rule.
    */
-  const probeHeldP2pExits = async (): Promise<number> => {
-    const heldList = [...heldP2pExits.values()];
+  const probeHeldExitList = async <T extends HeldProbeExit>(
+    heldList: readonly T[],
+    proxyOf: (held: T) => ProxyConfig,
+    retire: (held: T, failure: string) => Promise<void>,
+    label: string,
+  ): Promise<number> => {
     if (heldList.length === 0) return 0;
     const echo = options.exitFillProbe ?? options.exitFillEcho ?? defaultExitFillEcho;
     const endpoint = resolveExitFillEndpoint();
     const results = await mapLimit(heldList, 4, (held) =>
       probeP2pExit({
         record: held.record,
-        proxy: held.proxy,
+        proxy: proxyOf(held),
         echo,
         endpoint,
         timeoutMs: P2P_PROBE_TIMEOUT_MS,
@@ -2570,17 +2573,38 @@ async function runSlotCore(
       held.probeFailures += 1;
       if (held.probeFailures < 2) continue;
       removed += 1;
-      await retireP2pExit(held, held.probeFailure ?? "probe retired");
+      await retire(held, held.probeFailure ?? "probe retired");
     }
     const outageNote = outage ? " · endpoint outage, nothing retired" : "";
     const removedNote = removed > 0 ? ` · ${removed} retired` : "";
     log(
-      `p2p probe: ${heldList.length} probed, ${counts.ok} ok, ` +
+      `${label} probe: ${heldList.length} probed, ${counts.ok} ok, ` +
         `${counts.mismatch + counts.tunnel + (outage ? 0 : counts.timeout)} definitive, ` +
         `${counts.timeout} timeout, ${counts.endpoint} endpoint${outageNote}${removedNote}`,
     );
     return removed;
   };
+
+  /** Probe every held VPN Gate Exit through its tunnel with the P2P rule. */
+  const probeHeldVpnGateExits = (): Promise<number> =>
+    probeHeldExitList(
+      [...heldVpnGateExits.values()],
+      (held) => held.tunnel.proxy,
+      (held, failure) => retireVpnGateExit(held, failure),
+      "vpngate",
+    );
+
+  /**
+   * Probe every held P2P Exit through its upstream proxy with the same cadence
+   * and two-consecutive-definitive-failure rule as Tuxler Exits.
+   */
+  const probeHeldP2pExits = (): Promise<number> =>
+    probeHeldExitList(
+      [...heldP2pExits.values()],
+      (held) => held.proxy,
+      (held, failure) => retireP2pExit(held, failure),
+      "p2p",
+    );
 
   /**
    * Probe every held exit and settle the result. A retired exit must leave the

@@ -27,6 +27,7 @@
  * slot's previous bucket egress IP so a flaky zero-spend proxy is not reselected.
  * Stage 2 proves real exit traffic.
  */
+import { oneLine } from "../oneline.ts";
 import net from "node:net";
 import {
   proxyKeyFromExitIdentity,
@@ -959,10 +960,6 @@ export async function probeCandidateViaTuxler(
     };
   }
   return { ...loginResult, ms: Date.now() - started };
-}
-
-function oneLine(text: string): string {
-  return text.replace(/\s+/g, " ").trim().slice(0, 240);
 }
 
 /** One safe line per candidate: never includes proxy credentials. */

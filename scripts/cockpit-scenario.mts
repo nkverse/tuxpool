@@ -816,6 +816,26 @@ async function seedPool(): Promise<void> {
           activeUsExitTunnels: 1,
           lastRefreshAt: seededAt,
           onlineUsNodes: 7,
+          cap: 32,
+          usExitCapacity: 31,
+          status: {
+            active: 2,
+            usExits: 1,
+            stopped: false,
+            egress: {
+              identity: "vpngate:egress-vpngate-1.opengw.net",
+              state: "ready",
+              detail: null,
+            },
+            cleanup: { state: "done", at: seededAt, detail: "stopped 1 tunnel(s)" },
+          },
+          skip: null,
+          lastFailure: {
+            identity: "vpngate:dead-vpngate-1.opengw.net",
+            reason: "openvpn-exited",
+            detail: "openvpn exit 1",
+            at: seededAt - 1_000,
+          },
         },
       },
     }),
@@ -2261,6 +2281,43 @@ async function driveBrowser(): Promise<BrowserOutcome> {
       onlineUs,
       "7",
       `the slot inspector online US count is incomplete: ${JSON.stringify(onlineUs)}`,
+    );
+    const tunnelCap = (
+      await browserText('[data-testid="slot-detail-tunnel-cap"]')
+    ).trim();
+    assert.equal(
+      tunnelCap,
+      "32",
+      `the slot inspector tunnel cap is incomplete: ${JSON.stringify(tunnelCap)}`,
+    );
+    const tunnelStatus = (
+      await browserText('[data-testid="slot-detail-tunnel-status"]')
+    ).trim();
+    assert.equal(
+      tunnelStatus,
+      "running · 2 active · 1 US exits · egress ready",
+      `the slot inspector tunnel status is incomplete: ${JSON.stringify(tunnelStatus)}`,
+    );
+    assert.equal(
+      (await browserText('[data-testid="slot-detail-tunnel-skip"]')).trim(),
+      "—",
+      "the slot inspector tunnel skip default is missing",
+    );
+    const tunnelFailure = (
+      await browserText('[data-testid="slot-detail-tunnel-failure"]')
+    ).trim();
+    assert.equal(
+      tunnelFailure,
+      "vpngate:dead-vpngate-1.opengw.net openvpn-exited: openvpn exit 1",
+      `the slot inspector tunnel failure is incomplete: ${JSON.stringify(tunnelFailure)}`,
+    );
+    const tunnelCleanup = (
+      await browserText('[data-testid="slot-detail-tunnel-cleanup"]')
+    ).trim();
+    assert.equal(
+      tunnelCleanup,
+      "done: stopped 1 tunnel(s)",
+      `the slot inspector tunnel cleanup is incomplete: ${JSON.stringify(tunnelCleanup)}`,
     );
   }
   stamp("open slot inspector", inspectorStart);

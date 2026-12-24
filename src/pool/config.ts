@@ -28,6 +28,7 @@ import {
   RUNNER_MINUTES_RESERVE_MAX,
   VPN_TUNNEL_CAP_MAX,
   VPN_TUNNEL_CAP_MIN,
+  autoSpawnEnabledError,
   type EffectivePoolDefaults,
   type EffectiveSetting,
   type PoolConfig,
@@ -228,7 +229,7 @@ export function validatePoolConfig(value: unknown): string | null {
     rangeError("defaults.branch", fields.branch, 1, MAX_BRANCH) ??
     rangeError("defaults.holdMinutes", fields.holdMinutes, 1, 180) ??
     rangeError("defaults.maxCycles", fields.maxCycles, 1, 500) ??
-    booleanError("defaults.autoSpawnEnabled", fields.autoSpawnEnabled) ??
+    autoSpawnEnabledError(fields.autoSpawnEnabled, { optional: true }) ??
     rangeError(
       "defaults.maxTotalSlots",
       fields.maxTotalSlots,
@@ -303,7 +304,7 @@ export interface PoolSettingsEnv {
   TUXPOOL_VPN_TUNNEL_CAP?: string;
 }
 
-function readEnvBoolean(raw: string | undefined): boolean | undefined {
+export function readEnvBoolean(raw: string | undefined): boolean | undefined {
   if (raw === undefined) return undefined;
   const value = raw.trim().toLowerCase();
   if (value === "true" || value === "1") return true;
@@ -311,10 +312,25 @@ function readEnvBoolean(raw: string | undefined): boolean | undefined {
   return undefined;
 }
 
-function readEnvInteger(raw: string | undefined, min: number, max: number): number | undefined {
+export function readEnvInteger(
+  raw: string | undefined,
+  min: number,
+  max: number,
+): number | undefined {
   if (raw === undefined || raw.trim() === "") return undefined;
   const value = Number(raw);
   return Number.isInteger(value) && value >= min && value <= max ? value : undefined;
+}
+
+/** Read one dispatch-provenance env value, or fall back to the local env default. */
+export function readSettingSource(
+  raw: string | undefined,
+  fallback: SettingSource,
+): SettingSource {
+  const value = raw?.trim();
+  return value === "config" || value === "environment" || value === "default"
+    ? value
+    : fallback;
 }
 
 function effectiveSetting<T>(

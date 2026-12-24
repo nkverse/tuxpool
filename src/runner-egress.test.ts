@@ -146,6 +146,9 @@ function fakeSupervisor(
       for (const listener of [...downListeners]) listener(health, detail);
     },
     supervisor: {
+      async acquireUsExit(node) {
+        return { status: "refused", reason: "invalid-node", detail: `no exit tunnel for ${node.hostname}` };
+      },
       async acquireEgress(node) {
         acquired.push(node.hostname);
         const existing = list.find(
@@ -235,6 +238,7 @@ async function baseOptions(
     tickMs: 5,
     heartbeatMs: 20,
     probeIntervalMs: 60_000,
+    exitFillFeeds: [],
     resolveEndpoint: relay.resolve,
     probe: probeOk,
     bucketReader: async (bucketOptions) => {
@@ -309,8 +313,20 @@ test("a production-style run selects a non-US VPN Gate egress before login, repo
     assert.deepEqual(probedUrls, ["vpngate:de1.vpngate.net"]);
     assert.deepEqual(supervisor.acquired, ["de1.vpngate.net"]);
     assert.equal(sweepCalls, 0, "the sweep fallback was not needed");
-    assert.equal(providerFetches, 1, "the cycle selected egress once");
+    assert.equal(providerFetches, 1, "the cycle fetched the list once and reused it for exits");
     assert.equal(supervisor.cleanupCalls, 1, "the supervisor cleaned up at cycle end");
+    const building = reports.find((report) => report.phase === "building");
+    assert.equal(
+      building?.tunnelHealth?.onlineUsNodes,
+      1,
+      "the cycle-start fetch populates inventory during build",
+    );
+    assert.equal(building?.tunnelHealth?.lastRefreshAt, 1_700_000_000_000);
+    assert.equal(
+      logs.some((line) => line.startsWith("vpngate: cycle-start list fresh online-us=1")),
+      true,
+      "the cycle-start list is reported once",
+    );
     const identity = "vpngate:de1.vpngate.net";
     const live = reports.slice(0, -1);
     assert.ok(live.length > 0);

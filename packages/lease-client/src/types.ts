@@ -148,14 +148,54 @@ type RuntimeState =
   | "stopped"
   | "lost";
 
+interface SlotTunnelCleanupStatus {
+  state: "idle" | "running" | "done" | "failed";
+  at: number | null;
+  detail: string | null;
+}
+
+interface SlotTunnelStatusSummary {
+  active: number;
+  usExits: number;
+  stopped: boolean;
+  egress: {
+    identity: string;
+    state: string;
+    detail: string | null;
+  } | null;
+  cleanup: SlotTunnelCleanupStatus;
+}
+
+interface SlotTunnelSkip {
+  reason: string;
+  detail: string;
+}
+
+interface SlotTunnelFailure {
+  identity: string;
+  reason: string;
+  detail: string;
+  at: number;
+}
+
 interface SlotTunnelHealth {
   egressNode: string | null;
   activeUsExitTunnels: number;
   lastRefreshAt: number | null;
   onlineUsNodes: number;
+  cap?: number;
+  usExitCapacity?: number;
+  status?: SlotTunnelStatusSummary | null;
+  skip?: SlotTunnelSkip | null;
+  lastFailure?: SlotTunnelFailure | null;
 }
 
 interface SlotTunnelHealthView extends SlotTunnelHealth {
+  cap: number;
+  usExitCapacity: number;
+  status: SlotTunnelStatusSummary | null;
+  skip: SlotTunnelSkip | null;
+  lastFailure: SlotTunnelFailure | null;
   stale: boolean;
 }
 

@@ -8,6 +8,8 @@
  */
 import net from "node:net";
 
+import { isValidVpngateHost } from "@tuxpool/protocol";
+
 /** Official VPN Gate CSV list endpoint. */
 export const VPNGATE_CSV_URL = "https://www.vpngate.net/api/iphone/";
 /** Per-fetch timeout for the VPN Gate list. */
@@ -137,14 +139,6 @@ function parseNonNegativeNumber(value: string): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-function isValidHostname(value: string): boolean {
-  return (
-    value.length <= 253 &&
-    /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(value) &&
-    !value.includes("..")
-  );
-}
-
 /**
  * Decode the base64 OpenVPN configuration column. Missing, malformed base64,
  * non-UTF-8 bytes and text without any OpenVPN directive are rejected.
@@ -204,7 +198,7 @@ export function parseVpnGateCsv(csv: string): VpnGateNode[] {
 
     const hostname = fields[indices.hostname]!.trim();
     const address = fields[indices.address]!.trim();
-    if (!isValidHostname(hostname) || net.isIP(address) === 0) continue;
+    if (!isValidVpngateHost(hostname) || net.isIP(address) === 0) continue;
 
     const score = parseNonNegativeNumber(fields[indices.score]!);
     const ping = parseNonNegativeNumber(fields[indices.ping]!);

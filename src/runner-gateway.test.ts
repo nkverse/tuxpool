@@ -47,6 +47,7 @@ import type { VpnGateListResult, VpnGateNode } from "./vpngate/provider.ts";
 import type {
   VpnTunnel,
   VpnTunnelHealth,
+  VpnTunnelSupervisorStatus,
 } from "./vpngate/tunnel-supervisor.ts";
 import type { VpnGateExitSupervisor } from "./vpngate/us-exits.ts";
 
@@ -1865,8 +1866,28 @@ function vpnGateSupervisor(
   const active = new Set<string>();
   const listeners = new Set<(health: VpnTunnelHealth, detail: string) => void>();
   let cleanupCalls = 0;
+  let cleanupState: VpnTunnelSupervisorStatus["cleanup"] = {
+    state: "idle",
+    at: null,
+    detail: null,
+  };
   const portFor = typeof proxyPort === "number" ? () => proxyPort : proxyPort;
   const supervisor: VpnGateExitSupervisor = {
+    status(): VpnTunnelSupervisorStatus {
+      return {
+        cap: 32,
+        egressReserved: 1,
+        usExitCapacity: 31,
+        active: active.size,
+        usExits: active.size,
+        egress: null,
+        tunnels: [],
+        skip: null,
+        lastFailure: null,
+        stopped: cleanupCalls > 0,
+        cleanup: cleanupState,
+      };
+    },
     async acquireUsExit(node): Promise<
       | { status: "ready"; tunnel: VpnTunnel; reused: boolean }
       | { status: "refused"; reason: "us-exit-cap-reached"; detail: string }
@@ -1916,10 +1937,20 @@ function vpnGateSupervisor(
       const identity = typeof target === "string" ? target : target.identity;
       released.push(identity);
       active.delete(identity.slice("vpngate:".length));
+      cleanupState = {
+        state: "done",
+        at: Date.now(),
+        detail: `cleaned ${identity} (stopped)`,
+      };
       return true;
     },
     async cleanup() {
       cleanupCalls += 1;
+      cleanupState = {
+        state: "done",
+        at: Date.now(),
+        detail: `stopped ${active.size} tunnel(s)`,
+      };
     },
     addTunnelDownListener(listener) {
       listeners.add(listener);
@@ -2055,6 +2086,18 @@ test("a VPN Gate US Exit registers with source vpngate, leases through the Gatew
       true,
       "the passing node reported an unbanned vpngate memory verdict",
     );
+    const healthReport = reports.find(
+      (report) =>
+        report.phase === "holding" && report.tunnelHealth?.activeUsExitTunnels === 1,
+    )?.tunnelHealth;
+    assert.ok(healthReport !== undefined, "holding reports carry tunnel health");
+    assert.equal(healthReport.cap, 32);
+    assert.equal(healthReport.usExitCapacity, 31);
+    assert.equal(healthReport.status?.active, 1);
+    assert.equal(healthReport.status?.usExits, 1);
+    assert.equal(healthReport.status?.stopped, false);
+    assert.equal(healthReport.skip, null);
+    assert.equal(healthReport.lastFailure, null);
 
     const address = holdingAddress;
     assert.ok(address !== null);
@@ -2081,6 +2124,11 @@ test("a VPN Gate US Exit registers with source vpngate, leases through the Gatew
       reports.some((report) => report.phase === "holding" && report.leasable >= 2),
       true,
       "held VPN Gate Exits count in Runner leasable supply",
+    );
+    assert.equal(
+      reports.at(-1)?.tunnelHealth?.status?.cleanup.state,
+      "done",
+      "the final report carries the tunnel cleanup state",
     );
     assert.equal(logs.length > 0, true);
   } finally {

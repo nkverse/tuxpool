@@ -11,6 +11,7 @@ import {
   type ExitSourceSummary,
   type PoolSnapshot,
 } from "@tuxpool/protocol";
+import { exitSourceDescriptor } from "./exit-source-model.ts";
 
 export interface SourceLifetimeRow {
   source: ExitSource;
@@ -21,12 +22,6 @@ export interface SourceLifetimeRow {
   /** Compact duration text, or `no samples` when nothing has completed. */
   averageLabel: string;
 }
-
-const EXIT_SOURCE_LABELS: Record<ExitSource, string> = {
-  tuxler: "Tuxler",
-  "p2p-residential": "P2P residential",
-  vpngate: "VPN Gate",
-};
 
 function count(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0
@@ -80,7 +75,7 @@ export function sourceLifetimeRows(
     const summary = summaryFor(snapshot, source);
     return {
       source,
-      label: EXIT_SOURCE_LABELS[source],
+      label: exitSourceDescriptor(source).displayLabel,
       live: summary.live,
       averageLifetimeMs: summary.averageLifetimeMs,
       lifetimeSamples: summary.lifetimeSamples,

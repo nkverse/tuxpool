@@ -3,7 +3,11 @@ import { test } from "node:test";
 
 import { exitIdentity, type ExitRecord, type LeaseView } from "@tuxpool/protocol";
 import { leaseByExit } from "./exit-lease-model.ts";
-import { exitSourceDisplay, exitsHeldBySlot } from "./exit-source-model.ts";
+import {
+  EXIT_SOURCE_DESCRIPTORS,
+  exitSourceDisplay,
+  exitsHeldBySlot,
+} from "./exit-source-model.ts";
 
 function exit(over: Partial<ExitRecord>): ExitRecord {
   return {
@@ -108,6 +112,19 @@ test("a legacy Exit missing source falls back to tuxler", () => {
   assert.equal(exitSourceDisplay(legacy).source, "tuxler");
   assert.equal(exitSourceDisplay(legacy).label, "tuxler");
   assert.equal(exitIdentity(legacy), "198.51.100.20:31020");
+});
+
+test("the source descriptor covers every Exit source with one label, color and feed rule", () => {
+  assert.deepEqual(EXIT_SOURCE_DESCRIPTORS.vpngate, {
+    source: "vpngate",
+    label: "vpngate",
+    displayLabel: "VPN Gate",
+    tagColor: "purple",
+    hasSecondaryFeed: false,
+  });
+  assert.equal(EXIT_SOURCE_DESCRIPTORS["p2p-residential"].tagColor, "blue");
+  assert.equal(EXIT_SOURCE_DESCRIPTORS["p2p-residential"].hasSecondaryFeed, true);
+  assert.equal(EXIT_SOURCE_DESCRIPTORS.tuxler.tagColor, "gray");
 });
 
 test("the Exit address is the namespaced identity so a P2P Lease joins its row", () => {

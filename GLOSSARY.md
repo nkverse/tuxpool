@@ -15,7 +15,7 @@ inventory and marked as an auto slot in the **pool** snapshot and cockpit.
 _Avoid_: dynamic slot, extra runner, worker
 
 **Auto-spawn**:
-The **pool** act of creating an **auto slot** when the eligible US **VPN Gate nodes** reported
+The **pool** act of creating an **auto slot** when the online US **VPN Gate nodes** reported
 by runners exceed operator-declared **slot** capacity, up to the ceiling.
 _Avoid_: autoscale, dynamic scaling
 
@@ -73,9 +73,11 @@ node's address. It is not the **Tunnel** to the **Gateway relay**.
 _Avoid_: tunnel (unqualified), forward
 
 **Tunnel health**:
-The per-**slot** VPN Gate inventory summary in the snapshot: egress **VPN Gate node** or
-fallback identity, active US exit tunnels, last successful list refresh, online US node
-count and a stale flag when the report or refresh is older than five minutes.
+The per-**slot** VPN Gate inventory and supervisor summary in the snapshot: egress
+**VPN Gate node** or fallback identity, active US exit tunnels, last successful list
+refresh, online US node count, effective tunnel cap and US exit capacity, supervisor
+status, named skip, last failure, last cleanup and a stale flag when the report or refresh
+is older than five minutes.
 _Avoid_: tunnel status, inventory
 
 **Exit-fill**:

@@ -3021,6 +3021,11 @@ test("a legacy stored document loads defaults for every schema 10 field", async 
     activeUsExitTunnels: 0,
     lastRefreshAt: null,
     onlineUsNodes: 0,
+    cap: 32,
+    usExitCapacity: 31,
+    status: null,
+    skip: null,
+    lastFailure: null,
     stale: true,
   });
   assert.equal(slot?.autoSpawnDecision?.reason, "auto-spawn-seed-missing");
@@ -3301,6 +3306,89 @@ test("a report carries VPN Gate tunnel health into the snapshot as fresh", async
     activeUsExitTunnels: 2,
     lastRefreshAt: refreshedAt,
     onlineUsNodes: 7,
+    cap: 32,
+    usExitCapacity: 31,
+    status: null,
+    skip: null,
+    lastFailure: null,
+    stale: false,
+  });
+});
+
+test("a report carries tunnel cap, status, skip and last failure into the snapshot", async () => {
+  const runner = runnerSocket("slot-a");
+  const fake = fakeContext(
+    storedState({
+      slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-slot-a" }) },
+      desired: { "slot-a": { state: "running", updatedAt: NOW } },
+    }),
+    [runner],
+  );
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const refreshedAt = Date.now();
+  const failedAt = refreshedAt - 5_000;
+
+  await pool.webSocketMessage(
+    runner as unknown as WebSocket,
+    JSON.stringify({
+      type: "report",
+      report: report("slot-a", {
+        tunnelHealth: {
+          egressNode: "vpngate:egress.opengw.net",
+          activeUsExitTunnels: 1,
+          lastRefreshAt: refreshedAt,
+          onlineUsNodes: 9,
+          cap: 16,
+          usExitCapacity: 15,
+          status: {
+            active: 2,
+            usExits: 1,
+            stopped: false,
+            egress: {
+              identity: "vpngate:egress.opengw.net",
+              state: "ready",
+              detail: null,
+            },
+            cleanup: { state: "done", at: failedAt, detail: "stopped 1 tunnel(s)" },
+          },
+          skip: null,
+          lastFailure: {
+            identity: "vpngate:dead.opengw.net",
+            reason: "openvpn-exited",
+            detail: "openvpn exit 1",
+            at: failedAt,
+          },
+        },
+      }),
+    }),
+  );
+
+  assert.deepEqual(pool.snapshot().slots.find((slot) => slot.slot === "slot-a")?.tunnelHealth, {
+    egressNode: "vpngate:egress.opengw.net",
+    activeUsExitTunnels: 1,
+    lastRefreshAt: refreshedAt,
+    onlineUsNodes: 9,
+    cap: 16,
+    usExitCapacity: 15,
+    status: {
+      active: 2,
+      usExits: 1,
+      stopped: false,
+      egress: {
+        identity: "vpngate:egress.opengw.net",
+        state: "ready",
+        detail: null,
+      },
+      cleanup: { state: "done", at: failedAt, detail: "stopped 1 tunnel(s)" },
+    },
+    skip: null,
+    lastFailure: {
+      identity: "vpngate:dead.opengw.net",
+      reason: "openvpn-exited",
+      detail: "openvpn exit 1",
+      at: failedAt,
+    },
     stale: false,
   });
 });
@@ -3323,6 +3411,11 @@ test("a legacy stored slot view loads default tunnel health and an old report re
       activeUsExitTunnels: 0,
       lastRefreshAt: null,
       onlineUsNodes: 0,
+      cap: 32,
+      usExitCapacity: 31,
+      status: null,
+      skip: null,
+      lastFailure: null,
       stale: true,
     },
     "an older stored view loads defaults and never reads as fresh",
@@ -3357,14 +3450,23 @@ test("a legacy stored slot view loads default tunnel health and an old report re
   );
   await settle();
   const snapshot = staleReport.snapshot();
+  const oldExpected = {
+    ...oldHealth,
+    cap: 32,
+    usExitCapacity: 31,
+    status: null,
+    skip: null,
+    lastFailure: null,
+    stale: true,
+  };
   assert.deepEqual(
     snapshot.slots.find((slot) => slot.slot === "slot-old")?.tunnelHealth,
-    { ...oldHealth, stale: true },
+    oldExpected,
     "a report older than five minutes is stale for scale-up",
   );
   assert.deepEqual(
     snapshot.slots.find((slot) => slot.slot === "slot-old-refresh")?.tunnelHealth,
-    { ...oldHealth, stale: true },
+    oldExpected,
     "an old VPN Gate refresh is stale even when the socket reported recently",
   );
 });

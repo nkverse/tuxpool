@@ -513,6 +513,11 @@ test("auto seed evaluation requires a running declared slot with a fresh VPN Gat
     activeUsExitTunnels: 1,
     lastRefreshAt: T0,
     onlineUsNodes: 63,
+    cap: 32,
+    usExitCapacity: 31,
+    status: null,
+    skip: null,
+    lastFailure: null,
     stale: false,
   };
   const fact = (over: Record<string, unknown> = {}) => ({
@@ -523,29 +528,26 @@ test("auto seed evaluation requires a running declared slot with a fresh VPN Gat
     lastSeen: T0,
     ...over,
   });
-  assert.deepEqual(evaluateAutoSeed([fact()], T0), {
+  assert.deepEqual(evaluateAutoSeed([fact()]), {
     status: "fresh",
     onlineUsNodes: 63,
   });
-  assert.equal(evaluateAutoSeed([fact({ tunnelHealth: null })], T0).status, "missing");
+  assert.equal(evaluateAutoSeed([fact({ tunnelHealth: null })]).status, "missing");
   assert.equal(
-    evaluateAutoSeed([fact({ tunnelHealth: { ...freshHealth, stale: true } })], T0).status,
+    evaluateAutoSeed([fact({ tunnelHealth: { ...freshHealth, stale: true } })]).status,
     "stale",
   );
-  assert.equal(evaluateAutoSeed([fact({ connected: false })], T0).status, "missing");
+  assert.equal(evaluateAutoSeed([fact({ connected: false })]).status, "missing");
   assert.equal(
-    evaluateAutoSeed([fact({ desiredRunning: false })], T0).status,
+    evaluateAutoSeed([fact({ desiredRunning: false })]).status,
     "stopped",
   );
   assert.equal(
-    evaluateAutoSeed([fact({ declared: false })], T0).status,
+    evaluateAutoSeed([fact({ declared: false })]).status,
     "stopped",
   );
   assert.equal(
-    evaluateAutoSeed(
-      [fact(), fact({ tunnelHealth: { ...freshHealth, onlineUsNodes: 90 } })],
-      T0,
-    ).onlineUsNodes,
+    evaluateAutoSeed([fact(), fact({ tunnelHealth: { ...freshHealth, onlineUsNodes: 90 } })]).onlineUsNodes,
     90,
     "the largest fresh observed inventory wins when several seed slots report",
   );

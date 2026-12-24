@@ -94,7 +94,26 @@ export function isValidProxyHost(host: string): boolean {
 
 /** A VPN Gate HostName is a DNS-style node hostname, never a host:port pair. */
 export function isValidVpngateHost(host: string): boolean {
-  return isValidProxyHost(host) && !host.includes(":");
+  return (
+    typeof host === "string" &&
+    host.length > 0 &&
+    host.length <= 253 &&
+    isValidProxyHost(host) &&
+    !host.includes(":") &&
+    !host.includes("..") &&
+    /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(host)
+  );
+}
+
+/** One canonical TCP port validator shared by protocol and proxy memory. */
+export function isValidProxyPort(port: unknown): port is number {
+  return typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65_535;
+}
+
+/** The canonical credential-free identity of one VPN Gate node hostname. */
+export function vpngateExitIdentity(host: string): string | null {
+  const trimmed = typeof host === "string" ? host.trim() : "";
+  return isValidVpngateHost(trimmed) ? `vpngate:${trimmed}` : null;
 }
 
 /** A parsed, credential-free Exit identity. */
@@ -127,14 +146,14 @@ export function exitProxyKey(
   record: Pick<ExitRecord, "source" | "protocol" | "host" | "port">,
 ): string | null {
   if (record.source === "vpngate") {
-    const host = typeof record.host === "string" ? record.host.trim() : "";
-    return isValidVpngateHost(host) ? `vpngate:${host}` : null;
+    const host = typeof record.host === "string" ? record.host : "";
+    return vpngateExitIdentity(host);
   }
   if (record.source !== "p2p-residential") return null;
   if (!isProxyProtocol(record.protocol)) return null;
   const host = typeof record.host === "string" ? record.host.trim() : "";
   if (host === "" || !isValidProxyHost(host)) return null;
-  if (!Number.isInteger(record.port) || record.port < 1 || record.port > 65_535) return null;
+  if (!isValidProxyPort(record.port)) return null;
   return `${record.protocol}:${host}:${record.port}`;
 }
 
@@ -182,22 +201,14 @@ export function proxyKeyFromExitIdentity(identity: string): string | null {
     if (parsed.protocol === null || parsed.port === null) return null;
     return `${parsed.protocol}:${parsed.host}:${parsed.port}`;
   }
-  if (parsed.source === "vpngate") return `vpngate:${parsed.host}`;
+  if (parsed.source === "vpngate") return vpngateExitIdentity(parsed.host);
   return null;
 }
 
 /** Strip a P2P Exit identity back to its credential-free proxy key, or null. */
 export function p2pProxyKeyFromExitIdentity(identity: string): string | null {
-  const parsed = parseExitIdentity(identity);
-  if (
-    parsed === null ||
-    parsed.source !== "p2p-residential" ||
-    parsed.protocol === null ||
-    parsed.port === null
-  ) {
-    return null;
-  }
-  return `${parsed.protocol}:${parsed.host}:${parsed.port}`;
+  const key = proxyKeyFromExitIdentity(identity);
+  return key === null || key.startsWith("vpngate:") ? null : key;
 }
 
 /** Parse a credential-free Exit identity; malformed or credential-bearing text is rejected. */
@@ -350,6 +361,45 @@ export interface ExitRecord {
   lastSeen: number;
 }
 
+/** Why tunnel cleanup last ran, reported with the Slot view. */
+export interface SlotTunnelCleanupStatus {
+  state: "idle" | "running" | "done" | "failed";
+  at: number | null;
+  detail: string | null;
+}
+
+/** The tunnel supervisor's observable status summary for one Slot. */
+export interface SlotTunnelStatusSummary {
+  /** Tunnels currently starting or ready. */
+  active: number;
+  /** Active US exit tunnels (egress excluded). */
+  usExits: number;
+  /** True once the supervisor has stopped tearing down. */
+  stopped: boolean;
+  /** The active or last egress tunnel state, when one was opened. */
+  egress: {
+    identity: string;
+    state: string;
+    detail: string | null;
+  } | null;
+  /** Last tunnel cleanup result. */
+  cleanup: SlotTunnelCleanupStatus;
+}
+
+/** Named graceful skip when the host cannot run VPN tunnels. */
+export interface SlotTunnelSkip {
+  reason: string;
+  detail: string;
+}
+
+/** The most recent tunnel failure observed by the supervisor. */
+export interface SlotTunnelFailure {
+  identity: string;
+  reason: string;
+  detail: string;
+  at: number;
+}
+
 /** Per-slot VPN Gate tunnel health reported by the runner. */
 export interface SlotTunnelHealth {
   /** Credential-free egress VPN Gate node, sweep fallback key, or `direct`. */
@@ -360,10 +410,33 @@ export interface SlotTunnelHealth {
   lastRefreshAt: number | null;
   /** Online US VPN Gate nodes from the latest successful list refresh. */
   onlineUsNodes: number;
+  /**
+   * Effective per-slot VPN tunnel cap. Optional so reports written before the
+   * field existed still load; the snapshot fills the effective cap.
+   */
+  cap?: number;
+  /** US exit share of the cap (cap minus the reserved egress tunnel). */
+  usExitCapacity?: number;
+  /** Tunnel supervisor status, when a supervisor reported one. */
+  status?: SlotTunnelStatusSummary | null;
+  /** Named graceful skip reason when VPN tunnels cannot run on this host. */
+  skip?: SlotTunnelSkip | null;
+  /** Most recent tunnel failure, or null when none was reported. */
+  lastFailure?: SlotTunnelFailure | null;
 }
 
 /** Snapshot tunnel health with the server-evaluated staleness for scale-up. */
 export interface SlotTunnelHealthView extends SlotTunnelHealth {
+  /** Effective per-slot VPN tunnel cap, from the report or stored config. */
+  cap: number;
+  /** US exit share of the cap. */
+  usExitCapacity: number;
+  /** Supervisor status, or null for a legacy view with no supervisor report. */
+  status: SlotTunnelStatusSummary | null;
+  /** Named graceful skip, or null when none. */
+  skip: SlotTunnelSkip | null;
+  /** Most recent tunnel failure, or null when none. */
+  lastFailure: SlotTunnelFailure | null;
   /** True when the report or inventory refresh is older than five minutes. */
   stale: boolean;
 }
@@ -498,6 +571,14 @@ export interface PoolCounts {
  * literals.
  */
 export const DEFAULT_AUTO_SPAWN_ENABLED = true;
+/** The one boolean validation and message shared by pool config and cockpit. */
+export function autoSpawnEnabledError(
+  value: unknown,
+  options: { optional?: boolean } = {},
+): string | null {
+  if (options.optional === true && value === undefined) return null;
+  return typeof value === "boolean" ? null : "defaults.autoSpawnEnabled must be a boolean";
+}
 export const DEFAULT_MAX_TOTAL_SLOTS = 8;
 export const MAX_TOTAL_SLOTS_MIN = 1;
 export const MAX_TOTAL_SLOTS_MAX = 50;
