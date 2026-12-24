@@ -1256,6 +1256,46 @@ export class VpnTunnelSupervisor {
       );
     }
 
+    await this.waitForOpenvpnInit(record);
+    if (
+      !record.resources.dnsApplied &&
+      record.resources.dnsDir !== null &&
+      record.resources.openvpnDns.length > 0
+    ) {
+      await this.writeNamespaceResolver(
+        record.resources.dnsDir,
+        record.resources.openvpnDns,
+      );
+      record.resources.dnsApplied = true;
+      if (this.debug && record.resources.namespace !== null) {
+        const namespace = record.resources.namespace;
+        const cat = await this.runCommand("sudo", [
+          "-n",
+          "ip",
+          "netns",
+          "exec",
+          namespace,
+          "cat",
+          "/etc/resolv.conf",
+        ]);
+        const lookup = await this.runCommand("sudo", [
+          "-n",
+          "ip",
+          "netns",
+          "exec",
+          namespace,
+          "getent",
+          "hosts",
+          "api.ipify.org",
+        ]);
+        this.log(
+          `vpngate: namespace ${namespace} dns servers=${record.resources.openvpnDns.join(",")} ` +
+            `cat="${clampDetail(cat.stdout)}" getent ok=${lookup.ok} ` +
+            `out="${clampDetail(lookup.stdout)}" err="${clampDetail(lookup.stderr)}"`,
+        );
+      }
+    }
+
     const nsPort = await freeLoopbackPort();
     resources.microsocks = this.spawnTunnelChild(
       "sudo",
@@ -1525,6 +1565,37 @@ export class VpnTunnelSupervisor {
         }
       }
     });
+  }
+
+  private async waitForOpenvpnInit(record: TunnelRecord): Promise<void> {
+    const timeoutMs = this.readinessTimeoutMs;
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (record.resources.openvpnReady) return;
+      if (this.stopped || record.resources.cleaning) {
+        throw new TunnelFailure(
+          "readiness-timeout",
+          "the supervisor stopped during OpenVPN initialization",
+        );
+      }
+      if (record.childExit !== null) {
+        const { label, exit } = record.childExit;
+        throw new TunnelFailure(
+          label === "openvpn" ? "openvpn-exited" : "microsocks-exited",
+          formatChildExit(label, exit),
+        );
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new TunnelFailure(
+          "readiness-timeout",
+          `OpenVPN initialization did not complete within ${timeoutMs} ms`,
+        );
+      }
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.max(1, Math.min(this.readinessRetryMs, remaining))),
+      );
+    }
   }
 
   private async waitForReadiness(
