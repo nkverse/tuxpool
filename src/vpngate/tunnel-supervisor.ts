@@ -1583,6 +1583,11 @@ export class VpnTunnelSupervisor {
             ? body.trim()
             : null;
         if (observed === null) return;
+        if (this.debug) {
+          this.log(
+            `vpngate: readiness echo observed=${observed} expected=${expectedIp.trim()}`,
+          );
+        }
         if (observed === expectedIp.trim()) {
           succeed();
           return;
