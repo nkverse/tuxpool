@@ -572,8 +572,10 @@ test("unavailable install, sudo or tun returns a named skip without failing the 
   }
 });
 
-test("readiness rejects an echo that answers with a different IP than the node", async () => {
-  const h = await setupHarness({ targetBody: "203.0.113.99" });
+test("readiness waits for OpenVPN initialization instead of accepting the host route", async () => {
+  const h = await setupHarness({
+    env: { FAKE_VPN_OPENVPN_NO_INIT: "1" },
+  });
   try {
     const supervisor = h.makeSupervisor({
       cap: 2,
@@ -585,13 +587,29 @@ test("readiness rejects an echo that answers with a different IP than the node",
     assert.equal(result.status, "failed");
     if (result.status === "failed") {
       assert.equal(result.reason, "readiness-timeout");
-      assert.match(result.detail, /203\.0\.113\.99/);
-      assert.match(result.detail, /192\.0\.2\.10/);
+      assert.match(result.detail, /OpenVPN initialization/i);
     }
     assert.equal(supervisor.status().active, 0);
-    const ops = namespaceOps(h.log());
-    assert.deepEqual(ops.del, ops.add);
     assert.deepEqual(listFiles(h.tempRoot), []);
+  } finally {
+    await h.close();
+  }
+});
+
+test("readiness accepts a node exit IP that differs from the listed address", async () => {
+  const h = await setupHarness({ targetBody: "203.0.113.99" });
+  try {
+    const supervisor = h.makeSupervisor({
+      cap: 2,
+      readinessTimeoutMs: 400,
+      readinessRetryMs: 10,
+      readinessAttemptTimeoutMs: 80,
+    });
+    const result = await supervisor.acquireUsExit(h.node("us1.vpngate.net"));
+    assert.equal(result.status, "ready");
+    if (result.status !== "ready") return;
+    assert.equal(h.targetRequests.length > 0, true);
+    assert.equal(supervisor.status().active, 1);
   } finally {
     await h.close();
   }

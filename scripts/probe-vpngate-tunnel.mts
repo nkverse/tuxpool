@@ -98,13 +98,14 @@ try {
     const tunnel = acquired.tunnel;
     try {
       const observedIp = await fetchIpThroughTunnel(tunnel);
+      const throughNode = observedIp !== directIp;
       log(
         `vpngate proof: tunnel node=${node.hostname} country=${node.countryCode} ` +
           `declaredIp=${node.address} observedIp=${observedIp} ` +
-          `throughNode=${observedIp === node.address ? "yes" : "no"} ` +
+          `throughNode=${throughNode ? "yes" : "no"} ` +
           `localSocks=${tunnel.endpoint.url}`,
       );
-      if (observedIp !== directIp) {
+      if (throughNode) {
         exitCode = 0;
       } else {
         log("vpngate proof: echo answered with the runner direct egress IP; tunnel did not carry the request");

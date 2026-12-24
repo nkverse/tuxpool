@@ -245,6 +245,7 @@ interface TunnelResources {
   addressIndex: number | null;
   dnsDir: string | null;
   tempDir: string | null;
+  openvpnReady: boolean;
   openvpn: RunningChild | null;
   microsocks: RunningChild | null;
   forwarder: VpnTunnelHostForwarder | null;
@@ -647,6 +648,7 @@ export class VpnTunnelSupervisor {
         addressIndex: null,
         dnsDir: null,
         tempDir: null,
+        openvpnReady: false,
         openvpn: null,
         microsocks: null,
         forwarder: null,
@@ -1416,9 +1418,16 @@ export class VpnTunnelSupervisor {
     started.catch(() => {});
     const running: RunningChild = { child, exited, started, exitInfo: null };
     let stderr = "";
+    let stdout = "";
     const onOutput = (source: "stdout" | "stderr", chunk: Buffer | string): void => {
       const text = chunk.toString();
       if (source === "stderr" && stderr.length < MAX_CAPTURE_CHARS) stderr += text;
+      if (source === "stdout" && label === "openvpn" && stdout.length < MAX_CAPTURE_CHARS) {
+        stdout += text;
+        if (stdout.includes("Initialization Sequence Completed")) {
+          record.resources.openvpnReady = true;
+        }
+      }
       if (!this.debug) return;
       for (const line of text.split(/\r?\n/)) {
         const trimmed = line.trim();
@@ -1510,11 +1519,17 @@ export class VpnTunnelSupervisor {
           `SOCKS5 readiness through the node failed within ${timeoutMs} ms: ${lastError}`,
         );
       }
+      if (!record.resources.openvpnReady) {
+        lastError = "OpenVPN initialization did not complete";
+        await new Promise((resolve) =>
+          setTimeout(resolve, Math.max(1, Math.min(this.readinessRetryMs, remaining))),
+        );
+        continue;
+      }
       try {
         await this.probeReadiness(
           endpoint,
           Math.max(1, Math.min(this.readinessAttemptTimeoutMs, remaining)),
-          record.node.address,
         );
         if (record.childExit !== null) continue;
         return;
@@ -1531,7 +1546,6 @@ export class VpnTunnelSupervisor {
   private async probeReadiness(
     endpoint: VpnTunnelEndpoint,
     timeoutMs: number,
-    expectedIp: string,
   ): Promise<void> {
     // Resolve the echo hostname on the host before handing an IP to microsocks:
     // the namespace resolver is new and may still be waiting for the tunnel,
@@ -1584,19 +1598,9 @@ export class VpnTunnelSupervisor {
             : null;
         if (observed === null) return;
         if (this.debug) {
-          this.log(
-            `vpngate: readiness echo observed=${observed} expected=${expectedIp.trim()}`,
-          );
+          this.log(`vpngate: readiness echo observed=${observed}`);
         }
-        if (observed === expectedIp.trim()) {
-          succeed();
-          return;
-        }
-        fail(
-          new Error(
-            `readiness echo returned ${observed}, not the VPN Gate node address ${expectedIp}`,
-          ),
-        );
+        succeed();
       };
       const onError = (error: Error): void => fail(error);
       const onEnd = (): void => fail(new Error("the readiness target closed without a response"));
