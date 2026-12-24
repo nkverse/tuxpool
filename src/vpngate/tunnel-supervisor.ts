@@ -208,8 +208,6 @@ export interface VpnTunnelSupervisorOptions {
   syncCommand?: VpnTunnelSyncCommand;
   /** Observes a formerly ready tunnel whose OpenVPN or microsocks child died. */
   onTunnelDown?: (health: VpnTunnelHealth, detail: string) => void;
-  /** Logs child stdout/stderr lines for live diagnostics; defaults to env `TUXPOOL_VPN_DEBUG=1`. */
-  debug?: boolean;
 }
 
 interface CommandResult {
@@ -244,7 +242,6 @@ interface TunnelResources {
   nsIp: string | null;
   addressIndex: number | null;
   dnsDir: string | null;
-  dnsApplied: boolean;
   tempDir: string | null;
   openvpnReady: boolean;
   openvpnDns: string[];
@@ -473,7 +470,6 @@ export class VpnTunnelSupervisor {
   ) => Promise<VpnTunnelHostForwarder>;
   private readonly syncCommand: VpnTunnelSyncCommand;
   private readonly onSignalExit: (signal: VpnTunnelSignal) => void;
-  private readonly debug: boolean;
   private readonly tunnelDownListeners = new Set<
     (health: VpnTunnelHealth, detail: string) => void
   >();
@@ -527,8 +523,6 @@ export class VpnTunnelSupervisor {
       ((signal) => {
         process.exit(128 + SIGNAL_NUMBERS[signal]);
       });
-    this.debug =
-      options.debug ?? (process.env.TUXPOOL_VPN_DEBUG === "1");
     if (options.onTunnelDown !== undefined) {
       this.tunnelDownListeners.add(options.onTunnelDown);
     }
@@ -649,7 +643,6 @@ export class VpnTunnelSupervisor {
         nsIp: null,
         addressIndex: null,
         dnsDir: null,
-        dnsApplied: false,
         tempDir: null,
         openvpnReady: false,
         openvpnDns: [],
@@ -1257,43 +1250,11 @@ export class VpnTunnelSupervisor {
     }
 
     await this.waitForOpenvpnInit(record);
-    if (
-      !record.resources.dnsApplied &&
-      record.resources.dnsDir !== null &&
-      record.resources.openvpnDns.length > 0
-    ) {
+    if (record.resources.dnsDir !== null && record.resources.openvpnDns.length > 0) {
       await this.writeNamespaceResolver(
         record.resources.dnsDir,
         record.resources.openvpnDns,
       );
-      record.resources.dnsApplied = true;
-      if (this.debug && record.resources.namespace !== null) {
-        const namespace = record.resources.namespace;
-        const cat = await this.runCommand("sudo", [
-          "-n",
-          "ip",
-          "netns",
-          "exec",
-          namespace,
-          "cat",
-          "/etc/resolv.conf",
-        ]);
-        const lookup = await this.runCommand("sudo", [
-          "-n",
-          "ip",
-          "netns",
-          "exec",
-          namespace,
-          "getent",
-          "hosts",
-          "api.ipify.org",
-        ]);
-        this.log(
-          `vpngate: namespace ${namespace} dns servers=${record.resources.openvpnDns.join(",")} ` +
-            `cat="${clampDetail(cat.stdout)}" getent ok=${lookup.ok} ` +
-            `out="${clampDetail(lookup.stdout)}" err="${clampDetail(lookup.stderr)}"`,
-        );
-      }
     }
 
     const nsPort = await freeLoopbackPort();
@@ -1370,21 +1331,6 @@ export class VpnTunnelSupervisor {
     }
     resources.dnsDir = dir;
     await this.writeNamespaceResolver(dir, ["1.1.1.1", "8.8.8.8"]);
-    if (this.debug) {
-      const check = await this.runCommand("sudo", [
-        "-n",
-        "ip",
-        "netns",
-        "exec",
-        namespace,
-        "cat",
-        "/etc/resolv.conf",
-      ]);
-      this.log(
-        `vpngate: namespace ${namespace} resolv.conf check ok=${check.ok} ` +
-          `stdout="${clampDetail(check.stdout)}" stderr="${clampDetail(check.stderr)}"`,
-      );
-    }
   }
 
   private async writeNamespaceResolver(
@@ -1499,13 +1445,6 @@ export class VpnTunnelSupervisor {
           if (net.isIP(server) !== 0 && !record.resources.openvpnDns.includes(server)) {
             record.resources.openvpnDns.push(server);
           }
-        }
-      }
-      if (!this.debug) return;
-      for (const line of text.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (trimmed !== "") {
-          this.log(`vpngate: ${label} ${record.identity} ${source}: ${clampDetail(trimmed)}`);
         }
       }
     };
@@ -1623,52 +1562,7 @@ export class VpnTunnelSupervisor {
           `SOCKS5 readiness through the node failed within ${timeoutMs} ms: ${lastError}`,
         );
       }
-      if (!record.resources.openvpnReady) {
-        lastError = "OpenVPN initialization did not complete";
-        await new Promise((resolve) =>
-          setTimeout(resolve, Math.max(1, Math.min(this.readinessRetryMs, remaining))),
-        );
-        continue;
-      }
       try {
-        if (
-          !record.resources.dnsApplied &&
-          record.resources.dnsDir !== null &&
-          record.resources.openvpnDns.length > 0
-        ) {
-          await this.writeNamespaceResolver(
-            record.resources.dnsDir,
-            record.resources.openvpnDns,
-          );
-          record.resources.dnsApplied = true;
-          if (this.debug && record.resources.namespace !== null) {
-            const namespace = record.resources.namespace;
-            const cat = await this.runCommand("sudo", [
-              "-n",
-              "ip",
-              "netns",
-              "exec",
-              namespace,
-              "cat",
-              "/etc/resolv.conf",
-            ]);
-            const lookup = await this.runCommand("sudo", [
-              "-n",
-              "ip",
-              "netns",
-              "exec",
-              namespace,
-              "getent",
-              "hosts",
-              "api.ipify.org",
-            ]);
-            this.log(
-              `vpngate: namespace ${namespace} dns servers=${record.resources.openvpnDns.join(",")} ` +
-                `cat="${clampDetail(cat.stdout)}" getent ok=${lookup.ok} ` +
-                `out="${clampDetail(lookup.stdout)}" err="${clampDetail(lookup.stderr)}"`,
-            );
-          }
-        }
         await this.probeReadiness(
           endpoint,
           Math.max(1, Math.min(this.readinessAttemptTimeoutMs, remaining)),
@@ -1739,9 +1633,6 @@ export class VpnTunnelSupervisor {
             ? body.trim()
             : null;
         if (observed === null) return;
-        if (this.debug) {
-          this.log(`vpngate: readiness echo observed=${observed}`);
-        }
         succeed();
       };
       const onError = (error: Error): void => fail(error);
