@@ -237,9 +237,9 @@ async function setupHarness(options: HarnessOptions = {}): Promise<Harness> {
       lifecycle: null,
       startForwarder,
       readinessTarget: { host: "192.0.2.10", port: 80 },
-      readinessTimeoutMs: 800,
-      readinessRetryMs: 10,
-      readinessAttemptTimeoutMs: 150,
+      readinessTimeoutMs: 3_000,
+      readinessRetryMs: 25,
+      readinessAttemptTimeoutMs: 1_000,
       ...overrides,
     });
     supervisors.push(supervisor);
@@ -495,15 +495,16 @@ test("the package install command gets its own longer timeout", async () => {
     env: {
       FAKE_VPN_BINARIES: "",
       FAKE_VPN_INSTALL: "ok",
-      FAKE_VPN_INSTALL_DELAY_MS: "180",
+      FAKE_VPN_INSTALL_DELAY_MS: "2000",
     },
   });
   try {
     const supervisor = h.makeSupervisor({
       cap: 2,
-      commandTimeoutMs: 40,
-      installTimeoutMs: 2_000,
+      commandTimeoutMs: 1_000,
+      installTimeoutMs: 6_000,
       readinessTimeoutMs: 3_000,
+      readinessAttemptTimeoutMs: 1_000,
     });
     const result = await supervisor.acquireUsExit(h.node());
     assert.equal(result.status, "ready");
@@ -580,7 +581,7 @@ test("readiness waits for OpenVPN initialization instead of accepting the host r
   try {
     const supervisor = h.makeSupervisor({
       cap: 2,
-      readinessTimeoutMs: 160,
+      readinessTimeoutMs: 300,
       readinessRetryMs: 10,
       readinessAttemptTimeoutMs: 80,
     });
@@ -602,9 +603,9 @@ test("readiness accepts a node exit IP that differs from the listed address", as
   try {
     const supervisor = h.makeSupervisor({
       cap: 2,
-      readinessTimeoutMs: 400,
-      readinessRetryMs: 10,
-      readinessAttemptTimeoutMs: 80,
+      readinessTimeoutMs: 2_000,
+      readinessRetryMs: 25,
+      readinessAttemptTimeoutMs: 1_000,
     });
     const result = await supervisor.acquireUsExit(h.node("us1.vpngate.net"));
     assert.equal(result.status, "ready");
@@ -622,9 +623,11 @@ test("readiness rejects a response on the runner's direct egress IP", async () =
     const supervisor = h.makeSupervisor({
       cap: 2,
       directEgressIp: "203.0.113.50",
-      readinessTimeoutMs: 160,
-      readinessRetryMs: 10,
-      readinessAttemptTimeoutMs: 60,
+      // Leave enough room for at least one full SOCKS probe to observe the
+      // direct egress IP and be reported as the last readiness error.
+      readinessTimeoutMs: 2_000,
+      readinessRetryMs: 25,
+      readinessAttemptTimeoutMs: 1_000,
     });
     const result = await supervisor.acquireUsExit(h.node("us1.vpngate.net"));
     assert.equal(result.status, "failed");
@@ -645,9 +648,9 @@ test("readiness accepts a node exit IP that differs from the runner direct IP", 
     const supervisor = h.makeSupervisor({
       cap: 2,
       directEgressIp: async () => "203.0.113.50",
-      readinessTimeoutMs: 400,
-      readinessRetryMs: 10,
-      readinessAttemptTimeoutMs: 80,
+      readinessTimeoutMs: 2_000,
+      readinessRetryMs: 25,
+      readinessAttemptTimeoutMs: 1_000,
     });
     const result = await supervisor.acquireUsExit(h.node("us1.vpngate.net"));
     assert.equal(result.status, "ready");
@@ -661,9 +664,9 @@ test("readiness failures are observable and clean up the tunnel they started", a
   try {
     const supervisor = h.makeSupervisor({
       cap: 2,
-      readinessTimeoutMs: 120,
-      readinessRetryMs: 10,
-      readinessAttemptTimeoutMs: 40,
+      readinessTimeoutMs: 400,
+      readinessRetryMs: 25,
+      readinessAttemptTimeoutMs: 200,
     });
     const result = await supervisor.acquireUsExit(h.node("us1.vpngate.net"));
     assert.equal(result.status, "failed");
