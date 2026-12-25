@@ -34,6 +34,7 @@ import { startFakeProxy } from "./fixtures/fake-proxy.ts";
 import type { ProbeResult } from "./tree.ts";
 import type { TunnelSpawn } from "./tunnel.ts";
 import { FakeRelay, type FakeChange } from "./tuxler/fake-relay.ts";
+import { initialExitFillFeedWindowOffset } from "./tuxler/exit-fill.ts";
 import type {
   ExitFillCandidateClient,
   ExitFillEchoFn,
@@ -1828,7 +1829,7 @@ test("a P2P refill pass has its own time box, concurrency 8, no fixed cap and ch
   }
 });
 
-test("a Runner rotates the free-feed candidate window between refill passes in one run", async () => {
+test("a Runner rotates the free-feed candidate window from its run id seed between refill passes in one run", async () => {
   const relay = await refillRelay();
   const registry = new RecordingRegistry();
   const inbox = new CommandInbox();
@@ -1902,9 +1903,19 @@ test("a Runner rotates the free-feed candidate window between refill passes in o
       registry,
     }),
     slot: "local",
+    runId: "run-a",
     leaseSecret: LEASE_SECRET,
   });
   try {
+    const seededStart = initialExitFillFeedWindowOffset("local", "run-a") % feedPorts.length;
+    const firstExpected = [
+      feedPorts[seededStart]!,
+      feedPorts[(seededStart + 1) % feedPorts.length]!,
+    ].sort((a, b) => a - b);
+    const secondExpected = [
+      feedPorts[(seededStart + 2) % feedPorts.length]!,
+      feedPorts[(seededStart + 3) % feedPorts.length]!,
+    ].sort((a, b) => a - b);
     const initialWindow = await waitUntil(
       () =>
         registry.registered.some(
@@ -1914,20 +1925,20 @@ test("a Runner rotates the free-feed candidate window between refill passes in o
     );
     assert.equal(initialWindow, true, "the initial pass probed its two-candidate feed window");
     const firstWindow = [...new Set(feedProbes)].slice(0, 2).sort((a, b) => a - b);
-    assert.deepEqual(firstWindow, [26_100, 26_101], "the first window is the ranked feed head");
+    assert.deepEqual(firstWindow, firstExpected, "the first window is seeded from the run id");
 
     triggerDeath = true;
     const rotatedWindow = await waitUntil(
       () =>
         new Set(feedProbes).size >= 4 &&
-        feedPorts.slice(2, 4).every((port) => feedProbes.includes(port)),
+        secondExpected.every((port) => feedProbes.includes(port)),
       4_000,
     );
     assert.equal(rotatedWindow, true, "the refill pass moved to the next feed window");
-    const secondWindow = [...new Set(feedProbes)].filter((port) => port > 26_101).sort(
-      (a, b) => a - b,
-    );
-    assert.deepEqual(secondWindow, [26_102, 26_103], "rotation advanced by the cap");
+    const secondWindow = [...new Set(feedProbes)]
+      .filter((port) => !firstExpected.includes(port))
+      .sort((a, b) => a - b);
+    assert.deepEqual(secondWindow, secondExpected, "rotation advanced by the cap");
     assert.equal(fetchCalls, 2, "the refill pass asked Pool memory again");
     assert.ok(verdictBatches.every((size) => size <= 2), "verdict batches stayed bounded");
     stopPromise = inbox.push(stopCommandRecord());

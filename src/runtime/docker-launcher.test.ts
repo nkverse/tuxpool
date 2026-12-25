@@ -16,18 +16,11 @@ import type {
 } from "../pool/protocol.ts";
 import type { PoolRuntimeAdapter, PoolSocket } from "../pool/runtime.ts";
 import {
-  createLocalDockerLauncher,
+  LocalDockerSlotLauncher,
   type LocalDockerLauncherOptions,
 } from "./docker-launcher.ts";
-import {
-  runnerContainerLabels,
-  type DockerClient,
-  type DockerContainer,
-  type DockerContainerCreateSpec,
-  type DockerContainerFilter,
-  type DockerContainerInspect,
-  type DockerContainerSummary,
-} from "./docker-types.ts";
+import { FakeDockerClient } from "../test/fake-docker-client.ts";
+import { runnerContainerLabels, type DockerContainerCreateSpec } from "./docker-types.ts";
 import { createNodeSlotLauncher } from "./docker-node.ts";
 
 const MINUTE = 60_000;
@@ -94,99 +87,6 @@ function fakeRuntime(initial: unknown) {
   return { runtime, puts, state: () => stored, sockets };
 }
 
-interface FakeContainer {
-  id: string;
-  spec: DockerContainerCreateSpec;
-  state: string;
-}
-
-class FakeDockerClient implements DockerClient {
-  readonly containers = new Map<string, FakeContainer>();
-  readonly createSpecs: DockerContainerCreateSpec[] = [];
-  readonly inspectCalls: string[] = [];
-  readonly started: string[] = [];
-  readonly removed: Array<{ id: string; force: boolean }> = [];
-  readonly listFilters: DockerContainerFilter[] = [];
-  createError: Error | null = null;
-  inspectError: Error | null = null;
-  startError: Error | null = null;
-  removeError: Error | null = null;
-  listError: Error | null = null;
-  private nextId = 1;
-
-  addContainer(
-    id: string,
-    labels: Record<string, string>,
-    state = "running",
-  ): void {
-    this.containers.set(id, {
-      id,
-      state,
-      spec: { image: "seed", labels, env: [] },
-    });
-  }
-
-  async createContainer(spec: DockerContainerCreateSpec): Promise<DockerContainer> {
-    this.createSpecs.push(spec);
-    if (this.createError !== null) throw this.createError;
-    const id = `container-${this.nextId++}`;
-    this.containers.set(id, { id, spec, state: "created" });
-    return { id };
-  }
-
-  async inspectContainer(id: string): Promise<DockerContainerInspect | null> {
-    this.inspectCalls.push(id);
-    if (this.inspectError !== null) throw this.inspectError;
-    const container = this.containers.get(id);
-    if (container === undefined) return null;
-    return {
-      id,
-      labels: container.spec.labels,
-      state: container.state,
-      running: container.state === "running",
-      status: container.state,
-    };
-  }
-
-  async startContainer(id: string): Promise<void> {
-    if (this.startError !== null) throw this.startError;
-    const container = this.containers.get(id);
-    if (container === undefined) throw new Error(`No such container: ${id}`);
-    this.started.push(id);
-    container.state = "running";
-  }
-
-  async removeContainer(id: string, options: { force?: boolean } = {}): Promise<void> {
-    if (this.removeError !== null) throw this.removeError;
-    this.removed.push({ id, force: options.force === true });
-    this.containers.delete(id);
-  }
-
-  async listContainers(
-    filter: DockerContainerFilter = {},
-  ): Promise<DockerContainerSummary[]> {
-    this.listFilters.push(filter);
-    if (this.listError !== null) throw this.listError;
-    const wanted = filter.labels ?? [];
-    return [...this.containers.values()]
-      .filter((container) =>
-        wanted.every((label) => {
-          const separator = label.indexOf("=");
-          const key = separator === -1 ? label : label.slice(0, separator);
-          const expected = separator === -1 ? undefined : label.slice(separator + 1);
-          const actual = container.spec.labels[key];
-          return expected === undefined ? actual !== undefined : actual === expected;
-        }),
-      )
-      .map((container) => ({
-        id: container.id,
-        labels: container.spec.labels,
-        state: container.state,
-        status: container.state,
-      }));
-  }
-}
-
 const baseEnv: PoolCoreEnv = {
   POOL_TOKEN: "test-token",
   LEASE_SECRET: "test-lease-secret",
@@ -230,7 +130,7 @@ function localLauncher(
   over: Partial<LocalDockerLauncherOptions> = {},
 ) {
   let next = 1;
-  return createLocalDockerLauncher({
+  return new LocalDockerSlotLauncher({
     client,
     image: "tuxpool-runner:test",
     serverId: "server-a",
@@ -447,7 +347,7 @@ test("node launcher passes relay SSH key, Pool secrets and host networking into 
   assert.deepEqual(spec.hostConfig?.RestartPolicy, { Name: "no" });
 });
 
-test("node launcher lets env override the Runner command prefix and keeps the production default", async () => {
+test("node launcher always uses the production Runner command", async () => {
   const defaults = defaultPoolConfig(0).defaults;
   const effective = {
     autoSpawnEnabled: { value: true, source: "default" as const },
@@ -462,38 +362,14 @@ test("node launcher lets env override the Runner command prefix and keeps the pr
     effective,
     inputs: {},
   };
-  const defaultClient = new FakeDockerClient();
-  const defaultLauncher = createNodeSlotLauncher({ ...localEnv }, { client: defaultClient });
-  await defaultLauncher.start(request);
-  assert.deepEqual(defaultClient.createSpecs[0]?.cmd, [
+  const client = new FakeDockerClient();
+  const launcher = createNodeSlotLauncher({ ...localEnv }, { client });
+  await launcher.start(request);
+  assert.deepEqual(client.createSpecs[0]?.cmd, [
     "node",
     "--import",
     "tsx",
     "scripts/runner.mts",
-    "--roots",
-    String(defaults.roots),
-    "--branch",
-    String(defaults.branch),
-    "--country",
-    "US",
-    "--hold",
-    String(defaults.holdMinutes),
-  ]);
-
-  const overrideClient = new FakeDockerClient();
-  const overrideLauncher = createNodeSlotLauncher(
-    {
-      ...localEnv,
-      TUXPOOL_RUNNER_COMMAND: "node --import tsx scripts/runner-probe.mts",
-    },
-    { client: overrideClient },
-  );
-  await overrideLauncher.start(request);
-  assert.deepEqual(overrideClient.createSpecs[0]?.cmd, [
-    "node",
-    "--import",
-    "tsx",
-    "scripts/runner-probe.mts",
     "--roots",
     String(defaults.roots),
     "--branch",
@@ -549,7 +425,7 @@ test("local Docker launcher creates, inspects and labels one Runner container wi
     fake.runtime,
     { ...baseEnv, ...localEnv },
     undefined,
-    { dockerClient: client, dockerEnv: containerEnv },
+    { launcher: localLauncher(client) },
   );
   await pool.ready();
   const response = await pool.fetch(
@@ -836,6 +712,38 @@ test("Slot removal removes its Runner container", async () => {
   assert.equal(client.containers.size, 0);
   assert.deepEqual(client.removed, [{ id: "container-1", force: true }]);
   assert.equal(pool.snapshot().slots.some((entry) => entry.slot === "slot-a"), false);
+  assert.equal(storedSlot(fake.state(), "slot-a").slot, undefined);
+});
+
+test("Slot removal cleanup failure is a named failed Command and still removes Slot state", async () => {
+  const client = new FakeDockerClient();
+  const { fake, pool } = await configuredPool(client);
+  await pool.command({ action: "start", slot: "slot-a" }, "ui");
+  assert.equal(client.containers.size, 1);
+  client.inspectError = new Error("connect ENOENT /var/run/docker.sock");
+
+  const removed = await pool.fetch(
+    new Request("https://pool/config", {
+      method: "PUT",
+      headers: { "content-type": "application/json", "x-pool-role": "ui" },
+      body: JSON.stringify(config([])),
+    }),
+  );
+  assert.equal(removed.status, 200, "removal succeeds despite a cleanup failure");
+  const snapshot = pool.snapshot();
+  assert.equal(snapshot.slots.some((entry) => entry.slot === "slot-a"), false);
+  const failed = snapshot.commands.find(
+    (entry) =>
+      entry.slot === "slot-a" &&
+      entry.action === "stop" &&
+      entry.status === "failed",
+  );
+  assert.ok(failed !== undefined, "failed removal cleanup appears in the command log");
+  assert.equal(
+    failed.result,
+    "local Docker launcher failed (container inspect: connect ENOENT /var/run/docker.sock)",
+  );
+  assert.equal(client.containers.size, 1, "the container is left for boot reap");
   assert.equal(storedSlot(fake.state(), "slot-a").slot, undefined);
 });
 

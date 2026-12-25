@@ -105,7 +105,7 @@ const poolReady = poolUrl !== "" && poolToken !== "";
 const exitFillPool = poolReady
   ? httpPoolProxyClient({ url: poolUrl, token: poolToken })
   : undefined;
-const runId = process.env.GITHUB_RUN_ID ?? null;
+const runId = process.env.GITHUB_RUN_ID ?? process.env.TUXPOOL_RUN_ID ?? null;
 const slot = process.env.TUXPOOL_SLOT ?? "local";
 const country = arg("--country", "US");
 

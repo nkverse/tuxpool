@@ -2,18 +2,18 @@
  * Pool core behaviour that the HTTP/WebSocket harness cannot force without
  * waiting half an hour or restarting the server.
  *
- * The fake runtime adapter is deliberately minimal: just storage, the alarm,
- * and the socket set the core reads. These tests pin the observable rules — a
- * deleted slot view is persisted and broadcast, a removed slot with no runner
- * records no stop command, and only the socket a command was delivered to can
- * ack it.
+ * The shared fake runtime adapter in `src/test/fake-pool-runtime.ts` is
+ * deliberately minimal: just storage, the alarm, and the socket set the core
+ * reads. These tests pin the observable rules: a deleted slot view is persisted
+ * and broadcast, a removed slot with no runner records no stop command, and only
+ * the socket a command was delivered to can ack it.
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { CommandInbox } from "../pool/command-inbox.ts";
-import { defaultPoolConfig, type PoolConfig } from "../pool/config.ts";
+import { CommandInbox } from "./command-inbox.ts";
+import { defaultPoolConfig, type PoolConfig } from "./config.ts";
 import {
   LEASE_TOKEN_VERSION,
   MAX_LEASE_TOKEN_BYTES,
@@ -28,57 +28,29 @@ import {
   type PoolSnapshot,
   type ProxyCandidateRecord,
   type ServerMessage,
-} from "../pool/protocol.ts";
+} from "./protocol.ts";
 import {
   type PoolRegistry,
   type RegisterResult,
   type UnregisterRequest,
-} from "../pool/registry.ts";
+} from "./registry.ts";
 import { runSlot } from "../runner.ts";
 import type { ProbeResult } from "../tree.ts";
 import type { ExitFillEchoFn } from "../tuxler/exit-fill.ts";
 import { FakeRelay } from "../tuxler/fake-relay.ts";
 import type { AsnLookup } from "../tuxler/validate.ts";
-import { MAX_LEASE_MS } from "./leases.ts";
-import { DISPATCH_TIMEOUT_MS, PoolCore as PoolObject, RECONCILE_MS } from "../pool/core.ts";
-import type { PoolCoreEnv } from "../pool/core.ts";
-import type { PoolRuntimeAdapter } from "../pool/runtime.ts";
+import { MAX_LEASE_MS } from "../edge/leases.ts";
+import { DISPATCH_TIMEOUT_MS, PoolCore, RECONCILE_MS } from "./core.ts";
+import type { PoolCoreEnv } from "./core.ts";
+import {
+  fakeRuntime,
+  fakeSocket,
+  setPendingUpgradeServer,
+  type FakeSocket,
+} from "../test/fake-pool-runtime.ts";
 
 const NOW = Date.now();
 const MINUTE = 60_000;
-
-interface FakeSocket {
-  attachment: unknown;
-  sent: string[];
-  /** How many times the attachment was written, so a no-op read is provable. */
-  writes: number;
-  /** When true, `send` throws the way a closed socket does. */
-  failSend?: boolean;
-  /** When true, the platform no longer lists the socket in `getWebSockets`. */
-  closed?: boolean;
-  send(data: string): void;
-  deserializeAttachment(): unknown;
-  serializeAttachment(value: unknown): void;
-}
-
-function fakeSocket(attachment: unknown): FakeSocket {
-  return {
-    attachment,
-    sent: [],
-    writes: 0,
-    send(data: string) {
-      if (this.failSend === true) throw new Error("socket closed");
-      this.sent.push(data);
-    },
-    deserializeAttachment() {
-      return this.attachment;
-    },
-    serializeAttachment(value: unknown) {
-      this.writes += 1;
-      this.attachment = value;
-    },
-  };
-}
 
 interface FakeEnv extends PoolCoreEnv {
   TUXPOOL_SLOT_LAUNCHER: string;
@@ -102,65 +74,6 @@ function storedView(slot: string, over: Record<string, unknown> = {}): Record<st
     lastSeen: NOW,
     ownerSocketId: null,
     ...over,
-  };
-}
-
-/** The server socket the next test upgrade pair should return. */
-let pendingUpgradeServer: FakeSocket | null = null;
-
-function fakeContext(initial: unknown, sockets: FakeSocket[] = []) {
-  let stored: unknown = initial;
-  let puts = 0;
-  let failNextPut = false;
-  let onPut: ((value: unknown, count: number) => void) | null = null;
-  let alarm: number | null = null;
-  const alarms: number[] = [];
-  const runtime: PoolRuntimeAdapter = {
-    storage: {
-      getPool: async () => stored,
-      putPool: async (value: unknown) => {
-        if (failNextPut) {
-          failNextPut = false;
-          throw new Error("storage unavailable");
-        }
-        stored = value;
-        puts += 1;
-        onPut?.(value, puts);
-      },
-      getAlarm: async () => alarm,
-      setAlarm: async (at: number) => {
-        alarm = at;
-        alarms.push(at);
-      },
-    },
-    runExclusive: async <T>(fn: () => Promise<T>): Promise<T> => await fn(),
-    acceptWebSocket: () => {},
-    getWebSockets: () => sockets.filter((socket) => socket.closed !== true),
-    createWebSocketPair: () => {
-      const server = pendingUpgradeServer ?? fakeSocket(null);
-      pendingUpgradeServer = null;
-      return { client: fakeSocket(null), server };
-    },
-    webSocketResponse: (client) =>
-      new Response(null, {
-        status: 101,
-        webSocket: client,
-      } as ResponseInit & { webSocket: unknown }),
-  };
-  return {
-    runtime,
-    sockets,
-    puts: () => puts,
-    alarms: () => alarms,
-    state: () => stored as Record<string, unknown>,
-    /** Observe every storage write, after `stored` has been replaced. */
-    setOnPut: (fn: ((value: unknown, count: number) => void) | null) => {
-      onPut = fn;
-    },
-    /** Make the next storage write throw, the way a failed persist does. */
-    failNextPersist: () => {
-      failNextPut = true;
-    },
   };
 }
 
@@ -211,7 +124,7 @@ test("prune persists and broadcasts a deleted slot view even when no exit drops"
     defaults: defaultPoolConfig(0).defaults,
     updatedAt: 1,
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config,
       slots: { "slot-stale": stale },
@@ -221,7 +134,7 @@ test("prune persists and broadcasts a deleted slot view even when no exit drops"
     }),
     [ui],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const dropped = await pool.prune(10_000);
@@ -248,7 +161,7 @@ test("an old lost view survives prune and still publishes lost with no deadline"
     defaults: defaultPoolConfig(0).defaults,
     updatedAt: 1,
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config,
       slots: {
@@ -262,7 +175,7 @@ test("an old lost view survives prune and still publishes lost with no deadline"
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.prune(10_000);
@@ -280,7 +193,7 @@ test("a stale running slot the config does not own is pruned with its intent", a
     defaults: defaultPoolConfig(0).defaults,
     updatedAt: 1,
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config,
       slots: {
@@ -294,7 +207,7 @@ test("a stale running slot the config does not own is pruned with its intent", a
       desired: { "slot-orphan": { state: "running", updatedAt: NOW - 31 * MINUTE } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.prune(10_000);
@@ -309,13 +222,13 @@ test("a stale running slot the config does not own is pruned with its intent", a
 });
 
 test("a stale orphaned running intent with no view is pruned", async () => {
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: {},
       desired: { "slot-orphan": { state: "running", updatedAt: NOW - 31 * MINUTE } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.prune(10_000);
@@ -334,8 +247,8 @@ test("removing an idle slot records no stop command", async () => {
     defaults: defaultPoolConfig(0).defaults,
     updatedAt: 1,
   };
-  const fake = fakeContext(storedState({ config }));
-  const pool = new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(storedState({ config }));
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const response = await pool.fetch(
@@ -366,8 +279,8 @@ test("removing a connected slot still delivers one stop command", async () => {
     updatedAt: 1,
   };
   const runner = fakeSocket({ role: "runner", slot: "slot-a", runId: "run-1" });
-  const fake = fakeContext(storedState({ config, slots: { "slot-a": storedView("slot-a") } }), [runner]);
-  const pool = new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(storedState({ config, slots: { "slot-a": storedView("slot-a") } }), [runner]);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const response = await pool.fetch(
@@ -396,7 +309,7 @@ test("removing a connected slot still delivers one stop command", async () => {
 });
 
 test("snapshot derives connected from live sockets, not the stored flag", async () => {
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: {
         "slot-a": storedView("slot-a", {
@@ -407,7 +320,7 @@ test("snapshot derives connected from live sockets, not the stored flag", async 
       desired: { "slot-a": { state: "stopped", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const offlineSnapshot = pool.snapshot();
@@ -429,8 +342,8 @@ test("a configured slot with no stored runtime or intent publishes a start actio
     ...defaultPoolConfig(NOW),
     slots: ["slot-configured"],
   };
-  const fake = fakeContext(storedState({ config }));
-  const pool = new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(storedState({ config }));
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-configured");
@@ -477,7 +390,7 @@ test("an ack settles only when it comes from the socket the command was delivere
     runId: null,
     socketId: "socket-a",
   });
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       commands: [command],
       slots: {
@@ -491,7 +404,7 @@ test("an ack settles only when it comes from the socket the command was delivere
     }),
     [ui, wrongRunner, runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const errorOf = (socket: FakeSocket): string | undefined =>
@@ -540,14 +453,14 @@ test("an ack for an unknown command is refused visibly", async () => {
     runId: null,
     socketId: "socket-a",
   });
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-a" }) },
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const before = structuredClone(fake.state());
@@ -584,7 +497,7 @@ test("an ack cannot move a terminal command", async () => {
     runId: null,
     socketId: "socket-a",
   });
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       commands: [command],
       slots: {
@@ -594,7 +507,7 @@ test("an ack cannot move a terminal command", async () => {
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -618,7 +531,7 @@ test("a report naming another slot is refused and changes nothing", async () => 
     runId: null,
     socketId: "socket-a",
   });
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: {
         "slot-a": storedView("slot-a", { ownerSocketId: "socket-a" }),
@@ -636,7 +549,7 @@ test("a report naming another slot is refused and changes nothing", async () => 
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const before = structuredClone(fake.state());
@@ -676,7 +589,7 @@ test("a close from a socket that does not own the slot changes nothing", async (
     runId: null,
     socketId: "socket-a",
   });
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: {
         "slot-a": storedView("slot-a", { runtime: "holding", ownerSocketId: "socket-a" }),
@@ -685,7 +598,7 @@ test("a close from a socket that does not own the slot changes nothing", async (
     }),
     [owner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const intruder = fakeSocket({
@@ -715,7 +628,7 @@ test("a second runner on a held slot is refused before the upgrade", async () =>
     runId: null,
     socketId: "socket-a",
   });
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: {
         "slot-a": storedView("slot-a", { runtime: "holding", ownerSocketId: "socket-a" }),
@@ -724,7 +637,7 @@ test("a second runner on a held slot is refused before the upgrade", async () =>
     }),
     [owner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const refused = await pool.fetch(
@@ -772,7 +685,7 @@ test("a version 1 document loads with runtime implied by intent and no facts los
     status: "acked",
     result: "draining",
   };
-  const fake = fakeContext({
+  const fake = fakeRuntime({
     version: 1,
     exits: {},
     slots: { "slot-run": legacy("slot-run"), "slot-stop": legacy("slot-stop") },
@@ -784,7 +697,7 @@ test("a version 1 document loads with runtime implied by intent and no facts los
     commands: [command],
     duplicatesRemoved: 7,
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const snapshot = pool.snapshot();
@@ -820,7 +733,7 @@ test("a version 1 document loads with runtime implied by intent and no facts los
 });
 
 test("a stopped slot stays stopped after its old view is pruned", async () => {
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: {
         "slot-a": storedView("slot-a", {
@@ -833,7 +746,7 @@ test("a stopped slot stays stopped after its old view is pruned", async () => {
       desired: { "slot-a": { state: "stopped", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.prune(10_000);
@@ -845,7 +758,7 @@ test("a stopped slot stays stopped after its old view is pruned", async () => {
 });
 
 test("a slot past its awaiting deadline becomes lost on the alarm", async () => {
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a"],
@@ -862,7 +775,7 @@ test("a slot past its awaiting deadline becomes lost on the alarm", async () => 
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.alarm();
@@ -888,14 +801,14 @@ test("a delivered command past its acknowledgement deadline fails with the stale
     landedRuntime: "holding",
     deliveredTo: null,
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       commands: [command],
       slots: { "slot-a": storedView("slot-a") },
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.alarm();
@@ -922,7 +835,7 @@ test("a runner that disconnects without a stop intent is replaced by the alarm",
     runId: "run-1",
     socketId: "socket-a",
   });
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a"],
@@ -935,7 +848,7 @@ test("a runner that disconnects without a stop intent is replaced by the alarm",
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   // The socket is gone; its close is the only event the pool receives.
@@ -946,7 +859,7 @@ test("a runner that disconnects without a stop intent is replaced by the alarm",
 
   const calls: string[] = [];
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0] | URL) => {
     calls.push(String(input));
     return new Response(null, { status: 204 });
   }) as typeof fetch;
@@ -980,7 +893,7 @@ test("a slot whose intent is stopped is never re-dispatched, even after it is lo
     GITHUB_DISPATCH_TOKEN: "dispatch-token",
     GITHUB_API_BASE: "https://github.test",
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a"],
@@ -997,12 +910,12 @@ test("a slot whose intent is stopped is never re-dispatched, even after it is lo
       desired: { "slot-a": { state: "stopped", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   const calls: string[] = [];
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0] | URL) => {
     calls.push(String(input));
     return new Response(null, { status: 204 });
   }) as typeof fetch;
@@ -1026,7 +939,7 @@ test("a slot with an outstanding dispatch is not dispatched twice", async () => 
     GITHUB_DISPATCH_TOKEN: "dispatch-token",
     GITHUB_API_BASE: "https://github.test",
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a"],
@@ -1043,12 +956,12 @@ test("a slot with an outstanding dispatch is not dispatched twice", async () => 
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   const calls: string[] = [];
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0] | URL) => {
     const url = String(input);
     calls.push(url);
     if (url.includes("/runs")) {
@@ -1077,7 +990,7 @@ test("a slot that just lost its dispatch window is reported lost before it is re
     GITHUB_DISPATCH_TOKEN: "dispatch-token",
     GITHUB_API_BASE: "https://github.test",
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a"],
@@ -1094,12 +1007,12 @@ test("a slot that just lost its dispatch window is reported lost before it is re
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   const calls: string[] = [];
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0] | URL) => {
     const url = String(input);
     // The expiry evidence read finds no live run; only a dispatch is counted.
     if (url.includes("/runs")) {
@@ -1135,7 +1048,7 @@ test("a queued run at the awaiting deadline rolls the window forward instead of 
     GITHUB_DISPATCH_TOKEN: "dispatch-token",
     GITHUB_API_BASE: "https://github.test",
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a"],
@@ -1152,12 +1065,12 @@ test("a queued run at the awaiting deadline rolls the window forward instead of 
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   const calls: string[] = [];
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0] | URL) => {
     const url = String(input);
     calls.push(url);
     if (url.includes("/runs")) {
@@ -1209,7 +1122,7 @@ test("an awaiting slot with no live run at its deadline is lost, then replaced",
     GITHUB_DISPATCH_TOKEN: "dispatch-token",
     GITHUB_API_BASE: "https://github.test",
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a"],
@@ -1226,12 +1139,12 @@ test("an awaiting slot with no live run at its deadline is lost, then replaced",
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   const dispatches: string[] = [];
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0] | URL) => {
     const url = String(input);
     if (url.includes("/runs")) {
       return new Response(
@@ -1271,7 +1184,7 @@ test("an awaiting slot whose dispatched run finished early is lost, then replace
     GITHUB_DISPATCH_TOKEN: "dispatch-token",
     GITHUB_API_BASE: "https://github.test",
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a"],
@@ -1289,12 +1202,12 @@ test("an awaiting slot whose dispatched run finished early is lost, then replace
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   const dispatches: string[] = [];
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0] | URL) => {
     const url = String(input);
     if (url.includes("/runs")) {
       return new Response(
@@ -1337,7 +1250,7 @@ test("a failed run-evidence read is no evidence, so the slot is lost at its dead
     GITHUB_DISPATCH_TOKEN: "dispatch-token",
     GITHUB_API_BASE: "https://github.test",
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a"],
@@ -1354,7 +1267,7 @@ test("a failed run-evidence read is no evidence, so the slot is lost at its dead
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   const originalFetch = globalThis.fetch;
@@ -1372,8 +1285,8 @@ test("a failed run-evidence read is no evidence, so the slot is lost at its dead
 });
 
 test("a config save preserves demand-driven rollout flags", async () => {
-  const fake = fakeContext(storedState({}));
-  const pool = new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(storedState({}));
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const current = pool.config();
   const requested: PoolConfig = {
@@ -1418,7 +1331,7 @@ test("a dispatch forwards configured demand-driven rollout flags; defaults keep 
     [defaultPoolConfig(0).defaults, { allowPartiallySpentBucket: "false", demandDrivenGrowth: "false", branchFloor: "0" }],
     [configuredDefaults, { allowPartiallySpentBucket: "true", demandDrivenGrowth: "true", branchFloor: "1" }],
   ] as const) {
-    const fake = fakeContext(
+    const fake = fakeRuntime(
       storedState({
         config: { slots: ["slot-a"], defaults, updatedAt: 1 },
         slots: {
@@ -1427,11 +1340,11 @@ test("a dispatch forwards configured demand-driven rollout flags; defaults keep 
         desired: { "slot-a": { state: "running", updatedAt: NOW } },
       }),
     );
-    const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+    const pool = new PoolCore(fake.runtime, dispatchEnv as never);
     await settle();
     let inputs: Record<string, string> | undefined;
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    globalThis.fetch = (async (_input: Parameters<typeof fetch>[0] | URL, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as { inputs?: Record<string, string> };
       inputs = body.inputs;
       return new Response(null, { status: 204 });
@@ -1456,7 +1369,7 @@ test("environment overrides change effective settings and dispatch inputs with s
     TUXPOOL_AUTO_SPAWN_MAX_SLOTS: "2",
     TUXPOOL_VPN_TUNNEL_CAP: "16",
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-b"],
@@ -1467,7 +1380,7 @@ test("environment overrides change effective settings and dispatch inputs with s
       desired: { "slot-b": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, overrideEnv as never);
+  const pool = new PoolCore(fake.runtime, overrideEnv as never);
   await settle();
   const snapshot = pool.snapshot();
   assert.deepEqual(snapshot.effectiveDefaults, {
@@ -1481,7 +1394,7 @@ test("environment overrides change effective settings and dispatch inputs with s
 
   let inputs: Record<string, string> | undefined;
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+  globalThis.fetch = (async (_input: Parameters<typeof fetch>[0] | URL, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body ?? "{}")) as { inputs?: Record<string, string> };
     inputs = body.inputs;
     return new Response(null, { status: 204 });
@@ -1513,7 +1426,7 @@ test("the effective total slot ceiling refuses a spawn at the environment ceilin
     ...Array.from({ length: 8 }, () => ({ at: NOW, outcome: "fresh" as const })),
     ...Array.from({ length: 2 }, () => ({ at: NOW, outcome: "duplicate" as const })),
   ];
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a", "slot-b", "slot-c"],
@@ -1534,7 +1447,7 @@ test("the effective total slot ceiling refuses a spawn at the environment ceilin
     }),
     [runnerSocketFor("slot-a"), runnerSocketFor("slot-b")],
   );
-  const pool = new PoolObject(fake.runtime, overrideEnv as never);
+  const pool = new PoolCore(fake.runtime, overrideEnv as never);
   await settle();
   const stub = stubDispatchFetch();
   try {
@@ -1555,13 +1468,13 @@ test("a fresh pool reports effective default sources and dispatches the default 
     GITHUB_DISPATCH_TOKEN: "dispatch-token",
     GITHUB_API_BASE: "https://github.test",
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: { "slot-a": lostSlot("slot-a") },
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, freshEnv as never);
+  const pool = new PoolCore(fake.runtime, freshEnv as never);
   await settle();
   assert.deepEqual(pool.snapshot().effectiveDefaults, {
     autoSpawnEnabled: { value: true, source: "default" },
@@ -1571,7 +1484,7 @@ test("a fresh pool reports effective default sources and dispatches the default 
 
   let inputs: Record<string, string> | undefined;
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+  globalThis.fetch = (async (_input: Parameters<typeof fetch>[0] | URL, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body ?? "{}")) as { inputs?: Record<string, string> };
     inputs = body.inputs;
     return new Response(null, { status: 204 });
@@ -1588,7 +1501,7 @@ test("a fresh pool reports effective default sources and dispatches the default 
 });
 
 test("a legacy stored config loads the new defaults with a default source", async () => {
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a"],
@@ -1597,7 +1510,7 @@ test("a legacy stored config loads the new defaults with a default source", asyn
       },
     }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const snapshot = pool.snapshot();
   assert.equal(snapshot.config.defaults.autoSpawnEnabled, true);
@@ -1611,8 +1524,8 @@ test("a legacy stored config loads the new defaults with a default source", asyn
 });
 
 test("saving the new defaults stores them and reports config as their source", async () => {
-  const fake = fakeContext(storedState({}));
-  const pool = new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(storedState({}));
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const current = pool.config();
   const requested: PoolConfig = {
@@ -1649,7 +1562,7 @@ test("a hung dispatch times out and the same pass still dispatches the next slot
     GITHUB_DISPATCH_TOKEN: "dispatch-token",
     GITHUB_API_BASE: "https://github.test",
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a", "slot-b"],
@@ -1666,12 +1579,12 @@ test("a hung dispatch times out and the same pass still dispatches the next slot
       },
     }),
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   const attempted: string[] = [];
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+  globalThis.fetch = (async (_input: Parameters<typeof fetch>[0] | URL, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body ?? "{}")) as { inputs?: { slot?: string } };
     const slot = body.inputs?.slot ?? "";
     attempted.push(slot);
@@ -1723,7 +1636,7 @@ test("the configured awaiting window is the deadline a dispatch lands with", asy
     GITHUB_API_BASE: "https://github.test",
     SLOT_AWAITING_TIMEOUT_MS: "120000",
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a"],
@@ -1736,7 +1649,7 @@ test("the configured awaiting window is the deadline a dispatch lands with", asy
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   const originalFetch = globalThis.fetch;
@@ -1769,7 +1682,7 @@ test("a drained runner that leaves is replaced by the pool dispatcher", async ()
     runId: "run-1",
     socketId: "socket-a",
   });
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a"],
@@ -1786,7 +1699,7 @@ test("a drained runner that leaves is replaced by the pool dispatcher", async ()
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   await pool.webSocketClose(runner);
@@ -1796,7 +1709,7 @@ test("a drained runner that leaves is replaced by the pool dispatcher", async ()
 
   const dispatches: string[] = [];
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0] | URL) => {
     dispatches.push(String(input));
     return new Response(null, { status: 204 });
   }) as typeof fetch;
@@ -1826,7 +1739,7 @@ const dispatchEnv = {
 function stubDispatchFetch(): { calls: string[]; restore: () => void } {
   const calls: string[] = [];
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0] | URL) => {
     calls.push(String(input));
     return new Response(null, { status: 204 });
   }) as typeof fetch;
@@ -1857,14 +1770,14 @@ function runnerSocketFor(slot: string): FakeSocket {
 }
 
 test("a baseline spawn at zero inventory is approved, decided in the snapshot, and reserves minutes", async () => {
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: { slots: ["slot-a"], defaults: defaultPoolConfig(0).defaults, updatedAt: 1 },
       slots: { "slot-a": lostSlot("slot-a") },
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   const stub = stubDispatchFetch();
@@ -1917,7 +1830,7 @@ test("inventory above demand refuses the replacement as speculative and dispatch
     firstSeen: NOW - MINUTE,
     lastSeen: NOW,
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-b", "slot-a"],
@@ -1936,7 +1849,7 @@ test("inventory above demand refuses the replacement as speculative and dispatch
     }),
     [runnerSocketFor("slot-b")],
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   const stub = stubDispatchFetch();
@@ -1955,7 +1868,7 @@ test("inventory above demand refuses the replacement as speculative and dispatch
 });
 
 test("scaling beyond the baseline without fresh yield is refused by name", async () => {
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a", "slot-b", "slot-c"],
@@ -1975,7 +1888,7 @@ test("scaling beyond the baseline without fresh yield is refused by name", async
     }),
     [runnerSocketFor("slot-a"), runnerSocketFor("slot-b")],
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   const stub = stubDispatchFetch();
@@ -1999,7 +1912,7 @@ test("scaling beyond the baseline with healthy fresh yield approves and reserves
     ...Array.from({ length: 8 }, () => ({ at: NOW, outcome: "fresh" as const })),
     ...Array.from({ length: 2 }, () => ({ at: NOW, outcome: "duplicate" as const })),
   ];
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a", "slot-b", "slot-c"],
@@ -2020,7 +1933,7 @@ test("scaling beyond the baseline with healthy fresh yield approves and reserves
     }),
     [runnerSocketFor("slot-a"), runnerSocketFor("slot-b")],
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   const stub = stubDispatchFetch();
@@ -2045,7 +1958,7 @@ test("scaling beyond the baseline with healthy fresh yield approves and reserves
 });
 
 test("roots registering fresh and duplicate feed the yield signal the decision shows", async () => {
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a", "slot-b", "slot-c"],
@@ -2065,7 +1978,7 @@ test("roots registering fresh and duplicate feed the yield signal the decision s
     }),
     [runnerSocketFor("slot-a"), runnerSocketFor("slot-b")],
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   const root = (ip: string, port: number, slot: string) => ({
@@ -2110,7 +2023,7 @@ test("seven concurrent runners approve the eighth under the default total ceilin
     ...Array.from({ length: 8 }, () => ({ at: NOW, outcome: "fresh" as const })),
     ...Array.from({ length: 2 }, () => ({ at: NOW, outcome: "duplicate" as const })),
   ];
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: { slots: names, defaults: defaultPoolConfig(0).defaults, updatedAt: 1 },
       slots: Object.fromEntries([
@@ -2122,7 +2035,7 @@ test("seven concurrent runners approve the eighth under the default total ceilin
     }),
     names.slice(0, 7).map(runnerSocketFor),
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   const stub = stubDispatchFetch();
@@ -2142,7 +2055,7 @@ test("seven concurrent runners approve the eighth under the default total ceilin
 
 test("at eight concurrent runners the next spawn is refused at the total ceiling", async () => {
   const names = ["slot-a", "slot-b", "slot-c", "slot-d", "slot-e", "slot-f", "slot-g", "slot-h", "slot-i"];
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: { slots: names, defaults: defaultPoolConfig(0).defaults, updatedAt: 1 },
       slots: Object.fromEntries([
@@ -2153,7 +2066,7 @@ test("at eight concurrent runners the next spawn is refused at the total ceiling
     }),
     names.slice(0, 8).map(runnerSocketFor),
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   const stub = stubDispatchFetch();
@@ -2173,7 +2086,7 @@ test("at eight concurrent runners the next spawn is refused at the total ceiling
 
 test("ordinary Tuxler dispatch still refuses low fresh yield under the new ceiling", async () => {
   const names = ["slot-a", "slot-b", "slot-c", "slot-d", "slot-e", "slot-f", "slot-g", "slot-h"];
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: { slots: names, defaults: defaultPoolConfig(0).defaults, updatedAt: 1 },
       slots: Object.fromEntries([
@@ -2184,7 +2097,7 @@ test("ordinary Tuxler dispatch still refuses low fresh yield under the new ceili
     }),
     names.slice(0, 7).map(runnerSocketFor),
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   const stub = stubDispatchFetch();
@@ -2202,7 +2115,7 @@ test("ordinary Tuxler dispatch still refuses low fresh yield under the new ceili
 
 test("a reserve that would breach the ceiling paces the spawn with the backstop reason", async () => {
   const today = new Date().toISOString().slice(0, 10);
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: { slots: ["slot-a"], defaults: defaultPoolConfig(0).defaults, updatedAt: 1 },
       slots: { "slot-a": lostSlot("slot-a") },
@@ -2210,7 +2123,7 @@ test("a reserve that would breach the ceiling paces the spawn with the backstop 
       spawnLedger: { day: today, consumedMinutes: 700, reservations: [] },
     }),
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   const stub = stubDispatchFetch();
@@ -2235,7 +2148,7 @@ test("a reserve that would breach the ceiling paces the spawn with the backstop 
 test("a finishing cycle reconciles to actual minutes, and its pool replacement faces the backstop", async () => {
   const today = new Date().toISOString().slice(0, 10);
   const runner = runnerSocketFor("slot-a");
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: { slots: ["slot-a"], defaults: defaultPoolConfig(0).defaults, updatedAt: 1 },
       slots: { "slot-a": holdingSlot("slot-a") },
@@ -2251,7 +2164,7 @@ test("a finishing cycle reconciles to actual minutes, and its pool replacement f
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   await pool.webSocketClose(runner);
@@ -2283,7 +2196,7 @@ test("a finishing cycle reconciles to actual minutes, and its pool replacement f
 test("a replacement dispatch reconciles the finished cycle before reserving, so actuals face the backstop", async () => {
   const today = new Date().toISOString().slice(0, 10);
   const runner = runnerSocketFor("slot-a");
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: { slots: ["slot-a"], defaults: defaultPoolConfig(0).defaults, updatedAt: 1 },
       slots: { "slot-a": holdingSlot("slot-a") },
@@ -2298,7 +2211,7 @@ test("a replacement dispatch reconciles the finished cycle before reserving, so 
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
   await pool.webSocketClose(runner);
   runner.closed = true;
@@ -2323,7 +2236,7 @@ test("a replacement dispatch reconciles the finished cycle before reserving, so 
 test("a transient socket close does not settle the reservation; the channel reconnects the same cycle", async () => {
   const today = new Date().toISOString().slice(0, 10);
   const runner = runnerSocketFor("slot-a");
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: { slots: ["slot-a"], defaults: defaultPoolConfig(0).defaults, updatedAt: 1 },
       slots: { "slot-a": holdingSlot("slot-a") },
@@ -2338,7 +2251,7 @@ test("a transient socket close does not settle the reservation; the channel reco
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   await pool.webSocketClose(runner);
@@ -2358,7 +2271,7 @@ test("a transient socket close does not settle the reservation; the channel reco
 test("an owner close after the slot is draining settles the reservation to actual minutes", async () => {
   const today = new Date().toISOString().slice(0, 10);
   const runner = runnerSocketFor("slot-a");
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: { slots: ["slot-a"], defaults: defaultPoolConfig(0).defaults, updatedAt: 1 },
       slots: { "slot-a": holdingSlot("slot-a", { runtime: "draining" }) },
@@ -2373,7 +2286,7 @@ test("an owner close after the slot is draining settles the reservation to actua
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   await pool.webSocketClose(runner);
@@ -2387,14 +2300,14 @@ test("an owner close after the slot is draining settles the reservation to actua
 });
 
 test("a fresh day with a configured ceiling shows a real zero quota view, not a blank", async () => {
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: { slots: ["slot-a"], defaults: defaultPoolConfig(0).defaults, updatedAt: 1 },
       slots: { "slot-a": lostSlot("slot-a") },
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
   const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
   assert.deepEqual(slot?.runnerMinutes, {
@@ -2407,14 +2320,14 @@ test("a fresh day with a configured ceiling shows a real zero quota view, not a 
 
 test("a dispatch under a 180-minute hold reserves the derived 205 minutes at the pool gate", async () => {
   const defaults = { ...defaultPoolConfig(0).defaults, holdMinutes: 180 };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: { slots: ["slot-a"], defaults, updatedAt: 1 },
       slots: { "slot-a": lostSlot("slot-a") },
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
   const stub = stubDispatchFetch();
   try {
@@ -2429,7 +2342,7 @@ test("a dispatch under a 180-minute hold reserves the derived 205 minutes at the
 });
 
 test("a stored legacy one-slot default config loads raised to the two-slot baseline", async () => {
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-0"],
@@ -2438,13 +2351,13 @@ test("a stored legacy one-slot default config loads raised to the two-slot basel
       },
     }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   assert.deepEqual(pool.config().slots, ["slot-0", "slot-1"]);
 });
 
 test("a customized stored one-slot config loads unchanged", async () => {
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-0"],
@@ -2453,14 +2366,14 @@ test("a customized stored one-slot config loads unchanged", async () => {
       },
     }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   assert.deepEqual(pool.config().slots, ["slot-0"]);
   assert.equal(pool.config().defaults.country, "DE");
 });
 
 test("an IP that expired and re-registers inside the yield window counts as a duplicate", async () => {
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a", "slot-b"],
@@ -2478,7 +2391,7 @@ test("an IP that expired and re-registers inside the yield window counts as a du
     }),
     [runnerSocketFor("slot-a"), runnerSocketFor("slot-b")],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const root = (ip: string, port: number, slot: string) => ({
     ip,
@@ -2504,7 +2417,7 @@ test("an IP that expired and re-registers inside the yield window counts as a du
 });
 
 test("an IP re-registering after the yield window counts as fresh again", async () => {
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a"],
@@ -2517,7 +2430,7 @@ test("an IP re-registering after the yield window counts as fresh again", async 
     }),
     [runnerSocketFor("slot-a")],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   await pool.register({
     ip: "203.0.113.78",
@@ -2540,8 +2453,8 @@ test("an IP re-registering after the yield window counts as fresh again", async 
 });
 
 test("the pool arms its replacement check within a named interval shorter than the old cron", async () => {
-  const fake = fakeContext(storedState());
-  new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(storedState());
+  new PoolCore(fake.runtime, env as never);
   await settle();
 
   const next = fake.alarms().at(-1) ?? 0;
@@ -2551,8 +2464,8 @@ test("the pool arms its replacement check within a named interval shorter than t
 });
 
 test("a later alarm arming never defers an already-armed earlier alarm", async () => {
-  const fake = fakeContext(storedState());
-  const pool = new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(storedState());
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const armed = fake.alarms().at(-1) ?? 0;
@@ -2568,7 +2481,7 @@ test("a later alarm arming never defers an already-armed earlier alarm", async (
 
 test("a refused start leaves desired and runtime untouched", async () => {
   const runner = fakeSocket({ role: "runner", slot: "slot-a", runId: "run-1" });
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: {
         "slot-a": storedView("slot-a", {
@@ -2580,7 +2493,7 @@ test("a refused start leaves desired and runtime untouched", async () => {
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const before = fake.state().slots as Record<string, { runtime: string; runtimeSince: number }>;
@@ -2612,7 +2525,7 @@ test("a refused dispatch names the status, the likely cause and GitHub's reason"
     GITHUB_DISPATCH_TOKEN: "dispatch-token",
     GITHUB_API_BASE: "https://github.test",
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-dispatch"],
@@ -2621,7 +2534,7 @@ test("a refused dispatch names the status, the likely cause and GitHub's reason"
       },
     }),
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
 
   const originalFetch = globalThis.fetch;
@@ -2646,7 +2559,7 @@ test("a refused dispatch names the status, the likely cause and GitHub's reason"
     assert.equal(refusedSlot?.desired, "running");
 
     let dispatchPosts = 0;
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0] | URL) => {
       const url = String(input);
       if (url.includes("/dispatches")) {
         dispatchPosts += 1;
@@ -2730,10 +2643,10 @@ test("a US slot refuses a DE relay claim, registry country or probe and stores n
   ];
 
   for (const { label, ...evidence } of cases) {
-    const fake = fakeContext(
+    const fake = fakeRuntime(
       storedState({ slots: { "slot-us": storedView("slot-us", { country: "US" }) } }),
     );
-    const pool = new PoolObject(fake.runtime, env as never);
+    const pool = new PoolCore(fake.runtime, env as never);
     await settle();
 
     const response = await pool.fetch(
@@ -2749,10 +2662,10 @@ test("a US slot refuses a DE relay claim, registry country or probe and stores n
 });
 
 test("a US record with a display country and a US relay ISO is accepted and live", async () => {
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({ slots: { "slot-us": storedView("slot-us", { country: "US" }) } }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const response = await pool.fetch(
@@ -2780,10 +2693,10 @@ test("a US record with a display country and a US relay ISO is accepted and live
 });
 
 test("a full display name without an ISO is not refused for the name alone", async () => {
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({ slots: { "slot-us": storedView("slot-us", { country: "US" }) } }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const response = await pool.fetch(
@@ -2805,10 +2718,10 @@ test("a full display name without an ISO is not refused for the name alone", asy
 });
 
 test("an any slot accepts a DE record but leaves it unverified", async () => {
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({ slots: { "slot-any": storedView("slot-any", { country: "any" }) } }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const response = await pool.fetch(
@@ -2833,10 +2746,10 @@ test("an any slot accepts a DE record but leaves it unverified", async () => {
 });
 
 test("live comes from a fresh passing probe, not the stored flag", async () => {
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({ slots: { "slot-us": storedView("slot-us", { country: "US" }) } }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.fetch(
@@ -2880,8 +2793,8 @@ test("live comes from a fresh passing probe, not the stored flag", async () => {
 });
 
 test("an expired probe cannot win a duplicate", async () => {
-  const fake = fakeContext(undefined);
-  const pool = new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(undefined);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const expired = await pool.register({
@@ -2939,13 +2852,13 @@ test("a heartbeat refreshes lastSeen but never an expired probe", async () => {
     probeOk: true,
     probeExpiresAt: NOW - 1,
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       exits: { "198.51.100.30:30030": expiredRecord },
       slots: { "slot-hb": storedView("slot-hb", { country: "US" }) },
     }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.heartbeat("slot-hb");
@@ -2962,7 +2875,7 @@ test("a heartbeat refreshes lastSeen but never an expired probe", async () => {
 });
 
 test("an old record with no probe fields loads unverified", async () => {
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       exits: {
         "198.51.100.40:30040": {
@@ -2979,7 +2892,7 @@ test("an old record with no probe fields loads unverified", async () => {
       },
     }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const [stored] = pool.snapshot().exits;
@@ -2991,13 +2904,13 @@ test("an old record with no probe fields loads unverified", async () => {
 });
 
 test("the snapshot reports schema 10", () => {
-  const fake = fakeContext(undefined);
-  const pool = new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(undefined);
+  const pool = new PoolCore(fake.runtime, env as never);
   assert.equal(pool.snapshot().schema, 10);
 });
 
 test("a legacy stored document loads defaults for every schema 10 field", async () => {
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-legacy"],
@@ -3008,7 +2921,7 @@ test("a legacy stored document loads defaults for every schema 10 field", async 
       desired: { "slot-legacy": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const snapshot = pool.snapshot();
@@ -3054,8 +2967,8 @@ test("register refuses a record without a relay host and stores nothing", async 
     baseRecord({ slot: "slot-a", depth: 0, relayHost: 42 }),
   ];
   for (const record of cases) {
-    const fake = fakeContext(undefined);
-    const pool = new PoolObject(fake.runtime, env as never);
+    const fake = fakeRuntime(undefined);
+    const pool = new PoolCore(fake.runtime, env as never);
     await settle();
 
     const response = await pool.fetch(registerRequest(record));
@@ -3077,8 +2990,8 @@ test("register refuses a missing, negative or non-integer depth and stores nothi
     { depth: "0" },
   ];
   for (const over of cases) {
-    const fake = fakeContext(undefined);
-    const pool = new PoolObject(fake.runtime, env as never);
+    const fake = fakeRuntime(undefined);
+    const pool = new PoolCore(fake.runtime, env as never);
     await settle();
 
     const record = baseRecord({
@@ -3098,8 +3011,8 @@ test("register refuses a missing, negative or non-integer depth and stores nothi
 });
 
 test("an accepted record stores its relay host, depth and via chain unchanged", async () => {
-  const fake = fakeContext(undefined);
-  const pool = new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(undefined);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const via = [{ relayHost: "server53.ipsharkk.com", port: 30_000, ip: "198.51.100.9" }];
@@ -3128,8 +3041,8 @@ test("an accepted record stores its relay host, depth and via chain unchanged", 
 
 test("register refuses a child without a via chain and stores nothing", async () => {
   for (const via of [undefined, [], [{ relayHost: "", port: 1, ip: "198.51.100.9" }]]) {
-    const fake = fakeContext(undefined);
-    const pool = new PoolObject(fake.runtime, env as never);
+    const fake = fakeRuntime(undefined);
+    const pool = new PoolCore(fake.runtime, env as never);
     await settle();
 
     const response = await pool.fetch(
@@ -3144,8 +3057,8 @@ test("register refuses a child without a via chain and stores nothing", async ()
 });
 
 test("a child with a via chain is dialable and live on a fresh probe", async () => {
-  const fake = fakeContext(undefined);
-  const pool = new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(undefined);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const response = await pool.fetch(
@@ -3169,7 +3082,7 @@ test("a child with a via chain is dialable and live on a fresh probe", async () 
 });
 
 test("a stored record with no relay host or depth loads with nulls and is not live", async () => {
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       exits: {
         "198.51.100.41:30041": {
@@ -3188,7 +3101,7 @@ test("a stored record with no relay host or depth loads with nulls and is not li
       },
     }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const [stored] = pool.snapshot().exits;
@@ -3204,8 +3117,8 @@ test("a stored record with no relay host or depth loads with nulls and is not li
 });
 
 test("a fresh depth-0 probe record is live and keeps its relay host and depth", async () => {
-  const fake = fakeContext(undefined);
-  const pool = new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(undefined);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const response = await pool.fetch(
@@ -3253,14 +3166,14 @@ function report(slot: string, over: Record<string, unknown> = {}): Record<string
 
 test("a report carries the gateway onto the slot and into the snapshot", async () => {
   const runner = runnerSocket("slot-a");
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-slot-a" }) },
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -3284,14 +3197,14 @@ test("a report carries the gateway onto the slot and into the snapshot", async (
 
 test("a report carries VPN Gate tunnel health into the snapshot as fresh", async () => {
   const runner = runnerSocket("slot-a");
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-slot-a" }) },
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const refreshedAt = Date.now();
 
@@ -3326,14 +3239,14 @@ test("a report carries VPN Gate tunnel health into the snapshot as fresh", async
 
 test("a report carries tunnel cap, status, skip and last failure into the snapshot", async () => {
   const runner = runnerSocket("slot-a");
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-slot-a" }) },
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const refreshedAt = Date.now();
   const failedAt = refreshedAt - 5_000;
@@ -3403,8 +3316,8 @@ test("a report carries tunnel cap, status, skip and last failure into the snapsh
 });
 
 test("a legacy stored slot view loads default tunnel health and an old report reads stale", async () => {
-  const legacy = new PoolObject(
-    fakeContext(
+  const legacy = new PoolCore(
+    fakeRuntime(
       storedState({
         slots: { "slot-legacy": storedView("slot-legacy") },
         desired: { "slot-legacy": { state: "running", updatedAt: NOW } },
@@ -3436,8 +3349,8 @@ test("a legacy stored slot view loads default tunnel health and an old report re
     lastRefreshAt: NOW - 6 * MINUTE,
     onlineUsNodes: 9,
   };
-  const staleReport = new PoolObject(
-    fakeContext(
+  const staleReport = new PoolCore(
+    fakeRuntime(
       storedState({
         slots: {
           "slot-old": storedView("slot-old", {
@@ -3482,7 +3395,7 @@ test("a legacy stored slot view loads default tunnel health and an old report re
 
 test("a report without a gateway is accepted and leaves the address empty", async () => {
   const runner = runnerSocket("slot-a");
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: {
         "slot-a": storedView("slot-a", {
@@ -3494,7 +3407,7 @@ test("a report without a gateway is accepted and leaves the address empty", asyn
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -3513,13 +3426,13 @@ test("a report without a gateway is accepted and leaves the address empty", asyn
 });
 
 test("a stored runtime view from before the gateway reads no address", async () => {
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: { "slot-a": storedView("slot-a") },
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   assert.equal(pool.snapshot().slots.find((slot) => slot.slot === "slot-a")?.gateway, null);
@@ -3591,8 +3504,8 @@ function leaseFixture(
   runner: FakeSocket,
   exits: Record<string, Record<string, unknown>>,
   over: Record<string, unknown> = {},
-): ReturnType<typeof fakeContext> {
-  return fakeContext(
+): ReturnType<typeof fakeRuntime> {
+  return fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a"],
@@ -3620,7 +3533,7 @@ test("a consumer demand receives one signed Lease per live Exit and the snapshot
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
     "198.51.100.2:30002": liveRecord({ ip: "198.51.100.2", port: 30_002, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -3681,7 +3594,7 @@ test("a consumer demand receives one signed Lease per live Exit and the snapshot
 test("a Lease whose token would exceed the SOCKS5 password limit is not issued and does not crash the pass", async () => {
   const consumer = consumerSocket("consumer-overflow");
   const slot = `slot-${"x".repeat(140)}`;
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       exits: {
         "198.51.100.9:30009": liveRecord({ ip: "198.51.100.9", port: 30_009, slot }),
@@ -3696,7 +3609,7 @@ test("a Lease whose token would exceed the SOCKS5 password limit is not issued a
     }),
     [consumer, runnerSocket(slot)],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const logged: string[] = [];
@@ -3729,7 +3642,7 @@ test("without LEASE_SECRET the Pool issues no Leases and logs a configuration er
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, { ...env, LEASE_SECRET: "" } as never);
+  const pool = new PoolCore(fake.runtime, { ...env, LEASE_SECRET: "" } as never);
   await settle();
 
   const logged: string[] = [];
@@ -3765,7 +3678,7 @@ test("a Lease is persisted before it reaches the consumer", async () => {
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const deliveredAtPersist: number[] = [];
@@ -3797,7 +3710,7 @@ test("a failed Lease send releases it and persists the release", async () => {
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const before = fake.puts();
 
@@ -3825,7 +3738,7 @@ test("a failed persist sends no Lease at all", async () => {
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   fake.failNextPersist();
 
@@ -3857,7 +3770,7 @@ test("an Exit removed while the token is signed yields no Lease and no stuck res
   const runner = runnerSocket("slot-a");
   const record = liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" });
   const fake = leaseFixture(consumer, runner, { "198.51.100.1:30001": record });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const pending = pool.webSocketMessage(
@@ -3887,7 +3800,7 @@ test("a Slot disconnected while the token is signed yields no Lease and no stuck
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const pending = pool.webSocketMessage(
@@ -3927,7 +3840,7 @@ test("a Lease that expires and then loses its Slot sends exactly one terminal ev
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never, 40);
+  const pool = new PoolCore(fake.runtime, env as never, 40);
   await settle();
 
   await pool.webSocketMessage(
@@ -3971,7 +3884,7 @@ async function largestFittingSlot(
 function slotIssuanceFixture(slotName: string, consumer: FakeSocket, gatewayPort: number) {
   const exitIp = "198.51.100.20";
   const exitPort = 30_020;
-  return fakeContext(
+  return fakeRuntime(
     storedState({
       exits: {
         [`${exitIp}:${exitPort}`]: liveRecord({ ip: exitIp, port: exitPort, slot: slotName }),
@@ -4001,7 +3914,7 @@ test("a Slot name at the SOCKS password boundary fits and one character more is 
 
   const fitConsumer = consumerSocket("consumer-boundary-fit");
   const fit = slotIssuanceFixture("s".repeat(boundary), fitConsumer, 41_100);
-  const fitPool = new PoolObject(fit.runtime, env as never);
+  const fitPool = new PoolCore(fit.runtime, env as never);
   await settle();
   await fitPool.webSocketMessage(
     fitConsumer,
@@ -4013,7 +3926,7 @@ test("a Slot name at the SOCKS password boundary fits and one character more is 
   const overConsumer = consumerSocket("consumer-boundary-over");
   const overSlot = "s".repeat(boundary + 1);
   const over = slotIssuanceFixture(overSlot, overConsumer, 41_101);
-  const overPool = new PoolObject(over.runtime, env as never);
+  const overPool = new PoolCore(over.runtime, env as never);
   await settle();
   const logged: string[] = [];
   const original = console.error;
@@ -4041,7 +3954,7 @@ test("leaseErrors is monotonic for the object and does not survive recreation", 
   const consumer = consumerSocket("consumer-count");
   const overflowSlot = "s".repeat(MAX_LEASE_TOKEN_BYTES);
   const fake = slotIssuanceFixture(overflowSlot, consumer, 41_102);
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -4056,7 +3969,7 @@ test("leaseErrors is monotonic for the object and does not survive recreation", 
   );
   assert.equal(pool.snapshot().counts.leaseErrors, 2, "a second refusal increments the count");
 
-  const recreated = new PoolObject(fake.runtime, env as never);
+  const recreated = new PoolCore(fake.runtime, env as never);
   await settle();
   assert.equal(
     recreated.snapshot().counts.leaseErrors,
@@ -4067,7 +3980,7 @@ test("leaseErrors is monotonic for the object and does not survive recreation", 
 
 test("a persisted Lease whose username is not its id is dropped instead of served", async () => {
   const exit = liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" });
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       exits: { "198.51.100.1:30001": exit },
       slots: {
@@ -4094,7 +4007,7 @@ test("a persisted Lease whose username is not its id is dropped instead of serve
     }),
     [runnerSocket("slot-a")],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   assert.deepEqual(
@@ -4128,7 +4041,7 @@ test("a consumer snapshot carries neither exits nor leases while the UI snapshot
     { ownerSocketId: "socket-slot-a" },
   );
   fake.sockets.push(ui);
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -4155,7 +4068,7 @@ test("a runner snapshot broadcast carries current consumer demand and allocator 
     "198.51.100.2:30002": liveRecord({ ip: "198.51.100.2", port: 30_002, slot: "slot-a" }),
     "198.51.100.3:30003": liveRecord({ ip: "198.51.100.3", port: 30_003, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -4186,11 +4099,11 @@ test("a runner snapshot broadcast carries current consumer demand and allocator 
 
 /** Node's Response refuses status 101; the hello is sent before the response is built. */
 async function openConsumerHello(
-  pool: PoolObject,
+  pool: PoolCore,
   role: "consumer" | "ui",
 ): Promise<FakeSocket> {
   const server = fakeSocket(null);
-  pendingUpgradeServer = server;
+  setPendingUpgradeServer(server);
   try {
     await pool
       .fetch(
@@ -4200,7 +4113,7 @@ async function openConsumerHello(
       )
       .catch(() => undefined);
   } finally {
-    pendingUpgradeServer = null;
+    setPendingUpgradeServer(null);
   }
   return server;
 }
@@ -4211,7 +4124,7 @@ test("a consumer hello carries neither exits nor leases while the UI hello carri
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const consumerServer = await openConsumerHello(pool, "consumer");
@@ -4243,7 +4156,7 @@ test("two consumers racing one live Exit receive exactly one Lease", async () =>
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
   fake.sockets.push(second);
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   // Both demands are handled in the same tick, so the second allocator call sees
@@ -4276,7 +4189,7 @@ test("counts.leasable is the allocator's supply, not the runner's own number", a
     },
     { leasable: 9 },
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const snapshot = pool.snapshot();
@@ -4296,7 +4209,7 @@ test("the consumer parallel ceiling comes from the Pool env", async () => {
     "198.51.100.2:30002": liveRecord({ ip: "198.51.100.2", port: 30_002, slot: "slot-a", firstSeen: 2 }),
     "198.51.100.3:30003": liveRecord({ ip: "198.51.100.3", port: 30_003, slot: "slot-a", firstSeen: 3 }),
   });
-  const pool = new PoolObject(
+  const pool = new PoolCore(
     fake.runtime,
     { ...env, MAX_CONSUMER_PARALLEL: "2" } as never,
   );
@@ -4316,8 +4229,8 @@ test("a consumer attachment is read without re-serialising it", async () => {
     ...(consumer.deserializeAttachment() as Record<string, unknown>),
     demand: { parallel: 2, country: null },
   });
-  const fake = fakeContext(storedState(), [consumer]);
-  new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(storedState(), [consumer]);
+  new PoolCore(fake.runtime, env as never);
   await settle();
 
   assert.equal(consumer.writes, 1, "only the test's own write touched the attachment");
@@ -4326,14 +4239,14 @@ test("a consumer attachment is read without re-serialising it", async () => {
 test("an operator socket and a runner socket cannot declare demand", async () => {
   const ui = fakeSocket({ role: "ui", slot: null, runId: null, socketId: "socket-ui" });
   const runner = runnerSocket("slot-a");
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: { "slot-a": storedView("slot-a", { gateway: { host: "127.0.0.1", port: 41_000 } }) },
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
     [ui, runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   for (const socket of [ui, runner]) {
@@ -4357,7 +4270,7 @@ test("a release asks the allocator for another live Exit", async () => {
     "198.51.100.2:30002": liveRecord({ ip: "198.51.100.2", port: 30_002, slot: "slot-a", firstSeen: 2 }),
     "198.51.100.3:30003": liveRecord({ ip: "198.51.100.3", port: 30_003, slot: "slot-a", firstSeen: 3 }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -4388,7 +4301,7 @@ test("a release with no live Exit sends nothing", async () => {
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -4429,7 +4342,7 @@ test("three rapid releases of one Exit suppress it for that consumer, so the nex
       ...farProbe,
     }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -4480,7 +4393,7 @@ test("slow releases do not count toward rapid-release suppression", async () => 
       ...farProbe,
     }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -4538,7 +4451,7 @@ test("a rapid-release suppression expires after its window and the Exit is offer
         ...farProbe,
       }),
     });
-    const pool = new PoolObject(fake.runtime, env as never);
+    const pool = new PoolCore(fake.runtime, env as never);
     await settle();
 
     await pool.webSocketMessage(
@@ -4582,7 +4495,7 @@ test("a consumer socket close releases every Lease it held", async () => {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
     "198.51.100.2:30002": liveRecord({ ip: "198.51.100.2", port: 30_002, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -4601,7 +4514,7 @@ test("with no live Exit a demand waits, and an Exit that becomes live is pushed"
   const consumer = consumerSocket("consumer-1");
   const runner = runnerSocket("slot-a");
   const fake = leaseFixture(consumer, runner, {});
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -4637,7 +4550,7 @@ test("a Slot that never reported a Gateway never receives a Lease", async () => 
     },
     { gateway: null },
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -4655,7 +4568,7 @@ test("the Lease ceiling is the injected value", async () => {
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never, 1_000);
+  const pool = new PoolCore(fake.runtime, env as never, 1_000);
   await settle();
 
   await pool.webSocketMessage(
@@ -4675,7 +4588,7 @@ test("a demand survives a hibernated actor through the socket attachment", async
   });
   const runner = runnerSocket("slot-a");
   const fake = leaseFixture(consumer, runner, {});
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.register(
@@ -4695,7 +4608,7 @@ test("a Lease on an unregistered Exit reaches its consumer as unregistered", asy
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -4726,7 +4639,7 @@ test("a probe failure that retires an Exit loses its Lease as dead", async () =>
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -4762,7 +4675,7 @@ test("a duplicate eviction loses the shadowed Exit's Lease as unregistered", asy
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -4790,7 +4703,7 @@ test("prune loses the Lease on the Exit it drops as unregistered", async () => {
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -4817,7 +4730,7 @@ test("a runner disconnect loses every Lease on its Slot as slot-gone", async () 
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
     "198.51.100.2:30002": liveRecord({ ip: "198.51.100.2", port: 30_002, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -4844,7 +4757,7 @@ test("a Slot disconnect hands the consumer a Lease from another Slot", async () 
   const consumer = consumerSocket("consumer-1");
   const runnerA = runnerSocket("slot-a");
   const runnerB = runnerSocket("slot-b");
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       exits: {
         "198.51.100.1:30001": liveRecord({
@@ -4877,7 +4790,7 @@ test("a Slot disconnect hands the consumer a Lease from another Slot", async () 
     }),
     [consumer, runnerA, runnerB],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -4904,7 +4817,7 @@ test("a report that drops the Gateway loses its Leases as slot-gone", async () =
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -4928,7 +4841,7 @@ test("a draining Slot keeps its Leases and is offered no new ones", async () => 
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -4964,7 +4877,7 @@ test("the alarm expires a Lease at the injected ceiling and offers its Exit agai
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never, 40);
+  const pool = new PoolCore(fake.runtime, env as never, 40);
   await settle();
 
   await pool.webSocketMessage(
@@ -5010,7 +4923,7 @@ test("a Lease ends at the Slot's hold deadline when it comes before the ceiling"
     },
     { holdUntil: NOW + 5_000 },
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -5026,7 +4939,7 @@ test("a report carries the hold deadline onto the Slot", async () => {
   const consumer = consumerSocket("consumer-1");
   const runner = runnerSocket("slot-a");
   const fake = leaseFixture(consumer, runner, {});
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -5050,7 +4963,7 @@ test("a report whose gateway moves ends its Leases as gateway-changed and the ne
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -5092,7 +5005,7 @@ test("a report with the same endpoint after a reconnect keeps its Leases and sen
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -5120,7 +5033,7 @@ test("a shorter hold moves each Lease's expiry earlier and ends it as expired at
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never, 10 * MINUTE);
+  const pool = new PoolCore(fake.runtime, env as never, 10 * MINUTE);
   await settle();
 
   const stableGateway = { host: "127.0.0.1", port: 41_000 };
@@ -5167,7 +5080,7 @@ test("a later report with a longer hold restores the expiry up to its issued exp
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never, 10 * MINUTE);
+  const pool = new PoolCore(fake.runtime, env as never, 10 * MINUTE);
   await settle();
 
   const gateway = { host: "127.0.0.1", port: 41_000 };
@@ -5226,7 +5139,7 @@ test("a hold beyond the Lease ceiling does not extend a Lease", async () => {
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -5262,7 +5175,7 @@ test("a null gateway ends its Leases as slot-gone and issues none until the tunn
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -5296,9 +5209,9 @@ test("a null gateway ends its Leases as slot-gone and issues none until the tunn
 });
 
 /** Open a runner socket through the real upgrade path, as `openConsumerHello` does for consumers. */
-async function openRunnerHello(pool: PoolObject, slot: string): Promise<FakeSocket> {
+async function openRunnerHello(pool: PoolCore, slot: string): Promise<FakeSocket> {
   const server = fakeSocket(null);
-  pendingUpgradeServer = server;
+  setPendingUpgradeServer(server);
   try {
     await pool
       .fetch(
@@ -5308,7 +5221,7 @@ async function openRunnerHello(pool: PoolObject, slot: string): Promise<FakeSock
       )
       .catch(() => undefined);
   } finally {
-    pendingUpgradeServer = null;
+    setPendingUpgradeServer(null);
   }
   return server;
 }
@@ -5325,7 +5238,7 @@ test("a reconnecting runner incarnation clears the predecessor gateway until it 
     },
     { holdUntil: predecessorHoldUntil },
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const before = pool.snapshot().slots.find((slot) => slot.slot === "slot-a");
@@ -5377,7 +5290,7 @@ test("a runner close clears the stored gateway", async () => {
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -5406,7 +5319,7 @@ test("a lower demand ends the newest surplus as demand-reduced and leaves the ol
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
     "198.51.100.2:30002": liveRecord({ ip: "198.51.100.2", port: 30_002, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -5443,7 +5356,7 @@ test("lease counters distinguish issued, lost and released leases and persist", 
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -5473,7 +5386,7 @@ test("lease counters distinguish issued, lost and released leases and persist", 
   assert.equal(counts.leasesExpiredWhileHeld, 0);
   assert.equal(counts.leasesEndedByDemandReduction, 0);
 
-  const recreated = new PoolObject(fake.runtime, env as never);
+  const recreated = new PoolCore(fake.runtime, env as never);
   await settle();
   const persisted = recreated.snapshot().counts;
   assert.equal(persisted.leasesIssued, 2);
@@ -5490,7 +5403,7 @@ test("a demand-reduced Exit is offered to another consumer in the same pass", as
     "198.51.100.2:30002": liveRecord({ ip: "198.51.100.2", port: 30_002, slot: "slot-a" }),
   });
   fake.sockets.push(consumerTwo);
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -5537,14 +5450,14 @@ const contractFixtures = JSON.parse(
 
 async function poolExpectingFixtureReport(fixtureKey: string) {
   const runner = runnerSocket("slot-1");
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: { "slot-1": storedView("slot-1", { ownerSocketId: "socket-slot-1" }) },
       desired: { "slot-1": { state: "running", updatedAt: NOW } },
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   await pool.webSocketMessage(runner, JSON.stringify(contractFixtures[fixtureKey]));
   assert.equal(
@@ -5638,7 +5551,7 @@ test("the legacy contract-fixture report without new fields behaves as today", a
 
 test("a mid-build report becomes snapshot state showing partial build progress", async () => {
   const runner = runnerSocket("slot-a");
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: {
         "slot-a": storedView("slot-a", {
@@ -5651,7 +5564,7 @@ test("a mid-build report becomes snapshot state showing partial build progress",
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -5683,14 +5596,14 @@ test("a mid-build report becomes snapshot state showing partial build progress",
 
 test("each gateway-null reason is its own named snapshot state", async () => {
   const runner = runnerSocket("slot-a");
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-slot-a" }) },
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   for (const gatewayReason of [
@@ -5731,14 +5644,14 @@ test("each gateway-null reason is its own named snapshot state", async () => {
 
 test("a later report supersedes the saturation and gateway reasons of an earlier one", async () => {
   const runner = runnerSocket("slot-a");
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-slot-a" }) },
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const send = (over: Record<string, unknown>) =>
     pool.webSocketMessage(
@@ -5781,14 +5694,14 @@ test("a later report supersedes the saturation and gateway reasons of an earlier
 
 test("losing the runner socket explains a null gateway as channel-disconnected", async () => {
   const runner = runnerSocket("slot-a");
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-slot-a" }) },
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -5857,14 +5770,14 @@ test("a legacy report leaves channel unknown but gateway explained", async () =>
 
 test("a slot whose runner socket is gone shows disconnected with its last known channel health", async () => {
   const runner = runnerSocket("slot-1");
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: { "slot-1": storedView("slot-1", { ownerSocketId: "socket-slot-1" }) },
       desired: { "slot-1": { state: "running", updatedAt: NOW } },
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   await pool.webSocketMessage(runner, JSON.stringify(contractFixtures.runnerReport));
 
@@ -5886,7 +5799,7 @@ test("a slot whose runner socket is gone shows disconnected with its last known 
 });
 
 test("exits registered while the channel is down show gateway-null with the channel-disconnected reason", async () => {
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       exits: {
         "198.51.100.50:30050": {
@@ -5907,7 +5820,7 @@ test("exits registered while the channel is down show gateway-null with the chan
       desired: { "slot-1": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const snapshot = pool.snapshot();
@@ -5921,14 +5834,14 @@ test("exits registered while the channel is down show gateway-null with the chan
 
 test("a connected slot with no gateway yet is explained as tunnel-not-published", async () => {
   const runner = runnerSocket("slot-1");
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: { "slot-1": storedView("slot-1", { ownerSocketId: "socket-slot-1" }) },
       desired: { "slot-1": { state: "running", updatedAt: NOW } },
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   await pool.webSocketMessage(
     runner,
@@ -5943,14 +5856,14 @@ test("a connected slot with no gateway yet is explained as tunnel-not-published"
 
 test("a malformed channel view in a report is ignored, not stored or crashed on", async () => {
   const runner = runnerSocket("slot-1");
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: { "slot-1": storedView("slot-1", { ownerSocketId: "socket-slot-1" }) },
       desired: { "slot-1": { state: "running", updatedAt: NOW } },
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   await pool.webSocketMessage(
     runner,
@@ -5983,8 +5896,8 @@ function proxyVerdictRequest(body: unknown): Request {
 }
 
 test("proxy verdict endpoint updates a record and the snapshot exposes only credential-free health", async () => {
-  const fake = fakeContext(undefined);
-  const pool = new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(undefined);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const response = await pool.fetch(
@@ -6026,8 +5939,8 @@ test("proxy verdict endpoint updates a record and the snapshot exposes only cred
 });
 
 test("a batched proxy verdict request applies every verdict in one persist and one Snapshot broadcast", async () => {
-  const fake = fakeContext(undefined);
-  const pool = new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(undefined);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const ui = fakeSocket({ role: "ui", slot: null, runId: null });
   fake.sockets.push(ui);
@@ -6092,8 +6005,8 @@ test("a batched proxy verdict request applies every verdict in one persist and o
 });
 
 test("proxy verdict endpoint maps hard, soft and neutral verdicts and rejects malformed bodies", async () => {
-  const fake = fakeContext(undefined);
-  const pool = new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(undefined);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const bad = await pool.fetch(
@@ -6164,8 +6077,8 @@ test("old stored proxy records are pruned past retention and surplus records evi
       },
     },
   });
-  const fake = fakeContext(stored);
-  const pool = new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(stored);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   assert.equal(pool.snapshot().proxyHealth.total, 0, "an idle past-retention record is pruned on load");
 
@@ -6190,8 +6103,8 @@ test("an old config without a proxies block loads with defaults in the snapshot"
     defaults: defaultPoolConfig(0).defaults,
     updatedAt: 1,
   };
-  const fake = fakeContext(storedState({ config: oldConfig }));
-  const pool = new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(storedState({ config: oldConfig }));
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   assert.deepEqual(pool.config().proxies, defaultPoolConfig(0).proxies);
   assert.deepEqual(pool.snapshot().config.proxies, defaultPoolConfig(0).proxies);
@@ -6213,14 +6126,14 @@ test("an old config without a proxies block loads with defaults in the snapshot"
 
 test("a runner report with proxy success marks the proxy known-good and no credentials appear", async () => {
   const runner = runnerSocket("slot-a");
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-slot-a" }) },
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   await pool.webSocketMessage(
     runner,
@@ -6243,14 +6156,14 @@ test("a runner report with proxy success marks the proxy known-good and no crede
 
 test("runner report proxy failures cool down and neutral outcomes leave health unchanged", async () => {
   const runner = runnerSocket("slot-a");
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-slot-a" }) },
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const send = (over: Record<string, unknown>) =>
     pool.webSocketMessage(
@@ -6321,14 +6234,14 @@ test("runner report proxy failures cool down and neutral outcomes leave health u
 
 test("older runner reports and malformed proxy fields are still accepted without corrupting records", async () => {
   const runner = runnerSocket("slot-a");
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-slot-a" }) },
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   await pool.webSocketMessage(
     runner,
@@ -6404,7 +6317,7 @@ test("removing a configured slot hard-deletes its exits, leases and spawn reserv
     consumedMinutes: 0,
     reservations: [{ slot: "slot-a", reservedMinutes: 55, dispatchedAt: Date.now() }],
   };
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   await pool.webSocketMessage(
     consumer,
@@ -6466,7 +6379,7 @@ test("a late runner socket or report for a removed slot is refused and does not 
     runId: "run-1",
     socketId: "socket-slot-a",
   });
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config,
       slots: { "slot-a": storedView("slot-a", { ownerSocketId: "socket-slot-a" }) },
@@ -6474,7 +6387,7 @@ test("a late runner socket or report for a removed slot is refused and does not 
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   await pool.fetch(
     new Request("https://pool/config", {
@@ -6543,7 +6456,7 @@ test("a configured stopped slot stays in Config and Snapshot after a config save
     defaults: defaultPoolConfig(0).defaults,
     updatedAt: 1,
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config,
       slots: { "slot-b": storedView("slot-b", { connected: false, runtime: "stopped" }) },
@@ -6553,7 +6466,7 @@ test("a configured stopped slot stays in Config and Snapshot after a config save
       },
     }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const response = await pool.fetch(
     new Request("https://pool/config", {
@@ -6587,7 +6500,7 @@ test("command history mentioning a removed slot stays in the server log and Snap
     defaults: defaultPoolConfig(0).defaults,
     updatedAt: 1,
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config,
       commands: [
@@ -6600,7 +6513,7 @@ test("command history mentioning a removed slot stays in the server log and Snap
       ],
     }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   await pool.fetch(
     new Request("https://pool/config", {
@@ -6646,7 +6559,7 @@ test("removing a connected slot cancels its correlated workflow run by run id", 
     runId: "run-77",
     socketId: "socket-slot-a",
   });
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: configWithSlots("slot-a"),
       slots: {
@@ -6656,11 +6569,11 @@ test("removing a connected slot cancels its correlated workflow run by run id", 
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, cancelEnv as never);
+  const pool = new PoolCore(fake.runtime, cancelEnv as never);
   await settle();
   const calls: Array<{ url: string; method: string; auth: string | null }> = [];
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0] | URL, init?: RequestInit) => {
     calls.push({
       url: String(input),
       method: init?.method ?? "GET",
@@ -6696,7 +6609,7 @@ test("removing a connected slot cancels its correlated workflow run by run id", 
 });
 
 test("removing an unattached slot cancels only its queued run found by display title", async () => {
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: configWithSlots("slot-a", "slot-b"),
       slots: {
@@ -6715,11 +6628,11 @@ test("removing an unattached slot cancels only its queued run found by display t
       },
     }),
   );
-  const pool = new PoolObject(fake.runtime, cancelEnv as never);
+  const pool = new PoolCore(fake.runtime, cancelEnv as never);
   await settle();
   const calls: Array<{ url: string; method: string }> = [];
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0] | URL, init?: RequestInit) => {
     const url = String(input);
     calls.push({ url, method: init?.method ?? "GET" });
     if (url.endsWith("/runs?per_page=100")) {
@@ -6794,14 +6707,14 @@ test("cancel failures are logged safely and never block slot removal", async () 
       console.error = (...args: unknown[]) => {
         logs.push(args.map(String).join(" "));
       };
-      const fake = fakeContext(
+      const fake = fakeRuntime(
         storedState({
           config: configWithSlots("slot-a"),
           slots: { "slot-a": storedView("slot-a", { runId: "run-fail", connected: true }) },
           desired: { "slot-a": { state: "running", updatedAt: NOW } },
         }),
       );
-      const pool = new PoolObject(fake.runtime, cancelEnv as never);
+      const pool = new PoolCore(fake.runtime, cancelEnv as never);
       await settle();
       globalThis.fetch = (async () => failure.respond()) as typeof fetch;
       const response = await pool.fetch(
@@ -6845,14 +6758,14 @@ test("cancel failures are logged safely and never block slot removal", async () 
     console.error = (...args: unknown[]) => {
       logs.push(args.map(String).join(" "));
     };
-    const fake = fakeContext(
+    const fake = fakeRuntime(
       storedState({
         config: configWithSlots("slot-a"),
         slots: { "slot-a": storedView("slot-a", { runId: null, connected: false }) },
         desired: { "slot-a": { state: "running", updatedAt: NOW } },
       }),
     );
-    const pool = new PoolObject(fake.runtime, cancelEnv as never);
+    const pool = new PoolCore(fake.runtime, cancelEnv as never);
     await settle();
     globalThis.fetch = (async () => new Response("rate", { status: 429 })) as typeof fetch;
     const response = await pool.fetch(
@@ -6921,7 +6834,7 @@ test("saving config auto-cleans stale slot-1 and slot-3 state while keeping conf
     defaults: defaultPoolConfig(0).defaults,
     updatedAt: 1,
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config,
       slots: {
@@ -6955,7 +6868,7 @@ test("saving config auto-cleans stale slot-1 and slot-3 state while keeping conf
     }),
     [consumer, runner1, runner3],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const seeded = pool.snapshot();
   assert.equal(seeded.slots.some((slot) => slot.slot === "slot-1"), true);
@@ -7027,7 +6940,7 @@ test("alarm reconcile auto-cleans stale slots absent from config without another
     defaults: defaultPoolConfig(0).defaults,
     updatedAt: 1,
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config,
       slots: {
@@ -7066,7 +6979,7 @@ test("alarm reconcile auto-cleans stale slots absent from config without another
     }),
     [consumer, runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.alarm();
@@ -7115,7 +7028,7 @@ test("a p2p residential Exit registers without a Tuxler relay chain, stays live 
   const consumer = consumerSocket("consumer-p2p");
   const runner = runnerSocket("slot-a");
   const fake = leaseFixture(consumer, runner, {});
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -7190,7 +7103,7 @@ test("a P2P identity and a Tuxler identity on distinct IPs coexist in leases and
   const consumer = consumerSocket("consumer-both");
   const runner = runnerSocket("slot-a");
   const fake = leaseFixture(consumer, runner, {});
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   await pool.webSocketMessage(
     consumer,
@@ -7277,7 +7190,7 @@ test("P2P validation refuses missing protocol, credential-bearing host or feed, 
   const consumer = consumerSocket("consumer-validation");
   const runner = runnerSocket("slot-a");
   const fake = leaseFixture(consumer, runner, {});
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const base = {
@@ -7341,7 +7254,7 @@ test("a VPN Gate Exit registers on its hostname identity, ignores local tunnel p
   const runner = runnerSocket("slot-a");
   const gateway = { host: "127.0.0.1", port: 41_000 };
   const fake = leaseFixture(consumer, runner, {}, { gateway, holdUntil: NOW + MINUTE });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   await pool.webSocketMessage(
     consumer,
@@ -7387,7 +7300,7 @@ test("a dead VPN Gate tunnel unregister records lifetime death and ends its Leas
   const consumer = consumerSocket("consumer-vpngate-death");
   const runner = runnerSocket("slot-a");
   const fake = leaseFixture(consumer, runner, {});
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   await pool.webSocketMessage(
     consumer,
@@ -7434,7 +7347,7 @@ test("VPN Gate registration refuses malformed hostname identities and protocols"
   const consumer = consumerSocket("consumer-vpngate-invalid");
   const runner = runnerSocket("slot-a");
   const fake = leaseFixture(consumer, runner, {});
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const base = vpngateRecord("public-vpn-1.opengw.net", "198.51.100.121", 41_001);
   const refused: Array<Record<string, unknown>> = [
@@ -7454,8 +7367,8 @@ test("VPN Gate registration refuses malformed hostname identities and protocols"
 });
 
 test("a VPN Gate Exit duplicates Tuxler, P2P and another VPN Gate record on the echoed IP", async () => {
-  const fake = fakeContext(storedState());
-  const pool = new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(storedState());
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const tuxler = liveRecord({
     ip: "198.51.100.122",
@@ -7523,7 +7436,7 @@ test("VPN Gate lifetime, verdicts and summaries use vpngate while proxy candidat
   const runner = runnerSocket("slot-a");
   const gateway = { host: "127.0.0.1", port: 41_000 };
   const fake = leaseFixture(consumer, runner, {}, { gateway, holdUntil: NOW + MINUTE });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const bornAt = Date.now() - 5_000;
   const node = vpngateRecord("memory-vpngate.opengw.net", "198.51.100.125", 41_005, {
@@ -7582,7 +7495,7 @@ test("a VPN Gate node reported as running egress is not leasable or registered a
   const runner = runnerSocket("slot-a");
   const gateway = { host: "127.0.0.1", port: 41_000 };
   const fake = leaseFixture(consumer, runner, {}, { gateway, holdUntil: NOW + MINUTE });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const node = vpngateRecord("egress-vpngate.opengw.net", "198.51.100.126", 41_006, {
     live: false,
@@ -7618,7 +7531,7 @@ test("a reported VPN Gate egress identity is refused as a Lease and exit-fill ca
   const runner = runnerSocket("slot-a");
   const gateway = { host: "127.0.0.1", port: 41_000 };
   const fake = leaseFixture(consumer, runner, {}, { gateway, holdUntil: NOW + MINUTE });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const identity = "vpngate:egress-role-vpngate.opengw.net";
   assert.equal(
@@ -7683,8 +7596,8 @@ test("a reported VPN Gate egress identity is refused as a Lease and exit-fill ca
 });
 
 test("per-source live counts and lifetime evidence update on birth and death, and survive a reload", async () => {
-  const fake = fakeContext(storedState());
-  const pool = new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(storedState());
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const bornAt = Date.now() - 5_000;
 
@@ -7753,14 +7666,14 @@ test("per-source live counts and lifetime evidence update on birth and death, an
   ];
   assert.equal(typeof diedProxy?.diedAt, "number");
 
-  const reloaded = new PoolObject(fake.runtime, env as never);
+  const reloaded = new PoolCore(fake.runtime, env as never);
   await settle();
   assert.deepEqual(reloaded.snapshot().proxyHealth.bySource, summary);
 });
 
 test("legacy stored state without lifetime fields loads empty evidence defaults", async () => {
-  const fake = fakeContext(storedState());
-  const pool = new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(storedState());
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const bySource = pool.snapshot().proxyHealth.bySource;
   assert.deepEqual(bySource, {
@@ -7783,7 +7696,7 @@ test("prune, duplicate eviction and slot removal each record exactly one death",
     updatedAt: 1,
   };
   const oldSeen = NOW - 31 * 60_000;
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config,
       exits: {
@@ -7804,7 +7717,7 @@ test("prune, duplicate eviction and slot removal each record exactly one death",
       },
     }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   await pool.prune(10_000);
   let evidence = fake.state().exitLifetimes as Record<string, Record<string, number>>;
@@ -7941,7 +7854,7 @@ function proxyKeyBody(
 }
 
 async function exitFillCandidates(
-  pool: PoolObject,
+  pool: PoolCore,
   query = "",
 ): Promise<{
   records: Array<{ key: string; username?: string; password?: string }>;
@@ -7963,7 +7876,7 @@ test("exit-fill candidates return only US consumer records with credentials, exc
   const consumer = consumerSocket("consumer-ef");
   const runner = runnerSocket("slot-a");
   const gateway = { host: "127.0.0.1", port: 41_000 };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a"],
@@ -7981,7 +7894,7 @@ test("exit-fill candidates return only US consumer records with credentials, exc
     }),
     [consumer, runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.fetch(
@@ -8065,7 +7978,7 @@ test("a running egress proxy is excluded from exit-fill and registration and cle
   const consumer = consumerSocket("consumer-egress");
   const runner = runnerSocket("slot-a");
   const gateway = { host: "127.0.0.1", port: 41_000 };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a"],
@@ -8083,7 +7996,7 @@ test("a running egress proxy is excluded from exit-fill and registration and cle
     }),
     [consumer, runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   await pool.fetch(
     proxyVerdictRequest({
@@ -8181,7 +8094,7 @@ test("a runner disconnect clears its egress proxy exclusion", async () => {
     {},
     { gateway, holdUntil: NOW + MINUTE },
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   await pool.fetch(proxyVerdictRequest(proxyKeyBody("socks5:192.0.2.43:1080")));
   await pool.webSocketMessage(
@@ -8232,7 +8145,7 @@ test("a P2P Exit whose proxy becomes a running egress is not counted leasable or
     {},
     { gateway, holdUntil: NOW + MINUTE },
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const registered = await pool.fetch(
     registerRequest(p2pRecord("192.0.2.44", "198.51.100.44")),
@@ -8283,7 +8196,7 @@ test("sweep candidates exclude an active P2P lease while non-US stays selectable
     {},
     { gateway, holdUntil: NOW + MINUTE },
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   await pool.fetch(
     proxyVerdictRequest({
@@ -8349,7 +8262,7 @@ test("stored Exits and Leases written before source existed load with tuxler def
   const runner = runnerSocket("slot-a");
   const exit = liveRecord({ ip: "198.51.100.80", port: 30_080, slot: "slot-a" });
   const lease = staleLease("slot-a", "198.51.100.80:30080", "socket-consumer-legacy");
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a"],
@@ -8368,7 +8281,7 @@ test("stored Exits and Leases written before source existed load with tuxler def
     }),
     [consumer, runner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const snapshot = pool.snapshot();
@@ -8387,7 +8300,7 @@ test("a Slot unregister or rotation ends its held P2P Exit, loses the Lease and 
     {},
     { gateway, holdUntil: NOW + MINUTE },
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const registered = await pool.fetch(
     registerRequest(p2pRecord("192.0.2.60", "198.51.100.60")),
@@ -8434,7 +8347,7 @@ test("Slot removal and runner disconnect end held P2P Exits with lease-lost whil
       {},
       { gateway, holdUntil: NOW + MINUTE },
     );
-    const pool = new PoolObject(fake.runtime, env as never);
+    const pool = new PoolCore(fake.runtime, env as never);
     await settle();
     const config = pool.config();
     const host = ending === "removal" ? "192.0.2.61" : "192.0.2.62";
@@ -8488,7 +8401,7 @@ test("mixed Tuxler and P2P residential Exits count as leasable and allocate equa
   const runner = runnerSocket("slot-a");
   const gateway = { host: "127.0.0.1", port: 41_000 };
   const fake = leaseFixture(consumer, runner, {}, { gateway, holdUntil: NOW + MINUTE });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const tuxler = await pool.fetch(
@@ -8531,7 +8444,7 @@ test("country-filtered demand accepts a Tuxler Exit and a P2P Exit through the s
     {},
     { gateway, holdUntil: NOW + MINUTE, country: "any" },
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const tuxler = await pool.fetch(
@@ -8581,7 +8494,7 @@ test("P2P register, lease and loss leave Tuxler changesSpent and allowance uncha
     {},
     { gateway, holdUntil: NOW + MINUTE, changesSpent: 4, allowance: 6 },
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const slotAccounting = () => {
     const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
@@ -8618,7 +8531,7 @@ test("registering a P2P residential Exit is not a Tuxler root fresh-yield observ
   const consumer = consumerSocket("consumer-p2p-yield");
   const runner = runnerSocket("slot-a");
   const fake = leaseFixture(consumer, runner, {});
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   const p2p = await pool.fetch(
@@ -8658,7 +8571,7 @@ test("a P2P probe-failure unregister ends its Lease as dead while the proxy memo
     {},
     { gateway, holdUntil: NOW + MINUTE },
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   await pool.fetch(
     proxyVerdictRequest({
@@ -8725,8 +8638,8 @@ test("a P2P probe-failure unregister ends its Lease as dead while the proxy memo
 });
 
 test("Tuxler birth and death timestamps persist in lifetime memory across a reload", async () => {
-  const fake = fakeContext(storedState());
-  const pool = new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(storedState());
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const bornAt = Date.now() - 6_000;
   const record = liveRecord({
@@ -8749,7 +8662,7 @@ test("Tuxler birth and death timestamps persist in lifetime memory across a relo
   assert.equal(typeof memory()?.["198.51.100.98:30098"]?.diedAt, "number");
   const before = memory();
 
-  const reloaded = new PoolObject(fake.runtime, env as never);
+  const reloaded = new PoolCore(fake.runtime, env as never);
   await settle();
   assert.deepEqual(
     reloaded.snapshot().proxyHealth.bySource?.tuxler?.lifetimeSamples,
@@ -8759,8 +8672,8 @@ test("Tuxler birth and death timestamps persist in lifetime memory across a relo
 });
 
 test("a non-live stored Exit is not counted in the per-source live total", async () => {
-  const fake = fakeContext(storedState());
-  const pool = new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(storedState());
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const stale = liveRecord({
     ip: "198.51.100.99",
@@ -8776,8 +8689,8 @@ test("a non-live stored Exit is not counted in the per-source live total", async
 });
 
 test("a shadowed duplicate newcomer adds no lifetime birth or death sample", async () => {
-  const fake = fakeContext(storedState());
-  const pool = new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(storedState());
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const holder = liveRecord({
     ip: "198.51.100.100",
@@ -8808,8 +8721,8 @@ test("a shadowed duplicate newcomer adds no lifetime birth or death sample", asy
 });
 
 test("a duplicate IP across sources is shadowed so the Pool never holds both", async () => {
-  const fake = fakeContext(storedState());
-  const pool = new PoolObject(fake.runtime, env as never);
+  const fake = fakeRuntime(storedState());
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   const tuxler = liveRecord({
     ip: "198.51.100.101",
@@ -8848,7 +8761,7 @@ test("one P2P probe failure leaves its Snapshot Exit live, leasable and leased; 
   const runner = runnerSocket("slot-a");
   const gateway = { host: "127.0.0.1", port: 41_000 };
   const fake = leaseFixture(consumer, runner, {}, { gateway, holdUntil: NOW + MINUTE });
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   await pool.webSocketMessage(
     consumer,
@@ -9098,7 +9011,7 @@ test("one P2P probe failure leaves its Snapshot Exit live, leasable and leased; 
 
 test("qualified P2P proxy memory survives a Slot Cycle and a Pool reload for the next Slot", async () => {
   const gateway = { host: "127.0.0.1", port: 41_000 };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-a", "slot-b"],
@@ -9118,7 +9031,7 @@ test("qualified P2P proxy memory survives a Slot Cycle and a Pool reload for the
       },
     }),
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
   await pool.fetch(
     proxyVerdictRequest({
@@ -9143,7 +9056,7 @@ test("qualified P2P proxy memory survives a Slot Cycle and a Pool reload for the
   });
   assert.deepEqual(pool.snapshot().exits, []);
 
-  const reloaded = new PoolObject(fake.runtime, env as never);
+  const reloaded = new PoolCore(fake.runtime, env as never);
   await settle();
   const candidates = await exitFillCandidates(reloaded);
   const candidate = candidates.records.find(
@@ -9189,7 +9102,7 @@ function captureDispatchFetch(): {
 } {
   const calls: Array<{ url: string; inputs: Record<string, string> | null }> = [];
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0] | URL, init?: RequestInit) => {
     let inputs: Record<string, string> | null = null;
     try {
       const parsed = JSON.parse(String(init?.body ?? "{}")) as {
@@ -9236,7 +9149,7 @@ function autoSeedFixture(options: AutoSeedFixtureOptions = {}) {
           lastRefreshAt: options.lastRefreshAt ?? now,
           onlineUsNodes: options.onlineUsNodes ?? 32,
         };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config,
       slots: {
@@ -9252,7 +9165,7 @@ function autoSeedFixture(options: AutoSeedFixtureOptions = {}) {
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   return { pool, fake, runner, slot };
 }
 
@@ -9352,7 +9265,7 @@ test("auto slot count reserves stopped declared slots and never exceeds the tota
     defaults: { ...defaultPoolConfig(0).defaults, maxTotalSlots: 8 },
     updatedAt: 1,
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config,
       slots: {
@@ -9378,7 +9291,7 @@ test("auto slot count reserves stopped declared slots and never exceeds the tota
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
   const stub = captureDispatchFetch();
   try {
@@ -9394,7 +9307,7 @@ test("auto slot count reserves stopped declared slots and never exceeds the tota
   assert.equal(pool.snapshot().config.slots.includes("slot-1"), true, "stopped declared slot stays declared");
 
   const cappedRunner = runnerSocket("slot-0");
-  const capped = fakeContext(
+  const capped = fakeRuntime(
     storedState({
       config: {
         ...config,
@@ -9419,7 +9332,7 @@ test("auto slot count reserves stopped declared slots and never exceeds the tota
     }),
     [cappedRunner],
   );
-  const cappedPool = new PoolObject(capped.runtime, dispatchEnv as never);
+  const cappedPool = new PoolCore(capped.runtime, dispatchEnv as never);
   await settle();
   const cappedStub = captureDispatchFetch();
   try {
@@ -9441,7 +9354,7 @@ test("auto slots remain in snapshots across a Pool reload while alive", async ()
   }
   assert.equal(pool.snapshot().slots.some((entry) => entry.slot === "auto-0" && entry.auto === true), true);
 
-  const reloaded = new PoolObject(fake.runtime, dispatchEnv as never);
+  const reloaded = new PoolCore(fake.runtime, dispatchEnv as never);
   await settle();
   const auto = reloaded.snapshot().slots.find((entry) => entry.slot === "auto-0");
   assert.equal(auto?.auto, true);
@@ -9477,7 +9390,7 @@ test("auto-capacity dispatch bypasses demand and yield gates but paces on the ru
   const today = new Date().toISOString().slice(0, 10);
   const pacedRunner = runnerSocket("slot-0");
   const now = Date.now();
-  const pacedFake = fakeContext(
+  const pacedFake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-0"],
@@ -9501,7 +9414,7 @@ test("auto-capacity dispatch bypasses demand and yield gates but paces on the ru
     }),
     [pacedRunner],
   );
-  const pacedPool = new PoolObject(pacedFake.runtime, dispatchEnv as never);
+  const pacedPool = new PoolCore(pacedFake.runtime, dispatchEnv as never);
   await settle();
   const pacedStub = captureDispatchFetch();
   try {
@@ -9530,7 +9443,7 @@ test("surplus auto slots drain gracefully before removal while declared slots ar
     defaults: defaultPoolConfig(0).defaults,
     updatedAt: 1,
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config,
       slots: {
@@ -9562,7 +9475,7 @@ test("surplus auto slots drain gracefully before removal while declared slots ar
     }),
     [consumer, autoRunner, declaredRunner],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
@@ -9666,7 +9579,7 @@ test("surplus and disabled auto-spawn paths name their drain reason and stop aut
     defaults: defaultPoolConfig(0).defaults,
     updatedAt: 1,
   };
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config,
       slots: {
@@ -9697,7 +9610,7 @@ test("surplus and disabled auto-spawn paths name their drain reason and stop aut
     }),
     [seed, auto0, auto1],
   );
-  const pool = new PoolObject(fake.runtime, env as never);
+  const pool = new PoolCore(fake.runtime, env as never);
   await settle();
 
   await pool.alarm();
@@ -9793,7 +9706,7 @@ function autoControlFixture(options: AutoControlFixtureOptions = {}) {
     desired["auto-0"] = { state: "running", updatedAt: now };
     desired["auto-1"] = { state: "running", updatedAt: now };
   }
-  const fake = fakeContext(
+  const fake = fakeRuntime(
     storedState({
       config: {
         slots: ["slot-0"],
@@ -9808,7 +9721,7 @@ function autoControlFixture(options: AutoControlFixtureOptions = {}) {
     }),
     includeAuto ? [seedRunner, auto0, auto1] : [seedRunner],
   );
-  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
+  const pool = new PoolCore(fake.runtime, dispatchEnv as never);
   return { pool, fake, seedRunner, auto0, auto1 };
 }
 
@@ -9864,7 +9777,7 @@ test("operator stop of an auto slot removes it, records suppression and leaves o
   let reloadedReason: string | undefined;
   try {
     await pool.alarm();
-    const reloaded = new PoolObject(fake.runtime, dispatchEnv as never);
+    const reloaded = new PoolCore(fake.runtime, dispatchEnv as never);
     await settle();
     reloadedReason = reloaded
       .snapshot()

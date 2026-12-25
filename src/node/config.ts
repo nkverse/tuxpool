@@ -41,33 +41,28 @@ export interface NodeServerConfig {
   launcherEnv: NodeSlotLauncherEnv;
 }
 
-/** The environment override for one optional Pool setting, if any. */
-function optionalEnv(env: Record<string, string | undefined>, name: string): string | undefined {
-  return env[name];
-}
-
 /** Map the process environment onto the Pool core env contract. */
 function readPoolCoreEnv(
   env: Record<string, string | undefined> = process.env,
 ): PoolCoreEnv {
   return {
-    POOL_TOKEN: optionalEnv(env, "POOL_TOKEN") ?? "",
-    LEASE_SECRET: optionalEnv(env, "LEASE_SECRET") ?? "",
-    GITHUB_REPO: optionalEnv(env, "GITHUB_REPO") ?? "nkverse/tuxpool",
-    GITHUB_DISPATCH_TOKEN: optionalEnv(env, "GITHUB_DISPATCH_TOKEN"),
-    TUXPOOL_SLOT_LAUNCHER: optionalEnv(env, "TUXPOOL_SLOT_LAUNCHER"),
-    SLOT_WORKFLOW: optionalEnv(env, "SLOT_WORKFLOW"),
-    GITHUB_REF: optionalEnv(env, "GITHUB_REF"),
-    GITHUB_API_BASE: optionalEnv(env, "GITHUB_API_BASE"),
-    TUXPOOL_RUNNER_IMAGE: optionalEnv(env, "TUXPOOL_RUNNER_IMAGE"),
-    TUXPOOL_SERVER_ID: optionalEnv(env, "TUXPOOL_SERVER_ID"),
-    TUXPOOL_POOL_ID: optionalEnv(env, "TUXPOOL_POOL_ID"),
-    POOL_DEADLINE_SCALE: optionalEnv(env, "POOL_DEADLINE_SCALE"),
-    SLOT_AWAITING_TIMEOUT_MS: optionalEnv(env, "SLOT_AWAITING_TIMEOUT_MS"),
-    MAX_CONSUMER_PARALLEL: optionalEnv(env, "MAX_CONSUMER_PARALLEL"),
-    TUXPOOL_AUTO_SPAWN_ENABLED: optionalEnv(env, "TUXPOOL_AUTO_SPAWN_ENABLED"),
-    TUXPOOL_AUTO_SPAWN_MAX_SLOTS: optionalEnv(env, "TUXPOOL_AUTO_SPAWN_MAX_SLOTS"),
-    TUXPOOL_VPN_TUNNEL_CAP: optionalEnv(env, "TUXPOOL_VPN_TUNNEL_CAP"),
+    POOL_TOKEN: env.POOL_TOKEN ?? "",
+    LEASE_SECRET: env.LEASE_SECRET ?? "",
+    GITHUB_REPO: env.GITHUB_REPO ?? "nkverse/tuxpool",
+    GITHUB_DISPATCH_TOKEN: env.GITHUB_DISPATCH_TOKEN,
+    TUXPOOL_SLOT_LAUNCHER: env.TUXPOOL_SLOT_LAUNCHER,
+    SLOT_WORKFLOW: env.SLOT_WORKFLOW,
+    GITHUB_REF: env.GITHUB_REF,
+    GITHUB_API_BASE: env.GITHUB_API_BASE,
+    TUXPOOL_RUNNER_IMAGE: env.TUXPOOL_RUNNER_IMAGE,
+    TUXPOOL_SERVER_ID: env.TUXPOOL_SERVER_ID,
+    TUXPOOL_POOL_ID: env.TUXPOOL_POOL_ID,
+    POOL_DEADLINE_SCALE: env.POOL_DEADLINE_SCALE,
+    SLOT_AWAITING_TIMEOUT_MS: env.SLOT_AWAITING_TIMEOUT_MS,
+    MAX_CONSUMER_PARALLEL: env.MAX_CONSUMER_PARALLEL,
+    TUXPOOL_AUTO_SPAWN_ENABLED: env.TUXPOOL_AUTO_SPAWN_ENABLED,
+    TUXPOOL_AUTO_SPAWN_MAX_SLOTS: env.TUXPOOL_AUTO_SPAWN_MAX_SLOTS,
+    TUXPOOL_VPN_TUNNEL_CAP: env.TUXPOOL_VPN_TUNNEL_CAP,
   };
 }
 
@@ -77,8 +72,8 @@ function readEdgeBindings(
 ): EdgeBindings {
   return {
     ...readPoolCoreEnv(env),
-    TICKET_SECRET: optionalEnv(env, "TICKET_SECRET"),
-    CONSUMER_TOKEN: optionalEnv(env, "CONSUMER_TOKEN"),
+    TICKET_SECRET: env.TICKET_SECRET,
+    CONSUMER_TOKEN: env.CONSUMER_TOKEN,
   };
 }
 

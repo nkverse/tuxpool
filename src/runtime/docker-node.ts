@@ -5,64 +5,84 @@
  * while `TUXPOOL_SLOT_LAUNCHER=github` still selects the workflow fallback.
  */
 import {
-  DEFAULT_RUNNER_COMMAND,
-  type LocalDockerLauncherOptions,
-} from "./docker-launcher.ts";
-import {
   createDockerSocketClient,
   type DockerClient,
   type DockerHostConfig,
 } from "./docker-client.ts";
-import {
-  selectSlotLauncher,
-  type SlotLauncherEnv,
-} from "../pool/launcher.ts";
+import { selectSlotLauncher } from "../pool/launcher.ts";
 import type { SlotLauncher } from "../pool/launcher-contract.ts";
 
-export interface NodeSlotLauncherEnv extends SlotLauncherEnv {
-  DOCKER_SOCKET?: string;
-  DOCKER_HOST?: string;
-  /** Optional Runner command prefix override for local probes and tests. */
-  TUXPOOL_RUNNER_COMMAND?: string;
-  TUXPOOL_POOL_URL?: string;
-  TUXPOOL_POOL_TOKEN?: string;
-  TUXPOOL_LEASE_SECRET?: string;
-  POOL_TOKEN?: string;
-  LEASE_SECRET?: string;
-  TUXPOOL_RELAY_HOST?: string;
-  TUXPOOL_RELAY_USER?: string;
-  TUXPOOL_RELAY_PORT?: string;
-  TUXPOOL_RELAY_STABLE_HOST?: string;
-  TUXPOOL_RELAY_STABLE_PORT?: string;
-  TUXPOOL_RELAY_ADMIN_PORT?: string;
-  TUXPOOL_RELAY_TOKEN?: string;
-  TUXPOOL_RELAY_KEY_PATH?: string;
-  TUXPOOL_RELAY_SSH_KEY?: string;
-  TUXPOOL_RELAY_ROUTE_PORT?: string;
-  TUXPOOL_RELAY_ROUTE_PORT_MIN?: string;
-  TUXPOOL_RELAY_ROUTE_PORT_MAX?: string;
-  TUXPOOL_RELAY_ROUTE_DEADLINE_SECONDS?: string;
-  TUXPOOL_TUNNEL_BIND_HOST?: string;
-  TUXPOOL_TUNNEL_PUBLISHED_HOST?: string;
-  TUXLER_USERNAME?: string;
-  TUXLER_PASSWD?: string;
-  TUXLER_EMAIL?: string;
-  TUXLER_PASSWORD?: string;
-  TUXLER_PROXY?: string;
-  EXIT_PROBE_INTERVAL_MS?: string;
-  TUXPOOL_FORCED_DEMAND?: string;
-  TUXPOOL_SATURATION_STRIKES?: string;
-  TUXPOOL_SATURATION_COOLDOWN_MS?: string;
-  TUXPOOL_GATEWAY_SWEEP_MS?: string;
-  TUXPOOL_GATEWAY_LEASE_SOCKET_CAP?: string;
-  TUXPOOL_EXIT_FILL_TIME_BOX_MS?: string;
-  TUXPOOL_EXIT_FILL_CONCURRENCY?: string;
-  TUXPOOL_EXIT_FILL_FEED_CAP?: string;
-  TUXPOOL_EXIT_FILL_VERDICT_BATCH_SIZE?: string;
-  TUXPOOL_RUNNER_NETWORK_MODE?: string;
-  TUXPOOL_RUNNER_EXTRA_HOSTS?: string;
-  TUXPOOL_RUNNER_SECURITY_OPT?: string;
-}
+/** Runner env names passed through to every locally launched container. */
+const RUNNER_ENV_KEYS = [
+  "TUXPOOL_POOL_URL",
+  "TUXPOOL_POOL_TOKEN",
+  "TUXPOOL_LEASE_SECRET",
+  "TUXPOOL_RELAY_HOST",
+  "TUXPOOL_RELAY_USER",
+  "TUXPOOL_RELAY_PORT",
+  "TUXPOOL_RELAY_STABLE_HOST",
+  "TUXPOOL_RELAY_STABLE_PORT",
+  "TUXPOOL_RELAY_ADMIN_PORT",
+  "TUXPOOL_RELAY_TOKEN",
+  "TUXPOOL_RELAY_KEY_PATH",
+  "TUXPOOL_RELAY_SSH_KEY",
+  "TUXPOOL_RELAY_ROUTE_PORT",
+  "TUXPOOL_RELAY_ROUTE_PORT_MIN",
+  "TUXPOOL_RELAY_ROUTE_PORT_MAX",
+  "TUXPOOL_RELAY_ROUTE_DEADLINE_SECONDS",
+  "TUXPOOL_TUNNEL_BIND_HOST",
+  "TUXPOOL_TUNNEL_PUBLISHED_HOST",
+  "TUXLER_USERNAME",
+  "TUXLER_PASSWD",
+  "TUXLER_EMAIL",
+  "TUXLER_PASSWORD",
+  "TUXLER_PROXY",
+  "EXIT_PROBE_INTERVAL_MS",
+  "TUXPOOL_FORCED_DEMAND",
+  "TUXPOOL_SATURATION_STRIKES",
+  "TUXPOOL_SATURATION_COOLDOWN_MS",
+  "TUXPOOL_GATEWAY_SWEEP_MS",
+  "TUXPOOL_GATEWAY_LEASE_SOCKET_CAP",
+  "TUXPOOL_EXIT_FILL_TIME_BOX_MS",
+  "TUXPOOL_EXIT_FILL_CONCURRENCY",
+  "TUXPOOL_EXIT_FILL_FEED_CAP",
+  "TUXPOOL_EXIT_FILL_VERDICT_BATCH_SIZE",
+] as const;
+
+/** The single manifest of env names the Node launcher and Runner read. */
+const NODE_LAUNCHER_ENV_KEYS = [
+  "GITHUB_REPO",
+  "GITHUB_DISPATCH_TOKEN",
+  "SLOT_WORKFLOW",
+  "GITHUB_REF",
+  "GITHUB_API_BASE",
+  "TUXPOOL_SLOT_LAUNCHER",
+  "TUXPOOL_RUNNER_IMAGE",
+  "TUXPOOL_SERVER_ID",
+  "TUXPOOL_POOL_ID",
+  "DOCKER_SOCKET",
+  "DOCKER_HOST",
+  "POOL_TOKEN",
+  "LEASE_SECRET",
+  "TUXPOOL_RUNNER_NETWORK_MODE",
+  "TUXPOOL_RUNNER_EXTRA_HOSTS",
+  "TUXPOOL_RUNNER_SECURITY_OPT",
+  ...RUNNER_ENV_KEYS,
+] as const;
+
+type NodeLauncherEnvKey = (typeof NODE_LAUNCHER_ENV_KEYS)[number];
+
+export type NodeSlotLauncherEnv = Partial<Record<NodeLauncherEnvKey, string>>;
+
+/** Alias fallbacks for older server env names; the Runner name wins when set. */
+const RUNNER_ENV_FALLBACKS: ReadonlyArray<
+  readonly [NodeLauncherEnvKey, NodeLauncherEnvKey]
+> = [
+  ["TUXPOOL_POOL_TOKEN", "POOL_TOKEN"],
+  ["TUXPOOL_LEASE_SECRET", "LEASE_SECRET"],
+  ["TUXLER_USERNAME", "TUXLER_EMAIL"],
+  ["TUXLER_PASSWD", "TUXLER_PASSWORD"],
+];
 
 /**
  * The local Runner shares the host network namespace by default so it reaches a
@@ -72,101 +92,12 @@ export interface NodeSlotLauncherEnv extends SlotLauncherEnv {
  */
 const DEFAULT_RUNNER_NETWORK_MODE = "host";
 
-const LAUNCHER_ENV_KEYS: ReadonlyArray<keyof NodeSlotLauncherEnv> = [
-  "GITHUB_REPO",
-  "GITHUB_DISPATCH_TOKEN",
-  "SLOT_WORKFLOW",
-  "GITHUB_REF",
-  "GITHUB_API_BASE",
-  "TUXPOOL_SLOT_LAUNCHER",
-  "TUXPOOL_RUNNER_IMAGE",
-  "TUXPOOL_RUNNER_COMMAND",
-  "TUXPOOL_SERVER_ID",
-  "TUXPOOL_POOL_ID",
-  "DOCKER_SOCKET",
-  "DOCKER_HOST",
-  "TUXPOOL_POOL_URL",
-  "TUXPOOL_POOL_TOKEN",
-  "TUXPOOL_LEASE_SECRET",
-  "POOL_TOKEN",
-  "LEASE_SECRET",
-  "TUXPOOL_RELAY_HOST",
-  "TUXPOOL_RELAY_USER",
-  "TUXPOOL_RELAY_PORT",
-  "TUXPOOL_RELAY_STABLE_HOST",
-  "TUXPOOL_RELAY_STABLE_PORT",
-  "TUXPOOL_RELAY_ADMIN_PORT",
-  "TUXPOOL_RELAY_TOKEN",
-  "TUXPOOL_RELAY_KEY_PATH",
-  "TUXPOOL_RELAY_SSH_KEY",
-  "TUXPOOL_RELAY_ROUTE_PORT",
-  "TUXPOOL_RELAY_ROUTE_PORT_MIN",
-  "TUXPOOL_RELAY_ROUTE_PORT_MAX",
-  "TUXPOOL_RELAY_ROUTE_DEADLINE_SECONDS",
-  "TUXPOOL_TUNNEL_BIND_HOST",
-  "TUXPOOL_TUNNEL_PUBLISHED_HOST",
-  "TUXLER_USERNAME",
-  "TUXLER_PASSWD",
-  "TUXLER_EMAIL",
-  "TUXLER_PASSWORD",
-  "TUXLER_PROXY",
-  "EXIT_PROBE_INTERVAL_MS",
-  "TUXPOOL_FORCED_DEMAND",
-  "TUXPOOL_SATURATION_STRIKES",
-  "TUXPOOL_SATURATION_COOLDOWN_MS",
-  "TUXPOOL_GATEWAY_SWEEP_MS",
-  "TUXPOOL_GATEWAY_LEASE_SOCKET_CAP",
-  "TUXPOOL_EXIT_FILL_TIME_BOX_MS",
-  "TUXPOOL_EXIT_FILL_CONCURRENCY",
-  "TUXPOOL_EXIT_FILL_FEED_CAP",
-  "TUXPOOL_EXIT_FILL_VERDICT_BATCH_SIZE",
-  "TUXPOOL_RUNNER_NETWORK_MODE",
-  "TUXPOOL_RUNNER_EXTRA_HOSTS",
-  "TUXPOOL_RUNNER_SECURITY_OPT",
-];
-
-const RUNNER_ENV_KEYS: ReadonlyArray<keyof NodeSlotLauncherEnv> = [
-  "TUXPOOL_POOL_URL",
-  "TUXPOOL_POOL_TOKEN",
-  "TUXPOOL_LEASE_SECRET",
-  "TUXPOOL_RELAY_HOST",
-  "TUXPOOL_RELAY_USER",
-  "TUXPOOL_RELAY_PORT",
-  "TUXPOOL_RELAY_STABLE_HOST",
-  "TUXPOOL_RELAY_STABLE_PORT",
-  "TUXPOOL_RELAY_ADMIN_PORT",
-  "TUXPOOL_RELAY_TOKEN",
-  "TUXPOOL_RELAY_KEY_PATH",
-  "TUXPOOL_RELAY_SSH_KEY",
-  "TUXPOOL_RELAY_ROUTE_PORT",
-  "TUXPOOL_RELAY_ROUTE_PORT_MIN",
-  "TUXPOOL_RELAY_ROUTE_PORT_MAX",
-  "TUXPOOL_RELAY_ROUTE_DEADLINE_SECONDS",
-  "TUXPOOL_TUNNEL_BIND_HOST",
-  "TUXPOOL_TUNNEL_PUBLISHED_HOST",
-  "TUXLER_USERNAME",
-  "TUXLER_PASSWD",
-  "TUXLER_EMAIL",
-  "TUXLER_PASSWORD",
-  "TUXLER_PROXY",
-  "EXIT_PROBE_INTERVAL_MS",
-  "TUXPOOL_FORCED_DEMAND",
-  "TUXPOOL_SATURATION_STRIKES",
-  "TUXPOOL_SATURATION_COOLDOWN_MS",
-  "TUXPOOL_GATEWAY_SWEEP_MS",
-  "TUXPOOL_GATEWAY_LEASE_SOCKET_CAP",
-  "TUXPOOL_EXIT_FILL_TIME_BOX_MS",
-  "TUXPOOL_EXIT_FILL_CONCURRENCY",
-  "TUXPOOL_EXIT_FILL_FEED_CAP",
-  "TUXPOOL_EXIT_FILL_VERDICT_BATCH_SIZE",
-];
-
 /** Copy only the Node launcher and Runner env names from the process env. */
 export function readNodeSlotLauncherEnv(
   env: Record<string, string | undefined> = process.env,
 ): NodeSlotLauncherEnv {
   const selected: NodeSlotLauncherEnv = {};
-  for (const key of LAUNCHER_ENV_KEYS) {
+  for (const key of NODE_LAUNCHER_ENV_KEYS) {
     const value = env[key];
     if (value !== undefined) selected[key] = value;
   }
@@ -197,31 +128,17 @@ function runnerContainerEnvFromEnv(env: NodeSlotLauncherEnv): Record<string, str
     const value = env[key];
     if (value !== undefined && value !== "") values[key] = value;
   }
-  if (values.TUXPOOL_POOL_TOKEN === undefined && env.POOL_TOKEN !== undefined && env.POOL_TOKEN !== "") {
-    values.TUXPOOL_POOL_TOKEN = env.POOL_TOKEN;
-  }
-  if (
-    values.TUXPOOL_LEASE_SECRET === undefined &&
-    env.LEASE_SECRET !== undefined &&
-    env.LEASE_SECRET !== ""
-  ) {
-    values.TUXPOOL_LEASE_SECRET = env.LEASE_SECRET;
-  }
-  if (values.TUXLER_USERNAME === undefined && env.TUXLER_EMAIL !== undefined && env.TUXLER_EMAIL !== "") {
-    values.TUXLER_USERNAME = env.TUXLER_EMAIL;
-  }
-  if (values.TUXLER_PASSWD === undefined && env.TUXLER_PASSWORD !== undefined && env.TUXLER_PASSWORD !== "") {
-    values.TUXLER_PASSWD = env.TUXLER_PASSWORD;
+  for (const [target, fallback] of RUNNER_ENV_FALLBACKS) {
+    const fallbackValue = env[fallback];
+    if (
+      values[target] === undefined &&
+      fallbackValue !== undefined &&
+      fallbackValue !== ""
+    ) {
+      values[target] = fallbackValue;
+    }
   }
   return values;
-}
-
-/** Runner command prefix from env; blank keeps the production command. */
-function runnerCommandFromEnv(env: NodeSlotLauncherEnv): readonly string[] {
-  const raw = env.TUXPOOL_RUNNER_COMMAND?.trim() ?? "";
-  if (raw === "") return DEFAULT_RUNNER_COMMAND;
-  const parts = raw.split(/\s+/).filter((part) => part !== "");
-  return parts.length === 0 ? DEFAULT_RUNNER_COMMAND : parts;
 }
 
 /** Runner HostConfig from env over the launcher's capability and tun defaults. */
@@ -255,8 +172,6 @@ export interface CreateNodeSlotLauncherOptions {
   client?: DockerClient | null;
   /** Override the Runner container base env. */
   env?: Record<string, string>;
-  /** Override the Runner command prefix. */
-  command?: readonly string[];
   /** Override HostConfig merged over the Runner defaults. */
   hostConfig?: DockerHostConfig;
   /** Override the local run id generator in tests. */
@@ -279,26 +194,10 @@ export function createNodeSlotLauncher(
     ...runnerHostConfigFromEnv(env),
     ...(options.hostConfig ?? {}),
   };
-  const localOptions: Partial<
-    Pick<
-      LocalDockerLauncherOptions,
-      "env" | "command" | "hostConfig" | "runIdFactory"
-    >
-  > = {
-    env: runnerEnv,
-    command: options.command ?? runnerCommandFromEnv(env),
-    hostConfig,
-    ...(options.runIdFactory === undefined ? {} : { runIdFactory: options.runIdFactory }),
-  };
   return selectSlotLauncher(env, {
     dockerClient,
-    ...(localOptions.env === undefined ? {} : { dockerEnv: localOptions.env }),
-    ...(localOptions.command === undefined ? {} : { dockerCommand: localOptions.command }),
-    ...(localOptions.hostConfig === undefined
-      ? {}
-      : { dockerHostConfig: localOptions.hostConfig }),
-    ...(localOptions.runIdFactory === undefined
-      ? {}
-      : { dockerRunIdFactory: localOptions.runIdFactory }),
+    dockerEnv: runnerEnv,
+    dockerHostConfig: hostConfig,
+    ...(options.runIdFactory === undefined ? {} : { dockerRunIdFactory: options.runIdFactory }),
   });
 }

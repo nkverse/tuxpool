@@ -287,13 +287,6 @@ export class LocalDockerSlotLauncher implements SlotLauncher {
   }
 }
 
-/** Build a local Docker launcher with explicit options. */
-export function createLocalDockerLauncher(
-  options: LocalDockerLauncherOptions,
-): LocalDockerSlotLauncher {
-  return new LocalDockerSlotLauncher(options);
-}
-
 function buildRunnerEnv(
   request: SlotLaunchRequest,
   runId: string,

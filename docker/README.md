@@ -99,11 +99,6 @@ The runner process needs root inside the container for its `sudo -n` calls to
 `ip`, `iptables`, `openvpn` and `microsocks`; the restricted capability and
 device set above is what bounds it, not a container user switch.
 
-`TUXPOOL_RUNNER_COMMAND` optionally overrides the Runner command prefix
-(space-separated argv) for the local integration probe; the production command
-stays `node --import tsx scripts/runner.mts`, and the launcher still appends the
-Slot CLI arguments.
-
 ## Local Runner integration check
 
 Run from the repository root with Docker reachable and `/dev/net/tun` present:
@@ -112,21 +107,25 @@ Run from the repository root with Docker reachable and `/dev/net/tun` present:
 npm run verify:local-runner
 ```
 
-The check builds `tuxpool-runner:verify-local-<pid>` from
-`docker/runner.Dockerfile`, starts the Node server process on a free loopback
-port with a temporary SQLite data folder, and launches one local Runner
-container for `slot-0` through the local Docker launcher. It sets
-`TUXPOOL_RUNNER_COMMAND` to `scripts/runner-probe.mts`, a deterministic
-in-container probe that exercises the real image entrypoint, the Pool registry
-over HTTP, the Pool ticket HTTP route and SlotChannel WebSocket, sends a holding
+The check first builds the production Runner image from
+`docker/runner.Dockerfile` as `tuxpool-runner:verify-local-base-<pid>`, then
+builds a temporary probe overlay image `tuxpool-runner:verify-local-<pid>`
+`FROM` it that copies `scripts/runner-probe.mts` over `scripts/runner.mts`. It
+starts the Node server process on a free loopback port with a temporary SQLite
+data folder and launches one local Runner container for `slot-0` through the
+local Docker launcher using the overlay image. The production image contains no
+probe file and no command override env seam; the container keeps the production
+`node --import tsx scripts/runner.mts` default command. The deterministic
+in-container probe exercises the real image entrypoint, the Pool registry over
+HTTP, the Pool ticket HTTP route and SlotChannel WebSocket, sends a holding
 Runner report and acknowledges stop and drain commands. It spends no Tuxler
 changes and needs no Tuxler or production relay credentials.
 
 The check asserts through Docker inspect, the Snapshot and container logs:
 
-- expected labels, host networking, `RestartPolicy: no`, `NET_ADMIN` and
-  `SYS_ADMIN` as the only added capabilities, the `/dev/net/tun` device and no
-  `Privileged` flag;
+- expected labels, production `Cmd` for `scripts/runner.mts`, host networking,
+  `RestartPolicy: no`, `NET_ADMIN` and `SYS_ADMIN` as the only added
+  capabilities, the `/dev/net/tun` device and no `Privileged` flag;
 - the entrypoint writes the relay key file mode 600, unsets the raw key env and
   logs no credential, while HTTP and WebSocket connect and the Runner report
   appears in the Snapshot;
@@ -141,8 +140,8 @@ The check asserts through Docker inspect, the Snapshot and container logs:
 The check proves configuration and the local Pool protocol. Actual outbound
 SSH tunnel setup, route registration at `POST /v1/route` and a live cpaa Lease
 remain the ticket 10 cutover proof against the real Gateway relay. Every
-container, server process, temporary folder and built image is removed on exit,
-including Ctrl-C.
+container, server process, temporary probe Dockerfile, temporary folder and
+built production and probe overlay images is removed on exit, including Ctrl-C.
 
 For the ticket 09 shared stack, mount the Docker socket into the server
 container, set `TUXPOOL_RUNNER_IMAGE` to the locally built Runner tag, keep the

@@ -90,7 +90,9 @@ the files named here; this page says where they live and what not to do.
   local mode) use free loopback ports and temporary SQLite data folders, so
   they do not touch the local stack on `127.0.0.1:8787` or its data folder.
   `npm run verify:local-runner` also builds and removes its own temporary
-  Runner image and containers.
+  production and probe overlay Runner images and containers. It is not part of
+  `gate:all` because it needs Docker and a build; run it explicitly on a Docker
+  host.
 - `prod:check`, `pool:snapshot`, `pool:command`, production `e2e:browser` mode
   and real Slot commands read or mutate live Pool state. There is no hosted
   request or logging quota on the self-hosted stack, but avoid unnecessary

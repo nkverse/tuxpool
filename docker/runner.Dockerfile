@@ -21,7 +21,6 @@ RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 COPY packages ./packages
 COPY src ./src
 COPY scripts/runner.mts ./scripts/runner.mts
-COPY scripts/runner-probe.mts ./scripts/runner-probe.mts
 COPY docker/runner-entrypoint.sh /usr/local/bin/tuxpool-runner-entrypoint.sh
 RUN chmod 755 /usr/local/bin/tuxpool-runner-entrypoint.sh
 ENTRYPOINT ["/usr/local/bin/tuxpool-runner-entrypoint.sh"]

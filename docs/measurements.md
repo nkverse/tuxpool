@@ -1270,7 +1270,7 @@ and probe latency. A regression test was added in
 `apps/api/test/dispatchBatch.test.ts`.
 
 Checks: tuxpool `check:issues` and targeted tests 202/202 passed (including
-`scripts/live-proof.test.ts`, `src/edge/pool-object.test.ts`,
+`scripts/live-proof.test.ts`, `src/pool/core-parity.test.ts`,
 `src/workflow-cadence.test.ts`); CPAA `queue-contract` 34/34, `proxy-providers`
 206/206, and `api/test/dispatchBatch.test.ts` 37/37 passed.
 

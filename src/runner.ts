@@ -56,6 +56,7 @@ import {
   buildExitFillRecord,
   buildVpnGateExitRecord,
   defaultExitFillEcho,
+  initialExitFillFeedWindowOffset,
   probeP2pExit,
   runExitFillPass,
   type ExitFillCandidateClient,
@@ -872,8 +873,14 @@ async function runSlotCore(
     task: null as Promise<void> | null,
     stopped: false,
     wanted: false,
-    /** Rotation cursor for the free-feed candidate window across passes. */
-    feedWindow: { offset: 0 } as ExitFillFeedWindowState,
+    /**
+     * Rotation cursor for the free-feed candidate window across passes. The
+     * initial offset is deterministic from the Slot and persistent run id so
+     * successive Runner processes start at different feed windows.
+     */
+    feedWindow: {
+      offset: initialExitFillFeedWindowOffset(slotName, options.runId),
+    } as ExitFillFeedWindowState,
   };
   const resolveExitFillEndpoint = () =>
     parseProbeEndpoint(
