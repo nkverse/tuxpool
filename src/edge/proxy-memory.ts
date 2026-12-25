@@ -460,9 +460,15 @@ export function parseProxyVerdict(value: unknown): ProxyVerdictInput | null {
   };
 }
 
-/** Read a single verdict report or a `{verdicts: [...]}` batch. */
+/** Read a single verdict report, a `{verdicts: [...]}` batch or a top-level array batch. */
 export function parseProxyVerdictBatch(value: unknown): ProxyVerdictInput[] | null {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  if (Array.isArray(value)) {
+    return value.flatMap((entry) => {
+      const parsed = parseProxyVerdict(entry);
+      return parsed === null ? [] : [parsed];
+    });
+  }
+  if (value === null || typeof value !== "object") return null;
   const raw = value as Record<string, unknown>;
   if (Array.isArray(raw.verdicts)) {
     return raw.verdicts.flatMap((entry) => {

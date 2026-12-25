@@ -9,8 +9,12 @@ import { parseProbeEndpoint, type ProbeResult } from "./tree.ts";
 import {
   EXIT_FILL_CONCURRENCY_ENV,
   EXIT_FILL_DEFAULT_CONCURRENCY,
+  EXIT_FILL_DEFAULT_FEED_CAP,
   EXIT_FILL_DEFAULT_TIME_BOX_MS,
+  EXIT_FILL_DEFAULT_VERDICT_BATCH_SIZE,
+  EXIT_FILL_FEED_CAP_ENV,
   EXIT_FILL_TIME_BOX_MS_ENV,
+  EXIT_FILL_VERDICT_BATCH_SIZE_ENV,
   buildExitFillRecord,
   defaultExitFillEcho,
   probeP2pExit,
@@ -63,12 +67,15 @@ function candidateClient(
 ): {
   client: ExitFillCandidateClient;
   verdicts: ProxyVerdictReport[];
+  verdictBatches: number[];
   egressRequests: Array<string | null>;
 } {
   const verdicts: ProxyVerdictReport[] = [];
+  const verdictBatches: number[] = [];
   const egressRequests: Array<string | null> = [];
   return {
     verdicts,
+    verdictBatches,
     egressRequests,
     client: {
       async fetchExitFillCandidates(egressKey): Promise<PoolProxyResponse> {
@@ -76,6 +83,7 @@ function candidateClient(
         return { records, cooling };
       },
       async reportVerdicts(reports) {
+        verdictBatches.push(reports.length);
         verdicts.push(...reports);
       },
     },
@@ -92,11 +100,20 @@ const lookupUsConsumer: AsnLookup = async () => ({
 test("exit-fill defaults are a five-minute box, concurrency 8 and not PoolConfig fields", () => {
   assert.equal(EXIT_FILL_DEFAULT_TIME_BOX_MS, 5 * 60_000);
   assert.equal(EXIT_FILL_DEFAULT_CONCURRENCY, 8);
+  assert.equal(EXIT_FILL_DEFAULT_FEED_CAP, 500);
+  assert.equal(EXIT_FILL_DEFAULT_VERDICT_BATCH_SIZE, 50);
   assert.equal(EXIT_FILL_TIME_BOX_MS_ENV, "TUXPOOL_EXIT_FILL_TIME_BOX_MS");
   assert.equal(EXIT_FILL_CONCURRENCY_ENV, "TUXPOOL_EXIT_FILL_CONCURRENCY");
+  assert.equal(EXIT_FILL_FEED_CAP_ENV, "TUXPOOL_EXIT_FILL_FEED_CAP");
+  assert.equal(
+    EXIT_FILL_VERDICT_BATCH_SIZE_ENV,
+    "TUXPOOL_EXIT_FILL_VERDICT_BATCH_SIZE",
+  );
   const defaults = defaultPoolConfig(0).defaults as unknown as Record<string, unknown>;
   assert.equal("exitFillTimeBoxMs" in defaults, false);
   assert.equal("exitFillConcurrency" in defaults, false);
+  assert.equal("exitFillFeedCap" in defaults, false);
+  assert.equal("exitFillVerdictBatchSize" in defaults, false);
 });
 
 test("httpPoolProxyClient asks the authenticated exit-fill endpoint with the runner egress key", async () => {
@@ -294,6 +311,184 @@ test("an exit-fill pass runs at concurrency 8 with no fixed exit cap and exhaust
   assert.equal(maxActive, 8, "default concurrency is 8");
   assert.ok(fake.verdicts.length >= 20);
   assert.equal(fake.verdicts.some((verdict) => verdict.key.includes("secret")), false);
+});
+
+test("exit-fill verdicts accumulate into bounded batches and flush the remainder at pass end", async () => {
+  const records = Array.from({ length: 7 }, (_, index) =>
+    candidateRecord("socks5", index + 31),
+  );
+  const fake = candidateClient(records);
+  const outcome = await runExitFillPass(
+    passInput(fake.client, {
+      verdictBatchSize: 3,
+      concurrency: 1,
+      echo: async (input) => ({
+        kind: "ok",
+        ip: echoIpForCandidate(input.candidate!),
+        country: "US",
+      }),
+    }),
+  );
+  assert.equal(outcome.status, "completed");
+  assert.equal(outcome.qualified, 7);
+  assert.deepEqual(fake.verdictBatches, [3, 3, 1], "batches are bounded and the tail flushes");
+  assert.equal(fake.verdicts.length, 7);
+});
+
+test("an aborted exit-fill pass flushes queued verdicts instead of losing them", async () => {
+  const records = Array.from({ length: 4 }, (_, index) =>
+    candidateRecord("socks5", index + 41),
+  );
+  const fake = candidateClient(records);
+  const controller = new AbortController();
+  let probes = 0;
+  const outcome = await runExitFillPass(
+    passInput(fake.client, {
+      signal: controller.signal,
+      verdictBatchSize: 10,
+      concurrency: 1,
+      echo: async (input) => {
+        probes += 1;
+        if (probes === 2) controller.abort();
+        return {
+          kind: "ok",
+          ip: echoIpForCandidate(input.candidate!),
+          country: "US",
+        };
+      },
+    }),
+  );
+  assert.equal(outcome.status, "aborted");
+  assert.equal(outcome.probed, 1);
+  assert.deepEqual(fake.verdictBatches, [1], "the queued verdict flushed on abort");
+  assert.equal(fake.verdicts.length, 1);
+  assert.equal(fake.verdicts[0]?.verdict, "unbanned");
+});
+
+test("a pass caps the free-feed window while still probing Pool memory candidates first", async () => {
+  const records = Array.from({ length: 3 }, (_, index) =>
+    candidateRecord("socks5", index + 101),
+  );
+  const fake = candidateClient(records);
+  const feeds: SweepFeed[] = [{ name: "stormsia", url: "https://stormsia.example/list.txt" }];
+  const lines = Array.from({ length: 8 }, (_, index) =>
+    `socks5://192.0.2.${120 + index}:${10_120 + index}`,
+  ).join("\n");
+  const probed: string[] = [];
+  let active = 0;
+  let maxActive = 0;
+  const outcome = await runExitFillPass(
+    passInput(fake.client, {
+      feeds,
+      feedFetch: (async () => new Response(lines, { status: 200 })) as typeof fetch,
+      feedCap: 3,
+      concurrency: 4,
+      echo: async (input) => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        probed.push(`${input.candidate!.proxy.host}:${input.candidate!.proxy.port}`);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        active -= 1;
+        return {
+          kind: "ok",
+          ip: echoIpForCandidate(input.candidate!),
+          country: "US",
+        };
+      },
+    }),
+  );
+  assert.equal(outcome.status, "completed");
+  assert.equal(outcome.candidates, 6, "three memory records plus a three-candidate feed window");
+  assert.equal(outcome.probed, 6, "the pass stops at the configured candidate cap");
+  assert.deepEqual(probed.slice(0, 3).sort(), [
+    "192.0.2.101:10101",
+    "192.0.2.102:10102",
+    "192.0.2.103:10103",
+  ], "Pool memory candidates are probed first");
+  assert.equal(probed.length, 6, "unprobed feed candidates stay outside the window");
+  assert.equal(maxActive <= 4, true, "the configured concurrency remains the bound");
+  assert.ok(fake.verdictBatches.every((size) => size <= 50));
+});
+
+test("feed window rotation moves between passes while qualification stays unchanged", async () => {
+  const feeds: SweepFeed[] = [{ name: "stormsia", url: "https://stormsia.example/list.txt" }];
+  const lines = Array.from({ length: 10 }, (_, index) =>
+    `socks5://192.0.2.${100 + index}:${10_100 + index}`,
+  ).join("\n");
+  const feedWindow = { offset: 0 };
+  const runPass = async (): Promise<{
+    probed: string[];
+    outcome: Awaited<ReturnType<typeof runExitFillPass>>;
+    fake: ReturnType<typeof candidateClient>;
+  }> => {
+    const fake = candidateClient([]);
+    const probed: string[] = [];
+    const outcome = await runExitFillPass(
+      passInput(fake.client, {
+        feeds,
+        feedFetch: (async () => new Response(lines, { status: 200 })) as typeof fetch,
+        feedWindow,
+        feedCap: 4,
+        concurrency: 4,
+        echo: async (input) => {
+          const host = input.candidate!.proxy.host;
+          probed.push(host);
+          if (host === "192.0.2.102" || host === "192.0.2.105") {
+            return { kind: "ok", ip: echoIpForCandidate(input.candidate!), country: "DE" };
+          }
+          return { kind: "ok", ip: echoIpForCandidate(input.candidate!), country: "US" };
+        },
+      }),
+    );
+    probed.sort();
+    return { probed, outcome, fake };
+  };
+  const first = await runPass();
+  const second = await runPass();
+  const third = await runPass();
+  assert.deepEqual(first.probed, [
+    "192.0.2.100",
+    "192.0.2.101",
+    "192.0.2.102",
+    "192.0.2.103",
+  ]);
+  assert.deepEqual(second.probed, [
+    "192.0.2.104",
+    "192.0.2.105",
+    "192.0.2.106",
+    "192.0.2.107",
+  ], "the second pass moved to the next free-feed candidate window");
+  assert.deepEqual(third.probed, [
+    "192.0.2.100",
+    "192.0.2.101",
+    "192.0.2.108",
+    "192.0.2.109",
+  ], "the window wraps around the ranked feed list");
+  assert.equal(feedWindow.offset, 2, "the rotation cursor advanced across the three passes");
+  for (const pass of [first, second, third]) {
+    assert.equal(pass.outcome.candidates, 4);
+    assert.equal(pass.outcome.probed, 4);
+  }
+  assert.equal(first.outcome.qualified, 3);
+  assert.equal(second.outcome.qualified, 3);
+  assert.equal(third.outcome.qualified, 4);
+  assert.equal(
+    first.fake.verdicts.find((verdict) => verdict.host === "192.0.2.102")?.verdict,
+    "mismatch",
+  );
+  assert.equal(
+    second.fake.verdicts.find((verdict) => verdict.host === "192.0.2.105")?.verdict,
+    "mismatch",
+  );
+  assert.equal(
+    first.fake.verdicts.find((verdict) => verdict.host === "192.0.2.100")?.verdict,
+    "unbanned",
+    "the qualification decision for a repeated candidate stays the same",
+  );
+  assert.equal(
+    third.fake.verdicts.find((verdict) => verdict.host === "192.0.2.100")?.verdict,
+    "unbanned",
+  );
 });
 
 test("an exit-fill pass stops starting probes at its time box and settles in-flight probes", async () => {

@@ -1828,6 +1828,122 @@ test("a P2P refill pass has its own time box, concurrency 8, no fixed cap and ch
   }
 });
 
+test("a Runner rotates the free-feed candidate window between refill passes in one run", async () => {
+  const relay = await refillRelay();
+  const registry = new RecordingRegistry();
+  const inbox = new CommandInbox();
+  const feedPorts = Array.from({ length: 6 }, (_, index) => 26_100 + index);
+  const initialPort = 26_000;
+  const feedLines = feedPorts
+    .map((port) => `socks5://127.0.0.1:${port}\n`)
+    .join("");
+  const feedServer = http.createServer((_request, response) => {
+    response.writeHead(200, { "content-type": "text/plain" });
+    response.end(feedLines);
+  });
+  feedServer.listen(0, "127.0.0.1");
+  await once(feedServer, "listening");
+  const feedAddress = feedServer.address();
+  if (feedAddress === null || typeof feedAddress === "string") throw new Error("no feed port");
+  const batches = [[exitFillRecord("socks5", "init.example.test", initialPort)], []];
+  let fetchCalls = 0;
+  const verdictBatches: number[] = [];
+  const client: ExitFillCandidateClient = {
+    async fetchExitFillCandidates(): Promise<PoolProxyResponse> {
+      const batch = batches[Math.min(fetchCalls, batches.length - 1)] ?? [];
+      fetchCalls += 1;
+      return { records: batch, cooling: [] };
+    },
+    async reportVerdicts(reports) {
+      verdictBatches.push(reports.length);
+    },
+  };
+  const feedProbes: number[] = [];
+  const qualificationEcho: ExitFillEchoFn = async ({ proxy }) => {
+    const port = proxy.port;
+    if (port === initialPort) {
+      return { kind: "ok", ip: "198.51.100.161", country: "US" };
+    }
+    if (feedPorts.includes(port)) {
+      feedProbes.push(port);
+      return { kind: "ok", ip: `198.51.100.${port - 26_000}`, country: "DE" };
+    }
+    return { kind: "tunnel", detail: "unknown candidate" };
+  };
+  let triggerDeath = false;
+  const livenessProbe: ExitFillEchoFn = async ({ proxy }) => {
+    if (proxy.port === initialPort) {
+      return triggerDeath
+        ? { kind: "tunnel", detail: "dead after initial fill" }
+        : { kind: "ok", ip: "198.51.100.161", country: "US" };
+    }
+    return { kind: "ok", ip: `198.51.100.${proxy.port - 26_000}`, country: "US" };
+  };
+  let stopPromise: Promise<string> | null = null;
+  const running = runSlot({
+    ...options(relay, {
+      holdMinutes: 0.1,
+      tickMs: 5,
+      probeIntervalMs: 20,
+      heartbeatMs: 60_000,
+      bucketReader: async () => ({ ...idleBucket(), changesLimit: 1 }),
+      exitFillPool: client,
+      exitFillFeeds: [
+        { name: "stormsia", url: `http://127.0.0.1:${feedAddress.port}/list.txt` },
+      ],
+      exitFillEcho: qualificationEcho,
+      exitFillProbe: livenessProbe,
+      exitFillLookup: lookupUsConsumer,
+      exitFillFeedCap: 2,
+      exitFillVerdictBatchSize: 2,
+      exitFillTimeBoxMs: 400,
+      inbox,
+      log: () => {},
+      registry,
+    }),
+    slot: "local",
+    leaseSecret: LEASE_SECRET,
+  });
+  try {
+    const initialWindow = await waitUntil(
+      () =>
+        registry.registered.some(
+          (record) => record.source === "p2p-residential" && record.port === initialPort,
+        ) && feedProbes.length >= 2,
+      4_000,
+    );
+    assert.equal(initialWindow, true, "the initial pass probed its two-candidate feed window");
+    const firstWindow = [...new Set(feedProbes)].slice(0, 2).sort((a, b) => a - b);
+    assert.deepEqual(firstWindow, [26_100, 26_101], "the first window is the ranked feed head");
+
+    triggerDeath = true;
+    const rotatedWindow = await waitUntil(
+      () =>
+        new Set(feedProbes).size >= 4 &&
+        feedPorts.slice(2, 4).every((port) => feedProbes.includes(port)),
+      4_000,
+    );
+    assert.equal(rotatedWindow, true, "the refill pass moved to the next feed window");
+    const secondWindow = [...new Set(feedProbes)].filter((port) => port > 26_101).sort(
+      (a, b) => a - b,
+    );
+    assert.deepEqual(secondWindow, [26_102, 26_103], "rotation advanced by the cap");
+    assert.equal(fetchCalls, 2, "the refill pass asked Pool memory again");
+    assert.ok(verdictBatches.every((size) => size <= 2), "verdict batches stayed bounded");
+    stopPromise = inbox.push(stopCommandRecord());
+    const result = await running;
+    assert.equal(await stopPromise, "stopped");
+    assert.equal(result.reason, "stop-requested");
+  } finally {
+    triggerDeath = true;
+    if (stopPromise === null) stopPromise = inbox.push(stopCommandRecord());
+    await stopPromise;
+    await running;
+    await new Promise<void>((resolve) => feedServer.close(() => resolve()));
+    await relay.close();
+  }
+});
+
 function vpnGateUsNode(overrides: Partial<VpnGateNode> = {}): VpnGateNode {
   return {
     hostname: "us1.vpngate.net",

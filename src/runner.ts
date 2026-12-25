@@ -59,6 +59,7 @@ import {
   runExitFillPass,
   type ExitFillCandidateClient,
   type ExitFillEchoFn,
+  type ExitFillFeedWindowState,
   type ExitFillQualified,
 } from "./tuxler/exit-fill.ts";
 import {
@@ -306,6 +307,10 @@ export interface SlotOptions {
   exitFillTimeBoxMs?: number;
   /** Exit-fill probe concurrency; defaults to 8. */
   exitFillConcurrency?: number;
+  /** Exit-fill free-feed candidate window cap per pass; defaults to 500. */
+  exitFillFeedCap?: number;
+  /** Exit-fill verdict batch size per Pool report request; defaults to 50. */
+  exitFillVerdictBatchSize?: number;
   /** Optional IP echo URL override; defaults to EXIT_PROBE_URL or ipwho.is. */
   exitFillEchoUrl?: string;
   log?: (line: string) => void;
@@ -866,6 +871,8 @@ async function runSlotCore(
     task: null as Promise<void> | null,
     stopped: false,
     wanted: false,
+    /** Rotation cursor for the free-feed candidate window across passes. */
+    feedWindow: { offset: 0 } as ExitFillFeedWindowState,
   };
   const resolveExitFillEndpoint = () =>
     parseProbeEndpoint(
@@ -2110,6 +2117,13 @@ async function runSlotCore(
             ...(options.exitFillConcurrency === undefined
               ? {}
               : { concurrency: options.exitFillConcurrency }),
+            feedWindow: exitFill.feedWindow,
+            ...(options.exitFillFeedCap === undefined
+              ? {}
+              : { feedCap: options.exitFillFeedCap }),
+            ...(options.exitFillVerdictBatchSize === undefined
+              ? {}
+              : { verdictBatchSize: options.exitFillVerdictBatchSize }),
             signal: controller.signal,
             onQualified: registerQualifiedExit,
             log,
