@@ -52,6 +52,7 @@ function readPoolCoreEnv(
     SLOT_WORKFLOW: optionalEnv(env, "SLOT_WORKFLOW"),
     GITHUB_REF: optionalEnv(env, "GITHUB_REF"),
     GITHUB_API_BASE: optionalEnv(env, "GITHUB_API_BASE"),
+    TUXPOOL_SLOT_LAUNCHER: optionalEnv(env, "TUXPOOL_SLOT_LAUNCHER"),
     POOL_DEADLINE_SCALE: optionalEnv(env, "POOL_DEADLINE_SCALE"),
     SLOT_AWAITING_TIMEOUT_MS: optionalEnv(env, "SLOT_AWAITING_TIMEOUT_MS"),
     MAX_CONSUMER_PARALLEL: optionalEnv(env, "MAX_CONSUMER_PARALLEL"),

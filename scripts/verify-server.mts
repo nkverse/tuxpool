@@ -111,6 +111,7 @@ async function startServer(): Promise<string> {
       TICKET_SECRET: ticketSecret,
       CONSUMER_TOKEN: consumerToken,
       GITHUB_REPO: "nkverse/tuxpool",
+      TUXPOOL_SLOT_LAUNCHER: "github",
       POOL_DEADLINE_SCALE: "0.02",
     },
   });
