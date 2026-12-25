@@ -4,12 +4,21 @@
 
 **Blocked by:** 06
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 ## Acceptance criteria
 
-- [ ] `npm run verify:local-runner` builds the Runner image, starts the Node server on temporary SQLite state and launches a local Runner container for the configured Slot.
-- [ ] The check asserts the container has the expected labels and `NET_ADMIN`, `SYS_ADMIN` and `/dev/net/tun` capabilities, connects to the local Pool over HTTP and WebSocket, and sends a Runner report visible in the Snapshot.
-- [ ] With relay settings supplied, the Runner is configured to publish its Gateway through the existing outbound Tunnel and route token flow to the existing Gateway relay, with no relay or Router change.
-- [ ] Stop and drain remove the Runner container, a server restart leaves no orphaned Runner container, and a failed container start appears as a named failed Command or Slot state.
-- [ ] `npm test`, `npm run lint` and `npm run verify:local-runner` pass.
+- [x] `npm run verify:local-runner` builds the Runner image, starts the Node server on temporary SQLite state and launches a local Runner container for the configured Slot.
+- [x] The check asserts the container has the expected labels and `NET_ADMIN`, `SYS_ADMIN` and `/dev/net/tun` capabilities, connects to the local Pool over HTTP and WebSocket, and sends a Runner report visible in the Snapshot.
+- [x] With relay settings supplied, the Runner is configured to publish its Gateway through the existing outbound Tunnel and route token flow to the existing Gateway relay, with no relay or Router change.
+- [x] Stop and drain remove the Runner container, a server restart leaves no orphaned Runner container, and a failed container start appears as a named failed Command or Slot state.
+- [x] `npm test`, `npm run lint` and `npm run verify:local-runner` pass.
+
+## Comments
+
+- 2026-12-25: Resolved on branch `self-hosted-pool/07-local-runner-proof` at commit `6debfa86e5b67038370efd7c25adff6f6fe0281c`.
+- `npm run verify:local-runner` runs `scripts/verify-local-runner.mts`. It builds `tuxpool-runner:verify-local-<pid>` from `docker/runner.Dockerfile`, starts the Node server process on a free loopback port and temporary SQLite data folder, and launches one local Runner container for `slot-0` through the local Docker launcher. It asserts through Docker inspect, `/v1/snapshot` and container logs: exact labels, host networking, `RestartPolicy: no`, `CapAdd` only `NET_ADMIN` and `SYS_ADMIN`, `/dev/net/tun` device and no `Privileged` flag; entrypoint relay key file mode 600, raw key env unset and no credential in logs; RemoteRegistry HTTP `list` and `heartbeat`, SlotChannel ticket HTTP and WebSocket open, and a holding Runner report visible in the Snapshot with bucket, country, run id, channel health, hold deadline and Gateway; stop and drain reaching the container and removing it after acknowledgement; a server restart reaping a labeled orphan container; and a missing Runner image producing a 502 named local Docker launcher failure in the Snapshot command log with the Slot lost. All check containers, server processes, SQLite folders and the built image are cleaned up on exit.
+- Relay-facing proof with supplied settings: the container receives `TUXPOOL_RELAY_HOST`, `TUXPOOL_RELAY_USER`, `TUXPOOL_RELAY_PORT`, `TUXPOOL_RELAY_STABLE_HOST`, `TUXPOOL_RELAY_STABLE_PORT`, `TUXPOOL_RELAY_ADMIN_PORT`, `TUXPOOL_RELAY_TOKEN`, `TUXPOOL_RELAY_SSH_KEY`, `TUXPOOL_RELAY_KEY_PATH`, route port range and deadline and tunnel bind/published host; the entrypoint writes the mode-600 key and unsets the raw key; the probe confirms the key file and token configuration and reports the stable relay Gateway visible in the Snapshot. No relay or Router code changed. Actual outbound SSH tunnel setup, `POST /v1/route` registration and a live cpaa Lease are deferred to ticket 10 live proof against the real Gateway relay.
+- The production Runner command stays `node --import tsx scripts/runner.mts`. `src/runtime/docker-node.ts` reads optional `TUXPOOL_RUNNER_COMMAND` (space-separated argv prefix) only for the local probe and tests, and `docker/runner.Dockerfile` copies `scripts/runner-probe.mts`; `src/runtime/docker-launcher.test.ts` and `src/node/config.test.ts` prove the override and the unchanged production default.
+- Docs: `README.md` and `docker/README.md` document `npm run verify:local-runner`, its checked and deferred relay scope, and ticket 09 Compose/systemd notes for Docker socket, Runner image tag, host networking, `/dev/net/tun`, relay settings and `TUXPOOL_RUNNER_SECURITY_OPT`.
+- Targeted checks before the full gates: `node --import tsx --test src/runtime/docker-launcher.test.ts src/node/config.test.ts` failed first on the new command override expectations, then passed after the env wiring (22 tests, 0 fail). `npm test` passed (1412 tests, 0 fail; an earlier run hit an unrelated timing timeout in `src/vpngate/tunnel-supervisor.test.ts` that passed alone and on the full rerun). `npm run lint` passed (preflight, typecheck, worker and web typechecks, test typecheck, knip, canonical check). `npm run check:issues` passed. `npm run verify:local-runner` passed with all scenario lines ok, and no verify containers or images remained after cleanup.

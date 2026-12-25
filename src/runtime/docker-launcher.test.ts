@@ -447,6 +447,64 @@ test("node launcher passes relay SSH key, Pool secrets and host networking into 
   assert.deepEqual(spec.hostConfig?.RestartPolicy, { Name: "no" });
 });
 
+test("node launcher lets env override the Runner command prefix and keeps the production default", async () => {
+  const defaults = defaultPoolConfig(0).defaults;
+  const effective = {
+    autoSpawnEnabled: { value: true, source: "default" as const },
+    maxTotalSlots: { value: 1, source: "default" as const },
+    vpnTunnelCap: { value: 32, source: "default" as const },
+  };
+  const request = {
+    slot: "slot-a",
+    arg: "US",
+    params: null,
+    defaults,
+    effective,
+    inputs: {},
+  };
+  const defaultClient = new FakeDockerClient();
+  const defaultLauncher = createNodeSlotLauncher({ ...localEnv }, { client: defaultClient });
+  await defaultLauncher.start(request);
+  assert.deepEqual(defaultClient.createSpecs[0]?.cmd, [
+    "node",
+    "--import",
+    "tsx",
+    "scripts/runner.mts",
+    "--roots",
+    String(defaults.roots),
+    "--branch",
+    String(defaults.branch),
+    "--country",
+    "US",
+    "--hold",
+    String(defaults.holdMinutes),
+  ]);
+
+  const overrideClient = new FakeDockerClient();
+  const overrideLauncher = createNodeSlotLauncher(
+    {
+      ...localEnv,
+      TUXPOOL_RUNNER_COMMAND: "node --import tsx scripts/runner-probe.mts",
+    },
+    { client: overrideClient },
+  );
+  await overrideLauncher.start(request);
+  assert.deepEqual(overrideClient.createSpecs[0]?.cmd, [
+    "node",
+    "--import",
+    "tsx",
+    "scripts/runner-probe.mts",
+    "--roots",
+    String(defaults.roots),
+    "--branch",
+    String(defaults.branch),
+    "--country",
+    "US",
+    "--hold",
+    String(defaults.holdMinutes),
+  ]);
+});
+
 test("node launcher lets env override Runner network mode and extra hosts", async () => {
   const client = new FakeDockerClient();
   const launcher = createNodeSlotLauncher(

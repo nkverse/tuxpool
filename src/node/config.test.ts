@@ -45,6 +45,7 @@ test("env overrides the bind host, port, data folder and Pool settings", () => {
       TUXPOOL_VPN_TUNNEL_CAP: "16",
       TUXPOOL_SLOT_LAUNCHER: "local",
       TUXPOOL_RUNNER_IMAGE: "tuxpool-runner:test",
+      TUXPOOL_RUNNER_COMMAND: "node --import tsx scripts/runner-probe.mts",
       TUXPOOL_SERVER_ID: "server-a",
       TUXPOOL_POOL_ID: "pool-a",
       DOCKER_SOCKET: "/run/docker.sock",
@@ -78,6 +79,10 @@ test("env overrides the bind host, port, data folder and Pool settings", () => {
   assert.equal(config.launcherEnv.TUXPOOL_RELAY_SSH_KEY, "relay-key");
   assert.equal(config.launcherEnv.TUXPOOL_RELAY_HOST, "relay.example");
   assert.equal(config.launcherEnv.TUXPOOL_RUNNER_IMAGE, "tuxpool-runner:test");
+  assert.equal(
+    config.launcherEnv.TUXPOOL_RUNNER_COMMAND,
+    "node --import tsx scripts/runner-probe.mts",
+  );
 });
 
 test("an invalid bind port is refused by name", () => {
