@@ -445,7 +445,7 @@ test("an unsupported launcher name fails start visibly instead of stalling", asy
   const fake = fakeRuntime(undefined);
   const pool = new PoolCore(fake.runtime, {
     ...baseEnv,
-    TUXPOOL_SLOT_LAUNCHER: "docker",
+    TUXPOOL_SLOT_LAUNCHER: "nomad",
   });
   await pool.ready();
   await pool.fetch(
@@ -459,7 +459,7 @@ test("an unsupported launcher name fails start visibly instead of stalling", asy
   const started = await pool.command({ action: "start", slot: "slot-a" }, "ui");
 
   assert.equal(started.status, "failed");
-  assert.equal(started.result, 'slot launcher "docker" is not configured');
+  assert.equal(started.result, 'slot launcher "nomad" is not configured');
   const snapshot = pool.snapshot();
   const slot = snapshot.slots.find((entry) => entry.slot === "slot-a");
   assert.equal(slot?.runtime, "lost");

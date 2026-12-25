@@ -82,6 +82,7 @@ interface FakeEnv {
   POOL_TOKEN: string;
   LEASE_SECRET: string;
   GITHUB_REPO: string;
+  TUXPOOL_SLOT_LAUNCHER: string;
 }
 
 function storedView(slot: string, over: Record<string, unknown> = {}): Record<string, unknown> {
@@ -174,6 +175,7 @@ const env: FakeEnv = {
   POOL_TOKEN: "test-token",
   LEASE_SECRET: "test-lease-secret",
   GITHUB_REPO: "owner/repo",
+  TUXPOOL_SLOT_LAUNCHER: "github",
 };
 
 const settle = (): Promise<void> =>

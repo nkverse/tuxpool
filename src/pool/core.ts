@@ -134,6 +134,7 @@ import {
   type ExitSource,
 } from "./protocol.ts";
 import type { PoolRuntimeAdapter, PoolSocket } from "./runtime.ts";
+import type { DockerClient } from "../runtime/docker-types.ts";
 import {
   MAX_CONSUMER_PARALLEL,
   MAX_LEASE_MS,
@@ -188,8 +189,14 @@ export interface PoolCoreEnv {
   GITHUB_REF?: string;
   /** GitHub API origin for dispatch. Default `https://api.github.com`; tests point it at a stub. */
   GITHUB_API_BASE?: string;
-  /** Slot launcher selection: `github` by default; future `local`. */
+  /** Slot launcher selection: `local` Docker by default, `github` fallback. */
   TUXPOOL_SLOT_LAUNCHER?: string;
+  /** Runner container image for the default local Docker launcher. */
+  TUXPOOL_RUNNER_IMAGE?: string;
+  /** Label/value identifying this Pool server for local container reap. */
+  TUXPOOL_SERVER_ID?: string;
+  /** Label/value identifying this Pool deployment for local containers. */
+  TUXPOOL_POOL_ID?: string;
   /** Test-only window multiplier for local workerd and CI; absent in production. */
   POOL_DEADLINE_SCALE?: string;
   /**
@@ -444,6 +451,10 @@ const fail = (message: string, status = 400): Response => json({ error: message 
 export interface PoolCoreOptions {
   /** Injected Slot launcher for tests or a host runtime; env selection when absent. */
   launcher?: SlotLauncher;
+  /** Docker client for the default local launcher when no launcher is injected. */
+  dockerClient?: DockerClient | null;
+  /** Base container env for the default local launcher. */
+  dockerEnv?: Record<string, string>;
 }
 
 export class PoolCore {
@@ -497,7 +508,12 @@ export class PoolCore {
     leaseMaxMs: number = MAX_LEASE_MS,
     options: PoolCoreOptions = {},
   ) {
-    this.launcher = options.launcher ?? selectSlotLauncher(env);
+    this.launcher =
+      options.launcher ??
+      selectSlotLauncher(env, {
+        ...(options.dockerClient === undefined ? {} : { dockerClient: options.dockerClient }),
+        ...(options.dockerEnv === undefined ? {} : { dockerEnv: options.dockerEnv }),
+      });
     this.deadlineScale = readDeadlineScale(env.POOL_DEADLINE_SCALE);
     this.awaitingMs = readAwaitingMs(env.SLOT_AWAITING_TIMEOUT_MS);
     this.leaseMaxMs = leaseMaxMs;
@@ -514,6 +530,7 @@ export class PoolCore {
         normalizeProxySettings(this.config().proxies),
         Date.now(),
       );
+      await this.reapStaleRuns();
       this.loaded = true;
       await this.persist();
     });
@@ -1326,27 +1343,69 @@ export class PoolCore {
   }
 
   /**
+   * Reap local launcher resources at Pool server boot. A launcher that owns
+   * containers lists and removes every container labeled for this Pool server,
+   * so a crash or restart leaves no orphan Runner behind; a reap failure is
+   * visible as a lost waiting Slot instead of stalling silently.
+   */
+  private async reapStaleRuns(): Promise<void> {
+    if (this.launcher.reapStale === undefined) return;
+    try {
+      await this.launcher.reapStale();
+    } catch (error) {
+      const detail =
+        error instanceof SlotLauncherError ? error.message : "launcher error";
+      console.error(`slot-reap-failed: ${detail}`);
+      const now = Date.now();
+      for (const [slot, view] of Object.entries(this.state.slots)) {
+        if ((this.state.desired[slot]?.state ?? "running") !== "running") continue;
+        if (view.runtime !== "awaiting-supervisor") continue;
+        this.applySlotTransition(
+          slot,
+          { type: "DISPATCH_FAILED", at: now },
+          now,
+          { touch: false },
+        );
+      }
+    }
+  }
+
+  /**
+   * Ask the launcher to remove one Slot's run on stop, drain or removal. A
+   * failure is named for a failed Command or logged without raw secrets and
+   * never blocks Slot removal.
+   */
+  private async cancelSlotRun(
+    slot: string,
+    reason: "removed" | "stop" | "drain",
+  ): Promise<string | null> {
+    const view = this.state.slots[slot];
+    const runId = view?.runId ?? null;
+    const launcherRef = view?.launcherRef ?? null;
+    try {
+      await this.launcher.cancel({ slot, runId, ref: launcherRef, reason });
+      return null;
+    } catch (error) {
+      const detail =
+        error instanceof SlotLauncherError ? error.message : "launcher error";
+      console.error(`slot-cancel-failed slot=${slot}: ${detail}`);
+      return launcherFailureMessage(error);
+    }
+  }
+
+  /**
    * Hard-delete one Slot's Pool state without creating a command. Callers that
    * need a stop delivered to an attached Runner do so before calling this.
    */
   private async hardDeleteSlot(
     slot: string,
-    runId: string | null,
+    _runId: string | null,
     now: number,
   ): Promise<void> {
-    const launcherRef = this.state.slots[slot]?.launcherRef ?? null;
     // Tombstone before awaiting the launcher cancel so a late Runner cannot slip
     // in during the wait and recreate the Slot.
     this.state.removedSlots[slot] = now;
-    try {
-      await this.launcher.cancel({ slot, runId, ref: launcherRef, reason: "removed" });
-    } catch (error) {
-      console.error(
-        `slot-cancel-failed slot=${slot}: ${
-          error instanceof SlotLauncherError ? error.message : "launcher error"
-        }`,
-      );
-    }
+    await this.cancelSlotRun(slot, "removed");
     this.loseSlotLeases(slot, "slot-gone");
     for (const [key, record] of Object.entries(this.state.exits)) {
       if (record.slot !== slot) continue;
@@ -1572,7 +1631,8 @@ export class PoolCore {
             at: now,
           };
         }
-        if (this.runnerSockets(slot).length === 0) {
+        const connected = this.runnerSockets(slot).length > 0;
+        if (!connected) {
           // Nothing to deliver: durable intent already is the ack.
           command.status = "acked";
           command.result = "stopped; no runner connected";
@@ -1583,8 +1643,12 @@ export class PoolCore {
         if (operatorAutoStop) {
           // Stopping an ephemeral auto slot removes it, unlike a declared
           // slot whose stopped intent must persist in inventory.
-          const runId = this.state.slots[slot]?.runId ?? null;
-          await this.hardDeleteSlot(slot, runId, now);
+          await this.hardDeleteSlot(slot, null, now);
+        } else {
+          const cancelError = await this.cancelSlotRun(slot, "stop");
+          if (cancelError !== null) {
+            this.failCommand(command, cancelError);
+          }
         }
         break;
       }
@@ -1618,6 +1682,12 @@ export class PoolCore {
           const view = this.ensureView(slot, now);
           view.autoRetireReason = reason;
           view.poolSpawnDecision = this.autoRetireDecision(reason, slot, now);
+        }
+        if (request.action === "drain" && command.status !== "failed") {
+          const cancelError = await this.cancelSlotRun(slot, "drain");
+          if (cancelError !== null) {
+            this.failCommand(command, cancelError);
+          }
         }
       }
     }

@@ -178,9 +178,13 @@ without ending the **cycle**.
 _Avoid_: recycle (the launch step), restart, failover
 
 **Slot launcher**:
-The **pool** boundary that starts a **runner** for a **slot**, reads launcher run evidence and
-cancels a launcher-owned run. The GitHub launcher dispatches the slot workflow; a local launcher
-runs a **runner** container. A launcher is not a **runner**.
+The **pool** boundary that starts a **runner** for a **slot**, reads launcher run
+evidence and cancels a launcher-owned run. The default local Docker launcher
+creates one labeled container per **slot** through the Docker socket, assigns a
+local run id, passes the **slot** name and settings, records the container id
+on the **slot**, and removes stale containers on stop, drain, **slot** removal
+and **pool** server boot. The optional GitHub launcher creates a **runner**
+through a workflow **dispatch** instead. A launcher is not a **runner**.
 _Avoid_: dispatcher, scheduler, provider
 
 **Supervisor**:
@@ -236,7 +240,8 @@ _Avoid_: job, task, action
 
 **Dispatch**:
 The act of the GitHub **slot launcher** asking GitHub Actions to create a **runner** for a
-**slot**. A dispatch is one launch mechanism, not a runner and not the **slot launcher**.
+**slot**. GitHub Dispatch is the optional fallback mechanism, not the default local Docker
+**slot** launch, not a **runner**, and not the **slot launcher** itself.
 _Avoid_: start, trigger, Slot launcher
 
 **Queued**:

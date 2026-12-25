@@ -1,80 +1,36 @@
 /**
  * The Slot launcher boundary: how the Pool starts a Runner, reads run evidence
  * and cancels a launcher-owned run. The Pool core owns Slot policy and command
- * state; a launcher owns only the transport to the runner provider.
+ * state; a launcher owns only the transport to the runner provider. Local
+ * Docker is the default launcher; GitHub remains selectable through
+ * TUXPOOL_SLOT_LAUNCHER or core config.
  */
-import { workflowSlotName, type PoolDefaults } from "./config.ts";
-import type { EffectivePoolDefaults, StartParams } from "./protocol.ts";
+import { workflowSlotName } from "./config.ts";
 import { isSlotRunAlive, type LiveRun } from "./supervisor.ts";
+import {
+  DISPATCH_TIMEOUT_MS,
+  SlotLauncherError,
+  type SlotCancelRequest,
+  type SlotLaunchRequest,
+  type SlotLaunchResult,
+  type SlotLauncher,
+} from "./launcher-contract.ts";
+import {
+  DEFAULT_RUNNER_COMMAND,
+  DEFAULT_RUNNER_IMAGE,
+  LocalDockerSlotLauncher,
+} from "../runtime/docker-launcher.ts";
+import type { DockerClient, DockerHostConfig } from "../runtime/docker-types.ts";
 
-/**
- * How long one launcher start or run-evidence read may take before it is
- * abandoned. Starts run one after another in a reconcile pass, so a hung call
- * would otherwise stall every slot behind it; the bound turns it into a named
- * failed command and the pass moves on.
- */
-export const DISPATCH_TIMEOUT_MS = 15_000;
-
-/** A launcher failure already named for the operator, never a raw secret-bearing error. */
-export class SlotLauncherError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "SlotLauncherError";
-  }
-}
-
-/** Everything a launcher needs to start one Runner for a Slot. */
-export interface SlotLaunchRequest {
-  /** Canonical Slot name, e.g. `slot-0` or `auto-0`. */
-  slot: string;
-  /** Country or other free-form start argument from the Command. */
-  arg: string | null;
-  /** Numeric start overrides from the Command, when supplied. */
-  params: StartParams | null;
-  /** Stored Pool start defaults. */
-  defaults: PoolDefaults;
-  /** Effective auto-spawn, ceiling and tunnel-cap settings with provenance. */
-  effective: EffectivePoolDefaults;
-  /** Launcher inputs derived from the start request and Pool defaults. */
-  inputs: Record<string, string>;
-}
-
-/** The successful result of starting one Runner. */
-export interface SlotLaunchResult {
-  /** Human result recorded on the delivered Command, e.g. `workflow dispatched`. */
-  result: string;
-  /** Launcher-assigned run id, stored on the Slot before a Runner connects. */
-  runId: string | null;
-  /** Opaque launcher handle, stored on Slot state when the launcher owns it. */
-  ref: string | null;
-}
-
-/** A cancellation or teardown request for a launcher-owned run. */
-export interface SlotCancelRequest {
-  slot: string;
-  runId: string | null;
-  ref: string | null;
-  reason: "removed" | "stop" | "drain";
-}
-
-/** The Slot launcher contract the Pool core depends on. */
-export interface SlotLauncher {
-  /** Stable launcher name for diagnostics, e.g. `github`. */
-  readonly name: string;
-  /** Whether the launcher has the configuration it needs to start a Runner. */
-  isConfigured(): boolean;
-  /** Operator-facing reason a start would fail when not configured. */
-  unconfiguredReason(): string;
-  /** Start one Runner for the Slot, or throw a named SlotLauncherError. */
-  start(request: SlotLaunchRequest): Promise<SlotLaunchResult>;
-  /**
-   * Live queued or running launcher runs for the candidate Slots, or `null`
-   * when evidence cannot be read. An absent Slot in a non-null set is not alive.
-   */
-  readRunEvidence(slots: readonly string[]): Promise<ReadonlySet<string> | null>;
-  /** Cancel or remove a launcher-owned run; never blocks Slot removal. */
-  cancel(request: SlotCancelRequest): Promise<void>;
-}
+export {
+  DISPATCH_TIMEOUT_MS,
+  SlotLauncherError,
+  launcherFailureMessage,
+  type SlotCancelRequest,
+  type SlotLaunchRequest,
+  type SlotLaunchResult,
+  type SlotLauncher,
+} from "./launcher-contract.ts";
 
 export interface SlotLauncherEnv {
   GITHUB_REPO?: string;
@@ -83,21 +39,31 @@ export interface SlotLauncherEnv {
   GITHUB_REF?: string;
   GITHUB_API_BASE?: string;
   TUXPOOL_SLOT_LAUNCHER?: string;
+  TUXPOOL_RUNNER_IMAGE?: string;
+  TUXPOOL_SERVER_ID?: string;
+  TUXPOOL_POOL_ID?: string;
 }
 
-const DEFAULT_SLOT_LAUNCHER = "github";
+const DEFAULT_SLOT_LAUNCHER = "local";
+const LOCAL_LAUNCHER_NAMES = new Set(["local", "docker", "local-docker"]);
+const DEFAULT_SERVER_ID = "local";
+const DEFAULT_POOL_ID = "tuxpool";
 
-/** Name a launcher failure for a failed Command without echoing raw exceptions. */
-export function launcherFailureMessage(error: unknown): string {
-  if (error instanceof SlotLauncherError) return error.message;
-  const detail =
-    error instanceof Error && error.message.trim() !== ""
-      ? error.message.trim()
-      : "unknown error";
-  return `slot launcher failed (${detail})`;
+/** Options for resolving the default local Docker launcher from env. */
+export interface SlotLauncherSelectionOptions {
+  /** Injected Docker client; absent means the local launcher is unconfigured. */
+  dockerClient?: DockerClient | null;
+  /** Base container env passed on every local start. */
+  dockerEnv?: Record<string, string>;
+  /** Runner command prefix for local containers. */
+  dockerCommand?: readonly string[];
+  /** HostConfig overrides merged over the Runner defaults. */
+  dockerHostConfig?: DockerHostConfig;
+  /** Override the local run id generator in tests. */
+  dockerRunIdFactory?: () => string;
 }
 
-/** The existing GitHub Actions workflow launcher, selected by default here. */
+/** The existing GitHub Actions workflow launcher, selected by TUXPOOL_SLOT_LAUNCHER=github. */
 class GitHubSlotLauncher implements SlotLauncher {
   readonly name = "github";
 
@@ -320,11 +286,37 @@ class UnconfiguredSlotLauncher implements SlotLauncher {
   async cancel(): Promise<void> {}
 }
 
-/** Select the Slot launcher from env; GitHub is the default until the local launcher lands. */
-export function selectSlotLauncher(env: SlotLauncherEnv): SlotLauncher {
+/**
+ * Select the Slot launcher from env: local Docker is the default, with `local`,
+ * `docker` and `local-docker` accepted, while `github` selects the workflow
+ * fallback. Unknown names fail visibly as named failed Commands.
+ */
+export function selectSlotLauncher(
+  env: SlotLauncherEnv,
+  options: SlotLauncherSelectionOptions = {},
+): SlotLauncher {
   const selected = (env.TUXPOOL_SLOT_LAUNCHER ?? DEFAULT_SLOT_LAUNCHER).trim().toLowerCase();
   const name = selected === "" ? DEFAULT_SLOT_LAUNCHER : selected;
   if (name === "github") return new GitHubSlotLauncher(env);
+  if (LOCAL_LAUNCHER_NAMES.has(name)) {
+    const image = (env.TUXPOOL_RUNNER_IMAGE ?? DEFAULT_RUNNER_IMAGE).trim();
+    const serverId = (env.TUXPOOL_SERVER_ID ?? DEFAULT_SERVER_ID).trim() || DEFAULT_SERVER_ID;
+    const poolId = (env.TUXPOOL_POOL_ID ?? DEFAULT_POOL_ID).trim() || DEFAULT_POOL_ID;
+    return new LocalDockerSlotLauncher({
+      client: options.dockerClient ?? null,
+      image,
+      serverId,
+      poolId,
+      env: options.dockerEnv ?? {},
+      command: options.dockerCommand ?? DEFAULT_RUNNER_COMMAND,
+      ...(options.dockerHostConfig === undefined
+        ? {}
+        : { hostConfig: options.dockerHostConfig }),
+      ...(options.dockerRunIdFactory === undefined
+        ? {}
+        : { runIdFactory: options.dockerRunIdFactory }),
+    });
+  }
   return new UnconfiguredSlotLauncher(name);
 }
 
