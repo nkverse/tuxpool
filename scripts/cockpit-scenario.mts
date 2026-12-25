@@ -13,11 +13,11 @@
  * its prerequisites (drawer needs slot-commands, lease-errors needs
  * exits-release), in the listed order.
  *
- * Local (default) builds the cockpit, starts a throwaway `wrangler dev` on free
- * ports with a fresh persist directory, points dispatch at a local GitHub stub,
- * seeds one running slot and one exit, drives the real UI with `agent-browser`,
- * then tears everything down. Nothing is left running and the token never
- * appears in a log line.
+ * Local (default) builds the cockpit, starts a throwaway Node server on a free
+ * port with a temporary SQLite data folder, points dispatch at a local GitHub
+ * stub, seeds one running slot and one exit, drives the real UI with
+ * `agent-browser`, then tears everything down. Nothing is left running and the
+ * token never appears in a log line.
  *
  * Production (operator-run after a deploy):
  *
@@ -49,6 +49,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { inflateSync } from "node:zlib";
 
 import { exitIdentity } from "../src/pool/protocol.ts";
@@ -118,8 +119,9 @@ Usage:
   TUXPOOL_URL=https://pool.example TUXPOOL_POOL_TOKEN=... npm run e2e:browser -- --read-only
 
 Modes:
-  Local (default) builds the cockpit, starts a throwaway wrangler dev, seeds one
-  slot and exits, drives the browser scenario, and tears everything down.
+  Local (default) builds the cockpit, starts a throwaway Node server on a
+  temporary SQLite data folder, seeds one slot and exits, drives the browser
+  scenario, and tears everything down.
   Production mutates the chosen slot (stop, then start); pick a real slot.
   --read-only is production-only and issues no Pool commands or Slot mutations:
   it signs in and checks the Slots per-source summary and Exits source tags.
@@ -176,6 +178,8 @@ const ACTIVE_STEPS: readonly StepName[] = resolveStepNames(requestedSteps);
 
 /* --- configuration ------------------------------------------------------- */
 
+const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const serverEntry = path.join(root, "src/node/main.ts");
 const production = (process.env.TUXPOOL_URL ?? "") !== "";
 const SLOT = process.env.TUXPOOL_SCENARIO_SLOT ?? "slot-0";
 const SESSION = `cockpit-scenario-${process.pid}-${Date.now()}`;
@@ -301,7 +305,7 @@ const DISPATCH_TIMEOUT_MS = 30_000;
 
 let base = production ? (process.env.TUXPOOL_URL ?? "").replace(/\/+$/, "") : "";
 let token = production ? (process.env.TUXPOOL_POOL_TOKEN ?? "") : crypto.randomUUID();
-// The local worker needs the other two Worker secrets. Production holds them
+// The local server needs the other two Pool secrets. Production holds them
 // server-side, so the scenario never reads them there.
 const leaseSecret = production ? "" : crypto.randomUUID();
 const ticketSecret = production ? "" : crypto.randomUUID();
@@ -314,9 +318,9 @@ const consumerToken = production
 /* --- run state ----------------------------------------------------------- */
 
 let browserOpened = false;
-let wrangler: ChildProcess | null = null;
-let wranglerExit: { code: number | null; signal: string | null } | null = null;
-let wranglerLog = "";
+let nodeServer: ChildProcess | null = null;
+let nodeServerExit: { code: number | null; signal: string | null } | null = null;
+let nodeServerLog = "";
 let stubDispatches = 0;
 let runner: WebSocket | null = null;
 let autoRunner: WebSocket | null = null;
@@ -325,7 +329,7 @@ let consumer: WebSocket | null = null;
 let consumerLease: { id: string; exit: string } | null = null;
 /** The signed token the consumer received; it must never reach the cockpit. */
 let consumerLeaseToken: { id: string; token: string } | null = null;
-let persistDir: string | null = null;
+let dataDir: string | null = null;
 let workerPorts: number[] = [];
 const cleanups: { label: string; run: () => Promise<void> }[] = [];
 
@@ -615,7 +619,7 @@ async function api<T>(
   return (text === "" ? null : JSON.parse(text)) as T;
 }
 
-/* --- local worker, stub and seed ----------------------------------------- */
+/* --- local server, stub and seed ----------------------------------------- */
 
 async function startStub(): Promise<string> {
   const port = await freePort();
@@ -649,63 +653,44 @@ async function startStub(): Promise<string> {
   return `http://127.0.0.1:${port}`;
 }
 
-async function startWrangler(stubBase: string): Promise<void> {
+async function startNodeServer(stubBase: string): Promise<void> {
   const port = await freePort();
-  const inspectorPort = await freePort();
-  const executable = path.resolve("node_modules/.bin/wrangler");
 
   base = `http://127.0.0.1:${port}`;
-  workerPorts = [port, inspectorPort];
+  workerPorts = [port];
 
-  const child = spawn(
-    executable,
-    [
-      "dev",
-      "--ip",
-      "127.0.0.1",
-      "--port",
-      String(port),
-      "--local",
-      "--persist-to",
-      persistDir ?? "",
-      "--inspector-port",
-      String(inspectorPort),
-      "--var",
-      `POOL_TOKEN:${token}`,
-      "--var",
-      `LEASE_SECRET:${leaseSecret}`,
-      "--var",
-      `TICKET_SECRET:${ticketSecret}`,
-      "--var",
-      `CONSUMER_TOKEN:${consumerToken}`,
-      "--var",
-      "GITHUB_REPO:nkverse/tuxpool",
-      "--var",
-      "TUXPOOL_SLOT_LAUNCHER:github",
-      "--var",
-      "GITHUB_DISPATCH_TOKEN:scenario-dispatch-token",
-      "--var",
-      `GITHUB_API_BASE:${stubBase}`,
-      "--show-interactive-dev-session=false",
-      "--log-level",
-      "error",
-    ],
-    { stdio: ["ignore", "pipe", "pipe"], env: process.env },
-  );
-  wrangler = child;
-  wranglerLog = "";
-  child.stdout?.on("data", chunk => (wranglerLog += String(chunk)));
-  child.stderr?.on("data", chunk => (wranglerLog += String(chunk)));
-  child.on("exit", (code, signal) => (wranglerExit = { code, signal }));
-  child.on("error", error => (wranglerLog += `\n${error.message}`));
+  const child = spawn(process.execPath, ["--import", "tsx", serverEntry], {
+    cwd: root,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      TUXPOOL_BIND_HOST: "127.0.0.1",
+      TUXPOOL_BIND_PORT: String(port),
+      TUXPOOL_DATA_DIR: dataDir ?? "",
+      POOL_TOKEN: token,
+      LEASE_SECRET: leaseSecret,
+      TICKET_SECRET: ticketSecret,
+      CONSUMER_TOKEN: consumerToken,
+      GITHUB_REPO: "nkverse/tuxpool",
+      GITHUB_DISPATCH_TOKEN: "scenario-dispatch-token",
+      GITHUB_API_BASE: stubBase,
+      TUXPOOL_SLOT_LAUNCHER: "github",
+    },
+  });
+  nodeServer = child;
+  nodeServerLog = "";
+  child.stdout?.on("data", chunk => (nodeServerLog += String(chunk)));
+  child.stderr?.on("data", chunk => (nodeServerLog += String(chunk)));
+  child.on("exit", (code, signal) => (nodeServerExit = { code, signal }));
+  child.on("error", error => (nodeServerLog += `\n${error.message}`));
 
-  cleanups.push({ label: "wrangler dev", run: stopWrangler });
+  cleanups.push({ label: "Node server", run: stopNodeServer });
 
   const deadline = Date.now() + 90_000;
   while (Date.now() < deadline) {
-    if (wranglerExit !== null) {
+    if (nodeServerExit !== null) {
       throw new Error(
-        `wrangler dev exited (${wranglerExit.code ?? wranglerExit.signal})\n${tail(wranglerLog)}`,
+        `Node server exited (${nodeServerExit.code ?? nodeServerExit.signal})\n${tail(nodeServerLog)}`,
       );
     }
     try {
@@ -719,17 +704,17 @@ async function startWrangler(stubBase: string): Promise<void> {
     }
     await delay(250);
   }
-  throw new Error(`wrangler dev did not become healthy at ${base}\n${tail(wranglerLog)}`);
+  throw new Error(`Node server did not become healthy at ${base}\n${tail(nodeServerLog)}`);
 }
 
-async function stopWrangler(): Promise<void> {
-  if (wrangler === null || wrangler.exitCode !== null) return;
-  wrangler.kill("SIGINT");
-  if (await waitForExit(wrangler, 20_000)) return;
-  wrangler.kill("SIGTERM");
-  if (await waitForExit(wrangler, 5_000)) return;
-  wrangler.kill("SIGKILL");
-  await waitForExit(wrangler, 5_000);
+async function stopNodeServer(): Promise<void> {
+  if (nodeServer === null || nodeServer.exitCode !== null) return;
+  nodeServer.kill("SIGINT");
+  if (await waitForExit(nodeServer, 20_000)) return;
+  nodeServer.kill("SIGTERM");
+  if (await waitForExit(nodeServer, 5_000)) return;
+  nodeServer.kill("SIGKILL");
+  await waitForExit(nodeServer, 5_000);
 }
 
 interface SeedSnapshot {
@@ -917,7 +902,7 @@ async function seedPool(): Promise<void> {
     }),
   );
 
-  // The socket report and the HTTP register reach the same Durable Object; wait
+  // The socket report and the HTTP register reach the same Pool server; wait
   // until the snapshot the browser will read already has the seeded rows.
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
@@ -3763,11 +3748,11 @@ async function cleanupAll(): Promise<string[]> {
     if (!(await portIsFree(port))) problems.push(`port ${port} is still in use`);
   }
 
-  if (persistDir !== null) {
+  if (dataDir !== null) {
     try {
-      await rm(persistDir, { recursive: true, force: true });
+      await rm(dataDir, { recursive: true, force: true });
     } catch (error) {
-      problems.push(`persist dir ${persistDir}: ${(error as Error).message}`);
+      problems.push(`data dir ${dataDir}: ${(error as Error).message}`);
     }
   }
 
@@ -3805,7 +3790,7 @@ async function main(): Promise<void> {
       : "production"
     : "local";
   console.log(
-    `cockpit scenario: ${mode} ${base || "(worker not started yet)"}`,
+    `cockpit scenario: ${mode} ${base || "(server not started yet)"}`,
   );
   console.log(`slot: ${SLOT}`);
   console.log(`steps: ${READ_ONLY ? "read-only verification" : ACTIVE_STEPS.join(", ")}`);
@@ -3830,13 +3815,11 @@ async function main(): Promise<void> {
   } else {
     console.log("building the cockpit…");
     await run("npm", ["run", "web:build"]);
-    const cacheParent = path.join(os.homedir(), ".cache");
-    mkdirSync(cacheParent, { recursive: true });
-    persistDir = await mkdtemp(path.join(cacheParent, "tuxpool-scenario-"));
+    dataDir = await mkdtemp(path.join(os.tmpdir(), "tuxpool-scenario-"));
     const stubBase = await startStub();
-    await startWrangler(stubBase);
-    // Registered after the worker so cleanup closes the browser first, then the
-    // worker, then the stub.
+    await startNodeServer(stubBase);
+    // Registered after the server so cleanup closes the browser first, then the
+    // server, then the stub and the temporary SQLite data folder.
     cleanups.push({
       label: "browser session",
       run: cleanupBrowser,
@@ -3885,8 +3868,8 @@ main()
       const consoleLog = await ab(["console"]).catch(() => "(unavailable)");
       console.error(`browser console:\n${tail(consoleLog, 2_000)}`);
     }
-    if (wranglerLog.trim() !== "") {
-      console.error(`\nwrangler log tail:\n${tail(wranglerLog)}`);
+    if (nodeServerLog.trim() !== "") {
+      console.error(`\nNode server log tail:\n${tail(nodeServerLog)}`);
     }
     await cleanupBrowser().catch(() => {});
     const problems = await cleanupAll();
