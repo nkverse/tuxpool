@@ -442,6 +442,34 @@ async function browserWaitFn(
   }
 }
 
+/**
+ * Evaluate a page expression that returns JSON and unwrap the two JSON layers
+ * agent-browser emits for a stringified eval result.
+ */
+async function evalJson<T>(expression: string): Promise<T> {
+  return JSON.parse(
+    JSON.parse(await ab(["eval", `JSON.stringify(${expression})`])) as string,
+  ) as T;
+}
+
+/**
+ * Poll a layout measurement until the page has settled on an accepted value
+ * or the bound elapses, returning the last observation so the caller can
+ * assert the real layout failure.
+ */
+async function pollEvalJson<T>(
+  expression: string,
+  timeoutMs: number,
+  settled: (value: T) => boolean,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await evalJson<T>(expression);
+    if (settled(value) || Date.now() >= deadline) return value;
+    await delay(100);
+  }
+}
+
 /** Set one controlled input through the native setter, as a real edit does. */
 async function fillInput(selector: string, value: string): Promise<void> {
   const script = `
@@ -2037,24 +2065,24 @@ async function driveBrowser(): Promise<BrowserOutcome> {
   if (!production) {
     const exitsFitStart = Date.now();
     const assertExitsFit = async (width: string): Promise<void> => {
-      const fit = JSON.parse(
-        JSON.parse(
-          await ab([
-            "eval",
-            `JSON.stringify((() => {
-              const table = document.querySelector('table[aria-label="Exits"]');
-              const panel = document.querySelector('[data-testid="exit-inspector"]');
-              if (!table || !panel) return {ok: false, why: 'table or inspector missing'};
-              const t = table.getBoundingClientRect();
-              const p = panel.getBoundingClientRect();
-              const statusHeader = Array.from(table.querySelectorAll('th')).find(cell => (cell.textContent ?? '').trim().startsWith('Status'));
-              const s = statusHeader?.getBoundingClientRect();
-              const statusVisible = s !== undefined && s.left >= t.left - 1 && s.right <= p.left + 1;
-              return {ok: t.right <= p.left + 1 && table.scrollWidth <= table.clientWidth + 1 && statusVisible, tableRight: t.right, panelLeft: p.left, scrollWidth: table.scrollWidth, clientWidth: table.clientWidth, statusVisible};
-            })())`,
-          ]),
-        ) as string,
-      ) as { ok: boolean; why?: string };
+      const widthPx = Number(width);
+      const fit = await pollEvalJson<{ ok: boolean; why?: string }>(
+        `(() => {
+          const table = document.querySelector('table[aria-label="Exits"]');
+          const panel = document.querySelector('[data-testid="exit-inspector"]');
+          if (!table || !panel) return {ok: false, why: 'table or inspector missing'};
+          const t = table.getBoundingClientRect();
+          const p = panel.getBoundingClientRect();
+          const panelStyle = getComputedStyle(panel);
+          const panelVisible = p.width > 0 && p.height > 0 && p.left >= 0 && p.right <= window.innerWidth + 1 && panelStyle.display !== 'none' && panelStyle.visibility !== 'hidden' && Number(panelStyle.opacity) !== 0;
+          const statusHeader = Array.from(table.querySelectorAll('th')).find(cell => (cell.textContent ?? '').trim().startsWith('Status'));
+          const s = statusHeader?.getBoundingClientRect();
+          const statusVisible = s !== undefined && s.left >= t.left - 1 && s.right <= p.left + 1;
+          return {ok: window.innerWidth === ${widthPx} && panelVisible && t.right <= p.left + 1 && table.scrollWidth <= table.clientWidth + 1 && statusVisible, viewportWidth: window.innerWidth, panelVisible, tableRight: t.right, panelLeft: p.left, scrollWidth: table.scrollWidth, clientWidth: table.clientWidth, statusVisible};
+        })()`,
+        10_000,
+        (value) => value.ok,
+      );
       assert.ok(
         fit.ok,
         `the exits table does not fit beside the inspector at ${width}: ${JSON.stringify(fit)}`,
@@ -2068,10 +2096,14 @@ async function driveBrowser(): Promise<BrowserOutcome> {
     );
     await assertExitsFit("1280");
     await ab(["set", "viewport", "1440", "900"]);
-    await delay(300);
     await assertExitsFit("1440");
     await ab(["find", "testid", "inspector-close", "click"]);
     await ab(["set", "viewport", "1280", "900"]);
+    await browserWaitFn(
+      "window.innerWidth === 1280",
+      10_000,
+      "the viewport did not return to 1280 after the exits fit check",
+    );
     stamp("exits fit beside the inspector at 1280 and 1440", exitsFitStart);
   }
   }
@@ -2248,21 +2280,20 @@ async function driveBrowser(): Promise<BrowserOutcome> {
 
   // The default columns and the compact action column must fit beside the
   // open inspector, and the longest phase must stay legible without scrolling.
-  const layoutFit = JSON.parse(
-    JSON.parse(
-      await ab([
-        "eval",
-        `JSON.stringify((() => {
-          const table = document.querySelector('table[aria-label="Slots"]');
-          const panel = document.querySelector('[data-testid="slot-detail"]');
-          if (!table || !panel) return {ok: false, why: 'table or inspector missing'};
-          const t = table.getBoundingClientRect();
-          const p = panel.getBoundingClientRect();
-          return {ok: t.right <= p.left + 1 && table.scrollWidth <= table.clientWidth + 1, tableRight: t.right, panelLeft: p.left, scrollWidth: table.scrollWidth, clientWidth: table.clientWidth};
-        })())`,
-      ]),
-    ) as string,
-  ) as { ok: boolean; why?: string };
+  const layoutFit = await pollEvalJson<{ ok: boolean; why?: string }>(
+    `(() => {
+      const table = document.querySelector('table[aria-label="Slots"]');
+      const panel = document.querySelector('[data-testid="slot-detail"]');
+      if (!table || !panel) return {ok: false, why: 'table or inspector missing'};
+      const t = table.getBoundingClientRect();
+      const p = panel.getBoundingClientRect();
+      const panelStyle = getComputedStyle(panel);
+      const panelVisible = p.width > 0 && p.height > 0 && p.left >= 0 && p.right <= window.innerWidth + 1 && panelStyle.display !== 'none' && panelStyle.visibility !== 'hidden' && Number(panelStyle.opacity) !== 0;
+      return {ok: window.innerWidth === 1280 && panelVisible && t.right <= p.left + 1 && table.scrollWidth <= table.clientWidth + 1, viewportWidth: window.innerWidth, panelVisible, tableRight: t.right, panelLeft: p.left, scrollWidth: table.scrollWidth, clientWidth: table.clientWidth};
+    })()`,
+    10_000,
+    (value) => value.ok,
+  );
   assert.ok(
     layoutFit.ok,
     `the table does not fit beside the inspector: ${JSON.stringify(layoutFit)}`,
