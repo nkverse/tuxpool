@@ -21,6 +21,9 @@ form. Change both together.
 - The expected sections are Problem Statement, Solution, User Stories, Implementation
   Decisions, Testing Decisions, Out of Scope, and Further Notes. A spec may add sections,
   but these carry the decisions an implementer needs.
+- When a feature has at least one ticket and every ticket's `Status:` is `resolved`, the
+  spec's `Status:` must be `implemented`; `check:issues` reports a spec that still carries
+  an earlier status.
 - A spec names its test seams and the checks that prove it. If a seam is new, say so; prefer
   extending an existing seam.
 
@@ -106,8 +109,10 @@ A ticket is ready for an agent when all of these hold:
 - `npm run check:issues`: this contract, structurally, plus the tracker, docs and README prose
   rules: no em dash character, no tab character, and a sentence-case heading that opens with a
   capital.
-- `npm run lint`: typecheck (including the web typecheck), test typecheck, and unused-code
-  analysis.
+- `npm run check:repo-refs`: operational files reference the canonical repository owner from
+  `package.json` `repository`, with historical records and the lockfile skipped.
+- `npm run lint`: typecheck (including the web typecheck), test typecheck, unused-code
+  analysis, canonical protocol guardrail, and repository reference guardrail.
 - `npm test`: unit and model tests.
 - `npm run verify:server`: the local Node server on free ports with a temporary SQLite
   data folder plus `scripts/edge-check.mts`; CI runs it.

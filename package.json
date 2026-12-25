@@ -3,6 +3,10 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cipherlogs/tuxpool.git"
+  },
   "engines": {
     "node": ">=22 <23"
   },
@@ -39,10 +43,12 @@
     "preflight": "node --import tsx scripts/preflight.mts",
     "router": "node --env-file-if-exists=.env --import tsx scripts/router.mts",
     "worktree:new": "node --import tsx scripts/worktree.mts",
+    "worktree:clean": "node --import tsx scripts/worktree-clean.mts",
     "prelint": "npm run preflight",
-    "lint": "npm run typecheck && npm run web:typecheck && tsc -p tsconfig.test.json --noEmit && knip && npm run check:canonical",
+    "lint": "npm run typecheck && npm run web:typecheck && tsc -p tsconfig.test.json --noEmit && knip && npm run check:canonical && npm run check:repo-refs",
     "check:issues": "node --import tsx scripts/check-issues.mts",
     "check:canonical": "node --import tsx scripts/check-canonical.mts",
+    "check:repo-refs": "node --import tsx scripts/check-repo-refs.mts",
     "check:commits": "node --import tsx scripts/check-commits.mts",
     "gate:all": "node --import tsx scripts/gate.mts",
     "prod:check": "node --import tsx scripts/prod-check.mts",

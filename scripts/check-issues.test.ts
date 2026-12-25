@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { checkProse, type Issue, type SourceFile } from "./check-issues.mts";
+import { checkProse, checkSpecImplementation, type Issue, type SourceFile } from "./check-issues.mts";
 
 function check(text: string): Issue[] {
   const file: SourceFile = { path: `.scratch/demo/spec.md`, text };
@@ -96,4 +96,40 @@ test("each file is reported with its own path", () => {
 
   assert.equal(issues.length, 1);
   assert.equal(issues[0]?.file, ".scratch/a/spec.md");
+});
+
+test("a spec whose tickets are all resolved must be implemented", () => {
+  const issues = checkSpecImplementation(
+    ".scratch/demo/spec.md",
+    { value: "ready-for-agent", line: 3 },
+    ["resolved", "resolved"],
+  );
+
+  assert.equal(issues.length, 1);
+  assert.equal(issues[0]?.file, ".scratch/demo/spec.md");
+  assert.equal(issues[0]?.line, 3);
+  assert.match(issues[0]?.message ?? "", /must be "implemented"/);
+  assert.match(issues[0]?.message ?? "", /all 2 tickets are resolved/);
+});
+
+test("an implemented spec or an open ticket leaves the spec status alone", () => {
+  const implemented = checkSpecImplementation(
+    ".scratch/demo/spec.md",
+    { value: "implemented", line: 3 },
+    ["resolved", "resolved"],
+  );
+  const open = checkSpecImplementation(
+    ".scratch/demo/spec.md",
+    { value: "claimed", line: 3 },
+    ["resolved", "claimed"],
+  );
+  const noTickets = checkSpecImplementation(
+    ".scratch/demo/spec.md",
+    { value: "needs-triage", line: 3 },
+    [],
+  );
+
+  assert.deepEqual(implemented, []);
+  assert.deepEqual(open, []);
+  assert.deepEqual(noTickets, []);
 });

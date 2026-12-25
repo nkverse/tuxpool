@@ -110,6 +110,20 @@ the files named here; this page says where they live and what not to do.
   - Closed popovers stay mounted but hidden, so presence in the DOM is not
     proof of visibility; assert visibility or open state instead.
 
+## Final cleanup checklist
+
+- Run `npm run worktree:clean` to remove merged worktrees under `.worktrees/`, delete their
+  branches and prune `.worktrees/.ports.json`. Unmerged worktrees are skipped; force-remove
+  one only after its branch was transcribed or is no longer wanted.
+- Run `git status` and audit the output: only known ignored or untracked artifacts should
+  remain, and no worktree branch should linger after landing.
+- Verify remotes and canonical repository references with `git remote -v` and
+  `npm run check:repo-refs`; operational files and `package.json` `repository` should name
+  `cipherlogs/tuxpool`.
+- After cutovers, verify the runtime env files and defaults are updated to the new host,
+  owner, repository, Pool URL and tokens, so no stale values remain in the infra `.env`,
+  `GITHUB_REPO` defaults, systemd unit or Compose environment.
+
 ## Probe workflows
 
 - The `probe:*` scripts in `package.json` and `.github/workflows/probe.yml`
