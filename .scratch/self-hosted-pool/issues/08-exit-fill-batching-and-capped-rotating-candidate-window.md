@@ -22,3 +22,4 @@
 - `npm test`: pass (1365 tests, 0 fail).
 - `npm run lint`: pass (typecheck, worker typecheck, web typecheck, test typecheck, knip, canonical check).
 - `npm run check:issues`: pass.
+- 2026-12-25: Code review follow-up on branch `self-hosted-pool/code-review-fixes` at commit `87ff640b5ccdc06bbda71bff0d0688e2c5d9a70e`. `initialExitFillFeedWindowOffset(slot, runId)` seeds the Runner's initial free-feed window deterministically from the Slot and persistent run identity, so new Runner processes start at different windows while pass-to-pass rotation, qualification, cap and concurrency stay unchanged; `scripts/runner.mts` falls back to `TUXPOOL_RUN_ID` when `GITHUB_RUN_ID` is absent. Tests in `src/exit-fill.test.ts` and `src/runner-gateway.test.ts` prove distinct run-id windows and continued rotation.
