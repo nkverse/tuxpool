@@ -681,6 +681,8 @@ async function startWrangler(stubBase: string): Promise<void> {
       "--var",
       "GITHUB_REPO:nkverse/tuxpool",
       "--var",
+      "TUXPOOL_SLOT_LAUNCHER:github",
+      "--var",
       "GITHUB_DISPATCH_TOKEN:scenario-dispatch-token",
       "--var",
       `GITHUB_API_BASE:${stubBase}`,

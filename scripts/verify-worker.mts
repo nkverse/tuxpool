@@ -123,6 +123,8 @@ async function startWorker(): Promise<string> {
       "--var",
       "GITHUB_REPO:nkverse/tuxpool",
       "--var",
+      "TUXPOOL_SLOT_LAUNCHER:github",
+      "--var",
       "POOL_DEADLINE_SCALE:0.02",
       "--show-interactive-dev-session=false",
       "--log-level",

@@ -82,6 +82,7 @@ interface FakeEnv {
   POOL_TOKEN: string;
   LEASE_SECRET: string;
   GITHUB_REPO: string;
+  TUXPOOL_SLOT_LAUNCHER: string;
 }
 
 function storedView(slot: string, over: Record<string, unknown> = {}): Record<string, unknown> {
@@ -174,6 +175,7 @@ const env: FakeEnv = {
   POOL_TOKEN: "test-token",
   LEASE_SECRET: "test-lease-secret",
   GITHUB_REPO: "owner/repo",
+  TUXPOOL_SLOT_LAUNCHER: "github",
 };
 
 const settle = (): Promise<void> =>
@@ -803,11 +805,12 @@ test("a version 1 document loads with runtime implied by intent and no facts los
   assert.equal(storedRunning?.runtime, "lost");
   assert.equal("phase" in (storedRunning ?? {}), false, "the legacy phase is not stored");
   const storedCommand = (stored.commands as Array<Record<string, unknown>>)[0];
-  const { ackDeadlineAt, landedRuntime, deliveredTo, ...wire } = storedCommand ?? {};
+  const { ackDeadlineAt, landedRuntime, deliveredTo, cleanup, ...wire } = storedCommand ?? {};
   assert.deepEqual(wire, command);
   assert.equal(ackDeadlineAt, null);
   assert.equal(landedRuntime, null);
   assert.equal(deliveredTo, null);
+  assert.equal(cleanup, null);
 });
 
 test("a stopped slot stays stopped after its old view is pruned", async () => {

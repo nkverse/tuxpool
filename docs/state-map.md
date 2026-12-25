@@ -15,7 +15,7 @@ One fact, one owner. "Owner" is who is allowed to decide the value; everyone els
 | Owner | Holds | Lives in | Rule |
 |---|---|---|---|
 | Slot actor | Intent and runtime state of one slot | Pool state, persisted in SQLite (`src/node/sqlite-store.ts`; Durable Object storage in the Cloudflare adapter) | The only writer of slot state. Runner events are *inputs*, never writes. |
-| Slot launcher | Starting, run evidence and cancelling one launcher-owned run per Slot | External provider; run id and launcher reference persisted on the Slot | Obeys the Pool core's start, evidence and cancel requests; never writes Pool state or starts a Runner on its own. Selected by `TUXPOOL_SLOT_LAUNCHER` or injected core options (`github` by default here, local Docker later). |
+| Slot launcher | Starting, run evidence, cancelling and boot-time stale-container reap for one launcher-owned run per Slot | Local Docker containers through the Docker socket, or GitHub workflow runs; run id and launcher reference persisted on the Slot | Obeys the Pool core's start, evidence, cancel and boot-reap requests; never writes Pool state or starts a Runner on its own. Local Docker is the default and creates one labeled Runner container per Slot, removing it after a stop or drain command settles or the Runner disconnects, on Slot removal and on Pool server boot. GitHub Dispatch remains selectable through `TUXPOOL_SLOT_LAUNCHER=github` or injected core options. |
 | Command actor | Lifecycle of one command (`queued → delivered → acked \| failed`) | Pool state, persisted in SQLite (Durable Object storage in the Cloudflare adapter) | Separate from slot state; a command is not a slot state. |
 | Session actor | Authenticated / signed out / expired | Browser | Mirrors a server cookie; never invented locally. |
 | Transport actor | Live / reconnecting / stale, plus backoff | Browser | Owns the socket lifecycle; UI only reads the status. |
@@ -81,7 +81,7 @@ documents load with defaults for every new field; a legacy Exit record without
 | Leasable / unique IPs | `slots[slot]` | `ensureView`, `applyReport`, zeroed on close `webSocketClose` | A capability report; zeroed when the socket goes. |
 | Changes spent / allowance | `slots[slot]` | `applyReport` | `allowance: null` means unmetered (`src/pool/protocol.ts`). The Snapshot allowance is the live total remaining across the home Bucket and every Root Bucket, so it can exceed the 10-per-Bucket limit. Gates rotate (`command`). |
 | Bucket / country / run id / connectedAt | `slots[slot]` | `openSocket`, `applyReport`, launcher start result | Identity of the runner; from the launcher's assigned run id at start, from headers at connect, from the report after. |
-| Launcher reference | `slots[slot].launcherRef` | launcher start result, removed with the Slot | Opaque launcher-owned handle such as a local container id; persisted with the Slot, never published in the Snapshot. Older documents load `null`. |
+| Launcher reference | `slots[slot].launcherRef` | launcher start result, removed with the Slot | Opaque launcher-owned handle such as a local Runner container id; persisted with the Slot, never published in the Snapshot. Older documents load `null`. Local containers carry `tuxpool.managed`, `tuxpool.pool`, `tuxpool.server`, `tuxpool.slot` and `tuxpool.run_id` labels so deferred stop and drain cleanup, Slot removal and Pool server boot remove or reap the right container. |
 | Egress proxy key | `slots[slot].egressProxyKey` | `applyReport`, cleared on disconnect, new report, prune or removal | Credential-free `protocol:host:port` key of the free proxy or `vpngate:<HostName>` node carrying this running Slot's Tuxler egress; excluded from leasing and exit-fill while the Slot runs, cleared when the Slot ends or rotates. |
 | Gateway | `slots[slot].gateway` | `applyReport` | The address the Slot's tunnel published. A Lease is issued only while it is set; a report without one loses the Slot's Leases. |
 | Hold deadline | `slots[slot].holdUntil` | `applyReport` | Epoch ms the Slot's hold ends. Bounds every Lease on the Slot from above; `null` before the hold and after it. |
@@ -118,16 +118,17 @@ refactor each becomes a transition request that the machine accepts or rejects.
 | Event | Entry | Currently changes |
 |---|---|---|
 | `StartAccepted` | `POST /v1/command start` (`command`) | intent (before launcher start, a bug), command record |
-| `StopAccepted` | `POST /v1/command stop` (`command`) | intent, phase if no runner, command record |
-| `DrainAccepted` | `POST /v1/command drain` → `deliver` | command record only; phase on ack |
+| `StopAccepted` | `POST /v1/command stop` (`command`) | intent, phase if no runner, command record; with no runner the local Docker launcher removes the Slot container immediately, otherwise cleanup waits for the stop command to settle or its Runner socket to close |
+| `DrainAccepted` | `POST /v1/command drain` → `deliver` | command record only; phase on ack; the local Docker launcher removes the Slot container after the drain is acknowledged, fails or the Runner disconnects |
 | `RotateAccepted` | `POST /v1/command rotate` → `deliver` | command record only; allowance gate |
 | `RunnerConnected` | socket open (`openSocket`) | creates/overwrites the view, `phase: building` |
 | `RunnerReported` | WS `report` (`webSocketMessage`) → `applyReport` | replaces the view wholesale |
-| `CommandAcked` | WS `ack` (`webSocketMessage`) | command status, phase for stop/drain |
+| `CommandAcked` | WS `ack` (`webSocketMessage`) | command status, phase for stop/drain, deferred launcher cleanup for stop/drain |
 | `RunnerDisconnected` | close (`webSocketClose`) | `connected`, phase, leasable, unique IPs |
 | `DispatchFailed` | launcher start failure (`dispatch`) | failed command, runtime `lost` with no deadline, reservation released |
 | `DeadlineElapsed` | alarm (every `RECONCILE_MS`, 30 s, or earlier at a stored deadline) | runtime to `lost`/`stopped`; the same alarm reads launcher run evidence and then starts a desired-running slot with no runner through the Slot launcher |
-| `ConfigChanged` | `PUT /v1/config` (`handleConfig`) | intent per added/removed slot, possibly a stop command |
+| `ConfigChanged` | `PUT /v1/config` (`handleConfig`) | intent per added/removed slot, possibly a stop command; Slot removal cancels or removes the launcher-owned Runner container |
+| `LauncherReapFailed` | Pool server boot (`reapStaleRuns`) | waiting desired-running Slots become `lost` when the boot stale-container reap cannot reach Docker |
 
 ## 2. Client state
 

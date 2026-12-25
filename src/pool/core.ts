@@ -32,6 +32,7 @@ import {
   launcherFailureMessage,
   selectSlotLauncher,
   SlotLauncherError,
+  type SlotCancelRequest,
   type SlotLauncher,
   type SlotLaunchRequest,
 } from "./launcher.ts";
@@ -134,6 +135,7 @@ import {
   type ExitSource,
 } from "./protocol.ts";
 import type { PoolRuntimeAdapter, PoolSocket } from "./runtime.ts";
+import type { DockerClient } from "../runtime/docker-types.ts";
 import {
   MAX_CONSUMER_PARALLEL,
   MAX_LEASE_MS,
@@ -188,8 +190,14 @@ export interface PoolCoreEnv {
   GITHUB_REF?: string;
   /** GitHub API origin for dispatch. Default `https://api.github.com`; tests point it at a stub. */
   GITHUB_API_BASE?: string;
-  /** Slot launcher selection: `github` by default; future `local`. */
+  /** Slot launcher selection: `local` Docker by default, `github` fallback. */
   TUXPOOL_SLOT_LAUNCHER?: string;
+  /** Runner container image for the default local Docker launcher. */
+  TUXPOOL_RUNNER_IMAGE?: string;
+  /** Label/value identifying this Pool server for local container reap. */
+  TUXPOOL_SERVER_ID?: string;
+  /** Label/value identifying this Pool deployment for local containers. */
+  TUXPOOL_POOL_ID?: string;
   /** Test-only window multiplier for local workerd and CI; absent in production. */
   POOL_DEADLINE_SCALE?: string;
   /**
@@ -277,6 +285,11 @@ interface StoredCommand extends CommandRecord {
   ackDeadlineAt: number | null;
   landedRuntime: RuntimeState | null;
   deliveredTo: string | null;
+  /**
+   * Launcher cleanup deferred until the Runner settles stop or drain, or until
+   * its socket closes. Null for commands with no deferred cleanup.
+   */
+  cleanup: SlotCancelRequest | null;
 }
 
 /** A Lease plus the socket that asked for it, so a close can return it. */
@@ -444,6 +457,10 @@ const fail = (message: string, status = 400): Response => json({ error: message 
 export interface PoolCoreOptions {
   /** Injected Slot launcher for tests or a host runtime; env selection when absent. */
   launcher?: SlotLauncher;
+  /** Docker client for the default local launcher when no launcher is injected. */
+  dockerClient?: DockerClient | null;
+  /** Base container env for the default local launcher. */
+  dockerEnv?: Record<string, string>;
 }
 
 export class PoolCore {
@@ -497,7 +514,12 @@ export class PoolCore {
     leaseMaxMs: number = MAX_LEASE_MS,
     options: PoolCoreOptions = {},
   ) {
-    this.launcher = options.launcher ?? selectSlotLauncher(env);
+    this.launcher =
+      options.launcher ??
+      selectSlotLauncher(env, {
+        ...(options.dockerClient === undefined ? {} : { dockerClient: options.dockerClient }),
+        ...(options.dockerEnv === undefined ? {} : { dockerEnv: options.dockerEnv }),
+      });
     this.deadlineScale = readDeadlineScale(env.POOL_DEADLINE_SCALE);
     this.awaitingMs = readAwaitingMs(env.SLOT_AWAITING_TIMEOUT_MS);
     this.leaseMaxMs = leaseMaxMs;
@@ -514,6 +536,7 @@ export class PoolCore {
         normalizeProxySettings(this.config().proxies),
         Date.now(),
       );
+      await this.reapStaleRuns();
       this.loaded = true;
       await this.persist();
     });
@@ -1326,26 +1349,105 @@ export class PoolCore {
   }
 
   /**
+   * Reap local launcher resources at Pool server boot. A launcher that owns
+   * containers lists and removes every container labeled for this Pool server,
+   * so a crash or restart leaves no orphan Runner behind; a reap failure is
+   * visible as a lost waiting Slot instead of stalling silently.
+   */
+  private async reapStaleRuns(): Promise<void> {
+    if (this.launcher.reapStale === undefined) return;
+    try {
+      await this.launcher.reapStale();
+    } catch (error) {
+      const detail =
+        error instanceof SlotLauncherError ? error.message : "launcher error";
+      console.error(`slot-reap-failed: ${detail}`);
+      const now = Date.now();
+      for (const [slot, view] of Object.entries(this.state.slots)) {
+        if ((this.state.desired[slot]?.state ?? "running") !== "running") continue;
+        if (view.runtime !== "awaiting-supervisor") continue;
+        this.applySlotTransition(
+          slot,
+          { type: "DISPATCH_FAILED", at: now },
+          now,
+          { touch: false },
+        );
+      }
+    }
+  }
+
+  /**
+   * Ask the launcher to remove one Slot's run on stop, drain or removal. A
+   * failure is named for a failed Command or logged without raw secrets and
+   * never blocks Slot removal.
+   */
+  private async cancelSlotRun(
+    slot: string,
+    reason: "removed" | "stop" | "drain",
+  ): Promise<string | null> {
+    const view = this.state.slots[slot];
+    return this.cancelLauncherRun({
+      slot,
+      runId: view?.runId ?? null,
+      ref: view?.launcherRef ?? null,
+      reason,
+    });
+  }
+
+  /** Run one launcher cancellation request, returning its named failure or null. */
+  private async cancelLauncherRun(request: SlotCancelRequest): Promise<string | null> {
+    try {
+      await this.launcher.cancel(request);
+      return null;
+    } catch (error) {
+      const detail =
+        error instanceof SlotLauncherError ? error.message : "launcher error";
+      console.error(`slot-cancel-failed slot=${request.slot}: ${detail}`);
+      return launcherFailureMessage(error);
+    }
+  }
+
+  /** Snapshot the launcher handle for a deferred stop or drain cleanup. */
+  private pendingCleanup(
+    slot: string,
+    reason: "stop" | "drain",
+  ): SlotCancelRequest {
+    const view = this.state.slots[slot];
+    return {
+      slot,
+      runId: view?.runId ?? null,
+      ref: view?.launcherRef ?? null,
+      reason,
+    };
+  }
+
+  /**
+   * Run a command's deferred launcher cleanup once. A failure turns the
+   * command into a named failed Command even if the Runner had acknowledged.
+   */
+  private async runPendingCleanup(command: StoredCommand): Promise<void> {
+    const cleanup = command.cleanup;
+    if (cleanup === null) return;
+    command.cleanup = null;
+    const error = await this.cancelLauncherRun(cleanup);
+    if (error !== null) this.failCommand(command, error);
+  }
+
+  /**
    * Hard-delete one Slot's Pool state without creating a command. Callers that
    * need a stop delivered to an attached Runner do so before calling this.
    */
   private async hardDeleteSlot(
     slot: string,
-    runId: string | null,
+    _runId: string | null,
     now: number,
+    options: { cancelLauncher?: boolean } = {},
   ): Promise<void> {
-    const launcherRef = this.state.slots[slot]?.launcherRef ?? null;
     // Tombstone before awaiting the launcher cancel so a late Runner cannot slip
     // in during the wait and recreate the Slot.
     this.state.removedSlots[slot] = now;
-    try {
-      await this.launcher.cancel({ slot, runId, ref: launcherRef, reason: "removed" });
-    } catch (error) {
-      console.error(
-        `slot-cancel-failed slot=${slot}: ${
-          error instanceof SlotLauncherError ? error.message : "launcher error"
-        }`,
-      );
+    if (options.cancelLauncher !== false) {
+      await this.cancelSlotRun(slot, "removed");
     }
     this.loseSlotLeases(slot, "slot-gone");
     for (const [key, record] of Object.entries(this.state.exits)) {
@@ -1572,7 +1674,8 @@ export class PoolCore {
             at: now,
           };
         }
-        if (this.runnerSockets(slot).length === 0) {
+        const connected = this.runnerSockets(slot).length > 0;
+        if (!connected) {
           // Nothing to deliver: durable intent already is the ack.
           command.status = "acked";
           command.result = "stopped; no runner connected";
@@ -1580,11 +1683,24 @@ export class PoolCore {
         } else {
           this.deliver(command, now);
         }
+        const pending =
+          connected && command.status === "delivered"
+            ? this.pendingCleanup(slot, "stop")
+            : null;
+        if (pending !== null) command.cleanup = pending;
         if (operatorAutoStop) {
           // Stopping an ephemeral auto slot removes it, unlike a declared
-          // slot whose stopped intent must persist in inventory.
-          const runId = this.state.slots[slot]?.runId ?? null;
-          await this.hardDeleteSlot(slot, runId, now);
+          // slot whose stopped intent must persist in inventory. A connected
+          // Runner keeps its container until the stop command settles or its
+          // socket closes.
+          await this.hardDeleteSlot(slot, null, now, {
+            cancelLauncher: pending === null,
+          });
+        } else if (pending === null) {
+          const cancelError = await this.cancelSlotRun(slot, "stop");
+          if (cancelError !== null) {
+            this.failCommand(command, cancelError);
+          }
         }
         break;
       }
@@ -1619,6 +1735,12 @@ export class PoolCore {
           view.autoRetireReason = reason;
           view.poolSpawnDecision = this.autoRetireDecision(reason, slot, now);
         }
+        if (request.action === "drain" && command.status === "delivered") {
+          // A connected Runner must receive, apply and acknowledge the drain
+          // before its container is removed. Cleanup runs on ack, failure,
+          // deadline or socket close.
+          command.cleanup = this.pendingCleanup(slot, "drain");
+        }
       }
     }
 
@@ -1649,6 +1771,7 @@ export class PoolCore {
       ackDeadlineAt: null,
       landedRuntime: null,
       deliveredTo: null,
+      cleanup: null,
     };
   }
 
@@ -2220,6 +2343,7 @@ export class PoolCore {
           }
           // Rotate leaves the runtime to the runner's own report.
         }
+        await this.runPendingCleanup(command);
         await this.persist();
         this.broadcast();
         return;
@@ -2312,6 +2436,13 @@ export class PoolCore {
               attachment.slot,
               now,
             ).ledger;
+          }
+        }
+        // Deferred stop or drain cleanup runs once the Runner has closed even
+        // when the Slot view was already hard-deleted (an auto stop).
+        for (const command of this.state.commands) {
+          if (command.slot === attachment.slot && command.cleanup !== null) {
+            await this.runPendingCleanup(command);
           }
         }
         // The Leases went with the tree, whether or not a view survived.
@@ -3534,6 +3665,7 @@ export class PoolCore {
       command.result = settled.state.result;
       command.ackDeadlineAt = settled.state.deadlineAt;
       changed = true;
+      await this.runPendingCleanup(command);
     }
 
     // A freed Exit is offered again in this same pass, under a new Lease id.
@@ -3814,7 +3946,19 @@ function migrateCommand(value: unknown, now: number): StoredCommand {
     ackDeadlineAt: typeof record.ackDeadlineAt === "number" ? record.ackDeadlineAt : null,
     landedRuntime: isRuntimeState(record.landedRuntime) ? record.landedRuntime : null,
     deliveredTo: typeof record.deliveredTo === "string" ? record.deliveredTo : null,
+    cleanup: readCommandCleanup(record.cleanup),
   };
+}
+
+/** Restore a deferred launcher cleanup only when every field has its expected shape. */
+function readCommandCleanup(value: unknown): SlotCancelRequest | null {
+  if (value === null || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  if (record.reason !== "stop" && record.reason !== "drain") return null;
+  if (typeof record.slot !== "string" || record.slot === "") return null;
+  const runId = typeof record.runId === "string" ? record.runId : null;
+  const ref = typeof record.ref === "string" ? record.ref : null;
+  return { slot: record.slot, runId, ref, reason: record.reason };
 }
 
 function isReport(value: unknown): value is RunnerReport {
