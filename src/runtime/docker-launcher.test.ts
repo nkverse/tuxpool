@@ -559,7 +559,7 @@ test("an unconfigured local Docker launcher fails start visibly", async () => {
   assert.equal(snapshotSlot(pool.snapshot(), "slot-a")?.runtime, "lost");
 });
 
-test("stop removes the Slot container and settles the Slot stopped", async () => {
+test("stop delivers to the connected Runner and removes the container after ack", async () => {
   const client = new FakeDockerClient();
   const { fake, pool } = await configuredPool(client);
   const started = await pool.command({ action: "start", slot: "slot-a" }, "ui");
@@ -573,11 +573,13 @@ test("stop removes the Slot container and settles the Slot stopped", async () =>
   const stop = await pool.command({ action: "stop", slot: "slot-a" }, "ui");
   assert.equal(stop.status, "delivered");
   assert.equal(snapshotSlot(pool.snapshot(), "slot-a")?.runtime, "stopping");
-  assert.equal(client.containers.size, 0, "stop removes the Runner container");
-  assert.deepEqual(client.removed, [{ id: "container-1", force: true }]);
+  assert.equal(client.containers.size, 1, "the container stays until the Runner acks");
+  assert.deepEqual(client.removed, [], "stop does not remove before acknowledgement");
   const delivered = deliveredCommand(runner, "stop");
   await ack(pool, runner, delivered, "stopped");
 
+  assert.equal(client.containers.size, 0, "ack removes the Runner container");
+  assert.deepEqual(client.removed, [{ id: "container-1", force: true }]);
   const snapshot = pool.snapshot();
   const slot = snapshotSlot(snapshot, "slot-a");
   assert.equal(slot?.desired, "stopped");
@@ -585,7 +587,7 @@ test("stop removes the Slot container and settles the Slot stopped", async () =>
   assert.equal(snapshotCommand(snapshot, stop.id)?.status, "acked");
 });
 
-test("drain removes the Slot container and the alarm starts a replacement", async () => {
+test("drain delivers to the connected Runner and removes the container after ack", async () => {
   const client = new FakeDockerClient();
   const { fake, pool } = await configuredPool(client);
   await pool.command({ action: "start", slot: "slot-a" }, "ui");
@@ -594,10 +596,12 @@ test("drain removes the Slot container and the alarm starts a replacement", asyn
 
   const drain = await pool.command({ action: "drain", slot: "slot-a" }, "ui");
   assert.equal(drain.status, "delivered");
-  assert.equal(client.containers.size, 0, "drain removes the Runner container");
-  assert.deepEqual(client.removed, [{ id: "container-1", force: true }]);
+  assert.equal(client.containers.size, 1, "the container stays until the Runner acks");
+  assert.deepEqual(client.removed, [], "drain does not remove before acknowledgement");
   const delivered = deliveredCommand(runner, "drain");
   await ack(pool, runner, delivered, "draining");
+  assert.equal(client.containers.size, 0, "ack removes the Runner container");
+  assert.deepEqual(client.removed, [{ id: "container-1", force: true }]);
   assert.equal(snapshotSlot(pool.snapshot(), "slot-a")?.runtime, "draining");
 
   runner.closed = true;
@@ -617,6 +621,42 @@ test("drain removes the Slot container and the alarm starts a replacement", asyn
   );
   assert.equal(replacement?.status, "delivered");
   assert.equal(replacement?.result, "container started");
+});
+
+test("stop with no connected Runner acks and removes the container immediately", async () => {
+  const client = new FakeDockerClient();
+  const { pool } = await configuredPool(client);
+  await pool.command({ action: "start", slot: "slot-a" }, "ui");
+  assert.equal(client.containers.size, 1);
+
+  const stop = await pool.command({ action: "stop", slot: "slot-a" }, "ui");
+  assert.equal(stop.status, "acked");
+  assert.equal(stop.result, "stopped; no runner connected");
+  assert.equal(client.containers.size, 0, "stop with no Runner removes immediately");
+  assert.deepEqual(client.removed, [{ id: "container-1", force: true }]);
+  const slot = snapshotSlot(pool.snapshot(), "slot-a");
+  assert.equal(slot?.desired, "stopped");
+  assert.equal(slot?.runtime, "stopped");
+});
+
+test("a Runner disconnect before stop ack still removes the container", async () => {
+  const client = new FakeDockerClient();
+  const { fake, pool } = await configuredPool(client);
+  await pool.command({ action: "start", slot: "slot-a" }, "ui");
+  const runner = await connectRunner(pool, fake, "slot-a", "local-run-1");
+  await reportHolding(pool, runner, "slot-a", "local-run-1");
+
+  const stop = await pool.command({ action: "stop", slot: "slot-a" }, "ui");
+  assert.equal(stop.status, "delivered");
+  assert.equal(client.containers.size, 1);
+  runner.closed = true;
+  await pool.webSocketClose(runner);
+
+  assert.equal(client.containers.size, 0, "disconnect removes the Runner container");
+  assert.deepEqual(client.removed, [{ id: "container-1", force: true }]);
+  const slot = snapshotSlot(pool.snapshot(), "slot-a");
+  assert.equal(slot?.desired, "stopped");
+  assert.equal(slot?.runtime, "stopped");
 });
 
 test("Slot removal removes its Runner container", async () => {
@@ -764,7 +804,7 @@ test("boot reap failure marks a waiting Slot lost instead of stalling", async ()
   }
 });
 
-test("drain cleanup failure is a named failed Command", async () => {
+test("drain cleanup failure after ack is a named failed Command", async () => {
   const client = new FakeDockerClient();
   const { fake, pool } = await configuredPool(client);
   await pool.command({ action: "start", slot: "slot-a" }, "ui");
@@ -772,14 +812,18 @@ test("drain cleanup failure is a named failed Command", async () => {
   await reportHolding(pool, runner, "slot-a", "local-run-1");
   client.inspectError = new Error("connect ENOENT /var/run/docker.sock");
   const drain = await pool.command({ action: "drain", slot: "slot-a" }, "ui");
-  assert.equal(drain.status, "failed");
-  assert.equal(
-    drain.result,
-    "local Docker launcher failed (container inspect: connect ENOENT /var/run/docker.sock)",
-  );
+  assert.equal(drain.status, "delivered");
+  assert.equal(client.containers.size, 1);
+  const delivered = deliveredCommand(runner, "drain");
+  await ack(pool, runner, delivered, "draining");
   const snapshot = pool.snapshot();
   assert.equal(snapshotCommand(snapshot, drain.id)?.status, "failed");
-  assert.equal(snapshotSlot(snapshot, "slot-a")?.runtime, "holding");
+  assert.equal(
+    snapshotCommand(snapshot, drain.id)?.result,
+    "local Docker launcher failed (container inspect: connect ENOENT /var/run/docker.sock)",
+  );
+  assert.equal(snapshotSlot(snapshot, "slot-a")?.runtime, "draining");
+  assert.equal(client.containers.size, 1);
 });
 
 test("stop cleanup failure is a named failed Command instead of a silent ack", async () => {

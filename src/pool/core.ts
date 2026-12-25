@@ -32,6 +32,7 @@ import {
   launcherFailureMessage,
   selectSlotLauncher,
   SlotLauncherError,
+  type SlotCancelRequest,
   type SlotLauncher,
   type SlotLaunchRequest,
 } from "./launcher.ts";
@@ -284,6 +285,11 @@ interface StoredCommand extends CommandRecord {
   ackDeadlineAt: number | null;
   landedRuntime: RuntimeState | null;
   deliveredTo: string | null;
+  /**
+   * Launcher cleanup deferred until the Runner settles stop or drain, or until
+   * its socket closes. Null for commands with no deferred cleanup.
+   */
+  cleanup: SlotCancelRequest | null;
 }
 
 /** A Lease plus the socket that asked for it, so a close can return it. */
@@ -1380,17 +1386,51 @@ export class PoolCore {
     reason: "removed" | "stop" | "drain",
   ): Promise<string | null> {
     const view = this.state.slots[slot];
-    const runId = view?.runId ?? null;
-    const launcherRef = view?.launcherRef ?? null;
+    return this.cancelLauncherRun({
+      slot,
+      runId: view?.runId ?? null,
+      ref: view?.launcherRef ?? null,
+      reason,
+    });
+  }
+
+  /** Run one launcher cancellation request, returning its named failure or null. */
+  private async cancelLauncherRun(request: SlotCancelRequest): Promise<string | null> {
     try {
-      await this.launcher.cancel({ slot, runId, ref: launcherRef, reason });
+      await this.launcher.cancel(request);
       return null;
     } catch (error) {
       const detail =
         error instanceof SlotLauncherError ? error.message : "launcher error";
-      console.error(`slot-cancel-failed slot=${slot}: ${detail}`);
+      console.error(`slot-cancel-failed slot=${request.slot}: ${detail}`);
       return launcherFailureMessage(error);
     }
+  }
+
+  /** Snapshot the launcher handle for a deferred stop or drain cleanup. */
+  private pendingCleanup(
+    slot: string,
+    reason: "stop" | "drain",
+  ): SlotCancelRequest {
+    const view = this.state.slots[slot];
+    return {
+      slot,
+      runId: view?.runId ?? null,
+      ref: view?.launcherRef ?? null,
+      reason,
+    };
+  }
+
+  /**
+   * Run a command's deferred launcher cleanup once. A failure turns the
+   * command into a named failed Command even if the Runner had acknowledged.
+   */
+  private async runPendingCleanup(command: StoredCommand): Promise<void> {
+    const cleanup = command.cleanup;
+    if (cleanup === null) return;
+    command.cleanup = null;
+    const error = await this.cancelLauncherRun(cleanup);
+    if (error !== null) this.failCommand(command, error);
   }
 
   /**
@@ -1401,11 +1441,14 @@ export class PoolCore {
     slot: string,
     _runId: string | null,
     now: number,
+    options: { cancelLauncher?: boolean } = {},
   ): Promise<void> {
     // Tombstone before awaiting the launcher cancel so a late Runner cannot slip
     // in during the wait and recreate the Slot.
     this.state.removedSlots[slot] = now;
-    await this.cancelSlotRun(slot, "removed");
+    if (options.cancelLauncher !== false) {
+      await this.cancelSlotRun(slot, "removed");
+    }
     this.loseSlotLeases(slot, "slot-gone");
     for (const [key, record] of Object.entries(this.state.exits)) {
       if (record.slot !== slot) continue;
@@ -1640,11 +1683,20 @@ export class PoolCore {
         } else {
           this.deliver(command, now);
         }
+        const pending =
+          connected && command.status === "delivered"
+            ? this.pendingCleanup(slot, "stop")
+            : null;
+        if (pending !== null) command.cleanup = pending;
         if (operatorAutoStop) {
           // Stopping an ephemeral auto slot removes it, unlike a declared
-          // slot whose stopped intent must persist in inventory.
-          await this.hardDeleteSlot(slot, null, now);
-        } else {
+          // slot whose stopped intent must persist in inventory. A connected
+          // Runner keeps its container until the stop command settles or its
+          // socket closes.
+          await this.hardDeleteSlot(slot, null, now, {
+            cancelLauncher: pending === null,
+          });
+        } else if (pending === null) {
           const cancelError = await this.cancelSlotRun(slot, "stop");
           if (cancelError !== null) {
             this.failCommand(command, cancelError);
@@ -1683,11 +1735,11 @@ export class PoolCore {
           view.autoRetireReason = reason;
           view.poolSpawnDecision = this.autoRetireDecision(reason, slot, now);
         }
-        if (request.action === "drain" && command.status !== "failed") {
-          const cancelError = await this.cancelSlotRun(slot, "drain");
-          if (cancelError !== null) {
-            this.failCommand(command, cancelError);
-          }
+        if (request.action === "drain" && command.status === "delivered") {
+          // A connected Runner must receive, apply and acknowledge the drain
+          // before its container is removed. Cleanup runs on ack, failure,
+          // deadline or socket close.
+          command.cleanup = this.pendingCleanup(slot, "drain");
         }
       }
     }
@@ -1719,6 +1771,7 @@ export class PoolCore {
       ackDeadlineAt: null,
       landedRuntime: null,
       deliveredTo: null,
+      cleanup: null,
     };
   }
 
@@ -2290,6 +2343,7 @@ export class PoolCore {
           }
           // Rotate leaves the runtime to the runner's own report.
         }
+        await this.runPendingCleanup(command);
         await this.persist();
         this.broadcast();
         return;
@@ -2382,6 +2436,13 @@ export class PoolCore {
               attachment.slot,
               now,
             ).ledger;
+          }
+        }
+        // Deferred stop or drain cleanup runs once the Runner has closed even
+        // when the Slot view was already hard-deleted (an auto stop).
+        for (const command of this.state.commands) {
+          if (command.slot === attachment.slot && command.cleanup !== null) {
+            await this.runPendingCleanup(command);
           }
         }
         // The Leases went with the tree, whether or not a view survived.
@@ -3604,6 +3665,7 @@ export class PoolCore {
       command.result = settled.state.result;
       command.ackDeadlineAt = settled.state.deadlineAt;
       changed = true;
+      await this.runPendingCleanup(command);
     }
 
     // A freed Exit is offered again in this same pass, under a new Lease id.
@@ -3884,7 +3946,19 @@ function migrateCommand(value: unknown, now: number): StoredCommand {
     ackDeadlineAt: typeof record.ackDeadlineAt === "number" ? record.ackDeadlineAt : null,
     landedRuntime: isRuntimeState(record.landedRuntime) ? record.landedRuntime : null,
     deliveredTo: typeof record.deliveredTo === "string" ? record.deliveredTo : null,
+    cleanup: readCommandCleanup(record.cleanup),
   };
+}
+
+/** Restore a deferred launcher cleanup only when every field has its expected shape. */
+function readCommandCleanup(value: unknown): SlotCancelRequest | null {
+  if (value === null || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  if (record.reason !== "stop" && record.reason !== "drain") return null;
+  if (typeof record.slot !== "string" || record.slot === "") return null;
+  const runId = typeof record.runId === "string" ? record.runId : null;
+  const ref = typeof record.ref === "string" ? record.ref : null;
+  return { slot: record.slot, runId, ref, reason: record.reason };
 }
 
 function isReport(value: unknown): value is RunnerReport {

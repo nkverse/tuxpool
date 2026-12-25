@@ -296,8 +296,17 @@ test("fake launcher stop reaches the connected Runner and settles the Slot stopp
     pool.snapshot().slots.find((entry) => entry.slot === "slot-a")?.runtime,
     "stopping",
   );
+  assert.deepEqual(
+    launcher.cancels.filter((entry) => entry.slot === "slot-a"),
+    [],
+    "stop cancels only after the Runner acks",
+  );
   const delivered = deliveredCommand(runner, "stop");
   await ack(pool, runner, delivered, "stopped");
+  assert.deepEqual(
+    launcher.cancels.filter((entry) => entry.slot === "slot-a"),
+    [{ slot: "slot-a", runId: "local-run-1", ref: "container-1", reason: "stop" }],
+  );
 
   const snapshot = pool.snapshot();
   const slot = snapshot.slots.find((entry) => entry.slot === "slot-a");
@@ -319,8 +328,17 @@ test("fake launcher drain retires the Runner and the alarm starts its replacemen
 
   const drain = await pool.command({ action: "drain", slot: "slot-a" }, "ui");
   assert.equal(drain.status, "delivered");
+  assert.deepEqual(
+    launcher.cancels.filter((entry) => entry.slot === "slot-a"),
+    [],
+    "drain cancels only after the Runner acks",
+  );
   const delivered = deliveredCommand(runner, "drain");
   await ack(pool, runner, delivered, "draining");
+  assert.deepEqual(
+    launcher.cancels.filter((entry) => entry.slot === "slot-a"),
+    [{ slot: "slot-a", runId: "local-run-1", ref: "container-1", reason: "drain" }],
+  );
   assert.equal(
     pool.snapshot().slots.find((entry) => entry.slot === "slot-a")?.runtime,
     "draining",
