@@ -43,6 +43,7 @@ test("env overrides the bind host, port, data folder and Pool settings", () => {
       TUXPOOL_AUTO_SPAWN_ENABLED: "true",
       TUXPOOL_AUTO_SPAWN_MAX_SLOTS: "4",
       TUXPOOL_VPN_TUNNEL_CAP: "16",
+      TUXPOOL_SLOT_LAUNCHER: "github",
     },
     "/srv/tuxpool",
   );
@@ -57,6 +58,7 @@ test("env overrides the bind host, port, data folder and Pool settings", () => {
   assert.equal(config.poolEnv.TUXPOOL_AUTO_SPAWN_ENABLED, "true");
   assert.equal(config.poolEnv.TUXPOOL_AUTO_SPAWN_MAX_SLOTS, "4");
   assert.equal(config.poolEnv.TUXPOOL_VPN_TUNNEL_CAP, "16");
+  assert.equal(config.poolEnv.TUXPOOL_SLOT_LAUNCHER, "github");
   assert.equal(config.edgeEnv.TICKET_SECRET, "ticket-secret");
   assert.equal(config.edgeEnv.CONSUMER_TOKEN, "consumer-token");
 });

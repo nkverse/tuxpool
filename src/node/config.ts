@@ -49,6 +49,7 @@ function readPoolCoreEnv(
     LEASE_SECRET: optionalEnv(env, "LEASE_SECRET") ?? "",
     GITHUB_REPO: optionalEnv(env, "GITHUB_REPO") ?? "nkverse/tuxpool",
     GITHUB_DISPATCH_TOKEN: optionalEnv(env, "GITHUB_DISPATCH_TOKEN"),
+    TUXPOOL_SLOT_LAUNCHER: optionalEnv(env, "TUXPOOL_SLOT_LAUNCHER"),
     SLOT_WORKFLOW: optionalEnv(env, "SLOT_WORKFLOW"),
     GITHUB_REF: optionalEnv(env, "GITHUB_REF"),
     GITHUB_API_BASE: optionalEnv(env, "GITHUB_API_BASE"),
