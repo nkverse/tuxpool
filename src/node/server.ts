@@ -37,13 +37,20 @@ export interface RunningNodeServer {
   close(): Promise<void>;
 }
 
+function requestScheme(request: IncomingMessage): "http" | "https" {
+  const header = request.headers["x-forwarded-proto"];
+  const raw = Array.isArray(header) ? header[0] : header;
+  const first = raw?.split(",")[0]?.trim().toLowerCase();
+  return first === "https" ? "https" : "http";
+}
+
 function requestUrl(request: IncomingMessage, config: NodeServerConfig): string {
   const hostHeader = request.headers.host;
   const host =
     typeof hostHeader === "string" && hostHeader !== ""
       ? hostHeader
       : `${config.host}:${config.port}`;
-  return `http://${host}${request.url ?? "/"}`;
+  return `${requestScheme(request)}://${host}${request.url ?? "/"}`;
 }
 
 function requestHeaders(request: IncomingMessage): Headers {

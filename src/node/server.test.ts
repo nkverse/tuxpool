@@ -255,6 +255,44 @@ test("Node server startup surfaces local Docker launcher failures as named faile
   );
 });
 
+test("HTTPS reverse-proxy headers keep Cockpit ticket writes and the live feed on HTTPS", async () => {
+  await withServer({}, null, async (server) => {
+    const host = new URL(server.url).host;
+    const httpsOrigin = `https://${host}`;
+    const login = await fetch(`${server.url}/v1/session`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({ token: "pool-token" }),
+    });
+    assert.equal(login.status, 200);
+    const setCookie = login.headers.getSetCookie()[0] ?? "";
+    const cookie = setCookie.split(";")[0] ?? "";
+    assert.match(cookie, /^tuxpool_session=/);
+
+    const ticket = await fetch(`${server.url}/v1/ticket`, {
+      method: "POST",
+      headers: {
+        "x-forwarded-proto": "https",
+        origin: httpsOrigin,
+        cookie,
+        "content-type": "application/json",
+        accept: "application/json",
+      },
+      body: JSON.stringify({ role: "ui" }),
+    });
+    assert.equal(ticket.status, 200);
+    const body = (await ticket.json()) as { ticket?: string };
+    assert.equal(typeof body.ticket, "string");
+
+    const page = await fetch(`${server.url}/health`, {
+      headers: { "x-forwarded-proto": "https" },
+    });
+    assert.equal(page.status, 200);
+    const csp = page.headers.get("content-security-policy") ?? "";
+    assert.match(csp, new RegExp(`wss://${host.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  });
+});
+
 test("TUXPOOL_SLOT_LAUNCHER=github still selects the GitHub launcher at Node server startup", async () => {
   const client = new FakeDockerClient();
   await withServer(
