@@ -30,7 +30,9 @@
     "web:typecheck": "npm --prefix web run typecheck",
     "e2e:browser": "node --import tsx scripts/cockpit-scenario.mts",
     "e2e:browser:smoke": "node --import tsx scripts/cockpit-scenario.mts --only login,exits-picker",
+    "server": "node --import tsx src/node/main.ts",
     "verify:worker": "node --import tsx scripts/verify-worker.mts",
+    "verify:server": "node --import tsx scripts/verify-server.mts",
     "issue:new": "node --import tsx scripts/issue-new.mts",
     "prepare": "git config core.hooksPath .githooks",
     "preflight": "node --import tsx scripts/preflight.mts",
@@ -49,6 +51,7 @@
     "test": "node --import tsx --test --test-timeout=180000 'src/**/*.test.ts' 'web/src/**/*.test.ts' 'packages/**/*.test.ts' 'scripts/**/*.test.ts'"
   },
   "dependencies": {
+    "ws": "^8.21.0",
     "xstate": "^5.33.4"
   },
   "devDependencies": {
