@@ -104,6 +104,20 @@ and push, then redeploy `a55bc95e` with `npm run deploy`; no schema
 migration is involved. Full detail, env table, and live-check list: see the
 cpaa runbook above.
 
+## Container images
+
+The Node server and local Runner images build locally from source with no
+registry or push credentials:
+
+```bash
+docker build -f docker/server.Dockerfile -t tuxpool-server:latest .
+docker build -f docker/runner.Dockerfile -t tuxpool-runner:latest .
+```
+
+See [`docker/README.md`](docker/README.md) for run commands, environment
+variables, relay SSH key handling, Runner capabilities and host networking
+notes.
+
 ## Runner model
 
 A **slot** is one GitHub runner with one egress IP, and therefore one `(account,

@@ -14,7 +14,8 @@
  * the Node-side socket/101 handling.
  */
 import { PoolCore } from "../pool/core.ts";
-import type { PoolCoreEnv } from "../pool/core.ts";
+import type { PoolCoreEnv, PoolCoreOptions } from "../pool/core.ts";
+import type { SlotLauncher } from "../pool/launcher-contract.ts";
 import type { PoolRuntimeAdapter, PoolSocket } from "../pool/runtime.ts";
 import { freshPoolConfig } from "./config.ts";
 import type { PoolDocumentStore } from "./sqlite-store.ts";
@@ -136,6 +137,8 @@ export interface PoolHostOptions {
   env: PoolCoreEnv;
   /** Test seam for a shorter Lease expiry, as in the Pool core unit tests. */
   leaseMaxMs?: number;
+  /** Slot launcher selected by the host runtime; absent selects from env. */
+  launcher?: SlotLauncher;
 }
 
 export class PoolHost {
@@ -178,10 +181,12 @@ export class PoolHost {
       webSocketResponse: (client) =>
         new NodeUpgradeResponse(client as NodeUpgradeClient) as unknown as Response,
     };
+    const coreOptions: PoolCoreOptions =
+      options.launcher === undefined ? {} : { launcher: options.launcher };
     this.core =
       options.leaseMaxMs === undefined
-        ? new PoolCore(this.runtime, options.env)
-        : new PoolCore(this.runtime, options.env, options.leaseMaxMs);
+        ? new PoolCore(this.runtime, options.env, undefined, coreOptions)
+        : new PoolCore(this.runtime, options.env, options.leaseMaxMs, coreOptions);
   }
 
   /**

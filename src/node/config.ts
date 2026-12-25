@@ -13,6 +13,10 @@ import { fileURLToPath } from "node:url";
 import { defaultPoolConfig, type PoolConfig } from "../pool/config.ts";
 import type { EdgeBindings } from "../edge/handler.ts";
 import type { PoolCoreEnv } from "../pool/core.ts";
+import {
+  readNodeSlotLauncherEnv,
+  type NodeSlotLauncherEnv,
+} from "../runtime/docker-node.ts";
 
 export const DEFAULT_BIND_HOST = "127.0.0.1";
 export const DEFAULT_BIND_PORT = 8787;
@@ -33,6 +37,8 @@ export interface NodeServerConfig {
   assetsDir: string;
   poolEnv: PoolCoreEnv;
   edgeEnv: EdgeBindings;
+  /** Node-only Slot launcher and Runner container env. */
+  launcherEnv: NodeSlotLauncherEnv;
 }
 
 /** The environment override for one optional Pool setting, if any. */
@@ -53,6 +59,9 @@ function readPoolCoreEnv(
     GITHUB_REF: optionalEnv(env, "GITHUB_REF"),
     GITHUB_API_BASE: optionalEnv(env, "GITHUB_API_BASE"),
     TUXPOOL_SLOT_LAUNCHER: optionalEnv(env, "TUXPOOL_SLOT_LAUNCHER"),
+    TUXPOOL_RUNNER_IMAGE: optionalEnv(env, "TUXPOOL_RUNNER_IMAGE"),
+    TUXPOOL_SERVER_ID: optionalEnv(env, "TUXPOOL_SERVER_ID"),
+    TUXPOOL_POOL_ID: optionalEnv(env, "TUXPOOL_POOL_ID"),
     POOL_DEADLINE_SCALE: optionalEnv(env, "POOL_DEADLINE_SCALE"),
     SLOT_AWAITING_TIMEOUT_MS: optionalEnv(env, "SLOT_AWAITING_TIMEOUT_MS"),
     MAX_CONSUMER_PARALLEL: optionalEnv(env, "MAX_CONSUMER_PARALLEL"),
@@ -108,6 +117,7 @@ export function readNodeServerConfig(
     assetsDir,
     poolEnv: readPoolCoreEnv(env),
     edgeEnv: readEdgeBindings(env),
+    launcherEnv: readNodeSlotLauncherEnv(env),
   };
 }
 

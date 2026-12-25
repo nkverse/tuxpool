@@ -15,6 +15,9 @@ import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 
 import { handleEdgeRequest } from "../edge/handler.ts";
+import { createNodeSlotLauncher } from "../runtime/docker-node.ts";
+import type { DockerClient } from "../runtime/docker-types.ts";
+import type { SlotLauncher } from "../pool/launcher-contract.ts";
 import { readNodeServerConfig, type NodeServerConfig } from "./config.ts";
 import { createStaticAssetServer } from "./assets.ts";
 import { nodeUpgradeSocket, PoolHost } from "./pool-host.ts";
@@ -70,11 +73,12 @@ async function toFetchRequest(
     for await (const chunk of request) chunks.push(Buffer.from(chunk as Uint8Array));
     if (chunks.length > 0) body = Buffer.concat(chunks);
   }
-  return new Request(requestUrl(request, config), {
+  const init = {
     method,
     headers,
     ...(body === undefined ? {} : { body }),
-  });
+  } as unknown as RequestInit;
+  return new Request(requestUrl(request, config), init);
 }
 
 async function sendResponse(
@@ -110,16 +114,31 @@ function writeRejectedUpgrade(socket: Duplex, response: Response, body: Buffer):
   socket.end();
 }
 
+export interface StartNodeServerOptions {
+  config?: NodeServerConfig;
+  leaseMaxMs?: number;
+  /** Inject a Slot launcher, for tests or another host runtime. */
+  launcher?: SlotLauncher;
+  /** Inject a Docker client into the startup-built local Docker launcher. */
+  dockerClient?: DockerClient | null;
+}
+
 export async function startNodeServer(
-  options: { config?: NodeServerConfig; leaseMaxMs?: number } = {},
+  options: StartNodeServerOptions = {},
 ): Promise<RunningNodeServer> {
   const config = options.config ?? readNodeServerConfig();
+  const launcher =
+    options.launcher ??
+    createNodeSlotLauncher(config.launcherEnv, {
+      ...(options.dockerClient === undefined ? {} : { client: options.dockerClient }),
+    });
   const store = new SqlitePoolDocumentStore(config.databasePath);
   let host: PoolHost;
   try {
     host = await PoolHost.create({
       store,
       env: config.poolEnv,
+      launcher,
       ...(options.leaseMaxMs === undefined ? {} : { leaseMaxMs: options.leaseMaxMs }),
     });
   } catch (error) {

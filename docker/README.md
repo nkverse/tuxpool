@@ -1,0 +1,100 @@
+# Container images
+
+Both images build locally from source with no registry or push credentials.
+Run the commands from the repository root.
+
+## Build
+
+```bash
+docker build -f docker/server.Dockerfile -t tuxpool-server:latest .
+docker build -f docker/runner.Dockerfile -t tuxpool-runner:latest .
+```
+
+The server image builds the Cockpit in a separate stage and runs the Node
+server on Node 22. The runner image builds on `node:22-bookworm-slim` and
+contains the existing runner process plus OpenVPN, microsocks, sudo, iptables,
+iproute2, the OpenSSH client, procps and CA certificates.
+
+## Server image
+
+The server binds loopback by default and stores SQLite under `/data`:
+
+```bash
+mkdir -p data
+docker run --rm \
+  -e POOL_TOKEN=... \
+  -e LEASE_SECRET=... \
+  -e TICKET_SECRET=... \
+  -v "$PWD/data:/data" \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  tuxpool-server:latest
+```
+
+The default listener is `127.0.0.1:8787`. Inside a container that loopback
+address is reachable only from the same network namespace, so either run the
+server with `--network host` (or Compose `network_mode: host`) or override
+`TUXPOOL_BIND_HOST=0.0.0.0` and publish the port to host loopback with
+`-p 127.0.0.1:8787:8787`. No `.env` file or credential is baked into the image.
+
+Environment overrides:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TUXPOOL_BIND_HOST` | `127.0.0.1` | Listener interface. |
+| `TUXPOOL_BIND_PORT` | `8787` | Listener port. |
+| `TUXPOOL_DATA_DIR` | `/data` | Folder holding `tuxpool.sqlite`. |
+| `TUXPOOL_SLOT_LAUNCHER` | `local` | Slot launcher; `github` selects the workflow fallback. |
+| `TUXPOOL_RUNNER_IMAGE` | `tuxpool-runner:latest` | Runner image used by the local launcher. |
+| `TUXPOOL_SERVER_ID` | `local` | Label identifying this server for container reap. |
+| `TUXPOOL_POOL_ID` | `tuxpool` | Label identifying this Pool's containers. |
+| `DOCKER_SOCKET` | `/var/run/docker.sock` | Docker Unix socket for the local launcher. |
+| `DOCKER_HOST` | unset | `unix://` path fallback when `DOCKER_SOCKET` is unset. |
+
+The server also needs the Pool secrets (`POOL_TOKEN`, `LEASE_SECRET`,
+`TICKET_SECRET`, optional `CONSUMER_TOKEN`) and the Runner settings it passes
+to launched containers (`TUXPOOL_POOL_URL`, `TUXPOOL_POOL_TOKEN`,
+`TUXPOOL_LEASE_SECRET`, `TUXPOOL_RELAY_*`, `TUXLER_USERNAME`, `TUXLER_PASSWD`).
+Supply them at run time; they are never part of an image layer.
+
+## Runner image
+
+The launcher creates each Runner container with only:
+
+- `CapAdd`: `NET_ADMIN`, `SYS_ADMIN`
+- device `/dev/net/tun`
+- `RestartPolicy`: `no`
+- no `Privileged` flag
+
+The local launcher defaults to host networking so a Runner reaches a
+loopback-bound local Pool at `TUXPOOL_POOL_URL=http://127.0.0.1:8787` and its
+Gateway can bind host loopback for the relay tunnel. Set
+`TUXPOOL_RUNNER_NETWORK_MODE` to override it (for example `bridge`), and
+`TUXPOOL_RUNNER_EXTRA_HOSTS` (comma-separated) for entries such as
+`host.docker.internal:host-gateway`. Bridge mode needs the Pool listener
+reachable from the container, so the server cannot stay on container loopback
+alone in that layout.
+
+`TUXPOOL_RUNNER_SECURITY_OPT` passes comma-separated Docker security options.
+On hosts whose default AppArmor profile denies `ip netns add` (the
+`mount --make-shared /run/netns` step) even with `SYS_ADMIN`, set
+`TUXPOOL_RUNNER_SECURITY_OPT=apparmor=unconfined`; the container still has only
+`NET_ADMIN`, `SYS_ADMIN` and `/dev/net/tun` and never `Privileged`.
+
+The container receives Slot identity and settings through env:
+`TUXPOOL_SLOT`, `TUXPOOL_RUN_ID`, `GITHUB_RUN_ID`, `TUXPOOL_POOL_URL`,
+`TUXPOOL_POOL_TOKEN`, `TUXPOOL_LEASE_SECRET`, `TUXPOOL_RELAY_*`, Tuxler
+credentials and the start parameters (`TUXPOOL_COUNTRY`, `TUXPOOL_ROOTS`,
+`TUXPOOL_BRANCH`, `TUXPOOL_HOLD_MINUTES`, and the other Pool settings).
+
+Relay SSH key:
+
+- Pass `TUXPOOL_RELAY_SSH_KEY` as an env value and optionally
+  `TUXPOOL_RELAY_KEY_PATH` (default `/run/tuxpool/relay_key`). The entrypoint
+  writes the key to a mode-600 file, exports `TUXPOOL_RELAY_KEY_PATH` for the
+  runner, unsets the raw key variable and never logs or echoes it.
+- Alternatively mount a mode-600 key file at `TUXPOOL_RELAY_KEY_PATH` and omit
+  `TUXPOOL_RELAY_SSH_KEY`.
+
+The runner process needs root inside the container for its `sudo -n` calls to
+`ip`, `iptables`, `openvpn` and `microsocks`; the restricted capability and
+device set above is what bounds it, not a container user switch.
