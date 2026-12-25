@@ -98,3 +98,56 @@ Relay SSH key:
 The runner process needs root inside the container for its `sudo -n` calls to
 `ip`, `iptables`, `openvpn` and `microsocks`; the restricted capability and
 device set above is what bounds it, not a container user switch.
+
+`TUXPOOL_RUNNER_COMMAND` optionally overrides the Runner command prefix
+(space-separated argv) for the local integration probe; the production command
+stays `node --import tsx scripts/runner.mts`, and the launcher still appends the
+Slot CLI arguments.
+
+## Local Runner integration check
+
+Run from the repository root with Docker reachable and `/dev/net/tun` present:
+
+```bash
+npm run verify:local-runner
+```
+
+The check builds `tuxpool-runner:verify-local-<pid>` from
+`docker/runner.Dockerfile`, starts the Node server process on a free loopback
+port with a temporary SQLite data folder, and launches one local Runner
+container for `slot-0` through the local Docker launcher. It sets
+`TUXPOOL_RUNNER_COMMAND` to `scripts/runner-probe.mts`, a deterministic
+in-container probe that exercises the real image entrypoint, the Pool registry
+over HTTP, the Pool ticket HTTP route and SlotChannel WebSocket, sends a holding
+Runner report and acknowledges stop and drain commands. It spends no Tuxler
+changes and needs no Tuxler or production relay credentials.
+
+The check asserts through Docker inspect, the Snapshot and container logs:
+
+- expected labels, host networking, `RestartPolicy: no`, `NET_ADMIN` and
+  `SYS_ADMIN` as the only added capabilities, the `/dev/net/tun` device and no
+  `Privileged` flag;
+- the entrypoint writes the relay key file mode 600, unsets the raw key env and
+  logs no credential, while HTTP and WebSocket connect and the Runner report
+  appears in the Snapshot;
+- with relay settings supplied, the container receives the `TUXPOOL_RELAY_*`
+  host, user, port, stable endpoint, admin port, route token, key path, route
+  port range, deadline and tunnel host settings, and the report carries the
+  stable relay Gateway; no relay or Router code changes;
+- stop and drain reach the container, are acknowledged and remove the
+  container; a server restart reaps a labeled orphan container; and a missing
+  Runner image appears as a named failed Command and lost Slot.
+
+The check proves configuration and the local Pool protocol. Actual outbound
+SSH tunnel setup, route registration at `POST /v1/route` and a live cpaa Lease
+remain the ticket 10 cutover proof against the real Gateway relay. Every
+container, server process, temporary folder and built image is removed on exit,
+including Ctrl-C.
+
+For the ticket 09 shared stack, mount the Docker socket into the server
+container, set `TUXPOOL_RUNNER_IMAGE` to the locally built Runner tag, keep the
+server reachable at the configured `TUXPOOL_POOL_URL` (host networking or a
+published loopback port), supply relay settings and the mode-600 key file
+through the gitignored env file or a mount, and document
+`TUXPOOL_RUNNER_SECURITY_OPT=apparmor=unconfined` only for hosts whose AppArmor
+profile blocks `ip netns add`.

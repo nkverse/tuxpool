@@ -22,6 +22,8 @@ import type { SlotLauncher } from "../pool/launcher-contract.ts";
 export interface NodeSlotLauncherEnv extends SlotLauncherEnv {
   DOCKER_SOCKET?: string;
   DOCKER_HOST?: string;
+  /** Optional Runner command prefix override for local probes and tests. */
+  TUXPOOL_RUNNER_COMMAND?: string;
   TUXPOOL_POOL_URL?: string;
   TUXPOOL_POOL_TOKEN?: string;
   TUXPOOL_LEASE_SECRET?: string;
@@ -78,6 +80,7 @@ const LAUNCHER_ENV_KEYS: ReadonlyArray<keyof NodeSlotLauncherEnv> = [
   "GITHUB_API_BASE",
   "TUXPOOL_SLOT_LAUNCHER",
   "TUXPOOL_RUNNER_IMAGE",
+  "TUXPOOL_RUNNER_COMMAND",
   "TUXPOOL_SERVER_ID",
   "TUXPOOL_POOL_ID",
   "DOCKER_SOCKET",
@@ -213,6 +216,14 @@ function runnerContainerEnvFromEnv(env: NodeSlotLauncherEnv): Record<string, str
   return values;
 }
 
+/** Runner command prefix from env; blank keeps the production command. */
+function runnerCommandFromEnv(env: NodeSlotLauncherEnv): readonly string[] {
+  const raw = env.TUXPOOL_RUNNER_COMMAND?.trim() ?? "";
+  if (raw === "") return DEFAULT_RUNNER_COMMAND;
+  const parts = raw.split(/\s+/).filter((part) => part !== "");
+  return parts.length === 0 ? DEFAULT_RUNNER_COMMAND : parts;
+}
+
 /** Runner HostConfig from env over the launcher's capability and tun defaults. */
 function runnerHostConfigFromEnv(env: NodeSlotLauncherEnv): DockerHostConfig {
   const networkRaw = env.TUXPOOL_RUNNER_NETWORK_MODE?.trim();
@@ -275,7 +286,7 @@ export function createNodeSlotLauncher(
     >
   > = {
     env: runnerEnv,
-    command: options.command ?? DEFAULT_RUNNER_COMMAND,
+    command: options.command ?? runnerCommandFromEnv(env),
     hostConfig,
     ...(options.runIdFactory === undefined ? {} : { runIdFactory: options.runIdFactory }),
   };

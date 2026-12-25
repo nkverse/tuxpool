@@ -34,6 +34,7 @@
     "verify:worker": "node --import tsx scripts/verify-worker.mts",
     "verify:server": "node --import tsx scripts/verify-server.mts",
     "verify:restart": "node --import tsx scripts/verify-restart.mts",
+    "verify:local-runner": "node --import tsx scripts/verify-local-runner.mts",
     "issue:new": "node --import tsx scripts/issue-new.mts",
     "prepare": "git config core.hooksPath .githooks",
     "preflight": "node --import tsx scripts/preflight.mts",

@@ -49,6 +49,9 @@ npm test                                      # protocol + tree tests
 npm run lint                                 # typecheck, test-config typecheck, knip
 npm test                                     # protocol + tree tests
 npm run check:issues                         # validate .scratch ticket status lines
+npm run verify:server                        # Node server HTTP/WebSocket parity check
+npm run verify:restart                       # Node server restart durability check
+npm run verify:local-runner                  # local Docker Runner image and Slot end-to-end proof
 npm run e2e:browser                          # real browser cockpit scenario
 npm run deploy                               # preflight, build, Astryx doctor, immediate wrangler update
 npm run prod:check                           # read-only post-deploy schema and shape check
@@ -117,6 +120,29 @@ docker build -f docker/runner.Dockerfile -t tuxpool-runner:latest .
 See [`docker/README.md`](docker/README.md) for run commands, environment
 variables, relay SSH key handling, Runner capabilities and host networking
 notes.
+
+`npm run verify:local-runner` is the documented local Docker integration proof.
+It builds the Runner image, starts the Node server on a free loopback port and
+temporary SQLite data folder, launches a local Runner container for `slot-0`
+through the local Docker launcher, and asserts the container labels and
+capabilities, entrypoint relay key handling, HTTP and WebSocket Pool connection,
+Runner report in the Snapshot, relay configuration, stop and drain cleanup,
+orphan reap after a server restart and a named failed start for a missing
+image. It spends no Tuxler changes, does not contact the production Gateway
+relay, and removes every container, process, data folder and image it creates.
+Actual outbound SSH tunnel setup, route registration and a live cpaa Lease
+remain the cutover proof in ticket 10.
+
+Compose and systemd notes for ticket 09: mount `/var/run/docker.sock` into the
+server container and point `TUXPOOL_RUNNER_IMAGE` at the locally built Runner
+tag. The default Runner host networking expects the server to listen on host
+loopback (`--network host` or a published loopback port) so
+`TUXPOOL_POOL_URL=http://127.0.0.1:8787` and the Gateway loopback work. Require
+`/dev/net/tun` on the host, supply the `TUXPOOL_RELAY_*` settings and mode-600
+relay key through the gitignored env file or mounted key file, and add
+`TUXPOOL_RUNNER_SECURITY_OPT=apparmor=unconfined` only on hosts whose AppArmor
+profile denies `ip netns add`. Run `npm run verify:local-runner` on the target
+host before starting the stack.
 
 ## Runner model
 
