@@ -4,12 +4,21 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 ## Acceptance criteria
 
-- [ ] A batched proxy-verdicts request applies all verdicts with one Pool mutation, one state persist and one Snapshot broadcast, and the existing single-verdict request still works.
-- [ ] Runner tests with a fake Pool client show verdicts accumulate into bounded batches and a pass stops at the configured candidate cap.
-- [ ] Runner tests show rotation moves the free-feed candidate window between passes while qualification decisions stay unchanged.
-- [ ] Pool proxy-memory candidates still run first and the existing candidate concurrency bound is unchanged.
-- [ ] `npm test`, `npm run lint` and `npm run check:issues` pass.
+- [x] A batched proxy-verdicts request applies all verdicts with one Pool mutation, one state persist and one Snapshot broadcast, and the existing single-verdict request still works.
+- [x] Runner tests with a fake Pool client show verdicts accumulate into bounded batches and a pass stops at the configured candidate cap.
+- [x] Runner tests show rotation moves the free-feed candidate window between passes while qualification decisions stay unchanged.
+- [x] Pool proxy-memory candidates still run first and the existing candidate concurrency bound is unchanged.
+- [x] `npm test`, `npm run lint` and `npm run check:issues` pass.
+
+## Comments
+
+- 2026-12-25: Resolved on branch `self-hosted-pool/08-exit-fill-batching` at commit `c37b800ae70ecd6dc1f4a2bb48e5ef257144d8c8`.
+- The Pool accepts `{verdicts:[...]}` and a top-level verdict array as one batch. `handleProxyVerdicts` applies the whole batch with one persist and one Snapshot broadcast; the single-verdict request is unchanged. New tests prove both batch forms and single requests each produce one persist and one broadcast.
+- Runner exit-fill accumulates verdicts into bounded batches (`TUXPOOL_EXIT_FILL_VERDICT_BATCH_SIZE`, default 50) and flushes the remainder at pass end, time-box and abort. Feed fallback probes a capped rotating window over the ranked usable feed (`TUXPOOL_EXIT_FILL_FEED_CAP`, default 500); the rotation cursor lives on the Runner's exit-fill state and advances across passes. Pool proxy-memory candidates still run before feeds, concurrency stays at 8 by default, and qualification criteria are unchanged.
+- `npm test`: pass (1365 tests, 0 fail).
+- `npm run lint`: pass (typecheck, worker typecheck, web typecheck, test typecheck, knip, canonical check).
+- `npm run check:issues`: pass.
