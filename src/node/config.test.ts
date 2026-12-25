@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { defaultPoolConfig } from "../pool/config.ts";
+import { readNodeSlotLauncherEnv } from "../runtime/docker-node.ts";
 import { createStaticAssetServer } from "./assets.ts";
 import {
   DEFAULT_ASSETS_DIR,
@@ -80,9 +81,19 @@ test("env overrides the bind host, port, data folder and Pool settings", () => {
   assert.equal(config.launcherEnv.TUXPOOL_RELAY_HOST, "relay.example");
   assert.equal(config.launcherEnv.TUXPOOL_RUNNER_IMAGE, "tuxpool-runner:test");
   assert.equal(
-    config.launcherEnv.TUXPOOL_RUNNER_COMMAND,
-    "node --import tsx scripts/runner-probe.mts",
+    "TUXPOOL_RUNNER_COMMAND" in config.launcherEnv,
+    false,
+    "the runner command override env seam is gone",
   );
+});
+
+test("the Node launcher env manifest drops the removed runner command override", () => {
+  const launcherEnv = readNodeSlotLauncherEnv({
+    TUXPOOL_RUNNER_COMMAND: "node --import tsx scripts/runner-probe.mts",
+    TUXPOOL_RUNNER_IMAGE: "tuxpool-runner:test",
+  });
+  assert.equal("TUXPOOL_RUNNER_COMMAND" in launcherEnv, false);
+  assert.equal(launcherEnv.TUXPOOL_RUNNER_IMAGE, "tuxpool-runner:test");
 });
 
 test("an invalid bind port is refused by name", () => {

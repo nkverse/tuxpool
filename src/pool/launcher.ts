@@ -55,8 +55,6 @@ export interface SlotLauncherSelectionOptions {
   dockerClient?: DockerClient | null;
   /** Base container env passed on every local start. */
   dockerEnv?: Record<string, string>;
-  /** Runner command prefix for local containers. */
-  dockerCommand?: readonly string[];
   /** HostConfig overrides merged over the Runner defaults. */
   dockerHostConfig?: DockerHostConfig;
   /** Override the local run id generator in tests. */
@@ -69,10 +67,44 @@ class GitHubSlotLauncher implements SlotLauncher {
 
   constructor(private readonly env: SlotLauncherEnv) {}
 
-  isConfigured(): boolean {
+  /** Resolve the configured GitHub target once for every operation. */
+  private githubConfig(): {
+    token: string;
+    repo: string;
+    workflow: string;
+    apiBase: string;
+  } | null {
     const token = this.env.GITHUB_DISPATCH_TOKEN;
     const repo = this.env.GITHUB_REPO;
-    return token !== undefined && token !== "" && repo !== undefined && repo !== "";
+    if (token === undefined || token === "" || repo === undefined || repo === "") return null;
+    return {
+      token,
+      repo,
+      workflow: this.env.SLOT_WORKFLOW ?? "slot.yml",
+      apiBase: (this.env.GITHUB_API_BASE ?? "https://api.github.com").replace(/\/+$/, ""),
+    };
+  }
+
+  /** GitHub API headers shared by dispatch, run evidence and cancel. */
+  private githubHeaders(token: string, json = false): Record<string, string> {
+    return {
+      authorization: `Bearer ${token}`,
+      accept: "application/vnd.github+json",
+      "x-github-api-version": "2022-11-28",
+      "user-agent": "tuxpool-edge",
+      ...(json ? { "content-type": "application/json" } : {}),
+    };
+  }
+
+  private workflowUrl(
+    config: { repo: string; workflow: string; apiBase: string },
+    suffix: string,
+  ): string {
+    return `${config.apiBase}/repos/${config.repo}/actions/workflows/${config.workflow}${suffix}`;
+  }
+
+  isConfigured(): boolean {
+    return this.githubConfig() !== null;
   }
 
   unconfiguredReason(): string {
@@ -80,26 +112,14 @@ class GitHubSlotLauncher implements SlotLauncher {
   }
 
   async start(request: SlotLaunchRequest): Promise<SlotLaunchResult> {
-    if (!this.isConfigured()) throw new SlotLauncherError(this.unconfiguredReason());
-    const token = this.env.GITHUB_DISPATCH_TOKEN as string;
-    const repo = this.env.GITHUB_REPO as string;
-    const workflow = this.env.SLOT_WORKFLOW ?? "slot.yml";
-    const apiBase = (this.env.GITHUB_API_BASE ?? "https://api.github.com").replace(/\/+$/, "");
+    const config = this.githubConfig();
+    if (config === null) throw new SlotLauncherError(this.unconfiguredReason());
     try {
-      const response = await this.githubFetch(
-        `${apiBase}/repos/${repo}/actions/workflows/${workflow}/dispatches`,
-        {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${token}`,
-            accept: "application/vnd.github+json",
-            "x-github-api-version": "2022-11-28",
-            "content-type": "application/json",
-            "user-agent": "tuxpool-edge",
-          },
-          body: JSON.stringify({ ref: this.env.GITHUB_REF ?? "main", inputs: request.inputs }),
-        },
-      );
+      const response = await this.githubFetch(this.workflowUrl(config, "/dispatches"), {
+        method: "POST",
+        headers: this.githubHeaders(config.token, true),
+        body: JSON.stringify({ ref: this.env.GITHUB_REF ?? "main", inputs: request.inputs }),
+      });
       if (!response.ok) {
         throw new SlotLauncherError(
           describeDispatchFailure(response.status, await readDispatchDetail(response)),
@@ -122,24 +142,13 @@ class GitHubSlotLauncher implements SlotLauncher {
    * `null` is no evidence: the awaiting deadline decides on its own.
    */
   async readRunEvidence(slots: readonly string[]): Promise<ReadonlySet<string> | null> {
-    if (!this.isConfigured()) return null;
-    const token = this.env.GITHUB_DISPATCH_TOKEN as string;
-    const repo = this.env.GITHUB_REPO as string;
-    const workflow = this.env.SLOT_WORKFLOW ?? "slot.yml";
-    const apiBase = (this.env.GITHUB_API_BASE ?? "https://api.github.com").replace(/\/+$/, "");
+    const config = this.githubConfig();
+    if (config === null) return null;
     try {
-      const response = await this.githubFetch(
-        `${apiBase}/repos/${repo}/actions/workflows/${workflow}/runs?per_page=100`,
-        {
-          method: "GET",
-          headers: {
-            authorization: `Bearer ${token}`,
-            accept: "application/vnd.github+json",
-            "x-github-api-version": "2022-11-28",
-            "user-agent": "tuxpool-edge",
-          },
-        },
-      );
+      const response = await this.githubFetch(this.workflowUrl(config, "/runs?per_page=100"), {
+        method: "GET",
+        headers: this.githubHeaders(config.token),
+      });
       if (!response.ok) return null;
       const parsed = (await response.json()) as { workflow_runs?: unknown };
       if (!Array.isArray(parsed.workflow_runs)) return null;
@@ -167,22 +176,14 @@ class GitHubSlotLauncher implements SlotLauncher {
    * logged without credentials and never blocks removal.
    */
   async cancel(request: SlotCancelRequest): Promise<void> {
-    const token = this.env.GITHUB_DISPATCH_TOKEN;
-    const repo = this.env.GITHUB_REPO;
-    if (token === undefined || token === "" || repo === undefined || repo === "") return;
+    const config = this.githubConfig();
+    if (config === null) return;
     const { slot, runId } = request;
-    const workflow = this.env.SLOT_WORKFLOW ?? "slot.yml";
-    const apiBase = (this.env.GITHUB_API_BASE ?? "https://api.github.com").replace(/\/+$/, "");
-    const headers = {
-      authorization: `Bearer ${token}`,
-      accept: "application/vnd.github+json",
-      "x-github-api-version": "2022-11-28",
-      "user-agent": "tuxpool-edge",
-    };
+    const headers = this.githubHeaders(config.token);
     const cancel = async (id: string): Promise<void> => {
       try {
         const response = await this.githubFetch(
-          `${apiBase}/repos/${repo}/actions/runs/${encodeURIComponent(id)}/cancel`,
+          `${config.apiBase}/repos/${config.repo}/actions/runs/${encodeURIComponent(id)}/cancel`,
           { method: "POST", headers },
         );
         if (!response.ok) {
@@ -204,10 +205,10 @@ class GitHubSlotLauncher implements SlotLauncher {
     }
 
     try {
-      const response = await this.githubFetch(
-        `${apiBase}/repos/${repo}/actions/workflows/${workflow}/runs?per_page=100`,
-        { method: "GET", headers },
-      );
+      const response = await this.githubFetch(this.workflowUrl(config, "/runs?per_page=100"), {
+        method: "GET",
+        headers,
+      });
       if (!response.ok) {
         console.error(`slot-cancel-failed slot=${slot}: run lookup HTTP ${response.status}`);
         return;
@@ -308,13 +309,9 @@ export function selectSlotLauncher(
       serverId,
       poolId,
       env: options.dockerEnv ?? {},
-      command: options.dockerCommand ?? DEFAULT_RUNNER_COMMAND,
-      ...(options.dockerHostConfig === undefined
-        ? {}
-        : { hostConfig: options.dockerHostConfig }),
-      ...(options.dockerRunIdFactory === undefined
-        ? {}
-        : { runIdFactory: options.dockerRunIdFactory }),
+      command: DEFAULT_RUNNER_COMMAND,
+      hostConfig: options.dockerHostConfig,
+      runIdFactory: options.dockerRunIdFactory,
     });
   }
   return new UnconfiguredSlotLauncher(name);

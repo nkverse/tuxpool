@@ -598,9 +598,18 @@ test("slot removal cancels through the launcher and never blocks on a cancel fai
       false,
       "raw launcher error detail never reaches the log",
     );
-    assert.equal(
-      setup.pool.snapshot().slots.some((entry) => entry.slot === "slot-a"),
-      false,
+    const snapshot = setup.pool.snapshot();
+    assert.equal(snapshot.slots.some((entry) => entry.slot === "slot-a"), false);
+    const failedCleanup = snapshot.commands.find(
+      (entry) =>
+        entry.slot === "slot-a" &&
+        entry.action === "stop" &&
+        entry.status === "failed" &&
+        entry.result === "slot launcher failed (cancel failed dispatch-token)",
+    );
+    assert.ok(
+      failedCleanup !== undefined,
+      "a failed removal cleanup is a named failed Command in the Snapshot",
     );
   } finally {
     console.error = originalError;

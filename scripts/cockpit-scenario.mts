@@ -42,7 +42,6 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import type { ChildProcess } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import http from "node:http";
@@ -53,6 +52,14 @@ import { fileURLToPath } from "node:url";
 import { inflateSync } from "node:zlib";
 
 import { exitIdentity } from "../src/pool/protocol.ts";
+import {
+  delay,
+  freePort,
+  requestJson,
+  startNodeServerProcess,
+  tail as rawTail,
+  type RunningServer,
+} from "./lib/node-server-harness.mts";
 
 /* --- step selection ---------------------------------------------------- */
 
@@ -318,9 +325,7 @@ const consumerToken = production
 /* --- run state ----------------------------------------------------------- */
 
 let browserOpened = false;
-let nodeServer: ChildProcess | null = null;
-let nodeServerExit: { code: number | null; signal: string | null } | null = null;
-let nodeServerLog = "";
+let nodeServer: RunningServer | null = null;
 let stubDispatches = 0;
 let runner: WebSocket | null = null;
 let autoRunner: WebSocket | null = null;
@@ -335,16 +340,12 @@ const cleanups: { label: string; run: () => Promise<void> }[] = [];
 
 /* --- small utilities ----------------------------------------------------- */
 
-const delay = (ms: number): Promise<void> =>
-  new Promise(resolve => setTimeout(resolve, ms));
-
 function redact(value: string): string {
   return token === "" ? value : value.split(token).join("[redacted]");
 }
 
 function tail(value: string, max = 4_000): string {
-  const text = redact(value).trim();
-  return text.length <= max ? text : `…${text.slice(-max)}`;
+  return rawTail(redact(value), max);
 }
 
 function stamp(label: string, startedAt: number): void {
@@ -362,45 +363,11 @@ function run(command: string, args: string[]): Promise<void> {
   });
 }
 
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      if (address === null || typeof address === "string") {
-        server.close(() => reject(new Error("could not allocate a port")));
-        return;
-      }
-      const port = address.port;
-      server.close(error => (error ? reject(error) : resolve(port)));
-    });
-  });
-}
-
 async function portIsFree(port: number): Promise<boolean> {
   return new Promise(resolve => {
     const server = net.createServer();
     server.once("error", () => resolve(false));
     server.listen(port, "127.0.0.1", () => server.close(() => resolve(true)));
-  });
-}
-
-function waitForExit(child: ChildProcess, ms: number): Promise<boolean> {
-  return new Promise(resolve => {
-    if (child.exitCode !== null || child.signalCode !== null) {
-      resolve(true);
-      return;
-    }
-    const onExit = (): void => {
-      clearTimeout(timer);
-      resolve(true);
-    };
-    const timer = setTimeout(() => {
-      child.removeListener("exit", onExit);
-      resolve(false);
-    }, ms);
-    child.once("exit", onExit);
   });
 }
 
@@ -602,21 +569,7 @@ async function api<T>(
   body?: unknown,
   method = body === undefined ? "GET" : "POST",
 ): Promise<T> {
-  const response = await fetch(`${base}${route}`, {
-    method,
-    headers: {
-      authorization: `Bearer ${token}`,
-      ...(body === undefined ? {} : { "content-type": "application/json" }),
-    },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  });
-  const text = await response.text();
-  assert.equal(
-    response.status,
-    200,
-    `${route} returned ${response.status}: ${tail(text, 300)}`,
-  );
-  return (text === "" ? null : JSON.parse(text)) as T;
+  return requestJson<T>(base, route, { token, body, method });
 }
 
 /* --- local server, stub and seed ----------------------------------------- */
@@ -654,19 +607,14 @@ async function startStub(): Promise<string> {
 }
 
 async function startNodeServer(stubBase: string): Promise<void> {
-  const port = await freePort();
-
-  base = `http://127.0.0.1:${port}`;
-  serverPorts = [port];
-
-  const child = spawn(process.execPath, ["--import", "tsx", serverEntry], {
-    cwd: root,
-    stdio: ["ignore", "pipe", "pipe"],
+  const running = await startNodeServerProcess({
+    root,
+    serverEntry,
+    dataDir: dataDir ?? "",
+    label: "Node server",
+    healthTimeoutMs: 90_000,
+    healthIntervalMs: 250,
     env: {
-      ...process.env,
-      TUXPOOL_BIND_HOST: "127.0.0.1",
-      TUXPOOL_BIND_PORT: String(port),
-      TUXPOOL_DATA_DIR: dataDir ?? "",
       POOL_TOKEN: token,
       LEASE_SECRET: leaseSecret,
       TICKET_SECRET: ticketSecret,
@@ -676,45 +624,21 @@ async function startNodeServer(stubBase: string): Promise<void> {
       GITHUB_API_BASE: stubBase,
       TUXPOOL_SLOT_LAUNCHER: "github",
     },
+    onSpawn: (started) => {
+      nodeServer = started;
+      cleanups.push({ label: "Node server", run: stopNodeServer });
+    },
   });
-  nodeServer = child;
-  nodeServerLog = "";
-  child.stdout?.on("data", chunk => (nodeServerLog += String(chunk)));
-  child.stderr?.on("data", chunk => (nodeServerLog += String(chunk)));
-  child.on("exit", (code, signal) => (nodeServerExit = { code, signal }));
-  child.on("error", error => (nodeServerLog += `\n${error.message}`));
-
-  cleanups.push({ label: "Node server", run: stopNodeServer });
-
-  const deadline = Date.now() + 90_000;
-  while (Date.now() < deadline) {
-    if (nodeServerExit !== null) {
-      throw new Error(
-        `Node server exited (${nodeServerExit.code ?? nodeServerExit.signal})\n${tail(nodeServerLog)}`,
-      );
-    }
-    try {
-      const response = await fetch(`${base}/health`, {
-        signal: AbortSignal.timeout(1_500),
-      });
-      const health = (await response.json()) as { ok?: unknown };
-      if (response.ok && health.ok === true) return;
-    } catch {
-      // Not up yet.
-    }
-    await delay(250);
-  }
-  throw new Error(`Node server did not become healthy at ${base}\n${tail(nodeServerLog)}`);
+  nodeServer = running;
+  base = running.base;
+  serverPorts = [running.port];
 }
 
 async function stopNodeServer(): Promise<void> {
-  if (nodeServer === null || nodeServer.exitCode !== null) return;
-  nodeServer.kill("SIGINT");
-  if (await waitForExit(nodeServer, 20_000)) return;
-  nodeServer.kill("SIGTERM");
-  if (await waitForExit(nodeServer, 5_000)) return;
-  nodeServer.kill("SIGKILL");
-  await waitForExit(nodeServer, 5_000);
+  const running = nodeServer;
+  nodeServer = null;
+  if (running === null) return;
+  await running.stop();
 }
 
 interface SeedSnapshot {
@@ -3868,8 +3792,9 @@ main()
       const consoleLog = await ab(["console"]).catch(() => "(unavailable)");
       console.error(`browser console:\n${tail(consoleLog, 2_000)}`);
     }
-    if (nodeServerLog.trim() !== "") {
-      console.error(`\nNode server log tail:\n${tail(nodeServerLog)}`);
+    const serverLog = nodeServer?.log() ?? "";
+    if (serverLog.trim() !== "") {
+      console.error(`\nNode server log tail:\n${tail(serverLog)}`);
     }
     await cleanupBrowser().catch(() => {});
     const problems = await cleanupAll();

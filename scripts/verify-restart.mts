@@ -12,11 +12,8 @@
  * immediately before the server became healthy.
  */
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import type { ChildProcess } from "node:child_process";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,6 +21,14 @@ import { fileURLToPath } from "node:url";
 import { RECONCILE_MS } from "../src/pool/core.ts";
 import { deliveryDeadlineMs } from "../packages/protocol/src/deadlines.ts";
 import type { PoolSnapshot } from "../src/pool/protocol.ts";
+import {
+  delay,
+  freePort,
+  requestJson,
+  startNodeServerProcess,
+  tail,
+  type RunningServer,
+} from "./lib/node-server-harness.mts";
 
 /* --- configuration ------------------------------------------------------- */
 
@@ -34,7 +39,6 @@ const leaseSecret = "dev-lease-secret";
 const ticketSecret = "dev-ticket-secret";
 const consumerToken = "dev-consumer-token";
 const healthTimeoutMs = 30_000;
-const logLimit = 200_000;
 
 /* --- run state ----------------------------------------------------------- */
 
@@ -43,56 +47,6 @@ const dataDirs: string[] = [];
 let shuttingDown = false;
 let cleanedUp = false;
 
-interface RunningServer {
-  child: ChildProcess;
-  base: string;
-  log(): string;
-  stop(): Promise<void>;
-}
-
-/* --- small utilities ----------------------------------------------------- */
-
-const delay = (ms: number): Promise<void> =>
-  new Promise(resolve => setTimeout(resolve, ms));
-
-function tail(value: string, max = 4_000): string {
-  const text = value.trim();
-  return text.length <= max ? text : `…${text.slice(-max)}`;
-}
-
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const probe = net.createServer();
-    probe.once("error", reject);
-    probe.listen(0, "127.0.0.1", () => {
-      const address = probe.address();
-      if (address === null || typeof address === "string") {
-        probe.close(() => reject(new Error("could not allocate a port")));
-        return;
-      }
-      const port = address.port;
-      probe.close(error => (error ? reject(error) : resolve(port)));
-    });
-  });
-}
-
-function waitForExit(child: ChildProcess, ms: number): Promise<boolean> {
-  return new Promise(resolve => {
-    if (child.exitCode !== null || child.signalCode !== null) {
-      resolve(true);
-      return;
-    }
-    const onExit = (): void => {
-      clearTimeout(timer);
-      resolve(true);
-    };
-    const timer = setTimeout(() => {
-      child.removeListener("exit", onExit);
-      resolve(false);
-    }, ms);
-    child.once("exit", onExit);
-  });
-}
 
 /* --- SQLite alarm inspection --------------------------------------------- */
 
@@ -129,79 +83,25 @@ async function startServer(
   label: string,
   extraEnv: Record<string, string> = {},
 ): Promise<RunningServer> {
-  const port = await freePort();
-  const base = `http://127.0.0.1:${port}`;
-  let log = "";
-  const append = (chunk: unknown): void => {
-    log += String(chunk);
-    if (log.length > logLimit) log = log.slice(-logLimit);
-  };
-  const child = spawn(process.execPath, ["--import", "tsx", serverEntry], {
-    cwd: root,
-    stdio: ["ignore", "pipe", "pipe"],
+  return startNodeServerProcess({
+    root,
+    serverEntry,
+    dataDir,
+    label,
+    healthTimeoutMs,
     env: {
-      ...process.env,
-      TUXPOOL_BIND_HOST: "127.0.0.1",
-      TUXPOOL_BIND_PORT: String(port),
-      TUXPOOL_DATA_DIR: dataDir,
       POOL_TOKEN: token,
       LEASE_SECRET: leaseSecret,
       TICKET_SECRET: ticketSecret,
       CONSUMER_TOKEN: consumerToken,
       GITHUB_REPO: "nkverse/tuxpool",
+      TUXPOOL_SLOT_LAUNCHER: "github",
       ...extraEnv,
     },
+    onSpawn: (running) => {
+      server = running;
+    },
   });
-  child.stdout?.on("data", append);
-  child.stderr?.on("data", append);
-  const spawnErrors: Error[] = [];
-  child.on("error", error => {
-    spawnErrors.push(error);
-    append(`\n${error.message}`);
-  });
-
-  const stop = async (): Promise<void> => {
-    if (child.exitCode !== null || child.signalCode !== null) return;
-    child.kill("SIGINT");
-    if (await waitForExit(child, 20_000)) return;
-    child.kill("SIGTERM");
-    if (await waitForExit(child, 5_000)) return;
-    child.kill("SIGKILL");
-    await waitForExit(child, 5_000);
-  };
-
-  const running: RunningServer = {
-    child,
-    base,
-    log: () => log,
-    stop,
-  };
-  server = running;
-
-  const deadline = Date.now() + healthTimeoutMs;
-  while (Date.now() < deadline) {
-    const spawnFailure = spawnErrors[0];
-    if (spawnFailure !== undefined) {
-      throw new Error(`${label} could not start Node server: ${spawnFailure.message}`);
-    }
-    if (child.exitCode !== null || child.signalCode !== null) {
-      throw new Error(
-        `${label} Node server exited (${child.exitCode ?? child.signalCode}) before becoming healthy\n${tail(log)}`,
-      );
-    }
-    try {
-      const response = await fetch(`${base}/health`, {
-        signal: AbortSignal.timeout(1_500),
-      });
-      const health = (await response.json()) as { ok?: unknown };
-      if (response.ok && health.ok === true) return running;
-    } catch {
-      // Not up yet.
-    }
-    await delay(150);
-  }
-  await stop();
-  throw new Error(`${label} Node server did not become healthy at ${base}\n${tail(log)}`);
 }
 
 /* --- HTTP helpers -------------------------------------------------------- */
@@ -213,21 +113,7 @@ async function request<T>(
   method = body === undefined ? "GET" : "POST",
   expected: number | number[] = 200,
 ): Promise<T> {
-  const response = await fetch(`${base}${route}`, {
-    method,
-    headers: {
-      authorization: `Bearer ${token}`,
-      ...(body === undefined ? {} : { "content-type": "application/json" }),
-    },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  });
-  const text = await response.text();
-  const allowed = Array.isArray(expected) ? expected : [expected];
-  assert.ok(
-    allowed.includes(response.status),
-    `${route} returned ${response.status}, expected ${allowed.join(" or ")}: ${tail(text, 300)}`,
-  );
-  return (text === "" ? null : JSON.parse(text)) as T;
+  return requestJson<T>(base, route, { token, body, method, expected });
 }
 
 async function snapshotOf(base: string): Promise<PoolSnapshot> {

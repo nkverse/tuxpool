@@ -6,16 +6,33 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-const entrypoint = path.resolve(
+const dockerDir = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
-  "../../docker/runner-entrypoint.sh",
+  "../../docker",
 );
+const entrypoint = path.join(dockerDir, "runner-entrypoint.sh");
+const runnerDockerfile = path.join(dockerDir, "runner.Dockerfile");
+
+test("the production Runner image keeps the production command and omits the probe", () => {
+  const dockerfile = readFileSync(runnerDockerfile, "utf8");
+  assert.doesNotMatch(
+    dockerfile,
+    /runner-probe/,
+    "the probe stays out of the production Runner image",
+  );
+  assert.match(
+    dockerfile,
+    /^CMD \["node", "--import", "tsx", "scripts\/runner\.mts"\]$/m,
+    "the production default command is the runner entry point",
+  );
+});
 
 test("runner entrypoint writes an env relay key to a mode-600 file without logging it", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "tuxpool-runner-entry-"));

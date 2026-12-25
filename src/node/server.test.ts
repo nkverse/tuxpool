@@ -14,52 +14,8 @@ import test from "node:test";
 import type { PoolSnapshot } from "../pool/protocol.ts";
 import { readNodeServerConfig } from "./config.ts";
 import { startNodeServer } from "./server.ts";
-import type {
-  DockerClient,
-  DockerContainer,
-  DockerContainerCreateSpec,
-  DockerContainerFilter,
-  DockerContainerInspect,
-  DockerContainerSummary,
-} from "../runtime/docker-types.ts";
-
-class FakeDockerClient implements DockerClient {
-  readonly createSpecs: DockerContainerCreateSpec[] = [];
-  createError: Error | null = null;
-  private containers = new Map<string, string>();
-  private nextId = 1;
-
-  async createContainer(spec: DockerContainerCreateSpec): Promise<DockerContainer> {
-    this.createSpecs.push(spec);
-    if (this.createError !== null) throw this.createError;
-    const id = `container-${this.nextId++}`;
-    this.containers.set(id, "created");
-    return { id };
-  }
-
-  async inspectContainer(id: string): Promise<DockerContainerInspect | null> {
-    const state = this.containers.get(id);
-    if (state === undefined) return null;
-    return { id, labels: {}, state, running: state === "running" };
-  }
-
-  async startContainer(id: string): Promise<void> {
-    if (!this.containers.has(id)) throw new Error(`No such container: ${id}`);
-    this.containers.set(id, "running");
-  }
-
-  async removeContainer(id: string): Promise<void> {
-    this.containers.delete(id);
-  }
-
-  async listContainers(_filter?: DockerContainerFilter): Promise<DockerContainerSummary[]> {
-    return [...this.containers.entries()].map(([id, state]) => ({
-      id,
-      labels: {},
-      state,
-    }));
-  }
-}
+import { FakeDockerClient } from "../test/fake-docker-client.ts";
+import type { DockerContainerCreateSpec } from "../runtime/docker-types.ts";
 
 const BASE_ENV = {
   TUXPOOL_BIND_HOST: "127.0.0.1",

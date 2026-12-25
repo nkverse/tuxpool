@@ -145,6 +145,27 @@ export interface ExitFillFeedWindowState {
   offset: number;
 }
 
+/**
+ * Deterministic initial feed-window offset from a Runner process's persistent
+ * identity. New Runner processes for the same Slot do not all start at the
+ * ranked feed head; an absent run id keeps the historical head start for tests
+ * and ad-hoc local runs.
+ */
+export function initialExitFillFeedWindowOffset(
+  slot: string,
+  runId: string | null | undefined,
+): number {
+  const identity = runId?.trim() ?? "";
+  if (identity === "") return 0;
+  const text = `${slot.trim()}\u0000${identity}`;
+  let hash = 2166136261;
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
 export interface ExitFillPassOptions {
   client: ExitFillCandidateClient;
   egressProxyKey: string | null;

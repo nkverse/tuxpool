@@ -29,14 +29,15 @@ is an actor; if every value is legal, it is a field.**
 
 ## 1. Server state: authoritative
 
-All of it is one document under storage key `"pool"` (`src/pool/core.ts`, read by `load` and
-written by `persist`), rewritten whole on every persist. One instance named `pool` is owned by
-the self-hosted Node server (`src/node/server.ts`). The server persists the document as JSON in
-one SQLite row (`pool_document`, WAL, one atomic transaction per persist) and the alarm time in
-`pool_alarm` in `<TUXPOOL_DATA_DIR>/tuxpool.sqlite`, behind the `PoolDocumentStore` interface
-(`src/node/sqlite-store.ts`). Persistence and socket state stay behind the runtime adapter
-(`src/pool/runtime.ts`), which the Node host (`src/node/pool-host.ts`) and the fake-context
-unit tests bind to the same core.
+All of it is one document read by `load` and written by `persist`, rewritten whole on every
+persist. In the self-hosted Node server it is the JSON value of the `pool_document` row in
+`<TUXPOOL_DATA_DIR>/tuxpool.sqlite` (WAL, one atomic transaction per persist;
+`src/node/sqlite-store.ts`); the fake runtime adapter used by unit tests stores the same
+document under the storage key `"pool"`. One instance named `pool` is owned by the self-hosted
+Node server (`src/node/server.ts`), alongside the alarm time in `pool_alarm` behind the
+`PoolDocumentStore` interface. Persistence and socket state stay behind the runtime adapter
+(`src/pool/runtime.ts`), which the Node host (`src/node/pool-host.ts`) and the fake-runtime unit
+tests bind to the same core.
 
 One single writer serializes every Pool event (`startup`, HTTP `fetch`, WebSocket
 message/close/error and the alarm pass) through the runtime adapter's `runExclusive`
@@ -98,7 +99,7 @@ documents load with defaults for every new field; a legacy Exit record without
 | Exit liveness | `exits[*].live` (computed) | register, heartbeat, prune; derived on read | `live` is computed from dialability, `probeOk` and `probeExpiresAt > now`, never trusted from a writer. A P2P or VPN Gate Exit tolerates one definitive probe failure (kept live by the Runner) and dies on the second; a dead VPN Gate tunnel also retires immediately on tunnel loss, unregisters as dead, cools the node and refills from the next eligible US node. |
 | Exit lifetime memory | `exitLifetimes[source] {sumMs,samples}` and `exitLifetimeRecords[identity] {source,ip,port,bornAt,diedAt}` | birth/death paths in the Pool | Per-source completed lifetime sums plus bounded per-Exit born/died timestamps for Tuxler, P2P and VPN Gate sources, persisted across Cycle boundaries and reloads. Older documents load empty defaults. |
 | Proxy health memory | `proxies[key]` | verdicts, runner outcomes, P2P/VPN Gate Exit birth/death, prune | Credential-free key `protocol:host:port` for dialable proxies or `vpngate:<HostName>` for VPN Gate node history; credentials stay server-side for authenticated candidate endpoints only. Each record carries `source` (legacy wire feed/verdict attribution, not the Exit source), `exitSource`, and proxy `bornAt`/`diedAt`. VPN Gate records are never served as dialable proxy candidates. |
-| Command log | `commands[]` | `recordCommand`, status updates in `command`, `webSocketMessage`, `alarm` | Last 50 (`MAX_COMMANDS`). `issuedBy` is `"ui"`, `"runner"` or `"alarm"` (the pool's own replacement). Server-side only; `/v1/command` and Slot controls remain, with no cockpit Commands Destination. |
+| Command log | `commands[]` | `recordCommand`, status updates in `command`, `webSocketMessage`, `alarm` | Last 50 (`MAX_COMMANDS`). `issuedBy` is `"ui"`, `"runner"` or `"alarm"` (the pool's own replacement). Server-side only; `/v1/command` and Slot controls remain, with no cockpit Commands Destination. Each stored Command also carries a persisted deferred launcher cleanup field `cleanup: SlotCancelRequest \| null`, created when a connected Runner receives stop or drain, cleared after cleanup runs on ack, failure, deadline or socket close, and loaded as `null` from older documents that lack it. A failed deferred cleanup turns the Command into a named failed Command; a failed Slot-removal cleanup records a separate named failed stop Command while the removal still completes. |
 | Duplicates removed | `duplicatesRemoved` | register | Monotonic counter; never corrected when an evicted exit returns. |
 
 ### 1.4 Leases and the consumer feed
@@ -233,7 +234,7 @@ must make true.
 | Drain | disabled unless connected, reason from server | - | `draining` → `awaiting-supervisor` when the runner leaves (recycle) | command |
 | Rotate | disabled when allowance is 0, reason from server | closes on accept | exit row unchanged until the runner rotates; command status carries the outcome | command |
 | Add slot | per-row save | - | new row `awaiting-supervisor` **with no deadline** (nothing was launched) | none; config does not start a Slot |
-| Remove slot | confirm | - | hard delete from config, Snapshot, exits and leases; launcher cancel requested; late runner refused | stop command if a runner is attached, history retained |
+| Remove slot | confirm | - | hard delete from config, Snapshot, exits and leases; launcher cancel requested; late runner refused | stop command if a runner is attached, named failed stop command if launcher cleanup fails, history retained |
 | Edit defaults | per-row save | - | nothing until the next launcher start | none |
 
 ## 5. Decisions taken

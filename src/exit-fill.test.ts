@@ -17,6 +17,7 @@ import {
   EXIT_FILL_VERDICT_BATCH_SIZE_ENV,
   buildExitFillRecord,
   defaultExitFillEcho,
+  initialExitFillFeedWindowOffset,
   probeP2pExit,
   runExitFillPass,
   type ExitFillCandidateClient,
@@ -489,6 +490,69 @@ test("feed window rotation moves between passes while qualification stays unchan
     third.fake.verdicts.find((verdict) => verdict.host === "192.0.2.100")?.verdict,
     "unbanned",
   );
+});
+
+test("the initial feed window is seeded from the run identity and still rotates", async () => {
+  const feeds: SweepFeed[] = [{ name: "stormsia", url: "https://stormsia.example/list.txt" }];
+  const hosts = Array.from({ length: 6 }, (_, index) => `192.0.2.${120 + index}`);
+  const lines = hosts
+    .map((host, index) => `socks5://${host}:${10_120 + index}`)
+    .join("\n");
+  const firstWindowFor = async (
+    feedWindow: { offset: number },
+  ): Promise<{ probed: string[]; outcome: Awaited<ReturnType<typeof runExitFillPass>> }> => {
+    const fake = candidateClient([]);
+    const probed: string[] = [];
+    const outcome = await runExitFillPass(
+      passInput(fake.client, {
+        feeds,
+        feedFetch: (async () => new Response(lines, { status: 200 })) as typeof fetch,
+        feedWindow,
+        feedCap: 2,
+        concurrency: 2,
+        echo: async (input) => {
+          const host = input.candidate!.proxy.host;
+          probed.push(host);
+          return { kind: "ok", ip: echoIpForCandidate(input.candidate!), country: "US" };
+        },
+      }),
+    );
+    probed.sort();
+    return { probed, outcome };
+  };
+
+  const offsetA = initialExitFillFeedWindowOffset("slot-0", "run-a");
+  const offsetB = initialExitFillFeedWindowOffset("slot-0", "run-b");
+  assert.equal(
+    initialExitFillFeedWindowOffset("slot-0", "run-a"),
+    offsetA,
+    "the same persistent run identity seeds the same offset",
+  );
+  assert.notEqual(offsetA, offsetB, "different run identities seed different offsets");
+  assert.equal(
+    initialExitFillFeedWindowOffset("slot-0", null),
+    0,
+    "an absent run id keeps the head start",
+  );
+
+  const windowA = { offset: offsetA };
+  const windowB = { offset: offsetB };
+  const firstA = await firstWindowFor(windowA);
+  const repeatA = await firstWindowFor({ offset: offsetA });
+  const firstB = await firstWindowFor(windowB);
+  assert.deepEqual(firstA.probed, repeatA.probed, "a repeated run starts at the same window");
+  assert.notDeepEqual(firstA.probed, firstB.probed, "different run ids start at different windows");
+  assert.equal(firstA.outcome.probed, 2);
+  assert.equal(firstB.outcome.probed, 2);
+
+  const rotatedA = await firstWindowFor(windowA);
+  const startA = offsetA % hosts.length;
+  const expectedSecond = [
+    hosts[(startA + 2) % hosts.length],
+    hosts[(startA + 3) % hosts.length],
+  ].sort();
+  assert.deepEqual(rotatedA.probed, expectedSecond, "rotation still advances by the cap");
+  assert.equal(windowA.offset, (startA + 4) % hosts.length, "the cursor advanced from the seed");
 });
 
 test("an exit-fill pass stops starting probes at its time box and settles in-flight probes", async () => {

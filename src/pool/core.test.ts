@@ -1,7 +1,7 @@
 /**
  * The adapter boundary seam: the Pool core runs through a plain in-memory
  * runtime, with no host server context, no runtime globals and no upgrade shim.
- * The full state machine parity suite stays in src/edge/pool-object.test.ts.
+ * The full state machine parity suite stays in src/pool/core-parity.test.ts.
  */
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -9,66 +9,7 @@ import test from "node:test";
 import { defaultPoolConfig, type PoolConfig } from "./config.ts";
 import { PoolCore } from "./core.ts";
 import { RECONCILE_MS } from "./core.ts";
-import type { PoolRuntimeAdapter, PoolSocket } from "./runtime.ts";
-
-interface FakeSocket extends PoolSocket {
-  attachment: unknown;
-  sent: string[];
-}
-
-function fakeSocket(): FakeSocket {
-  return {
-    attachment: null,
-    sent: [],
-    send(data: string) {
-      this.sent.push(data);
-    },
-    deserializeAttachment() {
-      return this.attachment;
-    },
-    serializeAttachment(value: unknown) {
-      this.attachment = value;
-    },
-  };
-}
-
-function fakeRuntime(initial: unknown) {
-  let stored: unknown = initial;
-  let alarm: number | null = null;
-  const puts: unknown[] = [];
-  const alarms: number[] = [];
-  const sockets: FakeSocket[] = [];
-  const runtime: PoolRuntimeAdapter = {
-    storage: {
-      getPool: async () => stored,
-      putPool: async (value) => {
-        stored = value;
-        puts.push(value);
-      },
-      getAlarm: async () => alarm,
-      setAlarm: async (at) => {
-        alarm = at;
-        alarms.push(at);
-      },
-    },
-    runExclusive: async (fn) => await fn(),
-    acceptWebSocket: (socket) => {
-      sockets.push(socket as FakeSocket);
-    },
-    getWebSockets: () => sockets,
-    createWebSocketPair: () => {
-      const client = fakeSocket();
-      const server = fakeSocket();
-      return { client, server };
-    },
-    webSocketResponse: () =>
-      new Response(null, {
-        status: 200,
-        headers: { "x-test-upgrade": "accepted" },
-      }),
-  };
-  return { runtime, puts, alarms, state: () => stored, sockets };
-}
+import { fakeRuntime, type FakeSocket } from "../test/fake-pool-runtime.ts";
 
 test("the core loads, persists and arms its alarm through the runtime adapter", async () => {
   const fake = fakeRuntime(undefined);
@@ -80,10 +21,10 @@ test("the core loads, persists and arms its alarm through the runtime adapter", 
 
   await pool.ready();
 
-  assert.equal(fake.puts.length, 1, "constructor load persists the state once");
+  assert.equal(fake.puts(), 1, "constructor load persists the state once");
   assert.equal((fake.state() as { version?: number }).version, 2);
-  assert.equal(fake.alarms.length, 1);
-  const armed = fake.alarms[0] ?? 0;
+  assert.equal(fake.alarms().length, 1);
+  const armed = fake.alarms()[0] ?? 0;
   assert.ok(armed > Date.now() && armed <= Date.now() + RECONCILE_MS, "reconcile alarm armed");
 
   const config: PoolConfig = {
@@ -100,11 +41,14 @@ test("the core loads, persists and arms its alarm through the runtime adapter", 
   );
   assert.equal(response.status, 200);
   assert.deepEqual(pool.config().slots, ["slot-0"]);
-  assert.ok(fake.puts.length > 1, "the config mutation persists through the adapter");
+  assert.ok(fake.puts() > 1, "the config mutation persists through the adapter");
 });
 
 test("the core upgrades, sends and receives WebSocket traffic through the adapter", async () => {
-  const fake = fakeRuntime(undefined);
+  const fake = fakeRuntime(undefined, [], {
+    trackAcceptedSockets: true,
+    testUpgradeResponse: true,
+  });
   const pool = new PoolCore(fake.runtime, {
     POOL_TOKEN: "test-token",
     LEASE_SECRET: "test-lease-secret",
@@ -129,6 +73,6 @@ test("the core upgrades, sends and receives WebSocket traffic through the adapte
   assert.equal(pong.type, "pong");
 
   await pool.alarm();
-  assert.ok(fake.alarms.length >= 2, "an alarm pass re-arms through the adapter");
-  assert.ok(fake.alarms.some((at) => at > Date.now()), "the re-armed alarm is in the future");
+  assert.ok(fake.alarms().length >= 2, "an alarm pass re-arms through the adapter");
+  assert.ok(fake.alarms().some((at) => at > Date.now()), "the re-armed alarm is in the future");
 });

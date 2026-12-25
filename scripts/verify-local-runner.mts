@@ -19,14 +19,24 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import type { ChildProcess } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
-import net from "node:net";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type { CommandRecord, PoolSnapshot } from "../src/pool/protocol.ts";
+import {
+  runnerContainerFilter,
+  runnerContainerLabels,
+} from "../src/runtime/docker-types.ts";
+import {
+  delay,
+  requestJson,
+  startNodeServerProcess,
+  tail,
+  waitFor,
+  type RunningServer,
+} from "./lib/node-server-harness.mts";
 
 /* --- configuration ------------------------------------------------------- */
 
@@ -52,10 +62,10 @@ const relayRoutePortMin = "39000";
 const relayRoutePortMax = "39001";
 const relayRouteDeadlineSeconds = "90";
 const probeBucket = "203.0.113.10";
-const probeCommand = "node --import tsx scripts/runner-probe.mts";
 const healthTimeoutMs = 30_000;
 const logLimit = 200_000;
 
+const baseImageTag = `tuxpool-runner:verify-local-base-${process.pid}`;
 const imageTag = `tuxpool-runner:verify-local-${process.pid}`;
 const poolId = `verify-local-pool-${process.pid}`;
 const serverId = `verify-local-server-${process.pid}`;
@@ -69,76 +79,10 @@ let server: RunningServer | null = null;
 const dataDirs: string[] = [];
 const labelSets: Array<{ poolId: string; serverId: string }> = [];
 const trackedContainers = new Set<string>();
-let imageBuilt = false;
+const builtImages: string[] = [];
+let probeDockerfile: string | null = null;
 let shuttingDown = false;
 let cleanedUp = false;
-
-interface RunningServer {
-  child: ChildProcess;
-  base: string;
-  log(): string;
-  stop(): Promise<void>;
-}
-
-/* --- small utilities ----------------------------------------------------- */
-
-const delay = (ms: number): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, ms));
-
-function tail(value: string, max = 4_000): string {
-  const text = value.trim();
-  return text.length <= max ? text : `…${text.slice(-max)}`;
-}
-
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const probe = net.createServer();
-    probe.once("error", reject);
-    probe.listen(0, "127.0.0.1", () => {
-      const address = probe.address();
-      if (address === null || typeof address === "string") {
-        probe.close(() => reject(new Error("could not allocate a port")));
-        return;
-      }
-      const port = address.port;
-      probe.close((error) => (error ? reject(error) : resolve(port)));
-    });
-  });
-}
-
-function waitForExit(child: ChildProcess, ms: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    if (child.exitCode !== null || child.signalCode !== null) {
-      resolve(true);
-      return;
-    }
-    const onExit = (): void => {
-      clearTimeout(timer);
-      resolve(true);
-    };
-    const timer = setTimeout(() => {
-      child.removeListener("exit", onExit);
-      resolve(false);
-    }, ms);
-    child.once("exit", onExit);
-  });
-}
-
-async function waitFor<T>(
-  label: string,
-  check: () => Promise<T | null | false | undefined> | T | null | false | undefined,
-  timeoutMs = 20_000,
-  intervalMs = 150,
-): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  let last: unknown = null;
-  while (Date.now() < deadline) {
-    last = await check();
-    if (last !== null && last !== undefined && last !== false) return last as T;
-    await delay(intervalMs);
-  }
-  throw new Error(`${label} did not happen within ${timeoutMs}ms (last=${String(last)})`);
-}
 
 /* --- Docker CLI helpers -------------------------------------------------- */
 
@@ -224,17 +168,11 @@ async function inspectContainer(id: string): Promise<DockerInspect | null> {
 }
 
 async function listContainersByLabels(pool: string, server: string): Promise<string[]> {
-  const text = await dockerOk(
-    [
-      "ps",
-      "-aq",
-      "--filter",
-      `label=tuxpool.pool=${pool}`,
-      "--filter",
-      `label=tuxpool.server=${server}`,
-    ],
-    "docker ps",
-  );
+  const args = ["ps", "-aq"];
+  for (const filter of runnerContainerFilter({ poolId: pool, serverId: server })) {
+    args.push("--filter", `label=${filter}`);
+  }
+  const text = await dockerOk(args, "docker ps");
   return text
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -257,22 +195,6 @@ function envMap(env: string[] | null | undefined): Map<string, string> {
 
 /* --- server process ------------------------------------------------------ */
 
-function cleanInheritedEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (value === undefined) continue;
-    if (
-      /^(TUXPOOL_|TUXLER_|DOCKER_|GITHUB_|POOL_|LEASE_SECRET$|TICKET_SECRET$|CONSUMER_TOKEN$|EXIT_PROBE_INTERVAL_MS$)/.test(
-        key,
-      )
-    ) {
-      continue;
-    }
-    env[key] = value;
-  }
-  return env;
-}
-
 interface StartServerOptions {
   dataDir: string;
   label: string;
@@ -282,29 +204,20 @@ interface StartServerOptions {
 }
 
 async function startServer(options: StartServerOptions): Promise<RunningServer> {
-  const port = await freePort();
-  const base = `http://127.0.0.1:${port}`;
-  let log = "";
-  const append = (chunk: unknown): void => {
-    log += String(chunk);
-    if (log.length > logLimit) log = log.slice(-logLimit);
-  };
   labelSets.push({ poolId: options.pool, serverId: options.server });
-  const child = spawn(process.execPath, ["--import", "tsx", serverEntry], {
-    cwd: root,
-    stdio: ["ignore", "pipe", "pipe"],
-    env: {
-      ...cleanInheritedEnv(),
-      TUXPOOL_BIND_HOST: "127.0.0.1",
-      TUXPOOL_BIND_PORT: String(port),
-      TUXPOOL_DATA_DIR: options.dataDir,
+  return startNodeServerProcess({
+    root,
+    serverEntry,
+    dataDir: options.dataDir,
+    label: options.label,
+    healthTimeoutMs,
+    env: (base) => ({
       POOL_TOKEN: token,
       LEASE_SECRET: leaseSecret,
       TICKET_SECRET: ticketSecret,
       CONSUMER_TOKEN: consumerToken,
       TUXPOOL_SLOT_LAUNCHER: "local",
       TUXPOOL_RUNNER_IMAGE: options.image,
-      TUXPOOL_RUNNER_COMMAND: probeCommand,
       TUXPOOL_SERVER_ID: options.server,
       TUXPOOL_POOL_ID: options.pool,
       TUXPOOL_POOL_URL: base,
@@ -325,58 +238,11 @@ async function startServer(options: StartServerOptions): Promise<RunningServer> 
       TUXPOOL_RELAY_ROUTE_DEADLINE_SECONDS: relayRouteDeadlineSeconds,
       TUXPOOL_TUNNEL_BIND_HOST: "127.0.0.1",
       TUXPOOL_TUNNEL_PUBLISHED_HOST: "127.0.0.1",
+    }),
+    onSpawn: (running) => {
+      server = running;
     },
   });
-  child.stdout?.on("data", append);
-  child.stderr?.on("data", append);
-  const spawnErrors: Error[] = [];
-  child.on("error", (error) => {
-    spawnErrors.push(error);
-    append(`\n${error.message}`);
-  });
-
-  const stop = async (): Promise<void> => {
-    if (child.exitCode !== null || child.signalCode !== null) return;
-    child.kill("SIGINT");
-    if (await waitForExit(child, 20_000)) return;
-    child.kill("SIGTERM");
-    if (await waitForExit(child, 5_000)) return;
-    child.kill("SIGKILL");
-    await waitForExit(child, 5_000);
-  };
-
-  const running: RunningServer = {
-    child,
-    base,
-    log: () => log,
-    stop,
-  };
-  server = running;
-
-  const deadline = Date.now() + healthTimeoutMs;
-  while (Date.now() < deadline) {
-    const spawnFailure = spawnErrors[0];
-    if (spawnFailure !== undefined) {
-      throw new Error(`${options.label} could not start Node server: ${spawnFailure.message}`);
-    }
-    if (child.exitCode !== null || child.signalCode !== null) {
-      throw new Error(
-        `${options.label} Node server exited (${child.exitCode ?? child.signalCode}) before becoming healthy\n${tail(log)}`,
-      );
-    }
-    try {
-      const response = await fetch(`${base}/health`, {
-        signal: AbortSignal.timeout(1_500),
-      });
-      const health = (await response.json()) as { ok?: unknown };
-      if (response.ok && health.ok === true) return running;
-    } catch {
-      // Not up yet.
-    }
-    await delay(150);
-  }
-  await stop();
-  throw new Error(`${options.label} Node server did not become healthy at ${base}\n${tail(log)}`);
 }
 
 async function stopServer(running: RunningServer): Promise<void> {
@@ -393,21 +259,7 @@ async function request<T>(
   method = body === undefined ? "GET" : "POST",
   expected: number | number[] = 200,
 ): Promise<T> {
-  const response = await fetch(`${base}${route}`, {
-    method,
-    headers: {
-      authorization: `Bearer ${token}`,
-      ...(body === undefined ? {} : { "content-type": "application/json" }),
-    },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  });
-  const text = await response.text();
-  const allowed = Array.isArray(expected) ? expected : [expected];
-  assert.ok(
-    allowed.includes(response.status),
-    `${route} returned ${response.status}, expected ${allowed.join(" or ")}: ${tail(text, 300)}`,
-  );
-  return (text === "" ? null : JSON.parse(text)) as T;
+  return requestJson<T>(base, route, { token, body, method, expected });
 }
 
 async function snapshotOf(base: string): Promise<PoolSnapshot> {
@@ -435,18 +287,40 @@ async function waitForSnapshot(
 /* --- image build --------------------------------------------------------- */
 
 async function buildRunnerImage(): Promise<void> {
-  console.log(`local runner verification: building ${imageTag} from docker/runner.Dockerfile`);
-  const result = await runDocker(
-    ["build", "-f", "docker/runner.Dockerfile", "-t", imageTag, "."],
+  console.log(`local runner verification: building ${baseImageTag} from docker/runner.Dockerfile`);
+  const production = await runDocker(
+    ["build", "-f", "docker/runner.Dockerfile", "-t", baseImageTag, "."],
     600_000,
   );
-  if (result.status !== 0) {
+  if (production.status !== 0) {
     throw new Error(
-      `docker build failed (exit ${result.status}): ${tail(result.stderr || result.stdout, 2_000)}`,
+      `docker build failed (exit ${production.status}): ${tail(production.stderr || production.stdout, 2_000)}`,
     );
   }
-  imageBuilt = true;
-  console.log(`  ok  built Runner image ${imageTag}`);
+  builtImages.push(baseImageTag);
+  console.log(`  ok  built production Runner image ${baseImageTag}`);
+
+  const dockerfile = path.join(root, "tmp", `verify-local-runner-probe-${process.pid}.Dockerfile`);
+  probeDockerfile = dockerfile;
+  await mkdir(path.dirname(dockerfile), { recursive: true });
+  await writeFile(
+    dockerfile,
+    `FROM ${baseImageTag}\nCOPY scripts/runner-probe.mts ./scripts/runner.mts\n`,
+  );
+  try {
+    console.log(`local runner verification: building probe overlay ${imageTag} FROM ${baseImageTag}`);
+    const overlay = await runDocker(["build", "-f", dockerfile, "-t", imageTag, "."], 600_000);
+    if (overlay.status !== 0) {
+      throw new Error(
+        `probe overlay build failed (exit ${overlay.status}): ${tail(overlay.stderr || overlay.stdout, 2_000)}`,
+      );
+    }
+    builtImages.push(imageTag);
+    console.log(`  ok  built probe overlay Runner image ${imageTag}`);
+  } finally {
+    await rm(dockerfile, { force: true });
+    probeDockerfile = null;
+  }
 }
 
 /* --- main integration scenario ------------------------------------------ */
@@ -523,7 +397,7 @@ async function verifyLocalRunner(): Promise<void> {
     "node",
     "--import",
     "tsx",
-    "scripts/runner-probe.mts",
+    "scripts/runner.mts",
     "--roots",
     String(defaults.roots),
     "--branch",
@@ -532,7 +406,7 @@ async function verifyLocalRunner(): Promise<void> {
     defaults.country,
     "--hold",
     String(defaults.holdMinutes),
-  ]);
+  ], "the container runs the production Runner command; only the script file is overlaid");
 
   const env = envMap(inspect.Config?.Env);
   assert.equal(env.get("TUXPOOL_SLOT"), "slot-0");
@@ -732,29 +606,18 @@ async function verifyLocalRunner(): Promise<void> {
 
   console.log("server restart orphan reap:");
   const staleName = `tuxpool-verify-stale-${process.pid}-${Date.now()}`;
-  const staleId = (
-    await dockerOk(
-      [
-        "create",
-        "--name",
-        staleName,
-        "--label",
-        "tuxpool.managed=true",
-        "--label",
-        `tuxpool.pool=${poolId}`,
-        "--label",
-        `tuxpool.server=${serverId}`,
-        "--label",
-        "tuxpool.slot=stale-slot",
-        "--label",
-        "tuxpool.run_id=stale-run",
-        imageTag,
-        "sleep",
-        "300",
-      ],
-      "docker create stale container",
-    )
-  ).trim();
+  const staleLabels = runnerContainerLabels({
+    poolId,
+    serverId,
+    slot: "stale-slot",
+    runId: "stale-run",
+  });
+  const staleCreateArgs = ["create", "--name", staleName];
+  for (const [key, value] of Object.entries(staleLabels)) {
+    staleCreateArgs.push("--label", `${key}=${value}`);
+  }
+  staleCreateArgs.push(imageTag, "sleep", "300");
+  const staleId = (await dockerOk(staleCreateArgs, "docker create stale container")).trim();
   trackedContainers.add(staleId);
   await dockerOk(["start", staleId], "docker start stale container");
   const staleInspect = await inspectContainer(staleId);
@@ -839,12 +702,15 @@ async function cleanup(): Promise<void> {
       await removeContainer(id);
     }
   }
-  if (imageBuilt) {
-    const removed = await runDocker(["rmi", "-f", imageTag]);
+  if (probeDockerfile !== null) {
+    await rm(probeDockerfile, { force: true }).catch(() => {});
+    probeDockerfile = null;
+  }
+  for (const image of builtImages.splice(0).reverse()) {
+    const removed = await runDocker(["rmi", "-f", image]);
     if (removed.status !== 0) {
       console.error(`image cleanup: ${tail(removed.stderr || removed.stdout, 300)}`);
     }
-    imageBuilt = false;
   }
   for (const dir of dataDirs.splice(0)) {
     await rm(dir, { recursive: true, force: true });

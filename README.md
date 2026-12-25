@@ -65,6 +65,12 @@ npm run prod:check                           # read-only live snapshot schema an
 npm run worktree:new -- --ticket <name> [--branch <name>]  # isolated worktree under .worktrees/
 ```
 
+`npm run gate:all` runs the non-Docker gate set (lint, test, check:issues,
+web:build, verify:server, verify:restart, e2e:browser and the Astryx doctor
+checks). `npm run verify:local-runner` is not part of `gate:all` because it
+requires a reachable Docker daemon and builds the Runner image; run it explicitly
+on a Docker host.
+
 The default runtime and deployment live in the infrastructure repository at
 `/home/cipherlogs/Repos/AI/infra` (`cipherlogs/infra`). It owns the Docker
 Compose stack, systemd boot unit, env example and runbooks:
@@ -129,14 +135,18 @@ variables, relay SSH key handling, Runner capabilities and host networking
 notes.
 
 `npm run verify:local-runner` is the documented local Docker integration proof.
-It builds the Runner image, starts the Node server on a free loopback port and
-temporary SQLite data folder, launches a local Runner container for `slot-0`
-through the local Docker launcher, and asserts the container labels and
-capabilities, entrypoint relay key handling, HTTP and WebSocket Pool connection,
-Runner report in the Snapshot, relay configuration, stop and drain cleanup,
-orphan reap after a server restart and a named failed start for a missing
-image. It spends no Tuxler changes, does not contact the production Gateway
-relay, and removes every container, process, data folder and image it creates.
+It builds the production Runner image, then a temporary probe overlay image
+`FROM` it that swaps `scripts/runner.mts` with `scripts/runner-probe.mts`; the
+production image has no probe file and no command override seam. It starts the
+Node server on a free loopback port and temporary SQLite data folder, launches a
+local Runner container for `slot-0` through the local Docker launcher using the
+overlay image and production command, and asserts the container labels,
+production `Cmd` for `scripts/runner.mts`, capabilities, entrypoint relay key
+handling, HTTP and WebSocket Pool connection, Runner report in the Snapshot,
+relay configuration, stop and drain cleanup, orphan reap after a server restart
+and a named failed start for a missing image. It spends no Tuxler changes, does
+not contact the production Gateway relay, and removes every container, process,
+data folder and built image it creates.
 
 The shared stack lives in `/home/cipherlogs/Repos/AI/infra`: mount
 `/var/run/docker.sock` into the server container, point `TUXPOOL_RUNNER_IMAGE`

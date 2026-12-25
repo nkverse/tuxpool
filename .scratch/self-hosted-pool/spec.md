@@ -1,6 +1,6 @@
 # Self-hosted pool
 
-Status: ready-for-agent
+Status: implemented
 
 ## Problem Statement
 
@@ -119,3 +119,9 @@ The migration also fixes the exit-fill hot path: candidates are probed within a 
 - A suitable relay SSH private key already exists on the desktop as `tuxpool_relay_ed25519`, and the current env file has the Tuxler credentials and relay token. GitHub secret values cannot be read back, which is why fresh local Pool secrets are generated for cutover.
 - Suggested implementation order: extract Pool core and adapter contract, build Node server with SQLite and parity checks, add local launcher and runner image with Compose, apply exit-fill batching and cap, then remove Cloudflare support and record cutover. cpaa containerization is the follow-up spec.
 - Tailscale Serve on the host provides `https://cipherlogs-arch.tail6c17f4.ts.net` for the Cockpit while cpaa and local tools use `http://127.0.0.1:8787`. The host's existing tailnet and relay host are already reachable; no firewall changes or public ports are required.
+
+## Code review resolution
+
+- 2026-12-25: Resolved the two-axis code review findings on branch `self-hosted-pool/code-review-fixes` based on `94996893`.
+- Hard findings: spec status recorded as `implemented`; `docs/state-map.md` now names the SQLite `pool_document` row, the memory-adapter key wording, persisted deferred command cleanup and its failure behavior; failed Slot removal cleanup is recorded as a named failed stop Command while removal still completes; the infra systemd unit now runs `scripts/tuxpool-reap-runners.sh` as `ExecStopPost` so stack stop leaves no local Runner container; the Runner exit-fill feed window seeds deterministically from Slot and run id; the production Runner image and Node launcher no longer carry the probe file or `TUXPOOL_RUNNER_COMMAND` seam, with `verify:local-runner` using a temporary probe overlay image from the production image; `verify:restart` pins cleaned env and `TUXPOOL_SLOT_LAUNCHER=github`.
+- Standards findings: shared script harness in `scripts/lib/node-server-harness.mts`, shared test fakes in `src/test/fake-docker-client.ts` and `src/test/fake-pool-runtime.ts`, parity suite moved to `src/pool/core-parity.test.ts` with `PoolCore` and `fakePoolRuntime` names, dead `PoolCoreOptions` Docker fields and middle-man wrappers removed, GitHub launcher config/headers shared, Docker label helpers reused by `verify:local-runner`, and docs state that `verify:local-runner` is explicit because it needs Docker and a build.

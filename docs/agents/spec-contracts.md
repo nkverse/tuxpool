@@ -114,7 +114,8 @@ A ticket is ready for an agent when all of these hold:
 - `npm run verify:restart`: the process-boundary restart durability and boot catch-up seam
   against the Node server and SQLite; CI runs it.
 - `npm run verify:local-runner`: the documented local Docker Runner image and Slot
-  integration seam.
+  integration seam. It is not part of `gate:all` because it requires Docker and builds
+  the Runner image; run it explicitly on a Docker host.
 - `npm run e2e:browser`: the browser acceptance seam against the local Node server with
   temporary SQLite state.
 - `npm run preflight`: the pinned Node major.
