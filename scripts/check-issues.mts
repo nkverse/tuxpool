@@ -5,11 +5,11 @@
  *
  * This is the executable form of `docs/agents/spec-contracts.md`: it reads
  * `.scratch/<feature>/`, checks the spec status and every ticket's title,
- * fields, numbering and blockers, then checks the prose of every markdown file
- * under `.scratch/` and `docs/`, plus the root `README.md`. Fenced code is
- * skipped by the prose checks. It prints one error per violation as
- * `path:line: message`. Exit 0 when the tracker and prose match the contract, 1
- * when they do not.
+ * fields, numbering and blockers, requires an `implemented` spec once every
+ * ticket is `resolved`, then checks the prose of every markdown file under
+ * `.scratch/` and `docs/`, plus the root `README.md`. Fenced code is skipped by
+ * the prose checks. It prints one error per violation as `path:line: message`.
+ * Exit 0 when the tracker and prose match the contract, 1 when they do not.
  */
 import { readFile, readdir, stat } from "node:fs/promises";
 import path from "node:path";
@@ -75,6 +75,7 @@ function usage(): string {
     "  - tickets are named NN-slug.md, numbered contiguously from 01",
     "  - tickets have a title, What to build, Blocked by, Status and a checkbox",
     "  - a resolved ticket has every acceptance checkbox ticked",
+    "  - a feature with every ticket resolved has an `implemented` spec",
     "  - blockers exist, are not the ticket itself, and are lower-numbered",
     "  - prose outside fenced code in .scratch/, docs/ and README.md carries no",
     "    em dash character and no tab character",
@@ -168,6 +169,29 @@ function checkSpec(file: string, lines: string[]): Issue[] {
     ];
   }
   return [];
+}
+
+/**
+ * A spec whose tickets have all resolved has shipped its work; its status
+ * must say so. A feature with no tickets yet, or with any ticket not yet
+ * resolved, is left to its own status.
+ */
+export function checkSpecImplementation(
+  specFile: string,
+  specStatus: { value: string; line: number } | undefined,
+  ticketStatuses: Array<string | undefined>,
+): Issue[] {
+  if (specStatus === undefined) return [];
+  if (ticketStatuses.length === 0) return [];
+  if (!ticketStatuses.every((status) => status === "resolved")) return [];
+  if (specStatus.value === "implemented") return [];
+  return [
+    error(
+      specFile,
+      specStatus.line,
+      `spec status "${specStatus.value}" must be "implemented" when all ${ticketStatuses.length} ticket${ticketStatuses.length === 1 ? " is" : "s are"} resolved`,
+    ),
+  ];
 }
 
 function checkTicket(ticket: Ticket, lines: string[], numbers: Set<number>): Issue[] {
@@ -336,8 +360,10 @@ async function checkFeature(name: string): Promise<FeatureResult> {
   const issuesDirectory = path.join(directory, "issues");
   const result: FeatureResult = { name, tickets: 0, skipped: [], errors: [] };
 
+  let specLines: string[] | undefined;
   if (await exists(specFile)) {
-    result.errors.push(...checkSpec(specFile, await linesOf(specFile)));
+    specLines = await linesOf(specFile);
+    result.errors.push(...checkSpec(specFile, specLines));
   }
 
   if (!(await exists(issuesDirectory))) return result;
@@ -387,8 +413,17 @@ async function checkFeature(name: string): Promise<FeatureResult> {
   }
 
   const numbers = new Set(tickets.map((ticket) => ticket.number));
+  const ticketStatuses: Array<string | undefined> = [];
   for (const ticket of tickets) {
-    result.errors.push(...checkTicket(ticket, await linesOf(ticket.file), numbers));
+    const lines = await linesOf(ticket.file);
+    ticketStatuses.push(field("Status", lines)?.value);
+    result.errors.push(...checkTicket(ticket, lines, numbers));
+  }
+
+  if (specLines !== undefined) {
+    result.errors.push(
+      ...checkSpecImplementation(specFile, field("Status", specLines), ticketStatuses),
+    );
   }
 
   return result;

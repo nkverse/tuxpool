@@ -54,15 +54,17 @@ npm test                                      # unit and model tests
 
 ```bash
 npm run preflight                            # pinned Node major and install sentinels
-npm run lint                                 # typecheck, web typecheck, test typecheck, knip, canonical
+npm run lint                                 # typecheck, web typecheck, test typecheck, knip, canonical, repo refs
 npm test                                     # unit and model tests
 npm run check:issues                         # validate .scratch tickets and docs prose rules
+npm run check:repo-refs                      # canonical repository owner in operational files
 npm run verify:server                        # Node server HTTP/WebSocket parity check on temp SQLite
 npm run verify:restart                       # Node server restart durability and catch-up check
 npm run verify:local-runner                  # local Docker Runner image and Slot end-to-end proof
 npm run e2e:browser                          # real browser cockpit scenario on the Node server
 npm run prod:check                           # read-only live snapshot schema and shape check
 npm run worktree:new -- --ticket <name> [--branch <name>]  # isolated worktree under .worktrees/
+npm run worktree:clean                       # remove merged worktrees, branches and port entries
 ```
 
 `npm run gate:all` runs the non-Docker gate set (lint, test, check:issues,
