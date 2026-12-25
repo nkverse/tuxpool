@@ -62,11 +62,19 @@ import {
 export const EXIT_FILL_TIME_BOX_MS_ENV = "TUXPOOL_EXIT_FILL_TIME_BOX_MS";
 /** Environment override for the pass probe concurrency. */
 export const EXIT_FILL_CONCURRENCY_ENV = "TUXPOOL_EXIT_FILL_CONCURRENCY";
+/** Environment override for the free-feed candidate window cap per pass. */
+export const EXIT_FILL_FEED_CAP_ENV = "TUXPOOL_EXIT_FILL_FEED_CAP";
+/** Environment override for the maximum verdicts sent per Pool report request. */
+export const EXIT_FILL_VERDICT_BATCH_SIZE_ENV = "TUXPOOL_EXIT_FILL_VERDICT_BATCH_SIZE";
 
 /** Five-minute default time box for one fill or refill pass. */
 export const EXIT_FILL_DEFAULT_TIME_BOX_MS = 5 * 60_000;
 /** Eight probes in flight at once, matching the sweep default. */
 export const EXIT_FILL_DEFAULT_CONCURRENCY = 8;
+/** Default free-feed candidate window per pass. */
+export const EXIT_FILL_DEFAULT_FEED_CAP = 500;
+/** Default maximum verdicts per Pool report request. */
+export const EXIT_FILL_DEFAULT_VERDICT_BATCH_SIZE = 50;
 /** Default IP echo endpoint; `EXIT_PROBE_URL` overrides it, as for Tuxler probes. */
 export const EXIT_FILL_DEFAULT_ECHO_URL = ECHO_DEFAULT_URL;
 /** Per-probe timeout for held P2P liveness, matching the Tuxler probe timeout. */
@@ -131,6 +139,12 @@ export interface ExitFillPassOutcome {
   rejected: number;
 }
 
+/** Cursor shared between passes so each feed window advances through the ranked feed. */
+export interface ExitFillFeedWindowState {
+  /** Offset into the ranked free-feed candidate list for the next pass. */
+  offset: number;
+}
+
 export interface ExitFillPassOptions {
   client: ExitFillCandidateClient;
   egressProxyKey: string | null;
@@ -154,6 +168,12 @@ export interface ExitFillPassOptions {
   timeoutMs: number;
   timeBoxMs?: number;
   concurrency?: number;
+  /** Maximum free-feed candidates probed in this pass; defaults to 500. */
+  feedCap?: number;
+  /** Shared rotation cursor advanced after each free-feed window. */
+  feedWindow?: ExitFillFeedWindowState;
+  /** Maximum verdicts sent per Pool report request; defaults to 50. */
+  verdictBatchSize?: number;
   now?: () => number;
   signal: AbortSignal;
   onQualified: (qualified: ExitFillQualified) => Promise<boolean> | boolean;
@@ -693,6 +713,11 @@ export async function runExitFillPass(
     1,
     Math.floor(options.concurrency ?? EXIT_FILL_DEFAULT_CONCURRENCY),
   );
+  const feedCap = Math.max(1, Math.floor(options.feedCap ?? EXIT_FILL_DEFAULT_FEED_CAP));
+  const verdictBatchSize = Math.max(
+    1,
+    Math.floor(options.verdictBatchSize ?? EXIT_FILL_DEFAULT_VERDICT_BATCH_SIZE),
+  );
   const log = options.log;
   const outcome: ExitFillPassOutcome = {
     status: "completed",
@@ -701,12 +726,32 @@ export async function runExitFillPass(
     qualified: 0,
     rejected: 0,
   };
-  const reportVerdict = async (report: ProxyVerdictReport): Promise<void> => {
-    try {
-      await options.client.reportVerdicts([report]);
-    } catch {
-      log?.("exit-fill: verdict report failed");
+  const pendingVerdicts: ProxyVerdictReport[] = [];
+  let verdictChain: Promise<void> = Promise.resolve();
+  const drainVerdicts = async (force: boolean): Promise<void> => {
+    while (
+      pendingVerdicts.length >= verdictBatchSize ||
+      (force && pendingVerdicts.length > 0)
+    ) {
+      const batch = pendingVerdicts.splice(0, verdictBatchSize);
+      try {
+        await options.client.reportVerdicts(batch);
+      } catch {
+        log?.("exit-fill: verdict report failed");
+      }
     }
+  };
+  const reportVerdict = (report: ProxyVerdictReport): Promise<void> => {
+    pendingVerdicts.push(report);
+    if (pendingVerdicts.length < verdictBatchSize) return Promise.resolve();
+    const run = (): Promise<void> => drainVerdicts(false);
+    verdictChain = verdictChain.then(run, run);
+    return verdictChain;
+  };
+  const flushVerdicts = async (): Promise<void> => {
+    const run = (): Promise<void> => drainVerdicts(true);
+    verdictChain = verdictChain.then(run, run);
+    await verdictChain;
   };
   const parentAborted = (): boolean => options.signal.aborted;
 
@@ -744,6 +789,7 @@ export async function runExitFillPass(
     return { signal, options: phaseOptions, race, deadlineFired: () => deadlineFired, clear: () => clearTimeout(timer) };
   };
 
+  try {
   let vpnTimedOut = false;
   if (options.vpnGate !== undefined) {
     const phase = makePhase();
@@ -1041,16 +1087,36 @@ export async function runExitFillPass(
                 !seen.has(key) && !probedKeys.has(key) && !excludedProxyKey(key)
               );
             });
-            // No fixed Exit cap: rank and interleave every remaining feed candidate.
+            // Rank all usable feed candidates, then probe only the pass's capped
+            // rotating window over that ranking. The cursor lives at the pass
+            // caller so later passes advance through the rest of the feed.
             const rankedFeed = rankSweepCandidates(usableFeed, usableFeed.length);
-            outcome.candidates += rankedFeed.length;
-            if (rankedFeed.length > 0) {
-              log?.(`exit-fill: feed candidates=${rankedFeed.length}`);
+            const total = rankedFeed.length;
+            const rawOffset = options.feedWindow?.offset ?? 0;
+            const start =
+              total === 0
+                ? 0
+                : ((Math.trunc(Number.isFinite(rawOffset) ? rawOffset : 0) % total) + total) %
+                  total;
+            const count = Math.min(feedCap, total);
+            const feedCandidates: SweepCandidate[] = [];
+            for (let index = 0; index < count; index += 1) {
+              feedCandidates.push(rankedFeed[(start + index) % total]!);
+            }
+            if (options.feedWindow !== undefined) {
+              options.feedWindow.offset = total === 0 ? 0 : (start + count) % total;
+            }
+            outcome.candidates += feedCandidates.length;
+            if (total > 0) {
+              log?.(
+                `exit-fill: feed candidates=${feedCandidates.length} available=${total} ` +
+                  `offset=${start} cap=${feedCap}`,
+              );
             }
             if (clock() >= deadline) {
               timedOut = true;
             } else {
-              await probeBatch(rankedFeed);
+              await probeBatch(feedCandidates);
             }
           }
         }
@@ -1062,6 +1128,9 @@ export async function runExitFillPass(
     return outcome;
   } finally {
     phase.clear();
+  }
+  } finally {
+    await flushVerdicts();
   }
 }
 

@@ -6024,6 +6024,72 @@ test("proxy verdict endpoint updates a record and the snapshot exposes only cred
   assert.deepEqual(candidateBody.cooling, []);
 });
 
+test("a batched proxy verdict request applies every verdict in one persist and one Snapshot broadcast", async () => {
+  const fake = fakeContext(undefined);
+  const pool = new PoolObject(fake.ctx, env as never);
+  await settle();
+  const ui = fakeSocket({ role: "ui", slot: null, runId: null });
+  fake.sockets.push(ui);
+
+  const putsBefore = fake.puts();
+  const sentBefore = ui.sent.length;
+  const response = await pool.fetch(
+    proxyVerdictRequest({
+      verdicts: [
+        {
+          key: "socks5:192.0.2.21:1080",
+          verdict: "unbanned",
+          source: "stormsia",
+          country: "US",
+          asnOrg: "Comcast",
+          asnClass: "consumer",
+        },
+        { key: "socks5:192.0.2.22:1080", verdict: "banned" },
+        { key: "socks5:192.0.2.23:1080", verdict: "error" },
+      ],
+    }),
+  );
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { ok: true, updated: 3, pruned: 0 });
+  assert.equal(fake.puts(), putsBefore + 1, "one state persist for the whole batch");
+  assert.equal(ui.sent.length, sentBefore + 1, "one Snapshot broadcast for the whole batch");
+  assert.deepEqual(pool.snapshot().proxyHealth.counts, {
+    knownGood: 1,
+    cooling: 2,
+    untested: 0,
+  });
+
+  const putsBeforeSingle = fake.puts();
+  const sentBeforeSingle = ui.sent.length;
+  const single = await pool.fetch(
+    proxyVerdictRequest({ key: "socks5:192.0.2.24:1080", verdict: "unbanned" }),
+  );
+  assert.equal(single.status, 200);
+  assert.deepEqual(await single.json(), { ok: true, updated: 1, pruned: 0 });
+  assert.equal(fake.puts(), putsBeforeSingle + 1, "the single request still persists once");
+  assert.equal(ui.sent.length, sentBeforeSingle + 1, "the single request still broadcasts once");
+  assert.deepEqual(pool.snapshot().proxyHealth.counts, {
+    knownGood: 2,
+    cooling: 2,
+    untested: 0,
+  });
+
+  const arrayResponse = await pool.fetch(
+    proxyVerdictRequest([
+      { key: "socks5:192.0.2.25:1080", verdict: "unbanned" },
+      { key: "socks5:192.0.2.26:1080", verdict: "spent" },
+    ]),
+  );
+  assert.equal(arrayResponse.status, 200);
+  assert.equal(
+    ((await arrayResponse.json()) as { updated: number }).updated,
+    2,
+    "a top-level array is accepted as a batch",
+  );
+  assert.equal(fake.puts(), putsBeforeSingle + 2, "one state persist for the array batch");
+  assert.equal(ui.sent.length, sentBeforeSingle + 2, "one Snapshot broadcast for the array batch");
+});
+
 test("proxy verdict endpoint maps hard, soft and neutral verdicts and rejects malformed bodies", async () => {
   const fake = fakeContext(undefined);
   const pool = new PoolObject(fake.ctx, env as never);

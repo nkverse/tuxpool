@@ -36,7 +36,9 @@ import {
 import { formatProxyLabel, readProxyEnv, type ProxyConfig } from "../src/tuxler/proxy.ts";
 import {
   EXIT_FILL_CONCURRENCY_ENV,
+  EXIT_FILL_FEED_CAP_ENV,
   EXIT_FILL_TIME_BOX_MS_ENV,
+  EXIT_FILL_VERDICT_BATCH_SIZE_ENV,
 } from "../src/tuxler/exit-fill.ts";
 import {
   fetchOwnEgressIp,
@@ -223,6 +225,8 @@ const probeIntervalMs = envNumber("EXIT_PROBE_INTERVAL_MS");
 // never PoolConfig fields. The defaults live in `src/tuxler/exit-fill.ts`.
 const exitFillTimeBoxMs = envNumber(EXIT_FILL_TIME_BOX_MS_ENV);
 const exitFillConcurrency = envNumber(EXIT_FILL_CONCURRENCY_ENV);
+const exitFillFeedCap = envNumber(EXIT_FILL_FEED_CAP_ENV);
+const exitFillVerdictBatchSize = envNumber(EXIT_FILL_VERDICT_BATCH_SIZE_ENV);
 // The Gateway's credential guards: how often an open socket is re-checked, and
 // how many sockets one Lease may hold. Both have library defaults.
 const gatewaySweepMs = envNumber(GATEWAY_SWEEP_MS_ENV);
@@ -335,7 +339,9 @@ log(
     `vpnTunnelCap=${vpnTunnelCap} vpnTunnelCapSource=${vpnTunnelCapSource} ` +
     `forcedDemand=${forcedDemand} ` +
     `exitFillTimeBoxMs=${Number.isFinite(exitFillTimeBoxMs) && exitFillTimeBoxMs > 0 ? exitFillTimeBoxMs : "unset"} ` +
-    `exitFillConcurrency=${Number.isFinite(exitFillConcurrency) && exitFillConcurrency > 0 ? exitFillConcurrency : "unset"}`,
+    `exitFillConcurrency=${Number.isFinite(exitFillConcurrency) && exitFillConcurrency > 0 ? exitFillConcurrency : "unset"} ` +
+    `exitFillFeedCap=${Number.isFinite(exitFillFeedCap) && exitFillFeedCap > 0 ? exitFillFeedCap : "unset"} ` +
+    `exitFillVerdictBatchSize=${Number.isFinite(exitFillVerdictBatchSize) && exitFillVerdictBatchSize > 0 ? exitFillVerdictBatchSize : "unset"}`,
 );
 
 const result = await runSlot({
@@ -353,6 +359,12 @@ const result = await runSlot({
     : {}),
   ...(Number.isFinite(exitFillConcurrency) && exitFillConcurrency > 0
     ? { exitFillConcurrency }
+    : {}),
+  ...(Number.isFinite(exitFillFeedCap) && exitFillFeedCap > 0
+    ? { exitFillFeedCap }
+    : {}),
+  ...(Number.isFinite(exitFillVerdictBatchSize) && exitFillVerdictBatchSize > 0
+    ? { exitFillVerdictBatchSize }
     : {}),
   ...(Number.isFinite(gatewaySweepMs) && gatewaySweepMs > 0 ? { gatewaySweepMs } : {}),
   ...(Number.isFinite(gatewayLeaseSocketCap) ? { gatewayLeaseSocketCap } : {}),

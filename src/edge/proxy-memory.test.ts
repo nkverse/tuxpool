@@ -129,6 +129,15 @@ test("parseProxyVerdict normalizes metadata and skips unknown verdicts or malfor
   assert.equal(fromParts?.key, "http:192.0.2.2:3128");
   assert.equal(parseProxyVerdictBatch({ verdicts: [{ key: "bad", verdict: "x" }] })?.length, 0);
   assert.equal(parseProxyVerdictBatch({ key: "socks5:192.0.2.3:1080", verdict: "error" })?.length, 1);
+  assert.deepEqual(
+    parseProxyVerdictBatch([
+      { key: "socks5:192.0.2.4:1080", verdict: "unbanned" },
+      { key: "bad", verdict: "x" },
+      { key: "socks5:192.0.2.5:1080", verdict: "banned" },
+    ])?.map((verdict) => verdict.key),
+    ["socks5:192.0.2.4:1080", "socks5:192.0.2.5:1080"],
+    "a top-level array is accepted as a batch",
+  );
   assert.equal(parseProxyVerdictBatch(null), null);
 });
 

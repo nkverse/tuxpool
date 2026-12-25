@@ -302,10 +302,14 @@ test("the runner reads and echoes exit-fill budget env overrides and injects the
   const script = readFileSync(join(here, "..", "scripts", "runner.mts"), "utf8");
   assert.ok(script.includes("EXIT_FILL_TIME_BOX_MS_ENV"));
   assert.ok(script.includes("EXIT_FILL_CONCURRENCY_ENV"));
+  assert.ok(script.includes("EXIT_FILL_FEED_CAP_ENV"));
+  assert.ok(script.includes("EXIT_FILL_VERDICT_BATCH_SIZE_ENV"));
   assert.ok(script.includes("httpPoolProxyClient"));
   assert.ok(script.includes("exitFillPool"));
   assert.ok(script.includes("exitFillTimeBoxMs=${"));
   assert.ok(script.includes("exitFillConcurrency=${"));
+  assert.ok(script.includes("exitFillFeedCap=${"));
+  assert.ok(script.includes("exitFillVerdictBatchSize=${"));
   assert.ok(
     script.indexOf("runner config:") < script.indexOf("await runSlot("),
     "the exit-fill budget echo is emitted before the slot starts",
