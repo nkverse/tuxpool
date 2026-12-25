@@ -26,9 +26,16 @@ import {
   validateStartParams,
   withProxyDefaults,
   withSpawnDefaults,
-  workflowSlotName,
   type PoolConfig,
 } from "./config.ts";
+import {
+  launcherFailureMessage,
+  selectSlotLauncher,
+  SlotLauncherError,
+  type SlotLauncher,
+  type SlotLaunchRequest,
+} from "./launcher.ts";
+export { DISPATCH_TIMEOUT_MS } from "./launcher.ts";
 import {
   autoSlotName,
   decideSpawn,
@@ -60,7 +67,6 @@ import {
 } from "./registry.ts";
 import {
   aliveRun,
-  isSlotRunAlive,
   planSupervisor,
   type LiveRun,
   type SupervisorSnapshot,
@@ -172,9 +178,9 @@ export interface PoolCoreEnv {
    * the Pool issue no Leases; it is never borrowed from `POOL_TOKEN`.
    */
   LEASE_SECRET: string;
-  /** `owner/repo` that hosts the slot workflow. */
+  /** `owner/repo` that hosts the GitHub slot workflow. */
   GITHUB_REPO: string;
-  /** Token that may dispatch/cancel workflows; absent means commands stay local. */
+  /** Token that may dispatch/cancel GitHub workflows; absent disables GitHub launch. */
   GITHUB_DISPATCH_TOKEN?: string;
   /** Workflow file name. Default `slot.yml`. */
   SLOT_WORKFLOW?: string;
@@ -182,6 +188,8 @@ export interface PoolCoreEnv {
   GITHUB_REF?: string;
   /** GitHub API origin for dispatch. Default `https://api.github.com`; tests point it at a stub. */
   GITHUB_API_BASE?: string;
+  /** Slot launcher selection: `github` by default; future `local`. */
+  TUXPOOL_SLOT_LAUNCHER?: string;
   /** Test-only window multiplier for local workerd and CI; absent in production. */
   POOL_DEADLINE_SCALE?: string;
   /**
@@ -260,6 +268,8 @@ interface RuntimeSlotView {
   deadlineAt: number | null;
   /** The attachment id of the socket that owns this slot's runner connection. */
   ownerSocketId: string | null;
+  /** Opaque launcher-owned handle (for example a container id); null when none. */
+  launcherRef: string | null;
 }
 
 /** A command record plus the pool's private delivery bookkeeping. */
@@ -364,19 +374,12 @@ const MAX_COMMANDS = 50;
  */
 export const RECONCILE_MS = 30_000;
 /**
- * How long after a dispatch the alarm starts reading GitHub run evidence for an
- * awaiting slot. A dispatched run normally appears within a second; after this
- * grace, a completed/failed run is detected on the next alarm instead of being
- * treated as alive until the full awaiting deadline.
+ * How long after a dispatch the alarm starts reading launcher run evidence for
+ * an awaiting slot. A dispatched run normally appears within a second; after
+ * this grace, a completed/failed run is detected on the next alarm instead of
+ * being treated as alive until the full awaiting deadline.
  */
 const AWAITING_EVIDENCE_GRACE_MS = 60_000;
-/**
- * How long one GitHub dispatch (or run-evidence read) may take before it is
- * abandoned. Dispatches run one after another in a reconcile pass, so a hung
- * call would otherwise stall every slot behind it; the bound turns it into a
- * named failed command and the pass moves on.
- */
-export const DISPATCH_TIMEOUT_MS = 15_000;
 /** Bounds for the operator-configured awaiting window. */
 const MIN_AWAITING_MS = 60_000;
 const MAX_AWAITING_MS = 1_800_000;
@@ -437,9 +440,16 @@ const json = (body: unknown, status = 200): Response =>
 
 const fail = (message: string, status = 400): Response => json({ error: message }, status);
 
+/** Construction options for the Pool core beyond env and lease ceiling. */
+export interface PoolCoreOptions {
+  /** Injected Slot launcher for tests or a host runtime; env selection when absent. */
+  launcher?: SlotLauncher;
+}
+
 export class PoolCore {
   private state: StoredState = emptyState();
   private loaded = false;
+  private readonly launcher: SlotLauncher;
   private readonly deadlineScale: number;
   /** The configured awaiting window, or undefined for the protocol table value. */
   private readonly awaitingMs: number | undefined;
@@ -485,7 +495,9 @@ export class PoolCore {
     private readonly runtime: PoolRuntimeAdapter,
     private readonly env: PoolCoreEnv,
     leaseMaxMs: number = MAX_LEASE_MS,
+    options: PoolCoreOptions = {},
   ) {
+    this.launcher = options.launcher ?? selectSlotLauncher(env);
     this.deadlineScale = readDeadlineScale(env.POOL_DEADLINE_SCALE);
     this.awaitingMs = readAwaitingMs(env.SLOT_AWAITING_TIMEOUT_MS);
     this.leaseMaxMs = leaseMaxMs;
@@ -1322,10 +1334,19 @@ export class PoolCore {
     runId: string | null,
     now: number,
   ): Promise<void> {
-    // Tombstone before awaiting the GitHub cancel so a late Runner cannot slip
-    // in during the network wait and recreate the Slot.
+    const launcherRef = this.state.slots[slot]?.launcherRef ?? null;
+    // Tombstone before awaiting the launcher cancel so a late Runner cannot slip
+    // in during the wait and recreate the Slot.
     this.state.removedSlots[slot] = now;
-    await this.cancelSlotWorkflowRun(slot, runId);
+    try {
+      await this.launcher.cancel({ slot, runId, ref: launcherRef, reason: "removed" });
+    } catch (error) {
+      console.error(
+        `slot-cancel-failed slot=${slot}: ${
+          error instanceof SlotLauncherError ? error.message : "launcher error"
+        }`,
+      );
+    }
     this.loseSlotLeases(slot, "slot-gone");
     for (const [key, record] of Object.entries(this.state.exits)) {
       if (record.slot !== slot) continue;
@@ -1704,6 +1725,7 @@ export class PoolCore {
       runtimeSince: now,
       deadlineAt: null,
       ownerSocketId: null,
+      launcherRef: null,
       ...seed,
     };
     this.state.slots[slot] = view;
@@ -1850,7 +1872,7 @@ export class PoolCore {
     this.send(owner.ws, { type: "command", command: toWireCommand(command) });
   }
 
-  /** `start` goes to GitHub, because a slot with no runner has no socket. */
+  /** `start` goes to the selected Slot launcher, because a slot with no runner has no socket. */
   private async dispatch(command: StoredCommand): Promise<void> {
     const slot = command.slot;
     if (slot === null) {
@@ -1864,12 +1886,10 @@ export class PoolCore {
       this.failCommand(command, "slot is already connected");
       return;
     }
-    const token = this.env.GITHUB_DISPATCH_TOKEN;
-    const repo = this.env.GITHUB_REPO;
-    if (token === undefined || token === "" || repo === undefined || repo === "") {
+    if (!this.launcher.isConfigured()) {
       const failedAt = Date.now();
       this.applySlotTransition(slot, { type: "DISPATCH_FAILED", at: failedAt }, failedAt);
-      this.failCommand(command, "workflow dispatch is not configured");
+      this.failCommand(command, this.launcher.unconfiguredReason());
       return;
     }
 
@@ -1936,7 +1956,6 @@ export class PoolCore {
     }
     this.state.spawnLedger = reserveRunnerMinutes(ledgerForDecision, slot, reserveMinutes, now);
 
-    const workflow = this.env.SLOT_WORKFLOW ?? "slot.yml";
     // The cockpit's values win; anything it omitted comes from the pool config,
     // never from the workflow's own defaults, so an edited default is honoured.
     const inputs = buildDispatchInputs(
@@ -1946,185 +1965,29 @@ export class PoolCore {
       this.config().defaults,
       effective,
     );
-    const apiBase = (this.env.GITHUB_API_BASE ?? "https://api.github.com").replace(/\/+$/, "");
+    const request: SlotLaunchRequest = {
+      slot,
+      arg: command.arg,
+      params: command.params,
+      defaults: this.config().defaults,
+      effective,
+      inputs,
+    };
     try {
-      const response = await this.githubFetch(
-        `${apiBase}/repos/${repo}/actions/workflows/${workflow}/dispatches`,
-        {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${token}`,
-            accept: "application/vnd.github+json",
-            "x-github-api-version": "2022-11-28",
-            "content-type": "application/json",
-            "user-agent": "tuxpool-edge",
-          },
-          body: JSON.stringify({ ref: this.env.GITHUB_REF ?? "main", inputs }),
-        },
-      );
-      if (!response.ok) {
-        this.state.spawnLedger = releaseRunnerMinutes(this.state.spawnLedger, slot, Date.now());
-        const failedAt = Date.now();
-        this.applySlotTransition(slot, { type: "DISPATCH_FAILED", at: failedAt }, failedAt);
-        this.failCommand(
-          command,
-          describeDispatchFailure(response.status, await readDispatchDetail(response)),
-        );
-        return;
-      }
-      // The dispatch is not a report: the slot stays awaiting a runner until one
+      const result = await this.launcher.start(request);
+      const view = this.ensureView(slot, now);
+      if (result.runId !== null && result.runId !== "") view.runId = result.runId;
+      if (result.ref !== null && result.ref !== "") view.launcherRef = result.ref;
+      // The start is not a report: the slot stays awaiting a runner until one
       // connects. The command itself is delivered with no acknowledgement window.
       command.status = "delivered";
-      command.result = "workflow dispatched";
+      command.result = result.result;
       command.ackDeadlineAt = null;
     } catch (error) {
       this.state.spawnLedger = releaseRunnerMinutes(this.state.spawnLedger, slot, Date.now());
       const failedAt = Date.now();
       this.applySlotTransition(slot, { type: "DISPATCH_FAILED", at: failedAt }, failedAt);
-      this.failCommand(
-        command,
-        isAbortError(error)
-          ? `dispatch failed (timed out after ${DISPATCH_TIMEOUT_MS}ms)`
-          : `dispatch failed (${(error as Error).message})`,
-      );
-    }
-  }
-
-  /** One GitHub call with a bound, so a hung request cannot stall a pass. */
-  private async githubFetch(url: string, init: RequestInit): Promise<Response> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), DISPATCH_TIMEOUT_MS);
-    try {
-      return await fetch(url, { ...init, signal: controller.signal });
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  /**
-   * The slot workflow's recent runs as GitHub sees them now, or `null` when
-   * that cannot be known (no transport, a refusal, a timeout, bad shape).
-   * `null` is no evidence: the awaiting deadline decides on its own.
-   */
-  private async liveGitHubRuns(): Promise<LiveRun[] | null> {
-    if (!this.canDispatch()) return null;
-    const token = this.env.GITHUB_DISPATCH_TOKEN as string;
-    const repo = this.env.GITHUB_REPO as string;
-    const workflow = this.env.SLOT_WORKFLOW ?? "slot.yml";
-    const apiBase = (this.env.GITHUB_API_BASE ?? "https://api.github.com").replace(/\/+$/, "");
-    try {
-      const response = await this.githubFetch(
-        `${apiBase}/repos/${repo}/actions/workflows/${workflow}/runs?per_page=100`,
-        {
-          method: "GET",
-          headers: {
-            authorization: `Bearer ${token}`,
-            accept: "application/vnd.github+json",
-            "x-github-api-version": "2022-11-28",
-            "user-agent": "tuxpool-edge",
-          },
-        },
-      );
-      if (!response.ok) return null;
-      const parsed = (await response.json()) as { workflow_runs?: unknown };
-      if (!Array.isArray(parsed.workflow_runs)) return null;
-      return parsed.workflow_runs.flatMap((run): LiveRun[] => {
-        if (run === null || typeof run !== "object") return [];
-        const entry = run as Record<string, unknown>;
-        if (typeof entry.name !== "string" || typeof entry.status !== "string") return [];
-        return [{ displayTitle: entry.name, status: entry.status }];
-      });
-    } catch {
-      return null;
-    }
-  }
-
-  /**
-   * Cancel the queued or in-progress workflow run correlated to a removed Slot.
-   * A stored run id is cancelled directly; otherwise the workflow's live runs
-   * are matched by their display title for this Slot only. Every failure is
-   * logged without credentials and never blocks removal.
-   */
-  private async cancelSlotWorkflowRun(slot: string, runId: string | null): Promise<void> {
-    const token = this.env.GITHUB_DISPATCH_TOKEN;
-    const repo = this.env.GITHUB_REPO;
-    if (token === undefined || token === "" || repo === undefined || repo === "") return;
-    const workflow = this.env.SLOT_WORKFLOW ?? "slot.yml";
-    const apiBase = (this.env.GITHUB_API_BASE ?? "https://api.github.com").replace(/\/+$/, "");
-    const headers = {
-      authorization: `Bearer ${token}`,
-      accept: "application/vnd.github+json",
-      "x-github-api-version": "2022-11-28",
-      "user-agent": "tuxpool-edge",
-    };
-    const cancel = async (id: string): Promise<void> => {
-      try {
-        const response = await this.githubFetch(
-          `${apiBase}/repos/${repo}/actions/runs/${encodeURIComponent(id)}/cancel`,
-          { method: "POST", headers },
-        );
-        if (!response.ok) {
-          console.error(`slot-cancel-failed slot=${slot} run=${id}: HTTP ${response.status}`);
-        }
-      } catch (error) {
-        console.error(
-          `slot-cancel-failed slot=${slot} run=${id}: ${
-            isAbortError(error) ? "timed out" : "network error"
-          }`,
-        );
-      }
-    };
-
-    const storedRunId = runId === null ? "" : runId.trim();
-    if (storedRunId !== "") {
-      await cancel(storedRunId);
-      return;
-    }
-
-    try {
-      const response = await this.githubFetch(
-        `${apiBase}/repos/${repo}/actions/workflows/${workflow}/runs?per_page=100`,
-        { method: "GET", headers },
-      );
-      if (!response.ok) {
-        console.error(`slot-cancel-failed slot=${slot}: run lookup HTTP ${response.status}`);
-        return;
-      }
-      const parsed = (await response.json()) as { workflow_runs?: unknown };
-      if (!Array.isArray(parsed.workflow_runs)) {
-        console.error(`slot-cancel-failed slot=${slot}: invalid run lookup body`);
-        return;
-      }
-      const workflowSlot = workflowSlotName(slot);
-      const matching: string[] = [];
-      for (const raw of parsed.workflow_runs) {
-        if (raw === null || typeof raw !== "object") continue;
-        const entry = raw as Record<string, unknown>;
-        const id =
-          typeof entry.id === "number"
-            ? String(entry.id)
-            : typeof entry.id === "string"
-              ? entry.id
-              : null;
-        const displayTitle =
-          typeof entry.display_title === "string"
-            ? entry.display_title
-            : typeof entry.name === "string"
-              ? entry.name
-              : "";
-        const status = typeof entry.status === "string" ? entry.status : "";
-        if (
-          id !== null &&
-          isSlotRunAlive({ displayTitle, status }, workflowSlot)
-        ) {
-          matching.push(id);
-        }
-      }
-      for (const id of matching) await cancel(id);
-    } catch (error) {
-      console.error(
-        `slot-cancel-failed slot=${slot}: ${isAbortError(error) ? "timed out" : "network error"}`,
-      );
+      this.failCommand(command, launcherFailureMessage(error));
     }
   }
 
@@ -3224,11 +3087,9 @@ export class PoolCore {
 
   // --- reconcile ----------------------------------------------------------
 
-  /** A pool with no dispatch transport cannot replace a slot. */
+  /** A pool with no configured launcher cannot replace a slot. */
   private canDispatch(): boolean {
-    const token = this.env.GITHUB_DISPATCH_TOKEN;
-    const repo = this.env.GITHUB_REPO;
-    return token !== undefined && token !== "" && repo !== undefined && repo !== "";
+    return this.launcher.isConfigured();
   }
 
   /**
@@ -3591,7 +3452,7 @@ export class PoolCore {
 
     // One evidence read serves every awaiting slot that needs it in this pass.
     let evidenceRead = false;
-    let evidence: LiveRun[] | null = null;
+    let evidence: ReadonlySet<string> | null = null;
     for (const slot of Object.keys(this.state.slots)) {
       const view = this.state.slots[slot];
       if (view === undefined || view.deadlineAt === null) continue;
@@ -3607,13 +3468,16 @@ export class PoolCore {
         (expired || now - view.runtimeSince >= AWAITING_EVIDENCE_GRACE_MS)
       ) {
         if (!evidenceRead) {
-          evidence = await this.liveGitHubRuns();
+          try {
+            evidence = await this.launcher.readRunEvidence(Object.keys(this.state.slots));
+          } catch {
+            evidence = null;
+          }
           evidenceRead = true;
         }
-        const workflowSlot = workflowSlotName(slot);
-        const liveRun = evidence?.some((run) => isSlotRunAlive(run, workflowSlot));
+        const liveRun = evidence?.has(slot) ?? false;
         if (liveRun) {
-          // A live GitHub run proves provisioning, however slow: at the
+          // A live launcher run proves provisioning, however slow: at the
           // deadline roll the window forward instead of flipping a queued run
           // to lost and dispatching a duplicate behind it.
           if (expired) {
@@ -3625,7 +3489,7 @@ export class PoolCore {
         }
         if (!expired) {
           // Before the deadline, a successful evidence read with no live run
-          // means the dispatched run already finished (for example, a failed
+          // means the started run already finished (for example, a failed
           // proxy sweep). Drop the slot now instead of waiting out the full
           // awaiting window. A failed read (`null`) stays on the deadline.
           if (evidence !== null) {
@@ -3706,15 +3570,6 @@ function readAwaitingMs(value: string | undefined): number | undefined {
   const parsed = Number(value);
   if (!Number.isFinite(parsed) || parsed <= 0) return undefined;
   return Math.min(Math.max(Math.round(parsed), MIN_AWAITING_MS), MAX_AWAITING_MS);
-}
-
-function isAbortError(error: unknown): boolean {
-  return (
-    error !== null &&
-    typeof error === "object" &&
-    "name" in error &&
-    (error as { name?: unknown }).name === "AbortError"
-  );
 }
 
 /** Keep the wire `CommandRecord` shape and order; drop pool bookkeeping. */
@@ -3926,6 +3781,7 @@ function migrateSlot(
     runtimeSince: typeof record.runtimeSince === "number" ? record.runtimeSince : now,
     deadlineAt: typeof record.deadlineAt === "number" ? record.deadlineAt : null,
     ownerSocketId: typeof record.ownerSocketId === "string" ? record.ownerSocketId : null,
+    launcherRef: typeof record.launcherRef === "string" ? record.launcherRef : null,
   };
 }
 
@@ -3971,43 +3827,6 @@ function isReport(value: unknown): value is RunnerReport {
     typeof report.uniqueIps === "number" &&
     typeof report.changesSpent === "number"
   );
-}
-
-/** A failed dispatch is an operator-facing fact, not just a status code. */
-function describeDispatchFailure(status: number, detail: string | null): string {
-  const reason =
-    status === 401
-      ? "the dispatch token was rejected"
-      : status === 403
-        ? "GitHub refused access; the account may be suspended or the token lacks repository access"
-        : status === 404
-          ? "repository or workflow not found; check GITHUB_REPO and SLOT_WORKFLOW, and that the account is active"
-          : "GitHub rejected the dispatch";
-  const suffix = detail === null ? "" : ` — ${detail}`;
-  return `dispatch failed (${status}): ${reason}${suffix}`;
-}
-
-/** GitHub's own refusal text, bounded so a command stays a one-line status. */
-async function readDispatchDetail(response: Response): Promise<string | null> {
-  let text: string;
-  try {
-    text = (await response.text()).trim();
-  } catch {
-    return null;
-  }
-  if (text === "") return null;
-  try {
-    const parsed: unknown = JSON.parse(text);
-    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-      const message = (parsed as { message?: unknown }).message;
-      if (typeof message === "string" && message.trim() !== "") {
-        return message.replace(/\s+/g, " ").trim().slice(0, 160);
-      }
-    }
-  } catch {
-    // Not JSON; fall through to the raw text.
-  }
-  return text.replace(/\s+/g, " ").slice(0, 160);
 }
 
 /** Storage outlives code: a config that fails today's validation reverts to defaults. */
