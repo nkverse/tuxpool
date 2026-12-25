@@ -3,8 +3,8 @@
  * WebSocket may carry in its URL.
  *
  * A WebSocket handshake from a browser cannot set an `Authorization` header, so
- * the worker trades a bearer token for a signed ticket that travels as a query
- * parameter. The ticket names the role and slot the Durable Object should trust,
+ * the edge trades a bearer token for a signed ticket that travels as a query
+ * parameter. The ticket names the role and slot the Pool core should trust,
  * is signed with `TICKET_SECRET` using HMAC-SHA-256, and expires quickly so a
  * leaked URL is not a standing credential. The operator bearer and the lease
  * signing key are different secrets and cannot stand in for it.
@@ -154,7 +154,7 @@ export function readCookie(header: string | null, name: string): string | null {
 
 /**
  * A cookie-authenticated unsafe request may carry an `Origin` header, but it
- * must name this worker's own origin: same scheme, host and port. A missing
+ * must name this server's own origin: same scheme, host and port. A missing
  * header is allowed (the request is not a browser cross-origin request).
  */
 export function originAllowed(origin: string | null, requestUrl: URL): boolean {

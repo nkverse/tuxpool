@@ -1,7 +1,6 @@
 /**
  * The runtime-agnostic Slot launcher contract. Pool core and every launcher
- * implementation depend on this module, which imports no Node or Cloudflare
- * runtime types.
+ * implementation depend on this module, which imports no Node runtime types.
  */
 import type { PoolDefaults } from "./config.ts";
 import type { EffectivePoolDefaults, StartParams } from "./protocol.ts";

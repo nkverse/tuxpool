@@ -4,7 +4,7 @@
  * The supervisor fills the configured inventory and nothing else. It is the only
  * actor that could resurrect a slot the operator stopped on purpose, so intent is
  * checked before liveness and the snapshot is validated before any decision is
- * made. Everything here is pure: the Durable Object and the workflow script do
+ * made. Everything here is pure: the Pool server and the supervisor script do
  * the HTTP and `gh` I/O.
  */
 import {
@@ -95,7 +95,7 @@ const LIVE_STATUSES = new Set([
 ]);
 
 /**
- * Refuse anything that is not the snapshot shape the worker promises.
+ * Refuse anything that is not the snapshot shape the Pool server promises.
  *
  * A malformed read is treated like a failed read: dispatching from a half-parsed
  * document is how a stopped slot comes back, so the caller fails closed.

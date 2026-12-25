@@ -18,7 +18,7 @@ export default defineConfig({
   plugins: [stylex.vite(), react()],
   resolve: {
     alias: {
-      // The shared wire contract lives outside this npm project, so the worker,
+      // The shared wire contract lives outside this npm project, so the server,
       // the cockpit and the tests all compile against one file rather than a
       // hand-copied mirror.
       // The machines subpath comes first so it is not swallowed by the package

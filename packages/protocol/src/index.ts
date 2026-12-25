@@ -1,19 +1,19 @@
 /**
- * The one wire contract between runners, the cockpit, and the pool Durable Object.
+ * The one wire contract between runners, the cockpit, and the Pool server.
  *
- * Both the worker and the cockpit compile against this module, so a field can
+ * The server, runners and cockpit compile against this module, so a field can
  * only change in one place. It holds pure types and constants and imports
- * nothing: the browser bundle must not pull in worker code, and the worker must
+ * nothing: the browser bundle must not pull in server code, and the server must
  * not pull in React.
  *
- * Everything above `PoolRegistry` already speaks `ExitRecord`; the Durable Object
+ * Everything above `PoolRegistry` already speaks `ExitRecord`; the Pool core
  * speaks the same record over HTTP and pushes whole snapshots over a WebSocket.
  * A snapshot instead of deltas is deliberate: the pool is tens of records, and a
  * full state on every change means a client that reconnects after a gap is correct
  * immediately, with no replay log to keep.
  *
- * Messages carry no credentials. The worker authenticates the HTTP request or the
- * WebSocket ticket before the Durable Object ever sees it.
+ * Messages carry no credentials. The edge authenticates the HTTP request or the
+ * WebSocket ticket before the Pool core ever sees it.
  */
 
 import type { RuntimeState } from "./deadlines.ts";
@@ -21,7 +21,7 @@ import type { RuntimeState } from "./deadlines.ts";
 export const PROTOCOL_VERSION = 1;
 
 /**
- * The shape of the state the Durable Object publishes. It is separate from the
+ * The shape of the state the Pool server publishes. It is separate from the
  * socket protocol version: bump it when the pool's own contract changes so a
  * release can prove the live object is running the code just deployed, instead
  * of an old instance kept alive by its sockets.
@@ -335,7 +335,7 @@ export interface ExitRecord {
   /** The runner's own egress IP — its bucket. */
   bucket: string | null;
   /**
-   * True while the last probe passed and is fresh. The Durable Object computes
+   * True while the last probe passed and is fresh. The Pool server computes
    * this from `probeOk` and `probeExpiresAt`; a writer's own `live` is not trusted.
    */
   live: boolean;
@@ -548,7 +548,7 @@ export interface PoolCounts {
   leased: number;
   /**
    * Lease tokens refused because they exceeded the SOCKS5 password field.
-   * Monotonic for the life of the Durable Object and deliberately not durable.
+   * Monotonic for the life of the Pool server process and deliberately not durable.
    */
   leaseErrors: number;
   /** Duplicates evicted since this pool document was created. */
@@ -768,7 +768,7 @@ export interface EffectivePoolDefaults {
 
 export interface PoolSnapshot {
   version: typeof PROTOCOL_VERSION;
-  /** The Durable Object's snapshot contract; see `SNAPSHOT_SCHEMA`. */
+  /** The Pool server's snapshot contract; see `SNAPSHOT_SCHEMA`. */
   schema: typeof SNAPSHOT_SCHEMA;
   now: number;
   exits: ExitRecord[];
@@ -776,7 +776,7 @@ export interface PoolSnapshot {
   /** Active Leases, without their signed tokens. */
   leases: LeaseView[];
   counts: PoolCounts;
-  /** Most recent commands, newest last. Bounded by the Durable Object. */
+  /** Most recent commands, newest last. Bounded by the Pool server. */
   commands: CommandRecord[];
   /** Effective pool config: defaults until the operator stores one. */
   config: PoolConfig;
@@ -788,7 +788,7 @@ export interface PoolSnapshot {
   effectiveDefaults?: EffectivePoolDefaults;
   /** Credential-free proxy health counts and records. */
   proxyHealth: ProxyHealthSummary;
-  /** `owner/repo` the slot workflow runs in; empty when the worker is unconfigured. */
+  /** `owner/repo` the slot workflow runs in; empty when the server is unconfigured. */
   repo: string;
 }
 
@@ -1034,7 +1034,7 @@ export interface TicketResponse {
   expiresAt: number;
 }
 
-/** The role and slot a verified ticket grants, forwarded to the Durable Object. */
+/** The role and slot a verified ticket grants, forwarded to the Pool core. */
 export interface TicketClaims {
   role: "runner" | "ui" | "consumer";
   slot: string | null;

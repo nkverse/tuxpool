@@ -6,7 +6,7 @@
  * Exits 0 and writes `recycle=yes` plus a reason to $GITHUB_OUTPUT. The workflow
  * decides whether to re-dispatch; the process never tries to resurrect itself.
  *
- * The pool Durable Object is optional, not required: without `TUXPOOL_POOL_URL`
+ * The Pool server is optional, not required: without `TUXPOOL_POOL_URL`
  * and `TUXPOOL_POOL_TOKEN` the runner still builds and holds, just with no shared
  * dedupe and no cockpit commands. `TUXPOOL_LEASE_SECRET` is separate: without it
  * the Slot starts no Gateway and publishes no address.
@@ -164,7 +164,7 @@ const relayOptions: RelayPublishOptions | undefined =
           : {}),
       };
 
-// Shared state is the Durable Object now. The GitHub-state branch is retired.
+// Shared state is the Pool server now. The old GitHub-state branch is retired.
 let registry: PoolRegistry | undefined;
 if (poolReady) registry = new RemoteRegistry({ url: poolUrl, token: poolToken });
 

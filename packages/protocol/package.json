@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
-  "description": "The wire contract and the one state-machine definition shared by the worker and the cockpit.",
+  "description": "The wire contract and the one state-machine definition shared by the Pool server and the cockpit.",
   "exports": {
     ".": "./src/index.ts",
     "./machines": "./src/machines/index.ts"

@@ -1,8 +1,8 @@
 /**
- * The pool registry as an HTTP client for the pool Durable Object.
+ * The pool registry as an HTTP client for the Pool server.
  *
  * `MemoryRegistry` cannot be shared across runners and the GitHub document pays
- * a commit per heartbeat. The Durable Object is the live store: one object owns
+ * a commit per heartbeat. The Pool server is the live store: one instance owns
  * the records, applies the same duplicate rule, and answers over a small JSON
  * API. This adapter is only transport — the duplicate rule stays in the object,
  * and nothing above `PoolRegistry` knows the difference.
@@ -20,7 +20,7 @@ import type {
 } from "./registry.ts";
 
 export interface RemoteRegistryOptions {
-  /** Base URL, e.g. https://tuxpool-edge.vonii.workers.dev (no trailing slash needed). */
+  /** Base URL, e.g. http://127.0.0.1:8787 (no trailing slash needed). */
   url: string;
   token: string;
   fetchImpl?: typeof fetch;

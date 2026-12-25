@@ -3,7 +3,7 @@
  *
  * The pool token is only ever sent once, in the login request body. After that
  * the browser holds an HttpOnly cookie this module never reads or stores; a
- * reload asks the worker whether that cookie is still valid.
+ * reload asks the Pool server whether that cookie is still valid.
  *
  * Later authenticated requests report a 401 through `reportIfUnauthorized`
  * from `http.ts`, so the shell can return to login with an explanation rather

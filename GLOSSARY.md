@@ -5,8 +5,9 @@ The pool of runners that hold egress capacity, and the cockpit an operator uses 
 ## Capacity
 
 **Slot**:
-One runner launched by a **slot launcher**, with one egress IP, and therefore one bucket.
-The launcher mechanism does not define the slot.
+One **runner** launched by a **slot launcher** (a local Docker container by default, or an
+optional GitHub Actions runner), with one egress IP, and therefore one bucket. The launcher
+mechanism does not define the slot.
 _Avoid_: worker, node, agent
 
 **Auto slot**:
@@ -32,8 +33,17 @@ The whole set of operator-declared **slots** and **auto slots**, together with t
 those slots hold.
 _Avoid_: cluster, fleet
 
+**Pool server**:
+The self-hosted Node process that runs the Pool core, serves the HTTP and WebSocket edge and the
+built **cockpit**, persists the Pool state in SQLite under the data folder and drives the
+reconcile alarm on an in-process timer. It is the only Pool runtime; the old Cloudflare Worker
+and Durable Object were removed.
+_Avoid_: worker, durable object, control plane server
+
 **Runner**:
-The process a **slot launcher** starts for a **slot**; it builds and holds **exits**.
+The process a **slot launcher** starts for a **slot** (a local Docker container by default, or
+an optional GitHub Actions runner); it builds and holds **exits** and publishes its **gateway**
+through the **gateway relay**.
 _Avoid_: worker, agent, job
 
 **Bucket**:
@@ -188,8 +198,8 @@ through a workflow **dispatch** instead. A launcher is not a **runner**.
 _Avoid_: dispatcher, scheduler, provider
 
 **Supervisor**:
-The **pool**'s replacement scheduler: it decides a desired-running **slot** has no **runner** and
-starts one through the **slot launcher**. It never stops anything.
+The **pool server**'s replacement scheduler: on its reconcile alarm it decides a desired-running
+**slot** has no **runner** and starts one through the **slot launcher**. It never stops anything.
 _Avoid_: reconciler, controller, autoscaler
 
 ## Slot state
@@ -239,8 +249,8 @@ One operator instruction for a **slot**: start, stop, drain or rotate.
 _Avoid_: job, task, action
 
 **Dispatch**:
-The act of the GitHub **slot launcher** asking GitHub Actions to create a **runner** for a
-**slot**. GitHub Dispatch is the optional fallback mechanism, not the default local Docker
+The act of the optional GitHub **slot launcher** asking GitHub Actions to create a **runner** for
+a **slot**. GitHub Dispatch is the optional fallback mechanism, not the default local Docker
 **slot** launch, not a **runner**, and not the **slot launcher** itself.
 _Avoid_: start, trigger, Slot launcher
 

@@ -122,13 +122,13 @@ test("an existing worktree only matches when its branch matches", () => {
   }
 });
 
-function workerPort(stdout: string): number {
-  const match = /worker port\s+(\d+)/.exec(stdout);
-  assert.ok(match, `missing worker port in output:\n${stdout}`);
+function serverPort(stdout: string): number {
+  const match = /server port\s+(\d+)/.exec(stdout);
+  assert.ok(match, `missing server port in output:\n${stdout}`);
   return Number(match[1]);
 }
 
-test("two worktrees get distinct worker ports recorded in the registry", () => {
+test("two worktrees get distinct server ports recorded in the registry", () => {
   const repo = makeTempRepo();
   try {
     const first = runWorktree(repo, ["--ticket", "alpha"]);
@@ -136,8 +136,8 @@ test("two worktrees get distinct worker ports recorded in the registry", () => {
     const second = runWorktree(repo, ["--ticket", "beta"]);
     assert.equal(second.status, 0, second.stderr);
 
-    const firstPort = workerPort(first.stdout);
-    const secondPort = workerPort(second.stdout);
+    const firstPort = serverPort(first.stdout);
+    const secondPort = serverPort(second.stdout);
     assert.notEqual(firstPort, secondPort);
 
     const registryPath = path.join(repo, ".worktrees", ".ports.json");
@@ -150,17 +150,17 @@ test("two worktrees get distinct worker ports recorded in the registry", () => {
   }
 });
 
-test("re-running an existing worktree reuses its recorded worker port", () => {
+test("re-running an existing worktree reuses its recorded server port", () => {
   const repo = makeTempRepo();
   try {
     const first = runWorktree(repo, ["--ticket", "demo"]);
     assert.equal(first.status, 0, first.stderr);
-    const port = workerPort(first.stdout);
+    const port = serverPort(first.stdout);
 
     const again = runWorktree(repo, ["--ticket", "demo"]);
     assert.equal(again.status, 0, again.stderr);
     assert.match(again.stdout, /already exists/);
-    assert.equal(workerPort(again.stdout), port);
+    assert.equal(serverPort(again.stdout), port);
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }

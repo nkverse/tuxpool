@@ -1,9 +1,9 @@
 name: tuxpool supervisor
 
-# Manual only. The pool object's alarm is the sole scheduled dispatcher: it
-# replaces a dead or finishing slot on its reconcile cadence, so this workflow
-# carries no schedule. A manual run remains as a forced refill after an alarm
-# dispatch outage.
+# Manual only. The Pool server's alarm timer is the sole scheduled dispatcher:
+# it replaces a dead or finishing slot on its reconcile cadence, so this
+# workflow carries no schedule. A manual run remains as a forced refill after
+# an alarm dispatch outage.
 #
 # Fills exactly the slots in the pool config. It reads the live snapshot first. If
 # the pool cannot be read, this job fails and dispatches nothing: resurrecting a

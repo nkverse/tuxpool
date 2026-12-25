@@ -6,10 +6,9 @@
  * adds, so nothing downstream ever sees a credential.
  *
  * The edge is a thin proxy on purpose. Routing, CORS, and the ticket trade are
- * all it knows; the registry rules stay in one place, the Pool core. Both the
- * Cloudflare Worker entry and the self-hosted Node server call this same
- * module, so auth, headers, CORS and the built Cockpit fallback cannot drift
- * between runtimes.
+ * all it knows; the registry rules stay in one place, the Pool core. The
+ * self-hosted Node server calls this module, so auth, headers, CORS and the
+ * built Cockpit fallback stay in one place.
  */
 import {
   SESSION_COOKIE,
@@ -449,7 +448,7 @@ const BASE_CSP = [
   "form-action 'self'",
 ].join("; ");
 
-/** An upgrade response a non-Cloudflare runtime can carry without rebuilding. */
+/** An upgrade response a Node runtime can carry without rebuilding. */
 interface ReheaderableResponse {
   webSocket?: unknown;
   withHeaders?: (headers: Headers) => Response;
@@ -469,8 +468,8 @@ function secure(response: Response, url: URL): Response {
   headers.set("content-security-policy", `connect-src 'self' ${ws}; ${BASE_CSP}`);
 
   // A 101 carries a webSocket handle; rebuilding the Response without it would
-  // drop the upgrade. Node's Response refuses status 101, so a non-Cloudflare
-  // runtime supplies an upgrade object that re-headers itself.
+  // drop the upgrade. Node's Response refuses status 101, so the Node server
+  // supplies an upgrade object that re-headers itself.
   if (response.status === 101) {
     const upgradable = response as unknown as ReheaderableResponse;
     if (upgradable.webSocket === undefined || upgradable.webSocket === null) return response;

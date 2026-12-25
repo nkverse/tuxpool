@@ -31,7 +31,6 @@
     "e2e:browser": "node --import tsx scripts/cockpit-scenario.mts",
     "e2e:browser:smoke": "node --import tsx scripts/cockpit-scenario.mts --only login,exits-picker",
     "server": "node --import tsx src/node/main.ts",
-    "verify:worker": "node --import tsx scripts/verify-worker.mts",
     "verify:server": "node --import tsx scripts/verify-server.mts",
     "verify:restart": "node --import tsx scripts/verify-restart.mts",
     "verify:local-runner": "node --import tsx scripts/verify-local-runner.mts",
@@ -47,8 +46,7 @@
     "check:commits": "node --import tsx scripts/check-commits.mts",
     "gate:all": "node --import tsx scripts/gate.mts",
     "prod:check": "node --import tsx scripts/prod-check.mts",
-    "deploy": "node --env-file-if-exists=.env --import tsx scripts/deploy.mts",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
+    "typecheck": "tsc --noEmit",
     "pretest": "npm run preflight",
     "test": "node --import tsx --test --test-timeout=180000 'src/**/*.test.ts' 'web/src/**/*.test.ts' 'packages/**/*.test.ts' 'scripts/**/*.test.ts'"
   },
@@ -58,10 +56,8 @@
     "xstate": "^5.33.4"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261129.1",
     "@types/node": "^20.19.0",
     "knip": "^6.50.0",
-    "typescript": "^5.9.0",
-    "wrangler": "^4.0.0"
+    "typescript": "^5.9.0"
   }
 }

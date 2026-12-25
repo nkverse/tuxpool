@@ -1,10 +1,11 @@
-# One authoritative state machine, shared by the worker and the cockpit
+# One authoritative state machine, shared by the Pool server and the cockpit
 
-Slot state is decided in two places today: the pool Durable Object enforces it and the cockpit
-re-implements it for its buttons. They have already diverged. We will keep one state-machine
-definition in a shared package, host it authoritatively in the Durable Object, and have the
-server publish both the runtime state and the actions it would accept, so the cockpit renders
-a decision instead of making one.
+Slot state is decided in two places today: the pool core (originally in the Durable Object,
+now in the self-hosted Node Pool server) enforces it and the cockpit re-implements it for its
+buttons. They have already diverged. We will keep one state-machine definition in a shared
+package, host it authoritatively in the Pool core, and have the server publish both the
+runtime state and the actions it would accept, so the cockpit renders a decision instead of
+making one.
 
 ## Considered Options
 

@@ -1,5 +1,14 @@
 # Slot Gateway: architecture review brief
 
+> Historical review. The text below describes the Cloudflare Worker and Durable Object
+> runtime and GitHub Actions Slots that were in use when this review was written. On
+> 2026-12-25 that runtime was removed: the Pool runs on the self-hosted Node server with
+> SQLite state and an in-process timer, Slots run in local Docker Runner containers by
+> default, and the GitHub Actions launcher is an optional fallback. See `README.md`,
+> `docs/state-map.md` and `/home/cipherlogs/Repos/AI/infra/README.md` for the current
+> runtime and runbooks. The original review is kept as history.
+
+
 **Status:** implemented. Schema 6 ships the stable endpoint. The live proofs are tickets 04, 07
 and 17.
 **Purpose:** the review that led to the current topology. Section 6 records the topology that
@@ -233,7 +242,7 @@ predicate the allocator uses, so "is the Pool empty?" cannot drift from allocati
 - A lower demand ends the newest surplus Leases with `demand-reduced`.
 - Lost Leases are not replaced. The consumer retries the work with the next Lease it receives.
 
-## 5. What is deployed today
+## 5. What was deployed at the time
 
 - **Pool:** Cloudflare Worker `tuxpool-edge` plus one `PoolObject` Durable Object, live at
   `https://tuxpool-edge.vonii.workers.dev`. The code ships snapshot schema 6, and `prod:check`
@@ -442,8 +451,9 @@ Proven locally and in CI:
   migration that removes ephemeral rows first.
 - Cockpit: the Lease column shows the id and hides the token, and `leaseErrors` appears when it is
   non-zero.
-- The repository checks (`npm test`, `npm run lint`, `npm run verify:worker`,
-  `npm run e2e:browser`) pass on the integration branch.
+- At the time, the repository checks (`npm test`, `npm run lint`, `npm run verify:worker`,
+  `npm run e2e:browser`) passed on the integration branch; the runtime seam is now
+  `npm run verify:server`.
 
 Not proven, and tracked as live tickets:
 
@@ -490,7 +500,7 @@ All three live tickets are `ready-for-human`; none has been run as of this brief
 | Path | Role |
 |---|---|
 | `packages/protocol/src/index.ts` | Lease, LeaseView, roles, message unions, `SNAPSHOT_SCHEMA` |
-| `src/edge/pool-object.ts` | Lease table, Demand, allocator calls, loss paths, expiry, snapshots |
+| `src/pool/core.ts` | Lease table, Demand, allocator calls, loss paths, expiry, snapshots |
 | `src/edge/leases.ts` | Pure allocator, `countLeasable`, parallel bounds |
 | `src/tuxler/gateway.ts` | SOCKS5 Gateway with per-Lease token auth |
 | `src/tuxler/socks.ts` | SOCKS5 server and multi-Exit dialing |
@@ -501,7 +511,7 @@ All three live tickets are `ready-for-human`; none has been run as of this brief
 | `src/runner.ts` | Gateway start, tunnel publish, `holdUntil`, reports, stop order |
 | `packages/lease-client/src/` | Consumer client, self-contained |
 | `web/src/ExitTable.tsx` | Cockpit lease column and count |
-| `scripts/edge-check.mts` | Worker and Durable Object lease seam |
+| `scripts/edge-check.mts` | Pool server lease seam |
 | `deploy/gateway-relay/` | Cloud-init template, runbook, Router unit and environment example |
 | `.scratch/gateway-endpoint/spec.md` | The spec that moved the receiver to the Gateway relay (removed from the tree; available in git history) |
 | `.scratch/slot-gateway/spec.md` | The earlier spec, kept as history (removed from the tree; available in git history); ADR 0003 records the supersession |

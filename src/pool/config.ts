@@ -1,7 +1,7 @@
 /**
  * The pool config document: which slots exist and how a start should look.
  *
- * The document is stored in the Durable Object beside intent so inventory and
+ * The document is stored in the Pool state beside intent so inventory and
  * operator intent have one writer. It is a pure data shape with pure validators,
  * which keeps the ranges in one place for the config endpoint and, later, the
  * start popover.
@@ -54,7 +54,7 @@ export const MAX_SLOTS = 50;
 /** The baseline inventory: two concurrent runners need no yield confidence. */
 const DEFAULT_SLOTS = 2;
 
-/** The pool every fresh Durable Object reports until the operator writes a config. */
+/** The pool every fresh Pool state reports until the operator writes a config. */
 export function defaultPoolConfig(updatedAt = 0): PoolConfig {
   return {
     slots: Array.from({ length: DEFAULT_SLOTS }, (_, index) => `slot-${index}`),

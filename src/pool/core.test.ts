@@ -1,8 +1,7 @@
 /**
  * The adapter boundary seam: the Pool core runs through a plain in-memory
- * runtime, with no Durable Object context, no Cloudflare globals and no
- * WebSocketPair patch. The full state machine parity suite stays in
- * src/edge/pool-object.test.ts.
+ * runtime, with no host server context, no runtime globals and no upgrade shim.
+ * The full state machine parity suite stays in src/edge/pool-object.test.ts.
  */
 import assert from "node:assert/strict";
 import test from "node:test";

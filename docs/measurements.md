@@ -1,5 +1,12 @@
 # Measurements
 
+> Historical measurements. Sections 11 through 24 were recorded while the Pool ran on
+> the Cloudflare Worker and Durable Object runtime and Slots ran on GitHub Actions. That
+> runtime was removed on 2026-12-25; the current runtime is the self-hosted Node server
+> with SQLite state and local Docker Runner containers documented in `README.md` and
+> `/home/cipherlogs/Repos/AI/infra/README.md`. The numbers and logs below are unchanged
+> historical evidence.
+
 All numbers are from the live relay, single free-tier account, `2026-12-02`.
 Raw console output is reproduced verbatim where it matters. Change spend is counted
 per bucket.

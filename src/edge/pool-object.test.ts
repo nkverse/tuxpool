@@ -1,11 +1,12 @@
 /**
- * Durable Object behaviour that the HTTP/WebSocket harness cannot force without
- * waiting half an hour or restarting a worker.
+ * Pool core behaviour that the HTTP/WebSocket harness cannot force without
+ * waiting half an hour or restarting the server.
  *
- * The fake state is deliberately minimal: just storage, the alarm, and the
- * socket set the object reads. These tests pin the observable rules — a deleted
- * slot view is persisted and broadcast, a removed slot with no runner records no
- * stop command, and only the socket a command was delivered to can ack it.
+ * The fake runtime adapter is deliberately minimal: just storage, the alarm,
+ * and the socket set the core reads. These tests pin the observable rules — a
+ * deleted slot view is persisted and broadcast, a removed slot with no runner
+ * records no stop command, and only the socket a command was delivered to can
+ * ack it.
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -39,7 +40,9 @@ import type { ExitFillEchoFn } from "../tuxler/exit-fill.ts";
 import { FakeRelay } from "../tuxler/fake-relay.ts";
 import type { AsnLookup } from "../tuxler/validate.ts";
 import { MAX_LEASE_MS } from "./leases.ts";
-import { DISPATCH_TIMEOUT_MS, PoolObject, RECONCILE_MS } from "./pool-object.ts";
+import { DISPATCH_TIMEOUT_MS, PoolCore as PoolObject, RECONCILE_MS } from "../pool/core.ts";
+import type { PoolCoreEnv } from "../pool/core.ts";
+import type { PoolRuntimeAdapter } from "../pool/runtime.ts";
 
 const NOW = Date.now();
 const MINUTE = 60_000;
@@ -77,11 +80,7 @@ function fakeSocket(attachment: unknown): FakeSocket {
   };
 }
 
-interface FakeEnv {
-  POOL: DurableObjectNamespace;
-  POOL_TOKEN: string;
-  LEASE_SECRET: string;
-  GITHUB_REPO: string;
+interface FakeEnv extends PoolCoreEnv {
   TUXPOOL_SLOT_LAUNCHER: string;
 }
 
@@ -106,6 +105,9 @@ function storedView(slot: string, over: Record<string, unknown> = {}): Record<st
   };
 }
 
+/** The server socket the next test upgrade pair should return. */
+let pendingUpgradeServer: FakeSocket | null = null;
+
 function fakeContext(initial: unknown, sockets: FakeSocket[] = []) {
   let stored: unknown = initial;
   let puts = 0;
@@ -113,19 +115,17 @@ function fakeContext(initial: unknown, sockets: FakeSocket[] = []) {
   let onPut: ((value: unknown, count: number) => void) | null = null;
   let alarm: number | null = null;
   const alarms: number[] = [];
-  const ctx = {
+  const runtime: PoolRuntimeAdapter = {
     storage: {
-      get: async (key: string) => (key === "pool" ? stored : undefined),
-      put: async (key: string, value: unknown) => {
-        if (key === "pool") {
-          if (failNextPut) {
-            failNextPut = false;
-            throw new Error("storage unavailable");
-          }
-          stored = value;
-          puts += 1;
-          onPut?.(value, puts);
+      getPool: async () => stored,
+      putPool: async (value: unknown) => {
+        if (failNextPut) {
+          failNextPut = false;
+          throw new Error("storage unavailable");
         }
+        stored = value;
+        puts += 1;
+        onPut?.(value, puts);
       },
       getAlarm: async () => alarm,
       setAlarm: async (at: number) => {
@@ -133,15 +133,22 @@ function fakeContext(initial: unknown, sockets: FakeSocket[] = []) {
         alarms.push(at);
       },
     },
-    blockConcurrencyWhile: async (fn: () => Promise<void>) => {
-      await fn();
-    },
+    runExclusive: async <T>(fn: () => Promise<T>): Promise<T> => await fn(),
     acceptWebSocket: () => {},
-    getWebSockets: () =>
-      sockets.filter((socket) => socket.closed !== true) as unknown as WebSocket[],
+    getWebSockets: () => sockets.filter((socket) => socket.closed !== true),
+    createWebSocketPair: () => {
+      const server = pendingUpgradeServer ?? fakeSocket(null);
+      pendingUpgradeServer = null;
+      return { client: fakeSocket(null), server };
+    },
+    webSocketResponse: (client) =>
+      new Response(null, {
+        status: 101,
+        webSocket: client,
+      } as ResponseInit & { webSocket: unknown }),
   };
   return {
-    ctx: ctx as unknown as DurableObjectState,
+    runtime,
     sockets,
     puts: () => puts,
     alarms: () => alarms,
@@ -171,7 +178,6 @@ function storedState(over: Record<string, unknown> = {}): Record<string, unknown
 }
 
 const env: FakeEnv = {
-  POOL: {} as DurableObjectNamespace,
   POOL_TOKEN: "test-token",
   LEASE_SECRET: "test-lease-secret",
   GITHUB_REPO: "owner/repo",
@@ -215,7 +221,7 @@ test("prune persists and broadcasts a deleted slot view even when no exit drops"
     }),
     [ui],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const dropped = await pool.prune(10_000);
@@ -256,7 +262,7 @@ test("an old lost view survives prune and still publishes lost with no deadline"
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.prune(10_000);
@@ -288,7 +294,7 @@ test("a stale running slot the config does not own is pruned with its intent", a
       desired: { "slot-orphan": { state: "running", updatedAt: NOW - 31 * MINUTE } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.prune(10_000);
@@ -309,7 +315,7 @@ test("a stale orphaned running intent with no view is pruned", async () => {
       desired: { "slot-orphan": { state: "running", updatedAt: NOW - 31 * MINUTE } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.prune(10_000);
@@ -329,7 +335,7 @@ test("removing an idle slot records no stop command", async () => {
     updatedAt: 1,
   };
   const fake = fakeContext(storedState({ config }));
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const response = await pool.fetch(
@@ -361,7 +367,7 @@ test("removing a connected slot still delivers one stop command", async () => {
   };
   const runner = fakeSocket({ role: "runner", slot: "slot-a", runId: "run-1" });
   const fake = fakeContext(storedState({ config, slots: { "slot-a": storedView("slot-a") } }), [runner]);
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const response = await pool.fetch(
@@ -401,7 +407,7 @@ test("snapshot derives connected from live sockets, not the stored flag", async 
       desired: { "slot-a": { state: "stopped", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const offlineSnapshot = pool.snapshot();
@@ -424,7 +430,7 @@ test("a configured slot with no stored runtime or intent publishes a start actio
     slots: ["slot-configured"],
   };
   const fake = fakeContext(storedState({ config }));
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-configured");
@@ -485,7 +491,7 @@ test("an ack settles only when it comes from the socket the command was delivere
     }),
     [ui, wrongRunner, runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const errorOf = (socket: FakeSocket): string | undefined =>
@@ -494,11 +500,11 @@ test("an ack settles only when it comes from the socket the command was delivere
       .find((message) => message.type === "error")?.message;
 
   await pool.webSocketMessage(
-    ui as unknown as WebSocket,
+    ui,
     JSON.stringify({ type: "ack", id: "cmd-1", ok: true, result: "ui ack" }),
   );
   await pool.webSocketMessage(
-    wrongRunner as unknown as WebSocket,
+    wrongRunner,
     JSON.stringify({ type: "ack", id: "cmd-1", ok: true, result: "wrong slot" }),
   );
 
@@ -514,7 +520,7 @@ test("an ack settles only when it comes from the socket the command was delivere
   );
 
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({ type: "ack", id: "cmd-1", ok: true, result: "stopped by runner" }),
   );
 
@@ -541,12 +547,12 @@ test("an ack for an unknown command is refused visibly", async () => {
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const before = structuredClone(fake.state());
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({ type: "ack", id: "cmd-missing", ok: true }),
   );
 
@@ -588,11 +594,11 @@ test("an ack cannot move a terminal command", async () => {
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({ type: "ack", id: "cmd-settled", ok: false, result: "second ack" }),
   );
 
@@ -630,12 +636,12 @@ test("a report naming another slot is refused and changes nothing", async () => 
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const before = structuredClone(fake.state());
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({
       type: "report",
       report: {
@@ -679,7 +685,7 @@ test("a close from a socket that does not own the slot changes nothing", async (
     }),
     [owner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const intruder = fakeSocket({
@@ -690,11 +696,11 @@ test("a close from a socket that does not own the slot changes nothing", async (
   });
   // A closed socket is already gone from the live set when its handler runs.
   const before = structuredClone(fake.state());
-  await pool.webSocketClose(intruder as unknown as WebSocket);
+  await pool.webSocketClose(intruder);
 
   assert.deepEqual(fake.state(), before, "a non-owner close changes no state");
 
-  await pool.webSocketClose(owner as unknown as WebSocket);
+  await pool.webSocketClose(owner);
 
   const view = (fake.state().slots as Record<string, Record<string, unknown>>)["slot-a"];
   assert.equal(view?.runtime, "lost", "the owner's close applies RUNNER_DISCONNECTED");
@@ -718,7 +724,7 @@ test("a second runner on a held slot is refused before the upgrade", async () =>
     }),
     [owner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const refused = await pool.fetch(
@@ -778,7 +784,7 @@ test("a version 1 document loads with runtime implied by intent and no facts los
     commands: [command],
     duplicatesRemoved: 7,
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const snapshot = pool.snapshot();
@@ -827,7 +833,7 @@ test("a stopped slot stays stopped after its old view is pruned", async () => {
       desired: { "slot-a": { state: "stopped", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.prune(10_000);
@@ -856,7 +862,7 @@ test("a slot past its awaiting deadline becomes lost on the alarm", async () => 
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.alarm();
@@ -889,7 +895,7 @@ test("a delivered command past its acknowledgement deadline fails with the stale
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.alarm();
@@ -929,11 +935,11 @@ test("a runner that disconnects without a stop intent is replaced by the alarm",
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
   // The socket is gone; its close is the only event the pool receives.
-  await pool.webSocketClose(runner as unknown as WebSocket);
+  await pool.webSocketClose(runner);
   const lost = pool.snapshot().slots.find((slot) => slot.slot === "slot-a");
   assert.equal(lost?.runtime, "lost");
   assert.equal(lost?.connected, false);
@@ -991,7 +997,7 @@ test("a slot whose intent is stopped is never re-dispatched, even after it is lo
       desired: { "slot-a": { state: "stopped", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
   const calls: string[] = [];
@@ -1037,7 +1043,7 @@ test("a slot with an outstanding dispatch is not dispatched twice", async () => 
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
   const calls: string[] = [];
@@ -1088,7 +1094,7 @@ test("a slot that just lost its dispatch window is reported lost before it is re
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
   const calls: string[] = [];
@@ -1146,7 +1152,7 @@ test("a queued run at the awaiting deadline rolls the window forward instead of 
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
   const calls: string[] = [];
@@ -1220,7 +1226,7 @@ test("an awaiting slot with no live run at its deadline is lost, then replaced",
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
   const dispatches: string[] = [];
@@ -1283,7 +1289,7 @@ test("an awaiting slot whose dispatched run finished early is lost, then replace
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
   const dispatches: string[] = [];
@@ -1348,7 +1354,7 @@ test("a failed run-evidence read is no evidence, so the slot is lost at its dead
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
   const originalFetch = globalThis.fetch;
@@ -1367,7 +1373,7 @@ test("a failed run-evidence read is no evidence, so the slot is lost at its dead
 
 test("a config save preserves demand-driven rollout flags", async () => {
   const fake = fakeContext(storedState({}));
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const current = pool.config();
   const requested: PoolConfig = {
@@ -1421,7 +1427,7 @@ test("a dispatch forwards configured demand-driven rollout flags; defaults keep 
         desired: { "slot-a": { state: "running", updatedAt: NOW } },
       }),
     );
-    const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+    const pool = new PoolObject(fake.runtime, dispatchEnv as never);
     await settle();
     let inputs: Record<string, string> | undefined;
     const originalFetch = globalThis.fetch;
@@ -1461,7 +1467,7 @@ test("environment overrides change effective settings and dispatch inputs with s
       desired: { "slot-b": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, overrideEnv as never);
+  const pool = new PoolObject(fake.runtime, overrideEnv as never);
   await settle();
   const snapshot = pool.snapshot();
   assert.deepEqual(snapshot.effectiveDefaults, {
@@ -1528,7 +1534,7 @@ test("the effective total slot ceiling refuses a spawn at the environment ceilin
     }),
     [runnerSocketFor("slot-a"), runnerSocketFor("slot-b")],
   );
-  const pool = new PoolObject(fake.ctx, overrideEnv as never);
+  const pool = new PoolObject(fake.runtime, overrideEnv as never);
   await settle();
   const stub = stubDispatchFetch();
   try {
@@ -1555,7 +1561,7 @@ test("a fresh pool reports effective default sources and dispatches the default 
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, freshEnv as never);
+  const pool = new PoolObject(fake.runtime, freshEnv as never);
   await settle();
   assert.deepEqual(pool.snapshot().effectiveDefaults, {
     autoSpawnEnabled: { value: true, source: "default" },
@@ -1591,7 +1597,7 @@ test("a legacy stored config loads the new defaults with a default source", asyn
       },
     }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const snapshot = pool.snapshot();
   assert.equal(snapshot.config.defaults.autoSpawnEnabled, true);
@@ -1606,7 +1612,7 @@ test("a legacy stored config loads the new defaults with a default source", asyn
 
 test("saving the new defaults stores them and reports config as their source", async () => {
   const fake = fakeContext(storedState({}));
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const current = pool.config();
   const requested: PoolConfig = {
@@ -1660,7 +1666,7 @@ test("a hung dispatch times out and the same pass still dispatches the next slot
       },
     }),
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
   const attempted: string[] = [];
@@ -1730,7 +1736,7 @@ test("the configured awaiting window is the deadline a dispatch lands with", asy
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
   const originalFetch = globalThis.fetch;
@@ -1780,10 +1786,10 @@ test("a drained runner that leaves is replaced by the pool dispatcher", async ()
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
-  await pool.webSocketClose(runner as unknown as WebSocket);
+  await pool.webSocketClose(runner);
   const left = pool.snapshot().slots.find((slot) => slot.slot === "slot-a");
   assert.equal(left?.runtime, "awaiting-supervisor");
   assert.equal(left?.runtimeDeadlineAt, null, "no phantom dispatch window guards the slot");
@@ -1858,7 +1864,7 @@ test("a baseline spawn at zero inventory is approved, decided in the snapshot, a
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
   const stub = stubDispatchFetch();
@@ -1930,7 +1936,7 @@ test("inventory above demand refuses the replacement as speculative and dispatch
     }),
     [runnerSocketFor("slot-b")],
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
   const stub = stubDispatchFetch();
@@ -1969,7 +1975,7 @@ test("scaling beyond the baseline without fresh yield is refused by name", async
     }),
     [runnerSocketFor("slot-a"), runnerSocketFor("slot-b")],
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
   const stub = stubDispatchFetch();
@@ -2014,7 +2020,7 @@ test("scaling beyond the baseline with healthy fresh yield approves and reserves
     }),
     [runnerSocketFor("slot-a"), runnerSocketFor("slot-b")],
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
   const stub = stubDispatchFetch();
@@ -2059,7 +2065,7 @@ test("roots registering fresh and duplicate feed the yield signal the decision s
     }),
     [runnerSocketFor("slot-a"), runnerSocketFor("slot-b")],
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
   const root = (ip: string, port: number, slot: string) => ({
@@ -2116,7 +2122,7 @@ test("seven concurrent runners approve the eighth under the default total ceilin
     }),
     names.slice(0, 7).map(runnerSocketFor),
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
   const stub = stubDispatchFetch();
@@ -2147,7 +2153,7 @@ test("at eight concurrent runners the next spawn is refused at the total ceiling
     }),
     names.slice(0, 8).map(runnerSocketFor),
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
   const stub = stubDispatchFetch();
@@ -2178,7 +2184,7 @@ test("ordinary Tuxler dispatch still refuses low fresh yield under the new ceili
     }),
     names.slice(0, 7).map(runnerSocketFor),
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
   const stub = stubDispatchFetch();
@@ -2204,7 +2210,7 @@ test("a reserve that would breach the ceiling paces the spawn with the backstop 
       spawnLedger: { day: today, consumedMinutes: 700, reservations: [] },
     }),
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
   const stub = stubDispatchFetch();
@@ -2245,10 +2251,10 @@ test("a finishing cycle reconciles to actual minutes, and its pool replacement f
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
-  await pool.webSocketClose(runner as unknown as WebSocket);
+  await pool.webSocketClose(runner);
   const finished = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
   assert.deepEqual(
     finished?.runnerMinutes,
@@ -2292,9 +2298,9 @@ test("a replacement dispatch reconciles the finished cycle before reserving, so 
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
-  await pool.webSocketClose(runner as unknown as WebSocket);
+  await pool.webSocketClose(runner);
   runner.closed = true;
 
   const stub = stubDispatchFetch();
@@ -2332,10 +2338,10 @@ test("a transient socket close does not settle the reservation; the channel reco
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
-  await pool.webSocketClose(runner as unknown as WebSocket);
+  await pool.webSocketClose(runner);
   const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
   assert.deepEqual(
     slot?.runnerMinutes,
@@ -2367,10 +2373,10 @@ test("an owner close after the slot is draining settles the reservation to actua
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
-  await pool.webSocketClose(runner as unknown as WebSocket);
+  await pool.webSocketClose(runner);
   const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
   assert.deepEqual(slot?.runnerMinutes, {
     consumedMinutes: 710,
@@ -2388,7 +2394,7 @@ test("a fresh day with a configured ceiling shows a real zero quota view, not a 
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
   const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
   assert.deepEqual(slot?.runnerMinutes, {
@@ -2408,7 +2414,7 @@ test("a dispatch under a 180-minute hold reserves the derived 205 minutes at the
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
   const stub = stubDispatchFetch();
   try {
@@ -2432,7 +2438,7 @@ test("a stored legacy one-slot default config loads raised to the two-slot basel
       },
     }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   assert.deepEqual(pool.config().slots, ["slot-0", "slot-1"]);
 });
@@ -2447,7 +2453,7 @@ test("a customized stored one-slot config loads unchanged", async () => {
       },
     }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   assert.deepEqual(pool.config().slots, ["slot-0"]);
   assert.equal(pool.config().defaults.country, "DE");
@@ -2472,7 +2478,7 @@ test("an IP that expired and re-registers inside the yield window counts as a du
     }),
     [runnerSocketFor("slot-a"), runnerSocketFor("slot-b")],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const root = (ip: string, port: number, slot: string) => ({
     ip,
@@ -2511,7 +2517,7 @@ test("an IP re-registering after the yield window counts as fresh again", async 
     }),
     [runnerSocketFor("slot-a")],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   await pool.register({
     ip: "203.0.113.78",
@@ -2535,7 +2541,7 @@ test("an IP re-registering after the yield window counts as fresh again", async 
 
 test("the pool arms its replacement check within a named interval shorter than the old cron", async () => {
   const fake = fakeContext(storedState());
-  new PoolObject(fake.ctx, env as never);
+  new PoolObject(fake.runtime, env as never);
   await settle();
 
   const next = fake.alarms().at(-1) ?? 0;
@@ -2546,7 +2552,7 @@ test("the pool arms its replacement check within a named interval shorter than t
 
 test("a later alarm arming never defers an already-armed earlier alarm", async () => {
   const fake = fakeContext(storedState());
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const armed = fake.alarms().at(-1) ?? 0;
@@ -2574,7 +2580,7 @@ test("a refused start leaves desired and runtime untouched", async () => {
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const before = fake.state().slots as Record<string, { runtime: string; runtimeSince: number }>;
@@ -2615,7 +2621,7 @@ test("a refused dispatch names the status, the likely cause and GitHub's reason"
       },
     }),
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
 
   const originalFetch = globalThis.fetch;
@@ -2727,7 +2733,7 @@ test("a US slot refuses a DE relay claim, registry country or probe and stores n
     const fake = fakeContext(
       storedState({ slots: { "slot-us": storedView("slot-us", { country: "US" }) } }),
     );
-    const pool = new PoolObject(fake.ctx, env as never);
+    const pool = new PoolObject(fake.runtime, env as never);
     await settle();
 
     const response = await pool.fetch(
@@ -2746,7 +2752,7 @@ test("a US record with a display country and a US relay ISO is accepted and live
   const fake = fakeContext(
     storedState({ slots: { "slot-us": storedView("slot-us", { country: "US" }) } }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const response = await pool.fetch(
@@ -2777,7 +2783,7 @@ test("a full display name without an ISO is not refused for the name alone", asy
   const fake = fakeContext(
     storedState({ slots: { "slot-us": storedView("slot-us", { country: "US" }) } }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const response = await pool.fetch(
@@ -2802,7 +2808,7 @@ test("an any slot accepts a DE record but leaves it unverified", async () => {
   const fake = fakeContext(
     storedState({ slots: { "slot-any": storedView("slot-any", { country: "any" }) } }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const response = await pool.fetch(
@@ -2830,7 +2836,7 @@ test("live comes from a fresh passing probe, not the stored flag", async () => {
   const fake = fakeContext(
     storedState({ slots: { "slot-us": storedView("slot-us", { country: "US" }) } }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.fetch(
@@ -2875,7 +2881,7 @@ test("live comes from a fresh passing probe, not the stored flag", async () => {
 
 test("an expired probe cannot win a duplicate", async () => {
   const fake = fakeContext(undefined);
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const expired = await pool.register({
@@ -2939,7 +2945,7 @@ test("a heartbeat refreshes lastSeen but never an expired probe", async () => {
       slots: { "slot-hb": storedView("slot-hb", { country: "US" }) },
     }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.heartbeat("slot-hb");
@@ -2973,7 +2979,7 @@ test("an old record with no probe fields loads unverified", async () => {
       },
     }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const [stored] = pool.snapshot().exits;
@@ -2986,7 +2992,7 @@ test("an old record with no probe fields loads unverified", async () => {
 
 test("the snapshot reports schema 10", () => {
   const fake = fakeContext(undefined);
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   assert.equal(pool.snapshot().schema, 10);
 });
 
@@ -3002,7 +3008,7 @@ test("a legacy stored document loads defaults for every schema 10 field", async 
       desired: { "slot-legacy": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const snapshot = pool.snapshot();
@@ -3049,7 +3055,7 @@ test("register refuses a record without a relay host and stores nothing", async 
   ];
   for (const record of cases) {
     const fake = fakeContext(undefined);
-    const pool = new PoolObject(fake.ctx, env as never);
+    const pool = new PoolObject(fake.runtime, env as never);
     await settle();
 
     const response = await pool.fetch(registerRequest(record));
@@ -3072,7 +3078,7 @@ test("register refuses a missing, negative or non-integer depth and stores nothi
   ];
   for (const over of cases) {
     const fake = fakeContext(undefined);
-    const pool = new PoolObject(fake.ctx, env as never);
+    const pool = new PoolObject(fake.runtime, env as never);
     await settle();
 
     const record = baseRecord({
@@ -3093,7 +3099,7 @@ test("register refuses a missing, negative or non-integer depth and stores nothi
 
 test("an accepted record stores its relay host, depth and via chain unchanged", async () => {
   const fake = fakeContext(undefined);
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const via = [{ relayHost: "server53.ipsharkk.com", port: 30_000, ip: "198.51.100.9" }];
@@ -3123,7 +3129,7 @@ test("an accepted record stores its relay host, depth and via chain unchanged", 
 test("register refuses a child without a via chain and stores nothing", async () => {
   for (const via of [undefined, [], [{ relayHost: "", port: 1, ip: "198.51.100.9" }]]) {
     const fake = fakeContext(undefined);
-    const pool = new PoolObject(fake.ctx, env as never);
+    const pool = new PoolObject(fake.runtime, env as never);
     await settle();
 
     const response = await pool.fetch(
@@ -3139,7 +3145,7 @@ test("register refuses a child without a via chain and stores nothing", async ()
 
 test("a child with a via chain is dialable and live on a fresh probe", async () => {
   const fake = fakeContext(undefined);
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const response = await pool.fetch(
@@ -3182,7 +3188,7 @@ test("a stored record with no relay host or depth loads with nulls and is not li
       },
     }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const [stored] = pool.snapshot().exits;
@@ -3199,7 +3205,7 @@ test("a stored record with no relay host or depth loads with nulls and is not li
 
 test("a fresh depth-0 probe record is live and keeps its relay host and depth", async () => {
   const fake = fakeContext(undefined);
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const response = await pool.fetch(
@@ -3254,11 +3260,11 @@ test("a report carries the gateway onto the slot and into the snapshot", async (
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({
       type: "report",
       report: report("slot-a", { gateway: { host: "127.0.0.1", port: 41_000 } }),
@@ -3285,12 +3291,12 @@ test("a report carries VPN Gate tunnel health into the snapshot as fresh", async
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const refreshedAt = Date.now();
 
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({
       type: "report",
       report: report("slot-a", {
@@ -3327,13 +3333,13 @@ test("a report carries tunnel cap, status, skip and last failure into the snapsh
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const refreshedAt = Date.now();
   const failedAt = refreshedAt - 5_000;
 
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({
       type: "report",
       report: report("slot-a", {
@@ -3403,7 +3409,7 @@ test("a legacy stored slot view loads default tunnel health and an old report re
         slots: { "slot-legacy": storedView("slot-legacy") },
         desired: { "slot-legacy": { state: "running", updatedAt: NOW } },
       }),
-    ).ctx,
+    ).runtime,
     env as never,
   );
   await settle();
@@ -3448,7 +3454,7 @@ test("a legacy stored slot view loads default tunnel health and an old report re
           "slot-old-refresh": { state: "running", updatedAt: NOW },
         },
       }),
-    ).ctx,
+    ).runtime,
     env as never,
   );
   await settle();
@@ -3488,11 +3494,11 @@ test("a report without a gateway is accepted and leaves the address empty", asyn
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({ type: "report", report: report("slot-a") }),
   );
 
@@ -3513,7 +3519,7 @@ test("a stored runtime view from before the gateway reads no address", async () 
       desired: { "slot-a": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   assert.equal(pool.snapshot().slots.find((slot) => slot.slot === "slot-a")?.gateway, null);
@@ -3614,11 +3620,11 @@ test("a consumer demand receives one signed Lease per live Exit and the snapshot
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
     "198.51.100.2:30002": liveRecord({ ip: "198.51.100.2", port: 30_002, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 2 }),
   );
 
@@ -3690,7 +3696,7 @@ test("a Lease whose token would exceed the SOCKS5 password limit is not issued a
     }),
     [consumer, runnerSocket(slot)],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const logged: string[] = [];
@@ -3700,7 +3706,7 @@ test("a Lease whose token would exceed the SOCKS5 password limit is not issued a
   };
   try {
     await pool.webSocketMessage(
-      consumer as unknown as WebSocket,
+      consumer,
       JSON.stringify({ type: "demand", parallel: 1 }),
     );
   } finally {
@@ -3723,7 +3729,7 @@ test("without LEASE_SECRET the Pool issues no Leases and logs a configuration er
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, { ...env, LEASE_SECRET: "" } as never);
+  const pool = new PoolObject(fake.runtime, { ...env, LEASE_SECRET: "" } as never);
   await settle();
 
   const logged: string[] = [];
@@ -3733,7 +3739,7 @@ test("without LEASE_SECRET the Pool issues no Leases and logs a configuration er
   };
   try {
     await pool.webSocketMessage(
-      consumer as unknown as WebSocket,
+      consumer,
       JSON.stringify({ type: "demand", parallel: 1 }),
     );
   } finally {
@@ -3759,7 +3765,7 @@ test("a Lease is persisted before it reaches the consumer", async () => {
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const deliveredAtPersist: number[] = [];
@@ -3771,7 +3777,7 @@ test("a Lease is persisted before it reaches the consumer", async () => {
   });
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
 
@@ -3791,12 +3797,12 @@ test("a failed Lease send releases it and persists the release", async () => {
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const before = fake.puts();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
 
@@ -3819,7 +3825,7 @@ test("a failed persist sends no Lease at all", async () => {
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   fake.failNextPersist();
 
@@ -3830,7 +3836,7 @@ test("a failed persist sends no Lease at all", async () => {
   };
   try {
     await pool.webSocketMessage(
-      consumer as unknown as WebSocket,
+      consumer,
       JSON.stringify({ type: "demand", parallel: 1 }),
     );
   } finally {
@@ -3851,11 +3857,11 @@ test("an Exit removed while the token is signed yields no Lease and no stuck res
   const runner = runnerSocket("slot-a");
   const record = liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" });
   const fake = leaseFixture(consumer, runner, { "198.51.100.1:30001": record });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const pending = pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   const removed = await pool.unregister({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" });
@@ -3881,14 +3887,14 @@ test("a Slot disconnected while the token is signed yields no Lease and no stuck
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const pending = pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
-  const closing = pool.webSocketClose(runner as unknown as WebSocket);
+  const closing = pool.webSocketClose(runner);
   // The platform stops listing the socket as soon as its close begins; the
   // handler's own exclusion only covers the handler's own awaits.
   runner.closed = true;
@@ -3901,7 +3907,7 @@ test("a Slot disconnected while the token is signed yields no Lease and no stuck
   const reconnected = runnerSocket("slot-a");
   fake.sockets.push(reconnected);
   await pool.webSocketMessage(
-    reconnected as unknown as WebSocket,
+    reconnected,
     JSON.stringify({
       type: "report",
       report: report("slot-a", { gateway: { host: "127.0.0.1", port: 41_000 } }),
@@ -3921,18 +3927,18 @@ test("a Lease that expires and then loses its Slot sends exactly one terminal ev
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never, 40);
+  const pool = new PoolObject(fake.runtime, env as never, 40);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   const [first] = sentLeases(consumer);
   assert.ok(first !== undefined);
   await pause(60);
   await pool.alarm();
-  await pool.webSocketClose(runner as unknown as WebSocket);
+  await pool.webSocketClose(runner);
 
   const losses = sentLosses(consumer).filter((loss) => loss.id === first.id);
   assert.deepEqual(losses, [{ id: first.id, reason: "expired" }]);
@@ -3995,10 +4001,10 @@ test("a Slot name at the SOCKS password boundary fits and one character more is 
 
   const fitConsumer = consumerSocket("consumer-boundary-fit");
   const fit = slotIssuanceFixture("s".repeat(boundary), fitConsumer, 41_100);
-  const fitPool = new PoolObject(fit.ctx, env as never);
+  const fitPool = new PoolObject(fit.runtime, env as never);
   await settle();
   await fitPool.webSocketMessage(
-    fitConsumer as unknown as WebSocket,
+    fitConsumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   assert.equal(sentLeases(fitConsumer).length, 1, "the boundary Slot name still issues a Lease");
@@ -4007,7 +4013,7 @@ test("a Slot name at the SOCKS password boundary fits and one character more is 
   const overConsumer = consumerSocket("consumer-boundary-over");
   const overSlot = "s".repeat(boundary + 1);
   const over = slotIssuanceFixture(overSlot, overConsumer, 41_101);
-  const overPool = new PoolObject(over.ctx, env as never);
+  const overPool = new PoolObject(over.runtime, env as never);
   await settle();
   const logged: string[] = [];
   const original = console.error;
@@ -4016,7 +4022,7 @@ test("a Slot name at the SOCKS password boundary fits and one character more is 
   };
   try {
     await overPool.webSocketMessage(
-      overConsumer as unknown as WebSocket,
+      overConsumer,
       JSON.stringify({ type: "demand", parallel: 1 }),
     );
   } finally {
@@ -4035,22 +4041,22 @@ test("leaseErrors is monotonic for the object and does not survive recreation", 
   const consumer = consumerSocket("consumer-count");
   const overflowSlot = "s".repeat(MAX_LEASE_TOKEN_BYTES);
   const fake = slotIssuanceFixture(overflowSlot, consumer, 41_102);
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   assert.equal(pool.snapshot().counts.leaseErrors, 1);
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   assert.equal(pool.snapshot().counts.leaseErrors, 2, "a second refusal increments the count");
 
-  const recreated = new PoolObject(fake.ctx, env as never);
+  const recreated = new PoolObject(fake.runtime, env as never);
   await settle();
   assert.equal(
     recreated.snapshot().counts.leaseErrors,
@@ -4088,7 +4094,7 @@ test("a persisted Lease whose username is not its id is dropped instead of serve
     }),
     [runnerSocket("slot-a")],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   assert.deepEqual(
@@ -4122,11 +4128,11 @@ test("a consumer snapshot carries neither exits nor leases while the UI snapshot
     { ownerSocketId: "socket-slot-a" },
   );
   fake.sockets.push(ui);
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 2 }),
   );
 
@@ -4149,11 +4155,11 @@ test("a runner snapshot broadcast carries current consumer demand and allocator 
     "198.51.100.2:30002": liveRecord({ ip: "198.51.100.2", port: 30_002, slot: "slot-a" }),
     "198.51.100.3:30003": liveRecord({ ip: "198.51.100.3", port: 30_003, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   const first = sentSnapshots(runner).at(-1);
@@ -4161,7 +4167,7 @@ test("a runner snapshot broadcast carries current consumer demand and allocator 
   assert.equal(first?.counts.leasable, 2, "two of the three live exits are still leasable");
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 3 }),
   );
   const second = sentSnapshots(runner).at(-1);
@@ -4170,7 +4176,7 @@ test("a runner snapshot broadcast carries current consumer demand and allocator 
   assert.equal(pool.snapshot().counts.demand, 3);
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 0 }),
   );
   const third = sentSnapshots(runner).at(-1);
@@ -4184,11 +4190,7 @@ async function openConsumerHello(
   role: "consumer" | "ui",
 ): Promise<FakeSocket> {
   const server = fakeSocket(null);
-  const globals = globalThis as { WebSocketPair?: unknown };
-  const previous = globals.WebSocketPair;
-  globals.WebSocketPair = function WebSocketPair() {
-    return { 0: fakeSocket(null), 1: server };
-  };
+  pendingUpgradeServer = server;
   try {
     await pool
       .fetch(
@@ -4198,7 +4200,7 @@ async function openConsumerHello(
       )
       .catch(() => undefined);
   } finally {
-    globals.WebSocketPair = previous;
+    pendingUpgradeServer = null;
   }
   return server;
 }
@@ -4209,7 +4211,7 @@ test("a consumer hello carries neither exits nor leases while the UI hello carri
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const consumerServer = await openConsumerHello(pool, "consumer");
@@ -4241,18 +4243,18 @@ test("two consumers racing one live Exit receive exactly one Lease", async () =>
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
   fake.sockets.push(second);
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   // Both demands are handled in the same tick, so the second allocator call sees
   // the first assignment long before its token is signed.
   await Promise.all([
     pool.webSocketMessage(
-      first as unknown as WebSocket,
+      first,
       JSON.stringify({ type: "demand", parallel: 1 }),
     ),
     pool.webSocketMessage(
-      second as unknown as WebSocket,
+      second,
       JSON.stringify({ type: "demand", parallel: 1 }),
     ),
   ]);
@@ -4274,7 +4276,7 @@ test("counts.leasable is the allocator's supply, not the runner's own number", a
     },
     { leasable: 9 },
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const snapshot = pool.snapshot();
@@ -4286,7 +4288,7 @@ test("counts.leasable is the allocator's supply, not the runner's own number", a
   );
 });
 
-test("the consumer parallel ceiling comes from the Durable Object env", async () => {
+test("the consumer parallel ceiling comes from the Pool env", async () => {
   const consumer = consumerSocket("consumer-1");
   const runner = runnerSocket("slot-a");
   const fake = leaseFixture(consumer, runner, {
@@ -4295,13 +4297,13 @@ test("the consumer parallel ceiling comes from the Durable Object env", async ()
     "198.51.100.3:30003": liveRecord({ ip: "198.51.100.3", port: 30_003, slot: "slot-a", firstSeen: 3 }),
   });
   const pool = new PoolObject(
-    fake.ctx,
+    fake.runtime,
     { ...env, MAX_CONSUMER_PARALLEL: "2" } as never,
   );
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 5 }),
   );
 
@@ -4315,7 +4317,7 @@ test("a consumer attachment is read without re-serialising it", async () => {
     demand: { parallel: 2, country: null },
   });
   const fake = fakeContext(storedState(), [consumer]);
-  new PoolObject(fake.ctx, env as never);
+  new PoolObject(fake.runtime, env as never);
   await settle();
 
   assert.equal(consumer.writes, 1, "only the test's own write touched the attachment");
@@ -4331,12 +4333,12 @@ test("an operator socket and a runner socket cannot declare demand", async () =>
     }),
     [ui, runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   for (const socket of [ui, runner]) {
     await pool.webSocketMessage(
-      socket as unknown as WebSocket,
+      socket,
       JSON.stringify({ type: "demand", parallel: 1 }),
     );
     const error = socket.sent
@@ -4355,18 +4357,18 @@ test("a release asks the allocator for another live Exit", async () => {
     "198.51.100.2:30002": liveRecord({ ip: "198.51.100.2", port: 30_002, slot: "slot-a", firstSeen: 2 }),
     "198.51.100.3:30003": liveRecord({ ip: "198.51.100.3", port: 30_003, slot: "slot-a", firstSeen: 3 }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 2 }),
   );
   const [first] = sentLeases(consumer);
   assert.ok(first !== undefined);
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "release", id: first.id }),
   );
 
@@ -4386,11 +4388,11 @@ test("a release with no live Exit sends nothing", async () => {
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   const [lease] = sentLeases(consumer);
@@ -4399,7 +4401,7 @@ test("a release with no live Exit sends nothing", async () => {
   await pool.unregister({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" });
   consumer.sent.length = 0;
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "release", id: lease.id }),
   );
 
@@ -4427,11 +4429,11 @@ test("three rapid releases of one Exit suppress it for that consumer, so the nex
       ...farProbe,
     }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
 
@@ -4444,7 +4446,7 @@ test("three rapid releases of one Exit suppress it for that consumer, so the nex
       `Lease ${release + 1} is the first Exit until the third rapid release`,
     );
     await pool.webSocketMessage(
-      consumer as unknown as WebSocket,
+      consumer,
       JSON.stringify({ type: "release", id: current.id }),
     );
   }
@@ -4478,11 +4480,11 @@ test("slow releases do not count toward rapid-release suppression", async () => 
       ...farProbe,
     }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
 
@@ -4497,7 +4499,7 @@ test("slow releases do not count toward rapid-release suppression", async () => 
     assert.ok(entry !== undefined);
     entry.issuedAt = Date.now() - 121_000;
     await pool.webSocketMessage(
-      consumer as unknown as WebSocket,
+      consumer,
       JSON.stringify({ type: "release", id: current.id }),
     );
   }
@@ -4536,18 +4538,18 @@ test("a rapid-release suppression expires after its window and the Exit is offer
         ...farProbe,
       }),
     });
-    const pool = new PoolObject(fake.ctx, env as never);
+    const pool = new PoolObject(fake.runtime, env as never);
     await settle();
 
     await pool.webSocketMessage(
-      consumer as unknown as WebSocket,
+      consumer,
       JSON.stringify({ type: "demand", parallel: 1 }),
     );
     for (let release = 0; release < 3; release += 1) {
       const [current] = sentLeases(consumer).slice(-1);
       assert.ok(current !== undefined);
       await pool.webSocketMessage(
-        consumer as unknown as WebSocket,
+        consumer,
         JSON.stringify({ type: "release", id: current.id }),
       );
     }
@@ -4558,7 +4560,7 @@ test("a rapid-release suppression expires after its window and the Exit is offer
     // so releasing it is a slow release and cannot re-suppress anything.
     t.mock.timers.tick(121_000);
     await pool.webSocketMessage(
-      consumer as unknown as WebSocket,
+      consumer,
       JSON.stringify({ type: "release", id: suppressed!.id }),
     );
 
@@ -4580,16 +4582,16 @@ test("a consumer socket close releases every Lease it held", async () => {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
     "198.51.100.2:30002": liveRecord({ ip: "198.51.100.2", port: 30_002, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 2 }),
   );
   assert.equal(pool.snapshot().counts.leased, 2);
 
-  await pool.webSocketClose(consumer as unknown as WebSocket);
+  await pool.webSocketClose(consumer);
 
   assert.deepEqual(pool.snapshot().leases, []);
   assert.equal(pool.snapshot().counts.leased, 0);
@@ -4599,11 +4601,11 @@ test("with no live Exit a demand waits, and an Exit that becomes live is pushed"
   const consumer = consumerSocket("consumer-1");
   const runner = runnerSocket("slot-a");
   const fake = leaseFixture(consumer, runner, {});
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   assert.deepEqual(sentLeases(consumer), [], "an empty pool sends no Lease and no error");
@@ -4635,11 +4637,11 @@ test("a Slot that never reported a Gateway never receives a Lease", async () => 
     },
     { gateway: null },
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
 
@@ -4653,11 +4655,11 @@ test("the Lease ceiling is the injected value", async () => {
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never, 1_000);
+  const pool = new PoolObject(fake.runtime, env as never, 1_000);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
 
@@ -4673,7 +4675,7 @@ test("a demand survives a hibernated actor through the socket attachment", async
   });
   const runner = runnerSocket("slot-a");
   const fake = leaseFixture(consumer, runner, {});
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.register(
@@ -4693,11 +4695,11 @@ test("a Lease on an unregistered Exit reaches its consumer as unregistered", asy
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   const [lease] = sentLeases(consumer);
@@ -4724,11 +4726,11 @@ test("a probe failure that retires an Exit loses its Lease as dead", async () =>
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   const [lease] = sentLeases(consumer);
@@ -4760,11 +4762,11 @@ test("a duplicate eviction loses the shadowed Exit's Lease as unregistered", asy
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   const [lease] = sentLeases(consumer);
@@ -4788,11 +4790,11 @@ test("prune loses the Lease on the Exit it drops as unregistered", async () => {
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   const [lease] = sentLeases(consumer);
@@ -4815,17 +4817,17 @@ test("a runner disconnect loses every Lease on its Slot as slot-gone", async () 
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
     "198.51.100.2:30002": liveRecord({ ip: "198.51.100.2", port: 30_002, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 2 }),
   );
   const held = sentLeases(consumer);
   assert.equal(held.length, 2);
 
-  await pool.webSocketClose(runner as unknown as WebSocket);
+  await pool.webSocketClose(runner);
 
   assert.deepEqual(
     sentLosses(consumer).map((loss) => loss.reason),
@@ -4875,18 +4877,18 @@ test("a Slot disconnect hands the consumer a Lease from another Slot", async () 
     }),
     [consumer, runnerA, runnerB],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   const [first] = sentLeases(consumer);
   assert.ok(first !== undefined);
   assert.equal(first.slot, "slot-a");
 
-  await pool.webSocketClose(runnerA as unknown as WebSocket);
+  await pool.webSocketClose(runnerA);
 
   assert.deepEqual(sentLosses(consumer), [{ id: first.id, reason: "slot-gone" }]);
   const replacement = sentLeases(consumer).find((lease) => lease.id !== first.id);
@@ -4902,18 +4904,18 @@ test("a report that drops the Gateway loses its Leases as slot-gone", async () =
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   const [lease] = sentLeases(consumer);
   assert.ok(lease !== undefined);
 
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({ type: "report", report: report("slot-a", { gateway: null }) }),
   );
 
@@ -4926,11 +4928,11 @@ test("a draining Slot keeps its Leases and is offered no new ones", async () => 
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 2 }),
   );
   const [lease] = sentLeases(consumer);
@@ -4939,7 +4941,7 @@ test("a draining Slot keeps its Leases and is offered no new ones", async () => 
   const drain = await pool.command({ action: "drain", slot: "slot-a" });
   assert.equal(drain.status, "delivered");
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({ type: "ack", id: drain.id, ok: true }),
   );
   await pool.register(
@@ -4962,11 +4964,11 @@ test("the alarm expires a Lease at the injected ceiling and offers its Exit agai
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never, 40);
+  const pool = new PoolObject(fake.runtime, env as never, 40);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   const [first] = sentLeases(consumer);
@@ -5008,11 +5010,11 @@ test("a Lease ends at the Slot's hold deadline when it comes before the ceiling"
     },
     { holdUntil: NOW + 5_000 },
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
 
@@ -5024,11 +5026,11 @@ test("a report carries the hold deadline onto the Slot", async () => {
   const consumer = consumerSocket("consumer-1");
   const runner = runnerSocket("slot-a");
   const fake = leaseFixture(consumer, runner, {});
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({ type: "report", report: report("slot-a", { holdUntil: NOW + 60_000 }) }),
   );
 
@@ -5048,11 +5050,11 @@ test("a report whose gateway moves ends its Leases as gateway-changed and the ne
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   const [lease] = sentLeases(consumer);
@@ -5061,7 +5063,7 @@ test("a report whose gateway moves ends its Leases as gateway-changed and the ne
 
   const moved = { host: "127.0.0.1", port: 41_001 };
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({ type: "report", report: report("slot-a", { gateway: moved }) }),
   );
 
@@ -5074,7 +5076,7 @@ test("a report whose gateway moves ends its Leases as gateway-changed and the ne
   assert.deepEqual(pool.snapshot().leases, []);
 
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({ type: "report", report: report("slot-a", { gateway: moved }) }),
   );
 
@@ -5090,11 +5092,11 @@ test("a report with the same endpoint after a reconnect keeps its Leases and sen
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   const [lease] = sentLeases(consumer);
@@ -5103,7 +5105,7 @@ test("a report with the same endpoint after a reconnect keeps its Leases and sen
   const stable = { host: "127.0.0.1", port: 41_000 };
   for (let index = 0; index < 2; index += 1) {
     await pool.webSocketMessage(
-      runner as unknown as WebSocket,
+      runner,
       JSON.stringify({ type: "report", report: report("slot-a", { gateway: stable }) }),
     );
   }
@@ -5118,20 +5120,20 @@ test("a shorter hold moves each Lease's expiry earlier and ends it as expired at
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never, 10 * MINUTE);
+  const pool = new PoolObject(fake.runtime, env as never, 10 * MINUTE);
   await settle();
 
   const stableGateway = { host: "127.0.0.1", port: 41_000 };
   const holdAhead = Date.now() + 5 * MINUTE;
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({
       type: "report",
       report: report("slot-a", { gateway: stableGateway, holdUntil: holdAhead }),
     }),
   );
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   const [lease] = sentLeases(consumer);
@@ -5140,7 +5142,7 @@ test("a shorter hold moves each Lease's expiry earlier and ends it as expired at
 
   const shorter = Date.now() + 150;
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({
       type: "report",
       report: report("slot-a", { gateway: stableGateway, holdUntil: shorter }),
@@ -5165,16 +5167,16 @@ test("a later report with a longer hold restores the expiry up to its issued exp
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never, 10 * MINUTE);
+  const pool = new PoolObject(fake.runtime, env as never, 10 * MINUTE);
   await settle();
 
   const gateway = { host: "127.0.0.1", port: 41_000 };
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({ type: "report", report: report("slot-a", { gateway }) }),
   );
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   const [lease] = sentLeases(consumer);
@@ -5183,7 +5185,7 @@ test("a later report with a longer hold restores the expiry up to its issued exp
 
   const shorter = Date.now() + 2 * MINUTE;
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({ type: "report", report: report("slot-a", { gateway, holdUntil: shorter }) }),
   );
   assert.equal(
@@ -5194,7 +5196,7 @@ test("a later report with a longer hold restores the expiry up to its issued exp
 
   const longer = Date.now() + 6 * MINUTE;
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({ type: "report", report: report("slot-a", { gateway, holdUntil: longer }) }),
   );
   assert.equal(
@@ -5204,7 +5206,7 @@ test("a later report with a longer hold restores the expiry up to its issued exp
   );
 
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({
       type: "report",
       report: report("slot-a", { gateway, holdUntil: Date.now() + 60 * MINUTE }),
@@ -5224,11 +5226,11 @@ test("a hold beyond the Lease ceiling does not extend a Lease", async () => {
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   const [lease] = sentLeases(consumer);
@@ -5236,7 +5238,7 @@ test("a hold beyond the Lease ceiling does not extend a Lease", async () => {
   assert.equal(lease.expiresAt - lease.issuedAt, MAX_LEASE_MS);
 
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({
       type: "report",
       report: report("slot-a", {
@@ -5260,24 +5262,24 @@ test("a null gateway ends its Leases as slot-gone and issues none until the tunn
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   const [lease] = sentLeases(consumer);
   assert.ok(lease !== undefined);
 
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({ type: "report", report: report("slot-a", { gateway: null }) }),
   );
   assert.deepEqual(sentLosses(consumer), [{ id: lease.id, reason: "slot-gone" }]);
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   assert.equal(sentLeases(consumer).length, 1, "no Lease is issued while the tunnel is down");
@@ -5285,7 +5287,7 @@ test("a null gateway ends its Leases as slot-gone and issues none until the tunn
 
   const back = { host: "127.0.0.1", port: 41_002 };
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({ type: "report", report: report("slot-a", { gateway: back }) }),
   );
   const replacement = sentLeases(consumer).find((entry) => entry.id !== lease.id);
@@ -5296,11 +5298,7 @@ test("a null gateway ends its Leases as slot-gone and issues none until the tunn
 /** Open a runner socket through the real upgrade path, as `openConsumerHello` does for consumers. */
 async function openRunnerHello(pool: PoolObject, slot: string): Promise<FakeSocket> {
   const server = fakeSocket(null);
-  const globals = globalThis as { WebSocketPair?: unknown };
-  const previous = globals.WebSocketPair;
-  globals.WebSocketPair = function WebSocketPair() {
-    return { 0: fakeSocket(null), 1: server };
-  };
+  pendingUpgradeServer = server;
   try {
     await pool
       .fetch(
@@ -5310,7 +5308,7 @@ async function openRunnerHello(pool: PoolObject, slot: string): Promise<FakeSock
       )
       .catch(() => undefined);
   } finally {
-    globals.WebSocketPair = previous;
+    pendingUpgradeServer = null;
   }
   return server;
 }
@@ -5327,7 +5325,7 @@ test("a reconnecting runner incarnation clears the predecessor gateway until it 
     },
     { holdUntil: predecessorHoldUntil },
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const before = pool.snapshot().slots.find((slot) => slot.slot === "slot-a");
@@ -5349,7 +5347,7 @@ test("a reconnecting runner incarnation clears the predecessor gateway until it 
   assert.equal(cleared?.holdUntil, null, "the predecessor hold is cleared on reconnect");
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   assert.deepEqual(sentLeases(consumer), [], "nothing is issued against the cleared gateway");
@@ -5358,7 +5356,7 @@ test("a reconnecting runner incarnation clears the predecessor gateway until it 
   const gateway = { host: "127.0.0.1", port: 41_000 };
   const nextHoldUntil = Date.now() + 5 * MINUTE;
   await pool.webSocketMessage(
-    incarnation as unknown as WebSocket,
+    incarnation,
     JSON.stringify({
       type: "report",
       report: report("slot-a", { gateway, holdUntil: nextHoldUntil }),
@@ -5379,18 +5377,18 @@ test("a runner close clears the stored gateway", async () => {
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   assert.equal(sentLeases(consumer).length, 1, "the gateway was live before the close");
 
   // The platform stops listing the socket as soon as its close begins.
   runner.closed = true;
-  await pool.webSocketClose(runner as unknown as WebSocket);
+  await pool.webSocketClose(runner);
 
   const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
   assert.equal(slot?.connected, false);
@@ -5408,11 +5406,11 @@ test("a lower demand ends the newest surplus as demand-reduced and leaves the ol
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
     "198.51.100.2:30002": liveRecord({ ip: "198.51.100.2", port: 30_002, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 2 }),
   );
   const held = sentLeases(consumer);
@@ -5421,7 +5419,7 @@ test("a lower demand ends the newest surplus as demand-reduced and leaves the ol
   assert.ok(oldest !== undefined && newest !== undefined);
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
 
@@ -5445,11 +5443,11 @@ test("lease counters distinguish issued, lost and released leases and persist", 
   const fake = leaseFixture(consumer, runner, {
     "198.51.100.1:30001": liveRecord({ ip: "198.51.100.1", port: 30_001, slot: "slot-a" }),
   });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   assert.equal(pool.snapshot().counts.leasesIssued, 1);
@@ -5457,7 +5455,7 @@ test("lease counters distinguish issued, lost and released leases and persist", 
   const [first] = sentLeases(consumer);
   assert.ok(first !== undefined);
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "release", id: first.id }),
   );
   const second = sentLeases(consumer).find((lease) => lease.id !== first.id);
@@ -5467,7 +5465,7 @@ test("lease counters distinguish issued, lost and released leases and persist", 
   assert.equal(counts.leasesReleased, 1);
   assert.equal(counts.leasesEndedByLoss, 0);
 
-  await pool.webSocketClose(runner as unknown as WebSocket);
+  await pool.webSocketClose(runner);
   counts = pool.snapshot().counts;
   assert.equal(counts.leasesIssued, 2);
   assert.equal(counts.leasesReleased, 1);
@@ -5475,7 +5473,7 @@ test("lease counters distinguish issued, lost and released leases and persist", 
   assert.equal(counts.leasesExpiredWhileHeld, 0);
   assert.equal(counts.leasesEndedByDemandReduction, 0);
 
-  const recreated = new PoolObject(fake.ctx, env as never);
+  const recreated = new PoolObject(fake.runtime, env as never);
   await settle();
   const persisted = recreated.snapshot().counts;
   assert.equal(persisted.leasesIssued, 2);
@@ -5492,24 +5490,24 @@ test("a demand-reduced Exit is offered to another consumer in the same pass", as
     "198.51.100.2:30002": liveRecord({ ip: "198.51.100.2", port: 30_002, slot: "slot-a" }),
   });
   fake.sockets.push(consumerTwo);
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumerOne as unknown as WebSocket,
+    consumerOne,
     JSON.stringify({ type: "demand", parallel: 2 }),
   );
   const [oldest, newest] = sentLeases(consumerOne);
   assert.ok(oldest !== undefined && newest !== undefined);
 
   await pool.webSocketMessage(
-    consumerTwo as unknown as WebSocket,
+    consumerTwo,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   assert.equal(sentLeases(consumerTwo).length, 0, "there is no supply for the second consumer yet");
 
   await pool.webSocketMessage(
-    consumerOne as unknown as WebSocket,
+    consumerOne,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
 
@@ -5546,9 +5544,9 @@ async function poolExpectingFixtureReport(fixtureKey: string) {
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
-  await pool.webSocketMessage(runner as unknown as WebSocket, JSON.stringify(contractFixtures[fixtureKey]));
+  await pool.webSocketMessage(runner, JSON.stringify(contractFixtures[fixtureKey]));
   assert.equal(
     runner.sent.some((raw) => (JSON.parse(raw) as { type: string }).type === "error"),
     false,
@@ -5653,11 +5651,11 @@ test("a mid-build report becomes snapshot state showing partial build progress",
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({
       type: "report",
       report: report("slot-a", {
@@ -5692,7 +5690,7 @@ test("each gateway-null reason is its own named snapshot state", async () => {
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   for (const gatewayReason of [
@@ -5702,7 +5700,7 @@ test("each gateway-null reason is its own named snapshot state", async () => {
     "lease-credential-missing",
   ] as const) {
     await pool.webSocketMessage(
-      runner as unknown as WebSocket,
+      runner,
       JSON.stringify({
         type: "report",
         report: report("slot-a", { gateway: null, gatewayReason }),
@@ -5715,7 +5713,7 @@ test("each gateway-null reason is its own named snapshot state", async () => {
 
   // A published gateway has no null reason, whatever an earlier report said.
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({
       type: "report",
       report: report("slot-a", {
@@ -5740,11 +5738,11 @@ test("a later report supersedes the saturation and gateway reasons of an earlier
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const send = (over: Record<string, unknown>) =>
     pool.webSocketMessage(
-      runner as unknown as WebSocket,
+      runner,
       JSON.stringify({ type: "report", report: report("slot-a", over) }),
     );
 
@@ -5790,11 +5788,11 @@ test("losing the runner socket explains a null gateway as channel-disconnected",
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({
       type: "report",
       report: report("slot-a", { gateway: null, gatewayReason: "tunnel-failed" }),
@@ -5807,7 +5805,7 @@ test("losing the runner socket explains a null gateway as channel-disconnected",
   );
 
   runner.closed = true;
-  await pool.webSocketClose(runner as unknown as WebSocket);
+  await pool.webSocketClose(runner);
   const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
   assert.equal(slot?.connected, false);
   assert.equal(slot?.gateway, null);
@@ -5866,9 +5864,9 @@ test("a slot whose runner socket is gone shows disconnected with its last known 
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
-  await pool.webSocketMessage(runner as unknown as WebSocket, JSON.stringify(contractFixtures.runnerReport));
+  await pool.webSocketMessage(runner, JSON.stringify(contractFixtures.runnerReport));
 
   // The socket vanishes (hibernation restart, redeploy): no close handler
   // runs, so the snapshot must derive disconnected from the live socket set
@@ -5909,7 +5907,7 @@ test("exits registered while the channel is down show gateway-null with the chan
       desired: { "slot-1": { state: "running", updatedAt: NOW } },
     }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const snapshot = pool.snapshot();
@@ -5930,10 +5928,10 @@ test("a connected slot with no gateway yet is explained as tunnel-not-published"
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({ type: "report", report: report("slot-1", { gateway: null }) }),
   );
 
@@ -5952,10 +5950,10 @@ test("a malformed channel view in a report is ignored, not stored or crashed on"
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({
       type: "report",
       report: report("slot-1", {
@@ -5986,7 +5984,7 @@ function proxyVerdictRequest(body: unknown): Request {
 
 test("proxy verdict endpoint updates a record and the snapshot exposes only credential-free health", async () => {
   const fake = fakeContext(undefined);
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const response = await pool.fetch(
@@ -6029,7 +6027,7 @@ test("proxy verdict endpoint updates a record and the snapshot exposes only cred
 
 test("a batched proxy verdict request applies every verdict in one persist and one Snapshot broadcast", async () => {
   const fake = fakeContext(undefined);
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const ui = fakeSocket({ role: "ui", slot: null, runId: null });
   fake.sockets.push(ui);
@@ -6095,7 +6093,7 @@ test("a batched proxy verdict request applies every verdict in one persist and o
 
 test("proxy verdict endpoint maps hard, soft and neutral verdicts and rejects malformed bodies", async () => {
   const fake = fakeContext(undefined);
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const bad = await pool.fetch(
@@ -6167,7 +6165,7 @@ test("old stored proxy records are pruned past retention and surplus records evi
     },
   });
   const fake = fakeContext(stored);
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   assert.equal(pool.snapshot().proxyHealth.total, 0, "an idle past-retention record is pruned on load");
 
@@ -6193,7 +6191,7 @@ test("an old config without a proxies block loads with defaults in the snapshot"
     updatedAt: 1,
   };
   const fake = fakeContext(storedState({ config: oldConfig }));
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   assert.deepEqual(pool.config().proxies, defaultPoolConfig(0).proxies);
   assert.deepEqual(pool.snapshot().config.proxies, defaultPoolConfig(0).proxies);
@@ -6222,10 +6220,10 @@ test("a runner report with proxy success marks the proxy known-good and no crede
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({
       type: "report",
       report: report("slot-a", {
@@ -6252,11 +6250,11 @@ test("runner report proxy failures cool down and neutral outcomes leave health u
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const send = (over: Record<string, unknown>) =>
     pool.webSocketMessage(
-      runner as unknown as WebSocket,
+      runner,
       JSON.stringify({ type: "report", report: report("slot-a", over) }),
     );
 
@@ -6330,10 +6328,10 @@ test("older runner reports and malformed proxy fields are still accepted without
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({ type: "report", report: report("slot-a") }),
   );
   assert.deepEqual(pool.snapshot().proxyHealth, {
@@ -6347,7 +6345,7 @@ test("older runner reports and malformed proxy fields are still accepted without
     },
   });
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({
       type: "report",
       report: report("slot-a", {
@@ -6357,7 +6355,7 @@ test("older runner reports and malformed proxy fields are still accepted without
     }),
   );
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({
       type: "report",
       report: report("slot-a", {
@@ -6367,7 +6365,7 @@ test("older runner reports and malformed proxy fields are still accepted without
     }),
   );
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({
       type: "report",
       report: report("slot-a", {
@@ -6406,10 +6404,10 @@ test("removing a configured slot hard-deletes its exits, leases and spawn reserv
     consumedMinutes: 0,
     reservations: [{ slot: "slot-a", reservedMinutes: 55, dispatchedAt: Date.now() }],
   };
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   await settle();
@@ -6476,7 +6474,7 @@ test("a late runner socket or report for a removed slot is refused and does not 
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   await pool.fetch(
     new Request("https://pool/config", {
@@ -6488,7 +6486,7 @@ test("a late runner socket or report for a removed slot is refused and does not 
 
   // An already-open late socket's report is refused.
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({ type: "report", report: report("slot-a") }),
   );
   const error = runner.sent
@@ -6555,7 +6553,7 @@ test("a configured stopped slot stays in Config and Snapshot after a config save
       },
     }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const response = await pool.fetch(
     new Request("https://pool/config", {
@@ -6602,7 +6600,7 @@ test("command history mentioning a removed slot stays in the server log and Snap
       ],
     }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   await pool.fetch(
     new Request("https://pool/config", {
@@ -6658,7 +6656,7 @@ test("removing a connected slot cancels its correlated workflow run by run id", 
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, cancelEnv as never);
+  const pool = new PoolObject(fake.runtime, cancelEnv as never);
   await settle();
   const calls: Array<{ url: string; method: string; auth: string | null }> = [];
   const originalFetch = globalThis.fetch;
@@ -6717,7 +6715,7 @@ test("removing an unattached slot cancels only its queued run found by display t
       },
     }),
   );
-  const pool = new PoolObject(fake.ctx, cancelEnv as never);
+  const pool = new PoolObject(fake.runtime, cancelEnv as never);
   await settle();
   const calls: Array<{ url: string; method: string }> = [];
   const originalFetch = globalThis.fetch;
@@ -6803,7 +6801,7 @@ test("cancel failures are logged safely and never block slot removal", async () 
           desired: { "slot-a": { state: "running", updatedAt: NOW } },
         }),
       );
-      const pool = new PoolObject(fake.ctx, cancelEnv as never);
+      const pool = new PoolObject(fake.runtime, cancelEnv as never);
       await settle();
       globalThis.fetch = (async () => failure.respond()) as typeof fetch;
       const response = await pool.fetch(
@@ -6854,7 +6852,7 @@ test("cancel failures are logged safely and never block slot removal", async () 
         desired: { "slot-a": { state: "running", updatedAt: NOW } },
       }),
     );
-    const pool = new PoolObject(fake.ctx, cancelEnv as never);
+    const pool = new PoolObject(fake.runtime, cancelEnv as never);
     await settle();
     globalThis.fetch = (async () => new Response("rate", { status: 429 })) as typeof fetch;
     const response = await pool.fetch(
@@ -6957,7 +6955,7 @@ test("saving config auto-cleans stale slot-1 and slot-3 state while keeping conf
     }),
     [consumer, runner1, runner3],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const seeded = pool.snapshot();
   assert.equal(seeded.slots.some((slot) => slot.slot === "slot-1"), true);
@@ -7068,7 +7066,7 @@ test("alarm reconcile auto-cleans stale slots absent from config without another
     }),
     [consumer, runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.alarm();
@@ -7117,11 +7115,11 @@ test("a p2p residential Exit registers without a Tuxler relay chain, stays live 
   const consumer = consumerSocket("consumer-p2p");
   const runner = runnerSocket("slot-a");
   const fake = leaseFixture(consumer, runner, {});
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   const response = await pool.fetch(
@@ -7192,10 +7190,10 @@ test("a P2P identity and a Tuxler identity on distinct IPs coexist in leases and
   const consumer = consumerSocket("consumer-both");
   const runner = runnerSocket("slot-a");
   const fake = leaseFixture(consumer, runner, {});
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 2 }),
   );
 
@@ -7279,7 +7277,7 @@ test("P2P validation refuses missing protocol, credential-bearing host or feed, 
   const consumer = consumerSocket("consumer-validation");
   const runner = runnerSocket("slot-a");
   const fake = leaseFixture(consumer, runner, {});
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const base = {
@@ -7343,10 +7341,10 @@ test("a VPN Gate Exit registers on its hostname identity, ignores local tunnel p
   const runner = runnerSocket("slot-a");
   const gateway = { host: "127.0.0.1", port: 41_000 };
   const fake = leaseFixture(consumer, runner, {}, { gateway, holdUntil: NOW + MINUTE });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
 
@@ -7389,10 +7387,10 @@ test("a dead VPN Gate tunnel unregister records lifetime death and ends its Leas
   const consumer = consumerSocket("consumer-vpngate-death");
   const runner = runnerSocket("slot-a");
   const fake = leaseFixture(consumer, runner, {});
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
 
@@ -7436,7 +7434,7 @@ test("VPN Gate registration refuses malformed hostname identities and protocols"
   const consumer = consumerSocket("consumer-vpngate-invalid");
   const runner = runnerSocket("slot-a");
   const fake = leaseFixture(consumer, runner, {});
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const base = vpngateRecord("public-vpn-1.opengw.net", "198.51.100.121", 41_001);
   const refused: Array<Record<string, unknown>> = [
@@ -7457,7 +7455,7 @@ test("VPN Gate registration refuses malformed hostname identities and protocols"
 
 test("a VPN Gate Exit duplicates Tuxler, P2P and another VPN Gate record on the echoed IP", async () => {
   const fake = fakeContext(storedState());
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const tuxler = liveRecord({
     ip: "198.51.100.122",
@@ -7525,7 +7523,7 @@ test("VPN Gate lifetime, verdicts and summaries use vpngate while proxy candidat
   const runner = runnerSocket("slot-a");
   const gateway = { host: "127.0.0.1", port: 41_000 };
   const fake = leaseFixture(consumer, runner, {}, { gateway, holdUntil: NOW + MINUTE });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const bornAt = Date.now() - 5_000;
   const node = vpngateRecord("memory-vpngate.opengw.net", "198.51.100.125", 41_005, {
@@ -7584,7 +7582,7 @@ test("a VPN Gate node reported as running egress is not leasable or registered a
   const runner = runnerSocket("slot-a");
   const gateway = { host: "127.0.0.1", port: 41_000 };
   const fake = leaseFixture(consumer, runner, {}, { gateway, holdUntil: NOW + MINUTE });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const node = vpngateRecord("egress-vpngate.opengw.net", "198.51.100.126", 41_006, {
     live: false,
@@ -7592,14 +7590,14 @@ test("a VPN Gate node reported as running egress is not leasable or registered a
   assert.equal((await pool.fetch(registerRequest(node))).status, 200);
   assert.equal(pool.snapshot().counts.leasable, 1);
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   const [lease] = sentLeases(consumer);
   assert.equal(lease?.source, "vpngate");
 
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({
       type: "report",
       report: report("slot-a", {
@@ -7620,7 +7618,7 @@ test("a reported VPN Gate egress identity is refused as a Lease and exit-fill ca
   const runner = runnerSocket("slot-a");
   const gateway = { host: "127.0.0.1", port: 41_000 };
   const fake = leaseFixture(consumer, runner, {}, { gateway, holdUntil: NOW + MINUTE });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const identity = "vpngate:egress-role-vpngate.opengw.net";
   assert.equal(
@@ -7632,7 +7630,7 @@ test("a reported VPN Gate egress identity is refused as a Lease and exit-fill ca
   assert.equal(pool.snapshot().counts.leasable, 1);
 
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({
       type: "report",
       report: report("slot-a", {
@@ -7648,7 +7646,7 @@ test("a reported VPN Gate egress identity is refused as a Lease and exit-fill ca
   );
   assert.equal(pool.snapshot().counts.leasable, 0, "the running egress node is not leasable");
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   assert.deepEqual(sentLeases(consumer), [], "no Lease is issued for the running egress node");
@@ -7670,7 +7668,7 @@ test("a reported VPN Gate egress identity is refused as a Lease and exit-fill ca
   assert.equal(refused.status, 409);
 
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({
       type: "report",
       report: report("slot-a", {
@@ -7686,7 +7684,7 @@ test("a reported VPN Gate egress identity is refused as a Lease and exit-fill ca
 
 test("per-source live counts and lifetime evidence update on birth and death, and survive a reload", async () => {
   const fake = fakeContext(storedState());
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const bornAt = Date.now() - 5_000;
 
@@ -7755,14 +7753,14 @@ test("per-source live counts and lifetime evidence update on birth and death, an
   ];
   assert.equal(typeof diedProxy?.diedAt, "number");
 
-  const reloaded = new PoolObject(fake.ctx, env as never);
+  const reloaded = new PoolObject(fake.runtime, env as never);
   await settle();
   assert.deepEqual(reloaded.snapshot().proxyHealth.bySource, summary);
 });
 
 test("legacy stored state without lifetime fields loads empty evidence defaults", async () => {
   const fake = fakeContext(storedState());
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const bySource = pool.snapshot().proxyHealth.bySource;
   assert.deepEqual(bySource, {
@@ -7806,7 +7804,7 @@ test("prune, duplicate eviction and slot removal each record exactly one death",
       },
     }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   await pool.prune(10_000);
   let evidence = fake.state().exitLifetimes as Record<string, Record<string, number>>;
@@ -7983,7 +7981,7 @@ test("exit-fill candidates return only US consumer records with credentials, exc
     }),
     [consumer, runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.fetch(
@@ -8002,7 +8000,7 @@ test("exit-fill candidates return only US consumer records with credentials, exc
   );
 
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({
       type: "report",
       report: report("slot-a", {
@@ -8017,7 +8015,7 @@ test("exit-fill candidates return only US consumer records with credentials, exc
   );
   assert.equal(registered.status, 200);
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   assert.equal(sentLeases(consumer).length, 1, "the P2P proxy is leased by the consumer");
@@ -8085,7 +8083,7 @@ test("a running egress proxy is excluded from exit-fill and registration and cle
     }),
     [consumer, runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   await pool.fetch(
     proxyVerdictRequest({
@@ -8098,7 +8096,7 @@ test("a running egress proxy is excluded from exit-fill and registration and cle
   );
   const sendReport = (egressProxyKey: string | null) =>
     pool.webSocketMessage(
-      runner as unknown as WebSocket,
+      runner,
       JSON.stringify({
         type: "report",
         report: report("slot-a", {
@@ -8183,11 +8181,11 @@ test("a runner disconnect clears its egress proxy exclusion", async () => {
     {},
     { gateway, holdUntil: NOW + MINUTE },
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   await pool.fetch(proxyVerdictRequest(proxyKeyBody("socks5:192.0.2.43:1080")));
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({
       type: "report",
       report: report("slot-a", {
@@ -8204,7 +8202,7 @@ test("a runner disconnect clears its egress proxy exclusion", async () => {
     false,
   );
   runner.closed = true;
-  await pool.webSocketClose(runner as unknown as WebSocket);
+  await pool.webSocketClose(runner);
   assert.equal(
     pool.snapshot().slots.find((slot) => slot.slot === "slot-a")?.egressProxyKey,
     null,
@@ -8234,7 +8232,7 @@ test("a P2P Exit whose proxy becomes a running egress is not counted leasable or
     {},
     { gateway, holdUntil: NOW + MINUTE },
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const registered = await pool.fetch(
     registerRequest(p2pRecord("192.0.2.44", "198.51.100.44")),
@@ -8243,7 +8241,7 @@ test("a P2P Exit whose proxy becomes a running egress is not counted leasable or
   assert.equal(pool.snapshot().counts.leasable, 1);
 
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({
       type: "report",
       report: report("slot-a", {
@@ -8255,13 +8253,13 @@ test("a P2P Exit whose proxy becomes a running egress is not counted leasable or
   );
   assert.equal(pool.snapshot().counts.leasable, 0, "the running egress is not leasable");
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   assert.deepEqual(sentLeases(consumer), [], "no Lease is issued while the proxy is the egress");
 
   await pool.webSocketMessage(
-    runner as unknown as WebSocket,
+    runner,
     JSON.stringify({
       type: "report",
       report: report("slot-a", {
@@ -8285,7 +8283,7 @@ test("sweep candidates exclude an active P2P lease while non-US stays selectable
     {},
     { gateway, holdUntil: NOW + MINUTE },
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   await pool.fetch(
     proxyVerdictRequest({
@@ -8300,7 +8298,7 @@ test("sweep candidates exclude an active P2P lease while non-US stays selectable
   );
   assert.equal(registered.status, 200);
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   const [lease] = sentLeases(consumer);
@@ -8327,7 +8325,7 @@ test("sweep candidates exclude an active P2P lease while non-US stays selectable
   assert.equal(refused.status, 409);
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 0 }),
   );
   const afterRelease = await pool.fetch(new Request("https://pool/proxy-candidates"));
@@ -8370,7 +8368,7 @@ test("stored Exits and Leases written before source existed load with tuxler def
     }),
     [consumer, runner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const snapshot = pool.snapshot();
@@ -8389,7 +8387,7 @@ test("a Slot unregister or rotation ends its held P2P Exit, loses the Lease and 
     {},
     { gateway, holdUntil: NOW + MINUTE },
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const registered = await pool.fetch(
     registerRequest(p2pRecord("192.0.2.60", "198.51.100.60")),
@@ -8398,7 +8396,7 @@ test("a Slot unregister or rotation ends its held P2P Exit, loses the Lease and 
   const born = pool.snapshot().proxyHealth.bySource?.["p2p-residential"]?.live;
   assert.equal(born, 1);
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   const [lease] = sentLeases(consumer);
@@ -8436,7 +8434,7 @@ test("Slot removal and runner disconnect end held P2P Exits with lease-lost whil
       {},
       { gateway, holdUntil: NOW + MINUTE },
     );
-    const pool = new PoolObject(fake.ctx, env as never);
+    const pool = new PoolObject(fake.runtime, env as never);
     await settle();
     const config = pool.config();
     const host = ending === "removal" ? "192.0.2.61" : "192.0.2.62";
@@ -8444,7 +8442,7 @@ test("Slot removal and runner disconnect end held P2P Exits with lease-lost whil
     const registered = await pool.fetch(registerRequest(p2pRecord(host, exitIp)));
     assert.equal(registered.status, 200);
     await pool.webSocketMessage(
-      consumer as unknown as WebSocket,
+      consumer,
       JSON.stringify({ type: "demand", parallel: 1 }),
     );
     const [lease] = sentLeases(consumer);
@@ -8461,7 +8459,7 @@ test("Slot removal and runner disconnect end held P2P Exits with lease-lost whil
       assert.equal(removed.status, 200);
     } else {
       runner.closed = true;
-      await pool.webSocketClose(runner as unknown as WebSocket);
+      await pool.webSocketClose(runner);
     }
     assert.deepEqual(sentLosses(consumer), [{ id: lease?.id, reason: "slot-gone" }]);
     const snapshot = pool.snapshot();
@@ -8490,7 +8488,7 @@ test("mixed Tuxler and P2P residential Exits count as leasable and allocate equa
   const runner = runnerSocket("slot-a");
   const gateway = { host: "127.0.0.1", port: 41_000 };
   const fake = leaseFixture(consumer, runner, {}, { gateway, holdUntil: NOW + MINUTE });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const tuxler = await pool.fetch(
@@ -8508,7 +8506,7 @@ test("mixed Tuxler and P2P residential Exits count as leasable and allocate equa
   assert.equal(before.counts.leasable, 2, "both sources count in Snapshot leasable");
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     // A source field is not part of consumer demand; it must not narrow supply.
     JSON.stringify({ type: "demand", parallel: 2, country: "US", source: "tuxler" }),
   );
@@ -8533,7 +8531,7 @@ test("country-filtered demand accepts a Tuxler Exit and a P2P Exit through the s
     {},
     { gateway, holdUntil: NOW + MINUTE, country: "any" },
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const tuxler = await pool.fetch(
@@ -8554,16 +8552,16 @@ test("country-filtered demand accepts a Tuxler Exit and a P2P Exit through the s
   assert.equal(p2p.status, 200);
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1, country: "DE" }),
   );
   assert.deepEqual(sentLeases(consumer).map((lease) => lease.source), ["p2p-residential"]);
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 0, country: "DE" }),
   );
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1, country: "US" }),
   );
   assert.deepEqual(
@@ -8583,7 +8581,7 @@ test("P2P register, lease and loss leave Tuxler changesSpent and allowance uncha
     {},
     { gateway, holdUntil: NOW + MINUTE, changesSpent: 4, allowance: 6 },
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const slotAccounting = () => {
     const slot = pool.snapshot().slots.find((entry) => entry.slot === "slot-a");
@@ -8598,7 +8596,7 @@ test("P2P register, lease and loss leave Tuxler changesSpent and allowance uncha
   assert.deepEqual(slotAccounting(), { changesSpent: 4, allowance: 6 });
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   const [lease] = sentLeases(consumer);
@@ -8620,7 +8618,7 @@ test("registering a P2P residential Exit is not a Tuxler root fresh-yield observ
   const consumer = consumerSocket("consumer-p2p-yield");
   const runner = runnerSocket("slot-a");
   const fake = leaseFixture(consumer, runner, {});
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   const p2p = await pool.fetch(
@@ -8660,7 +8658,7 @@ test("a P2P probe-failure unregister ends its Lease as dead while the proxy memo
     {},
     { gateway, holdUntil: NOW + MINUTE },
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   await pool.fetch(
     proxyVerdictRequest({
@@ -8676,7 +8674,7 @@ test("a P2P probe-failure unregister ends its Lease as dead while the proxy memo
   const registeredBody = (await registered.json()) as { status: string };
   assert.equal(registeredBody.status, "kept");
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
   await settle();
@@ -8728,7 +8726,7 @@ test("a P2P probe-failure unregister ends its Lease as dead while the proxy memo
 
 test("Tuxler birth and death timestamps persist in lifetime memory across a reload", async () => {
   const fake = fakeContext(storedState());
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const bornAt = Date.now() - 6_000;
   const record = liveRecord({
@@ -8751,7 +8749,7 @@ test("Tuxler birth and death timestamps persist in lifetime memory across a relo
   assert.equal(typeof memory()?.["198.51.100.98:30098"]?.diedAt, "number");
   const before = memory();
 
-  const reloaded = new PoolObject(fake.ctx, env as never);
+  const reloaded = new PoolObject(fake.runtime, env as never);
   await settle();
   assert.deepEqual(
     reloaded.snapshot().proxyHealth.bySource?.tuxler?.lifetimeSamples,
@@ -8762,7 +8760,7 @@ test("Tuxler birth and death timestamps persist in lifetime memory across a relo
 
 test("a non-live stored Exit is not counted in the per-source live total", async () => {
   const fake = fakeContext(storedState());
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const stale = liveRecord({
     ip: "198.51.100.99",
@@ -8779,7 +8777,7 @@ test("a non-live stored Exit is not counted in the per-source live total", async
 
 test("a shadowed duplicate newcomer adds no lifetime birth or death sample", async () => {
   const fake = fakeContext(storedState());
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const holder = liveRecord({
     ip: "198.51.100.100",
@@ -8811,7 +8809,7 @@ test("a shadowed duplicate newcomer adds no lifetime birth or death sample", asy
 
 test("a duplicate IP across sources is shadowed so the Pool never holds both", async () => {
   const fake = fakeContext(storedState());
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   const tuxler = liveRecord({
     ip: "198.51.100.101",
@@ -8850,10 +8848,10 @@ test("one P2P probe failure leaves its Snapshot Exit live, leasable and leased; 
   const runner = runnerSocket("slot-a");
   const gateway = { host: "127.0.0.1", port: 41_000 };
   const fake = leaseFixture(consumer, runner, {}, { gateway, holdUntil: NOW + MINUTE });
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 1 }),
   );
 
@@ -9033,7 +9031,7 @@ test("one P2P probe failure leaves its Snapshot Exit live, leasable and leased; 
     // With no consumer demand the live P2P Exit is leasable again; demand then
     // takes a fresh Lease that the second failure must end as dead.
     await pool.webSocketMessage(
-      consumer as unknown as WebSocket,
+      consumer,
       JSON.stringify({ type: "demand", parallel: 0 }),
     );
     const released = pool.snapshot();
@@ -9041,7 +9039,7 @@ test("one P2P probe failure leaves its Snapshot Exit live, leasable and leased; 
     assert.equal(released.counts.leasable, 1, "one failure leaves the P2P Exit leasable");
     consumer.sent.length = 0;
     await pool.webSocketMessage(
-      consumer as unknown as WebSocket,
+      consumer,
       JSON.stringify({ type: "demand", parallel: 1 }),
     );
     const secondLease = sentLeases(consumer)[0];
@@ -9120,7 +9118,7 @@ test("qualified P2P proxy memory survives a Slot Cycle and a Pool reload for the
       },
     }),
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
   await pool.fetch(
     proxyVerdictRequest({
@@ -9145,7 +9143,7 @@ test("qualified P2P proxy memory survives a Slot Cycle and a Pool reload for the
   });
   assert.deepEqual(pool.snapshot().exits, []);
 
-  const reloaded = new PoolObject(fake.ctx, env as never);
+  const reloaded = new PoolObject(fake.runtime, env as never);
   await settle();
   const candidates = await exitFillCandidates(reloaded);
   const candidate = candidates.records.find(
@@ -9254,7 +9252,7 @@ function autoSeedFixture(options: AutoSeedFixtureOptions = {}) {
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   return { pool, fake, runner, slot };
 }
 
@@ -9380,7 +9378,7 @@ test("auto slot count reserves stopped declared slots and never exceeds the tota
     }),
     [runner],
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
   const stub = captureDispatchFetch();
   try {
@@ -9421,7 +9419,7 @@ test("auto slot count reserves stopped declared slots and never exceeds the tota
     }),
     [cappedRunner],
   );
-  const cappedPool = new PoolObject(capped.ctx, dispatchEnv as never);
+  const cappedPool = new PoolObject(capped.runtime, dispatchEnv as never);
   await settle();
   const cappedStub = captureDispatchFetch();
   try {
@@ -9432,7 +9430,7 @@ test("auto slot count reserves stopped declared slots and never exceeds the tota
   assert.deepEqual(cappedStub.calls, [], "two declared slots already fill the ceiling of two");
 });
 
-test("auto slots remain in snapshots across a Durable Object reload while alive", async () => {
+test("auto slots remain in snapshots across a Pool reload while alive", async () => {
   const { pool, fake } = autoSeedFixture({ onlineUsNodes: 32 });
   await settle();
   const stub = captureDispatchFetch();
@@ -9443,7 +9441,7 @@ test("auto slots remain in snapshots across a Durable Object reload while alive"
   }
   assert.equal(pool.snapshot().slots.some((entry) => entry.slot === "auto-0" && entry.auto === true), true);
 
-  const reloaded = new PoolObject(fake.ctx, dispatchEnv as never);
+  const reloaded = new PoolObject(fake.runtime, dispatchEnv as never);
   await settle();
   const auto = reloaded.snapshot().slots.find((entry) => entry.slot === "auto-0");
   assert.equal(auto?.auto, true);
@@ -9503,7 +9501,7 @@ test("auto-capacity dispatch bypasses demand and yield gates but paces on the ru
     }),
     [pacedRunner],
   );
-  const pacedPool = new PoolObject(pacedFake.ctx, dispatchEnv as never);
+  const pacedPool = new PoolObject(pacedFake.runtime, dispatchEnv as never);
   await settle();
   const pacedStub = captureDispatchFetch();
   try {
@@ -9564,11 +9562,11 @@ test("surplus auto slots drain gracefully before removal while declared slots ar
     }),
     [consumer, autoRunner, declaredRunner],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "demand", parallel: 2 }),
   );
   const [lease] = sentLeases(consumer);
@@ -9611,7 +9609,7 @@ test("surplus auto slots drain gracefully before removal while declared slots ar
   const drainId = drains[0]?.command?.id;
   assert.ok(drainId !== undefined);
   await pool.webSocketMessage(
-    autoRunner as unknown as WebSocket,
+    autoRunner,
     JSON.stringify({ type: "ack", id: drainId, ok: true, result: "draining" }),
   );
   const drainingSnapshot = pool.snapshot();
@@ -9625,12 +9623,12 @@ test("surplus auto slots drain gracefully before removal while declared slots ar
   assert.deepEqual(sentLosses(consumer), []);
 
   await pool.webSocketMessage(
-    consumer as unknown as WebSocket,
+    consumer,
     JSON.stringify({ type: "release", id: lease.id }),
   );
   assert.equal(pool.snapshot().leases.length, 0);
 
-  await pool.webSocketClose(autoRunner as unknown as WebSocket);
+  await pool.webSocketClose(autoRunner);
   autoRunner.closed = true;
   await pool.alarm();
   const finalSnapshot = pool.snapshot();
@@ -9699,7 +9697,7 @@ test("surplus and disabled auto-spawn paths name their drain reason and stop aut
     }),
     [seed, auto0, auto1],
   );
-  const pool = new PoolObject(fake.ctx, env as never);
+  const pool = new PoolObject(fake.runtime, env as never);
   await settle();
 
   await pool.alarm();
@@ -9810,7 +9808,7 @@ function autoControlFixture(options: AutoControlFixtureOptions = {}) {
     }),
     includeAuto ? [seedRunner, auto0, auto1] : [seedRunner],
   );
-  const pool = new PoolObject(fake.ctx, dispatchEnv as never);
+  const pool = new PoolObject(fake.runtime, dispatchEnv as never);
   return { pool, fake, seedRunner, auto0, auto1 };
 }
 
@@ -9866,7 +9864,7 @@ test("operator stop of an auto slot removes it, records suppression and leaves o
   let reloadedReason: string | undefined;
   try {
     await pool.alarm();
-    const reloaded = new PoolObject(fake.ctx, dispatchEnv as never);
+    const reloaded = new PoolObject(fake.runtime, dispatchEnv as never);
     await settle();
     reloadedReason = reloaded
       .snapshot()
@@ -9886,7 +9884,7 @@ test("operator stop of an auto slot removes it, records suppression and leaves o
   assert.equal(
     reloadedReason,
     "auto-spawn-suppressed-operator-stop",
-    "suppression persists across a Durable Object reload",
+    "suppression persists across a Pool reload",
   );
 });
 
@@ -9930,7 +9928,7 @@ test("operator drain of an auto slot drains it, records suppression and creates 
   const drainId = auto0Commands[0]?.command?.id;
   assert.ok(drainId !== undefined);
   await pool.webSocketMessage(
-    auto0 as unknown as WebSocket,
+    auto0,
     JSON.stringify({ type: "ack", id: drainId, ok: true, result: "draining" }),
   );
   auto0.closed = true;

@@ -14,9 +14,9 @@ One fact, one owner. "Owner" is who is allowed to decide the value; everyone els
 
 | Owner | Holds | Lives in | Rule |
 |---|---|---|---|
-| Slot actor | Intent and runtime state of one slot | Pool state, persisted in SQLite (`src/node/sqlite-store.ts`; Durable Object storage in the Cloudflare adapter) | The only writer of slot state. Runner events are *inputs*, never writes. |
+| Slot actor | Intent and runtime state of one slot | Pool state, persisted in SQLite (`src/node/sqlite-store.ts`) | The only writer of slot state. Runner events are *inputs*, never writes. |
 | Slot launcher | Starting, run evidence, cancelling and boot-time stale-container reap for one launcher-owned run per Slot | Local Docker containers through the Docker socket, or GitHub workflow runs; run id and launcher reference persisted on the Slot | Obeys the Pool core's start, evidence, cancel and boot-reap requests; never writes Pool state or starts a Runner on its own. Local Docker is the default and creates one labeled Runner container per Slot, removing it after a stop or drain command settles or the Runner disconnects, on Slot removal and on Pool server boot. GitHub Dispatch remains selectable through `TUXPOOL_SLOT_LAUNCHER=github` or injected core options. |
-| Command actor | Lifecycle of one command (`queued → delivered → acked \| failed`) | Pool state, persisted in SQLite (Durable Object storage in the Cloudflare adapter) | Separate from slot state; a command is not a slot state. |
+| Command actor | Lifecycle of one command (`queued → delivered → acked \| failed`) | Pool state, persisted in SQLite (`src/node/sqlite-store.ts`) | Separate from slot state; a command is not a slot state. |
 | Session actor | Authenticated / signed out / expired | Browser | Mirrors a server cookie; never invented locally. |
 | Transport actor | Live / reconnecting / stale, plus backoff | Browser | Owns the socket lifecycle; UI only reads the status. |
 | Request actor | One in-flight operator action | Browser, per command | Born on click, dies on resolution. Holds optimism and its error. |
@@ -30,26 +30,26 @@ is an actor; if every value is legal, it is a field.**
 ## 1. Server state: authoritative
 
 All of it is one document under storage key `"pool"` (`src/pool/core.ts`, read by `load` and
-written by `persist`), rewritten whole on every persist. One instance named `pool`
-(`src/edge/index.ts`, `src/node/server.ts`). The self-hosted Node server persists the document
-as JSON in one SQLite row (`pool_document`, WAL, one atomic transaction per persist) and the
-alarm time in `pool_alarm` in `<TUXPOOL_DATA_DIR>/tuxpool.sqlite`, behind the
-`PoolDocumentStore` interface (`src/node/sqlite-store.ts`). Persistence and socket state stay
-behind the runtime adapter, so the Cloudflare adapter still binds the same core to Durable
-Object storage and alarms.
+written by `persist`), rewritten whole on every persist. One instance named `pool` is owned by
+the self-hosted Node server (`src/node/server.ts`). The server persists the document as JSON in
+one SQLite row (`pool_document`, WAL, one atomic transaction per persist) and the alarm time in
+`pool_alarm` in `<TUXPOOL_DATA_DIR>/tuxpool.sqlite`, behind the `PoolDocumentStore` interface
+(`src/node/sqlite-store.ts`). Persistence and socket state stay behind the runtime adapter
+(`src/pool/runtime.ts`), which the Node host (`src/node/pool-host.ts`) and the fake-context
+unit tests bind to the same core.
 
 One single writer serializes every Pool event (`startup`, HTTP `fetch`, WebSocket
 message/close/error and the alarm pass) through the runtime adapter's `runExclusive`
-critical section: a promise queue in the Node host (`src/node/pool-host.ts`) and
-`blockConcurrencyWhile` in the Cloudflare adapter. The core constructor loads state, runs
-socket and demand reconciliation, persists and arms the alarm inside that critical section;
+critical section: a promise queue in the Node host (`src/node/pool-host.ts`) and a direct
+async wrapper in the fake-context tests. The core constructor loads state, runs socket and
+demand reconciliation, persists and arms the alarm inside that critical section;
 `PoolCore.ready()` resolves when it finishes.
 
-The alarm time is persisted with the document. On Cloudflare the Durable Object alarm wakes
-the core; on Node an in-process timer owned by `PoolHost` targets the earliest of the
-reconcile interval, every Slot deadline, every delivered command ack deadline and every Lease
-expiry. Every persist re-arms the timer from the stored alarm, every alarm pass re-arms it
-again, and startup runs catch-up immediately when the stored alarm is due or past.
+The alarm time is persisted with the document. An in-process timer owned by `PoolHost` targets
+the earliest of the reconcile interval, every Slot deadline, every delivered command ack
+deadline and every Lease expiry. Every persist re-arms the timer from the stored alarm, every
+alarm pass re-arms it again, and startup runs catch-up immediately when the stored alarm is
+due or past.
 
 The published snapshot contract is schema 10 (`SNAPSHOT_SCHEMA` in
 `packages/protocol/src/index.ts`). It covers the `vpngate` Exit source and its
@@ -107,7 +107,7 @@ documents load with defaults for every new field; a legacy Exit record without
 |---|---|---|---|
 | Lease registry | `leases[]` (`id`, `slot`, `exit`, `exitIp`, `gateway`, `username`, `password`, `country`, `source`, `feed?`, `issuedAt`, `expiresAt`, `consumer`, `socketId`) | `fulfillDemands`, removed by release, close, loss or expiry | Persisted. One Exit key per Lease; the key is the namespaced Exit identity (`ip:port`, `p2p:<protocol>:<host>:<port>` or `vpngate:<HostName>`). Source and feed are read-only metadata; a lost Lease is never revived under its id. The token never reaches the snapshot or a cockpit socket. Allocation treats all sources equally and excludes a P2P or VPN Gate Exit whose proxy key is a running Slot's egress. A P2P or VPN Gate Exit under an active Lease is excluded from sweep candidates and egress selection. |
 | Consumer demand | `demands` (in-memory `Map<socketId, LeaseDemand>`) | `webSocketMessage` (`demand` message); rebuilt on load by `restoreDemands` | Lives with the socket. Not persisted; a close drops it and releases every Lease that socket held. |
-| Attachment identity | `SocketAttachment.consumer`, `.demand` | `openSocket`, `webSocketMessage` (`demand`) | Persisted on the socket so a hibernated feed keeps its label and demand. A read compares the fields, never the object identity. |
+| Attachment identity | `SocketAttachment.consumer`, `.demand` | `openSocket`, `webSocketMessage` (`demand`) | Stored on the live socket so a reconnecting feed keeps its label and demand. A read compares the fields, never the object identity. |
 | In-flight reservation | `reservedExits` (in-memory `Set<exitKey>`) | `fulfillDemands`, released in `finally` | Lives only across one token signature. Keeps a concurrent allocator pass off an Exit already promised. |
 
 ### 1.5 Events into the machine

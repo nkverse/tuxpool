@@ -1,17 +1,20 @@
 /**
- * Read-only post-deploy check of the live pool.
+ * Read-only check of the live Pool.
  *
  *   npm run prod:check
  *
  * It reads `TUXPOOL_POOL_URL` and `TUXPOOL_POOL_TOKEN` from the environment,
- * falling back to the repo-root `.env` when a value is absent. Nothing here
- * mutates pool state: it logs in, reads the snapshot, logs out, and asserts the
- * hardening headers, the session cookie flags and the API shapes along the way.
+ * falling back to the repo-root `.env` when a value is absent. For the
+ * self-hosted stack, export the values from the infra `.env` (see
+ * `/home/cipherlogs/Repos/AI/infra/README.md`) rather than relying on a stale
+ * value from the old tuxpool `.env`. Nothing here mutates pool state: it logs in, reads the
+ * snapshot, logs out, and asserts the hardening headers, the session cookie
+ * flags and the API shapes along the way.
  *
  * The token and the cookie are never printed. A failed check names the check and
- * the observed value; it exits non-zero so the deployment gate fails visibly.
+ * the observed value; it exits non-zero so the gate fails visibly.
  *
- * Sessions are stateless HMAC tickets signed with the pool token. `DELETE` only
+ * Sessions are stateless HMAC tickets signed with the ticket secret. `DELETE` only
  * clears the browser cookie; a replayed cookie remains valid until it expires.
  * This check therefore does not assert revocation. Token rotation is the only
  * global revocation.
@@ -38,11 +41,6 @@ const COOKIE_FLAGS = [
   "Max-Age=604800",
 ];
 const TIMEOUT_MS = 20_000;
-// An immediate code update restarts the Durable Object lazily on its next
-// request, so a correct deploy can answer from the old class for a while.
-// Production once needed more than 30 seconds after deploy, so allow 90 seconds
-// for the restart lag before treating a schema mismatch as a release failure.
-const SCHEMA_CONVERGENCE_DEADLINE_MS = 90_000;
 
 let passed = 0;
 
@@ -98,10 +96,9 @@ async function get(url: string, init: RequestInit = {}): Promise<Response> {
 }
 
 /**
- * Retry a read that can briefly see the previous deployment. A fresh session
- * right after a deploy once returned 401 on /v1/snapshot, then passed minutes
- * later. Retrying keeps a green gate trustworthy without hiding a real 401,
- * which still fails after the deadline.
+ * Retry a read that can briefly see a restarted server. Retrying keeps a green
+ * gate trustworthy without hiding a real 401, which still fails after the
+ * deadline.
  */
 async function getWithRetry(
   url: string,
@@ -588,28 +585,14 @@ async function main(): Promise<void> {
     "snapshot",
   );
   expectStatus(snapshotResponse, 200, "snapshot status");
-  let snapshot = await jsonBody(snapshotResponse, "snapshot JSON");
-  // Wait out the immediate-restart lag before treating a schema mismatch as a
-  // release failure: a deploy can briefly serve the previous object class.
-  const schemaDeadline = Date.now() + SCHEMA_CONVERGENCE_DEADLINE_MS;
-  while (snapshot.schema !== SNAPSHOT_SCHEMA && Date.now() < schemaDeadline) {
-    await delay(1_000);
-    const retryResponse = await get(`${base}/v1/snapshot`, {
-      headers: { cookie: cookieHeader(cookie) },
-    });
-    expectStatus(retryResponse, 200, "snapshot status while waiting for the object");
-    snapshot = await jsonBody(retryResponse, "snapshot JSON");
-  }
+  const snapshot = await jsonBody(snapshotResponse, "snapshot JSON");
   if (snapshot.version !== 1) {
     fail("snapshot JSON", `version is ${JSON.stringify(snapshot.version)}, expected protocol 1`);
   }
-  // A deploy can leave the Durable Object on the previous class while the
-  // Worker in front of it updates. The schema is the one fact only the pool's
-  // own code publishes, so a stale object fails this gate instead of passing it.
   if (snapshot.schema !== SNAPSHOT_SCHEMA) {
     fail(
       "snapshot JSON",
-      `schema is ${JSON.stringify(snapshot.schema)}, expected ${SNAPSHOT_SCHEMA}; the Durable Object is serving an older contract (redeploy with --durable-objects-code-update-mode immediate)`,
+      `schema is ${JSON.stringify(snapshot.schema)}, expected ${SNAPSHOT_SCHEMA}; the Pool server is serving an older contract`,
     );
   }
   if (

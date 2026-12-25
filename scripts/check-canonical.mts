@@ -36,7 +36,7 @@ const IDENTITY_PREFIXES = IDENTITY_PREFIX_BASES.map((base) => `${base}:`);
 const DUPLICATE_VALIDATOR_NAME = "isValidHostname";
 
 const SOURCE_ROOTS = ["src", "scripts", "web/src", "packages"];
-const SKIP_DIRECTORIES = new Set(["node_modules", "dist", ".wrangler", "fixtures"]);
+const SKIP_DIRECTORIES = new Set(["node_modules", "dist", "fixtures"]);
 const SOURCE_EXTENSION = /\.(?:[cm]?[jt]s|[jt]sx)$/;
 const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
 

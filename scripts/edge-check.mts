@@ -1,12 +1,12 @@
 /**
- * End-to-end check of the pool Durable Object.
+ * End-to-end check of the Pool server.
  *
  *   node --import tsx scripts/edge-check.mts --url http://127.0.0.1:8787 --token dev \
  *     --consumer-token dev-consumer-token
  *
  * It talks to the deployed shape, not to internals: bearer auth, HTTP registry
- * calls, ticketed WebSockets, command delivery and ack. Run it against `wrangler
- * dev` first and against the production worker second. Sections that leave
+ * calls, ticketed WebSockets, command delivery and ack. Run it against the local
+ * Node server first and against the live Pool second. Sections that leave
  * permanent intent or dispatch a workflow only run against a loopback pool. Every
  * run uses a random address range so a persistent pool does not confuse the
  * duplicate check.
@@ -48,11 +48,11 @@ const consumerToken = arg(
   process.env.TUXPOOL_CONSUMER_TOKEN ?? "dev-consumer-token",
 );
 /**
- * The Lease signing key, when the caller has it. Production runs do not, so the
- * signature check is skipped there; `verify:worker` always passes it.
+ * The Lease signing key, when the caller has it. Live runs do not, so the
+ * signature check is skipped there; `verify:server` always passes it.
  */
 const leaseSecret = arg("--lease-secret", process.env.TUXPOOL_LEASE_SECRET ?? "");
-/** Mutation checks that leave permanent state only run against a local workerd. */
+/** Mutation checks that leave permanent state only run against a loopback pool. */
 const poolHost = new URL(url).hostname;
 const isLoopbackPool =
   poolHost === "127.0.0.1" || poolHost === "localhost" || poolHost === "[::1]";
@@ -316,7 +316,7 @@ async function main(): Promise<void> {
   ok("health");
 
   // --- same-origin delivery (read-only, safe against production) ------------
-  // Ticket 04: the worker serves the built cockpit at `/` and on a deep link,
+  // Ticket 04: the server serves the built cockpit at `/` and on a deep link,
   // keeps `/health` and unknown `/v1/*` as JSON, and stamps every response with
   // the browser-hardening headers.
   const shell = await fetch(`${url}/`);
@@ -966,7 +966,7 @@ async function main(): Promise<void> {
   //
   // Intent is never pruned, so these checks leave permanent slots behind. They
   // also issue a real start, which would dispatch a workflow against production.
-  // Both are fine against a local workerd and unacceptable against the live pool.
+  // Both are fine against a loopback test server and unacceptable against the live pool.
   if (!isLoopbackPool) {
     console.log("  --  intent checks skipped: they need a loopback pool");
   } else {
@@ -1145,7 +1145,7 @@ async function main(): Promise<void> {
     ok("a runner disconnecting cannot overwrite stopped intent");
 
     // A dispatched slot with no runner must be named lost when its window closes.
-    // The window is only short when the worker runs with POOL_DEADLINE_SCALE.
+    // The window is only short when the server runs with POOL_DEADLINE_SCALE.
     const lostSlot = "edge-intent-lost";
     const dispatched = await control({ action: "start", slot: lostSlot });
     assert.ok(
@@ -1188,7 +1188,7 @@ async function main(): Promise<void> {
       if (windowMs > 30_000) {
         console.log("  --  lost deadline check skipped: POOL_DEADLINE_SCALE is not set");
       } else {
-        // 600_000 * 0.02: the worker runs with POOL_DEADLINE_SCALE:0.02.
+        // 600_000 * 0.02: the local test server runs with POOL_DEADLINE_SCALE:0.02.
         assert.equal(dispatchedView?.runtimeDeadlineMs, 12_000);
         const lost = (await waitFor(
           intentUi.state,
@@ -1924,8 +1924,8 @@ async function main(): Promise<void> {
     ok("an operator socket and a runner socket cannot declare demand");
 
     // The unit-level storage fake proves the persist happens before the send. Over
-    // the local Worker the observable half is that a Lease a consumer received is
-    // already in the stored snapshot the same Durable Object serves.
+    // the local server the observable half is that a Lease a consumer received is
+    // already in the stored snapshot the same Pool server serves.
     const orderedConsumer = await consumerSocket();
     await waitFor(orderedConsumer.state, (m) => m.type === "hello", "ordered consumer hello");
     orderedConsumer.ws.send(JSON.stringify({ type: "demand", parallel: 1, country: leaseCountry }));
@@ -3046,7 +3046,7 @@ async function main(): Promise<void> {
   // --- end VPN Gate Exit source and hostname identity ----------------------
 
   // --- Lease loss and expiry -----------------------------------------------
-  // Each reason is driven over the real Worker: an Exit that leaves the
+  // Each reason is driven over the real server: an Exit that leaves the
   // registry, a probe that failed first, a duplicate eviction, a hold that ends,
   // a Slot that drops its Gateway, and a Slot that disconnects.
   if (!isLoopbackPool) {

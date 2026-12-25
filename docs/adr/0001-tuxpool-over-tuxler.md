@@ -9,6 +9,11 @@
 - **Related:** voni `docs/adr/0015` (a public fan-out pool was retired for having no
   rate limit), `docs/adr/0016` (one session per live exit), `docs/adr/0017` (the
   pool is started and stopped explicitly).
+- **Runtime note (2026-12-25):** The Cloudflare Worker and Durable Object described in
+  this decision were removed after cutover. The Pool now runs on the self-hosted Node
+  server (`src/node/server.ts`, `src/pool/core.ts`) with SQLite state and an in-process
+  timer; Slots run in local Docker Runner containers by default, with the GitHub Actions
+  launcher as an optional fallback. The original decision text is kept as history.
 
 ## Context
 
@@ -46,8 +51,9 @@ rotate on demand, as many distinct residential IPs as Tuxler will provide.
 ## Decision
 
 ### 1. Standalone repo, one account, internal only
-Its own Cloudflare Worker, its own database, its own dashboard. Nothing imports from
-voni. Single Tuxler account. No billing, no public signup, no advertised endpoint.
+Its own control plane, its own database, its own dashboard (originally a Cloudflare
+Worker and Durable Object, now the self-hosted Node server with SQLite). Nothing imports
+from voni. Single Tuxler account. No billing, no public signup, no advertised endpoint.
 
 ### 2. Two acquisition paths, one exit record
 - **Relay protocol (`serverN.ipsharkk.com:29990`)** for all depth ≥ 1 work, because a
@@ -99,11 +105,11 @@ the key, country and mode:
 Country is strict: no exit for the requested country → `502 no-exit-country-<cc>`,
 never a silent substitution. `any` is the only way to accept anything.
 
-### 8. Durable Object is the control plane, not `workflow_dispatch`
-Runners hold an outbound WebSocket to a Durable Object. State flows up; commands
-(`start`, `stop`, `rotate`, `drain`, `set-target`) flow down as messages. This is what
-makes "true real-time" possible on a serverless control plane: no 30-second dispatch
-lag, no 60-second stored report.
+### 8. The Pool server is the control plane, not `workflow_dispatch`
+Runners hold an outbound WebSocket to the Pool server (originally a Durable Object).
+State flows up; commands (`start`, `stop`, `rotate`, `drain`, `set-target`) flow down as
+messages. This is what makes "true real-time" possible without a 30-second dispatch lag
+or a 60-second stored report.
 
 ### 9. The public address is not the app
 `voni.cc` is orange-clouded at Cloudflare, which never forwards `CONNECT` and only

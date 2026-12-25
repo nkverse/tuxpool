@@ -1,14 +1,14 @@
 /**
  * One live pool snapshot over one same-origin WebSocket.
  *
- * The worker trades the session cookie for a 120-second UI ticket, then the
- * Durable Object sends a full snapshot in `hello` and after every mutation.
+ * The Pool server trades the session cookie for a 120-second UI ticket, then
+ * sends a full snapshot in `hello` and after every mutation.
  * Every `hello` and `snapshot` replaces the previous snapshot wholesale — this
  * module never merges, invents or polls for pool data.
  *
  * A dropped socket keeps the last snapshot in the caller's state and reconnects
  * with capped exponential backoff, minting a fresh ticket on each attempt, so a
- * worker restart or deploy heals without a page refresh.
+ * server restart heals without a page refresh.
  */
 
 import { SESSION_EXPIRED_EVENT, mintUiTicket } from "./session.ts";

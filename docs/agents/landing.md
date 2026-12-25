@@ -25,25 +25,35 @@ the files named here; this page says where they live and what not to do.
 
 ## Deploy
 
-- Follow the deploy sequence in `README.md` under "Checks and deploy", and
-  the header of `scripts/deploy.mts`. In order: preflight, web build, Astryx
-  doctor on the built output, then the wrangler deploy with the immediate
-  Durable Object update.
-- Run `npm run prod:check` after deploy. It asserts the live snapshot
-  schema, so an object still on old code fails the release gate.
-- Rollback: follow the rollback note in `README.md`. Do not improvise a
-  different order there.
+- The self-hosted stack belongs to `/home/cipherlogs/Repos/AI/infra`
+  (`cipherlogs/infra`). Follow its `README.md` and `runbooks/cutover.md` for
+  the Compose stack, fresh env file, systemd boot unit, Tailscale Serve and
+  backup and restore. The tuxpool repository owns its Dockerfiles and checks,
+  not a deploy script.
+- Build and restart locally with `docker compose build` and
+  `docker compose up -d` from the infra checkout. The default Slot launcher is
+  local Docker (`TUXPOOL_SLOT_LAUNCHER=local`). The optional GitHub Actions
+  launcher fallback is documented in the infra `runbooks/github-launcher.md`;
+  it needs a Pool URL reachable by GitHub-hosted runners.
+- Run `npm run prod:check` against the local Pool with `TUXPOOL_POOL_URL` and
+  `TUXPOOL_POOL_TOKEN` from the infra `.env` (see `README.md` under "Checks
+  and deploy"). It asserts the live snapshot schema 10 and exits non-zero on a
+  failed check.
+- Rollback or recovery: use the infra runbooks (`backup-restore.md`,
+  `cutover.md`) and `deploy/gateway-relay/runbook.md` for the relay host. Do
+  not improvise a different order.
 
 ## Rendering the app for screenshots
 
-- Render the built app through `wrangler dev`, as in the `README.md` block
-  under "Pool Durable Object":
+- Build the Cockpit and run the self-hosted Node server with temporary SQLite
+  state, as in `README.md` under "Pool server":
 
   ```bash
-  npx wrangler dev \
-    --var POOL_TOKEN:dev-token \
-    --var LEASE_SECRET:dev-lease-secret \
-    --var TICKET_SECRET:dev-ticket-secret
+  npm run web:build
+  TUXPOOL_DATA_DIR=tmp/render-data TUXPOOL_BIND_PORT=8787 \
+  POOL_TOKEN=dev-token LEASE_SECRET=dev-lease-secret \
+  TICKET_SECRET=dev-ticket-secret CONSUMER_TOKEN=dev-consumer-token \
+  npm run server
   ```
 
 - `npm run web:dev` alone cannot render the cockpit. The server block in
@@ -51,7 +61,8 @@ the files named here; this page says where they live and what not to do.
   socket proxy, so the Vite dev server serves the UI without the live API.
 - For an automated screenshot, use `npm run e2e:browser` (see `README.md`
   under "Cockpit browser scenario"): it builds the web app, starts a
-  throwaway `wrangler dev`, seeds data, and drives the UI.
+  throwaway Node server with a temporary SQLite data folder, seeds data, and
+  drives the UI.
 
 ## Running gates without flooding context
 
@@ -73,12 +84,17 @@ the files named here; this page says where they live and what not to do.
   gates where possible, expect timeout flakes, and rerun before treating a
   timeout as a code failure.
 
-## Production quota
+## Local checks and live Pool access
 
-- Local workerd gates (`npm test`, `verify:worker`, `e2e:browser`) do not
-  consume Cloudflare Durable Objects quota. `prod:check`, `pool:snapshot`,
-  `pool:command`, production `e2e:browser` mode and deployed `slot.yml`
-  workflows do. Avoid extra production calls during quota pressure.
+- Local gates (`npm test`, `verify:server`, `verify:restart`, `e2e:browser`
+  local mode) use free loopback ports and temporary SQLite data folders, so
+  they do not touch the local stack on `127.0.0.1:8787` or its data folder.
+  `npm run verify:local-runner` also builds and removes its own temporary
+  Runner image and containers.
+- `prod:check`, `pool:snapshot`, `pool:command`, production `e2e:browser` mode
+  and real Slot commands read or mutate live Pool state. There is no hosted
+  request or logging quota on the self-hosted stack, but avoid unnecessary
+  mutations and never print tokens, cookies or relay keys.
 
 ## Scenario standards
 

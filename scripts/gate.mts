@@ -6,8 +6,8 @@
  *
  * Runs every repo gate in order, stopping at the first failure and exiting with
  * its status. A cross-worktree lock under `~/.cache/tuxpool/gates.lock` keeps
- * parallel worktrees from colliding on tests, the tunnel, worker state and the
- * Vite build lock.
+ * parallel worktrees from colliding on tests, temporary data folders, free
+ * ports and the Vite build lock.
  */
 import { spawnSync } from "node:child_process";
 import {
@@ -34,7 +34,8 @@ export const GATE_STEPS = [
   { label: "test", command: "npm", args: ["test"] },
   { label: "check:issues", command: "npm", args: ["run", "check:issues"] },
   { label: "web:build", command: "npm", args: ["run", "web:build"] },
-  { label: "verify:worker", command: "npm", args: ["run", "verify:worker"] },
+  { label: "verify:server", command: "npm", args: ["run", "verify:server"] },
+  { label: "verify:restart", command: "npm", args: ["run", "verify:restart"] },
   { label: "e2e:browser", command: "npm", args: ["run", "e2e:browser"] },
   {
     label: "astryx doctor",

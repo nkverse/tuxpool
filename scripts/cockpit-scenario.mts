@@ -23,14 +23,14 @@
  *
  *   TUXPOOL_URL=https://pool.example TUXPOOL_POOL_TOKEN=... npm run e2e:browser
  *
- * Production starts no worker, seeds nothing and stubs nothing. It mutates the
+ * Production starts no local server, seeds nothing and stubs nothing. It mutates the
  * chosen slot (stop, then start), so the operator picks a real slot to exercise.
  *
  * Read-only production verification (operator-run after a deploy, no mutation):
  *
  *   TUXPOOL_URL=https://pool.example TUXPOOL_POOL_TOKEN=... npm run e2e:browser -- --read-only
  *
- * Read-only mode requires production, starts no worker, seeds nothing and
+ * Read-only mode requires production, starts no local server, seeds nothing and
  * issues no Pool commands. It signs in, checks the Slots per-source summary and
  * the Exits source tags with no source filter, and may open a slot inspector
  * without clicking any Slot control.
@@ -330,7 +330,7 @@ let consumerLease: { id: string; exit: string } | null = null;
 /** The signed token the consumer received; it must never reach the cockpit. */
 let consumerLeaseToken: { id: string; token: string } | null = null;
 let dataDir: string | null = null;
-let workerPorts: number[] = [];
+let serverPorts: number[] = [];
 const cleanups: { label: string; run: () => Promise<void> }[] = [];
 
 /* --- small utilities ----------------------------------------------------- */
@@ -657,7 +657,7 @@ async function startNodeServer(stubBase: string): Promise<void> {
   const port = await freePort();
 
   base = `http://127.0.0.1:${port}`;
-  workerPorts = [port];
+  serverPorts = [port];
 
   const child = spawn(process.execPath, ["--import", "tsx", serverEntry], {
     cwd: root,
@@ -3744,7 +3744,7 @@ async function cleanupAll(): Promise<string[]> {
     consumer = null;
   }
 
-  for (const port of workerPorts) {
+  for (const port of serverPorts) {
     if (!(await portIsFree(port))) problems.push(`port ${port} is still in use`);
   }
 

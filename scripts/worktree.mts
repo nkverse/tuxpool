@@ -7,7 +7,8 @@
  * The branch defaults to `ticket/<ticket>`; `--branch` lets spec work use the
  * `<slug>/NN-<ticket>` branch convention. Dependencies are symlinked from the
  * primary checkout, so no install runs. The script picks a free loopback port,
- * derives a persist directory, prints the next commands and starts nothing.
+ * derives a private SQLite data folder, prints the next commands and starts
+ * nothing.
  */
 import { spawnSync } from "node:child_process";
 import {
@@ -34,7 +35,9 @@ const USAGE = `usage: npm run worktree:new -- --ticket <name> [options]
   --help, -h       show this message
 
 Worktrees are created under <repo>/.worktrees/<name>. The primary checkout's
-node_modules and web/node_modules are symlinked into it; nothing is installed.`;
+node_modules and web/node_modules are symlinked into it; nothing is installed.
+Each worktree gets a free loopback port and a private SQLite data folder under
+its gitignored tmp/ directory for the self-hosted Node server.`;
 
 interface GitResult {
   status: number | null;
@@ -167,119 +170,8 @@ function validateBranchName(branch: string): string | null {
   return null;
 }
 
-/** Strip JSONC comments and trailing commas so the wrangler config can be read. */
-function stripJsonc(text: string): string {
-  let withoutComments = "";
-  let inString = false;
-  let escaped = false;
-  let inLineComment = false;
-  let inBlockComment = false;
-
-  for (let index = 0; index < text.length; index += 1) {
-    const char = text[index] ?? "";
-    const next = text[index + 1] ?? "";
-
-    if (inLineComment) {
-      if (char === "\n") {
-        inLineComment = false;
-        withoutComments += char;
-      }
-      continue;
-    }
-    if (inBlockComment) {
-      if (char === "*" && next === "/") {
-        inBlockComment = false;
-        index += 1;
-      }
-      continue;
-    }
-    if (inString) {
-      withoutComments += char;
-      if (escaped) escaped = false;
-      else if (char === "\\") escaped = true;
-      else if (char === '"') inString = false;
-      continue;
-    }
-    if (char === '"') {
-      inString = true;
-      withoutComments += char;
-      continue;
-    }
-    if (char === "/" && next === "/") {
-      inLineComment = true;
-      index += 1;
-      continue;
-    }
-    if (char === "/" && next === "*") {
-      inBlockComment = true;
-      index += 1;
-      continue;
-    }
-    withoutComments += char;
-  }
-
-  let cleaned = "";
-  inString = false;
-  escaped = false;
-  for (let index = 0; index < withoutComments.length; index += 1) {
-    const char = withoutComments[index] ?? "";
-    if (inString) {
-      cleaned += char;
-      if (escaped) escaped = false;
-      else if (char === "\\") escaped = true;
-      else if (char === '"') inString = false;
-      continue;
-    }
-    if (char === '"') {
-      inString = true;
-      cleaned += char;
-      continue;
-    }
-    if (char === ",") {
-      let lookahead = index + 1;
-      while (lookahead < withoutComments.length && /\s/.test(withoutComments[lookahead] ?? "")) {
-        lookahead += 1;
-      }
-      const after = withoutComments[lookahead];
-      if (after === "}" || after === "]") continue;
-    }
-    cleaned += char;
-  }
-  return cleaned;
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/** A persist dir configured in wrangler.jsonc, resolved against the repo root. */
-function configuredPersistDir(root: string): string | null {
-  const file = path.join(root, "wrangler.jsonc");
-  if (!existsSync(file)) return null;
-
-  let document: unknown;
-  try {
-    document = JSON.parse(stripJsonc(readFileSync(file, "utf8"))) as unknown;
-  } catch (error) {
-    console.warn(
-      `worktree: warning: could not parse ${file}: ${(error as Error).message}; using a worktree-local persist dir.`,
-    );
-    return null;
-  }
-  if (!isRecord(document)) return null;
-
-  const candidates: unknown[] = [];
-  if (isRecord(document.dev)) {
-    candidates.push(document.dev.persist_to, document.dev.persistTo, document.dev.persist);
-  }
-  candidates.push(document.persist_to, document.persistTo);
-
-  for (const candidate of candidates) {
-    if (typeof candidate === "string" && candidate.trim() !== "") {
-      return path.resolve(root, candidate);
-    }
-  }
-  return null;
 }
 
 async function portIsFree(port: number): Promise<boolean> {
@@ -292,7 +184,7 @@ async function portIsFree(port: number): Promise<boolean> {
   });
 }
 
-/** Read the worktree -> worker port registry, dropping invalid entries. */
+/** Read the worktree -> server port registry, dropping invalid entries. */
 function readPortRegistry(file: string): Record<string, number> {
   if (!existsSync(file)) return {};
   let parsed: unknown;
@@ -320,11 +212,11 @@ function writePortRegistry(file: string, entries: Record<string, number>): void 
 }
 
 /**
- * Pick a stable worker port for one worktree. The registry under
+ * Pick a stable server port for one worktree. The registry under
  * `.worktrees/.ports.json` keeps ports distinct across live worktrees even when
  * none of them is listening, while stale entries for removed directories are
  * dropped. An existing worktree keeps its recorded port on re-runs, even if its
- * own worker is already listening on it.
+ * own server is already listening on it.
  */
 async function allocateWorktreePort(
   worktreesDir: string,
@@ -402,8 +294,8 @@ function printReport(options: {
   base: string;
   baseShort: string | null;
   port: number;
-  persistDir: string;
-  persistNote: string;
+  dataDir: string;
+  dataNote: string;
   links: LinkReport[];
   existing: boolean;
 }): void {
@@ -416,17 +308,20 @@ function printReport(options: {
       `  worktree         ${options.directory}`,
       `  branch           ${options.branch}`,
       `  base             ${base}`,
-      `  worker port      ${options.port}`,
-      `  persist dir      ${options.persistDir}`,
-      `                   ${options.persistNote}`,
+      `  server port      ${options.port}`,
+      `  data dir         ${options.dataDir}`,
+      `                   ${options.dataNote}`,
       ...linkLines,
       "",
       "Next steps:",
       `  cd ${options.directory}`,
-      `  npx wrangler dev --port ${options.port} --persist-to ${options.persistDir}`,
-      "  # to render the cockpit, follow the README rendering recipe (built app via",
-      "  # wrangler dev --var POOL_TOKEN:...); npm run web:dev alone cannot render it",
-      "  # (no /v1 or socket proxy in web/vite.config.ts)",
+      "  npm run web:build",
+      `  TUXPOOL_BIND_PORT=${options.port} TUXPOOL_DATA_DIR=${options.dataDir} \\`,
+      "    POOL_TOKEN=dev-token LEASE_SECRET=dev-lease-secret \\",
+      "    TICKET_SECRET=dev-ticket-secret CONSUMER_TOKEN=dev-consumer-token \\",
+      "    npm run server",
+      "  # npm run web:dev alone cannot render the cockpit (no /v1 or socket",
+      "  # proxy in web/vite.config.ts); use the built app through the server.",
     ].join("\n"),
   );
 }
@@ -529,14 +424,10 @@ const records = worktreeRecords(root);
 const registered = records.find((record) => record.path === directory);
 const pathExists = existsSync(directory);
 
-function persistInfo(): { persistDir: string; persistNote: string } {
-  const configured = configuredPersistDir(root);
-  if (configured !== null) {
-    return { persistDir: configured, persistNote: "configured in wrangler.jsonc" };
-  }
+function dataInfo(): { dataDir: string; dataNote: string } {
   return {
-    persistDir: path.join(directory, ".wrangler", "state"),
-    persistNote: "private to this worktree; parallel runs do not share state",
+    dataDir: path.join(directory, "tmp", "data"),
+    dataNote: "private to this worktree; gitignored; parallel runs do not share state",
   };
 }
 
@@ -564,15 +455,15 @@ if (pathExists && registered !== undefined) {
     );
   }
   const port = await allocateWorktreePort(worktreesDir, directory);
-  const persist = persistInfo();
+  const data = dataInfo();
   printReport({
     directory,
     branch,
     base: "existing worktree",
     baseShort: shortCommit(directory, "HEAD"),
     port,
-    persistDir: persist.persistDir,
-    persistNote: persist.persistNote,
+    dataDir: data.dataDir,
+    dataNote: data.dataNote,
     links: dependencies(),
     existing: true,
   });
@@ -637,15 +528,15 @@ if (links.some((link) => link.detail.startsWith("failed"))) {
   );
 }
 
-const persist = persistInfo();
+const data = dataInfo();
 printReport({
   directory,
   branch,
   base,
   baseShort,
   port,
-  persistDir: persist.persistDir,
-  persistNote: persist.persistNote,
+  dataDir: data.dataDir,
+  dataNote: data.dataNote,
   links,
   existing: false,
 });

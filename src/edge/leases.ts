@@ -2,7 +2,7 @@
  * The Lease allocator: the one place that decides who gets which Exit.
  *
  * A pure function over the current Leases, the live Exits, the Slot views, and
- * the consumer demands. Exclusivity is proven once, here, so the Durable Object
+ * the consumer demands. Exclusivity is proven once, here, so the Pool core
  * only has to sign the token and send the message. An Exit qualifies only when
  * it is live, its Slot is connected, reported a Gateway, is not draining, and
  * has hold time left, no active Lease holds it, and its country matches.
@@ -51,7 +51,7 @@ export interface LeaseAllocationInput {
   reserved: readonly string[];
   /**
    * Exit keys suppressed for one consumer, by consumer name (the rapid-release
-   * backoff in the Durable Object). Suppression is per consumer: another
+   * backoff in the Pool). Suppression is per consumer: another
    * consumer may still be offered the same Exit, and the global leasable
    * count (`countLeasable`) is unaffected.
    */
@@ -89,7 +89,7 @@ export interface SurplusLeaseInput {
   now: number;
 }
 
-/** The Durable Object's configured ceiling, or the default when it is unset. */
+/** The Pool's configured ceiling, or the default when it is unset. */
 export function readMaxConsumerParallel(value: string | undefined): number {
   if (value === undefined || value.trim() === "") return MAX_CONSUMER_PARALLEL;
   const parsed = Number(value);

@@ -4,7 +4,7 @@
  * The scheduled supervisor is the only thing that can resurrect a deliberately
  * stopped slot, so the intent rules are pinned here: fill exactly the configured
  * slots, skip stopped ones, never dispatch a slot outside config, and refuse a
- * snapshot that is not the shape the worker promises. The workflow script is a
+ * snapshot that is not the shape the Pool server promises. The supervisor script is a
  * thin I/O shell around these functions.
  */
 import assert from "node:assert/strict";

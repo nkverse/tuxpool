@@ -45,7 +45,7 @@ const systemClock: LeaseClock = {
 };
 
 export interface LeaseClientOptions {
-  /** Base URL, e.g. https://tuxpool-edge.vonii.workers.dev */
+  /** Base URL, e.g. http://127.0.0.1:8787 */
   url: string;
   /** The consumer's standing credential. It mints only a consumer ticket. */
   token: string;

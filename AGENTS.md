@@ -11,7 +11,8 @@ Issue tracker, triage labels and domain docs: see the Agent skills section in th
 - Before implementing a spec with tickets, read `docs/agents/spec-contracts.md`.
 - Live evidence is dispatched through `.github/workflows/live-slot.yml`; see
   `docs/agents/live-runs.md`. Never copy it to a temporary workflow or push it to `main`.
-- Script names for checks, status tools and deploy live in `package.json`.
+- Script names for checks and status tools live in `package.json`. Stack
+  deploy, systemd, backup and restore live in `/home/cipherlogs/Repos/AI/infra`.
   Landing, rendering, deploy and rollback recipes: `docs/agents/landing.md`
   and `README.md`. Status commands and their env: `docs/agents/live-runs.md`;
   run `npm run relay:push` only when updating the relay host is in scope.

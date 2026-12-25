@@ -9,7 +9,7 @@
  * because the token already names the Lease. The payload is compact JSON and the
  * signature is HMAC-SHA256 over the base64url payload; both halves are base64url,
  * so the whole token stays inside the 255-byte SOCKS5 password field. WebCrypto
- * keeps one implementation working in workerd and Node 22.
+ * keeps one implementation working in browsers and Node 22.
  */
 
 export const LEASE_TOKEN_VERSION = 1;

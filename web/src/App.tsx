@@ -23,7 +23,7 @@ export default function Cockpit() {
     announce(SESSION_ENDED, "assertive");
   }, [announce]);
 
-  // A reload re-asks the worker; the HttpOnly cookie is the session.
+  // A reload re-asks the Pool server; the HttpOnly cookie is the session.
   useEffect(() => {
     let cancelled = false;
     void checkSession()
@@ -77,7 +77,7 @@ export default function Cockpit() {
     try {
       await logOut();
     } catch {
-      // Return to login even if the worker was unreachable: the local view
+      // Return to login even if the server was unreachable: the local view
       // must not keep showing pool data.
     } finally {
       setNotice(null);

@@ -168,7 +168,7 @@ async function push(dryRun: boolean): Promise<void> {
   console.log(`relay-push: package-lock.json sha256 ${lockHash}`);
 
   const steps = [
-    `pack the tree to ${short}.tgz, excluding node_modules, .git, .worktrees, web/node_modules, web/dist, .env, .env.local, .wrangler`,
+    `pack the tree to ${short}.tgz, excluding node_modules, .git, .worktrees, web/node_modules, web/dist, .env, .env.local`,
     `copy the archive to ${user}@${host}:/tmp`,
     "read the host package-lock.json sha256",
     `extract over ${REMOTE_REPO}, write .relay-commit, chown root:relay, chmod -R g+rX`,
@@ -222,7 +222,6 @@ async function push(dryRun: boolean): Promise<void> {
       "--exclude=./web/dist",
       "--exclude=./.env",
       "--exclude=./.env.local",
-      "--exclude=./.wrangler",
       "-C",
       ROOT,
       ".",
