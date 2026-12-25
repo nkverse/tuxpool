@@ -8,7 +8,7 @@
  * globals.
  */
 import { PoolCore } from "../pool/core.ts";
-import type { PoolCoreEnv } from "../pool/core.ts";
+import type { PoolCoreEnv, PoolCoreOptions } from "../pool/core.ts";
 import type { PoolRuntimeAdapter, PoolSocket } from "../pool/runtime.ts";
 import { MAX_LEASE_MS } from "./leases.ts";
 
@@ -56,8 +56,9 @@ export class PoolObject extends PoolCore implements DurableObject {
     ctx: DurableObjectState,
     env: PoolEnv,
     leaseMaxMs: number = MAX_LEASE_MS,
+    options: PoolCoreOptions = {},
   ) {
-    super(cloudflareRuntime(ctx), env, leaseMaxMs);
+    super(cloudflareRuntime(ctx), env, leaseMaxMs, options);
   }
 
   override async webSocketMessage(

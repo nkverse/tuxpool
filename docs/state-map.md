@@ -15,6 +15,7 @@ One fact, one owner. "Owner" is who is allowed to decide the value; everyone els
 | Owner | Holds | Lives in | Rule |
 |---|---|---|---|
 | Slot actor | Intent and runtime state of one slot | Durable Object, persisted | The only writer of slot state. Runner events are *inputs*, never writes. |
+| Slot launcher | Starting, run evidence and cancelling one launcher-owned run per Slot | External provider; run id and launcher reference persisted on the Slot | Obeys the Pool core's start, evidence and cancel requests; never writes Pool state or starts a Runner on its own. Selected by `TUXPOOL_SLOT_LAUNCHER` or injected core options (`github` by default here, local Docker later). |
 | Command actor | Lifecycle of one command (`queued → delivered → acked \| failed`) | Durable Object, persisted | Separate from slot state; a command is not a slot state. |
 | Session actor | Authenticated / signed out / expired | Browser | Mirrors a server cookie; never invented locally. |
 | Transport actor | Live / reconnecting / stale, plus backoff | Browser | Owns the socket lifecycle; UI only reads the status. |
@@ -48,7 +49,7 @@ documents load with defaults for every new field; a legacy Exit record without
 | Atom | Field | Written by | Lifetime / invariant |
 |---|---|---|---|
 | Slot inventory | `config.slots` | `applyConfig` from `PUT /v1/config` | Forever. Ordered, names match `/^slot-[a-z0-9-]{1,24}$/`, max 50 (`src/pool/config.ts`: `SLOT_NAME_PATTERN`, `MAX_SLOTS`, `validatePoolConfig`). |
-| Start defaults | `config.defaults` | `applyConfig` | Forever. Ranges enforced by `validatePoolConfig` (`src/pool/config.ts`). Includes `autoSpawnEnabled` (default true), `maxTotalSlots` (default 8, range 1..50) and `vpnTunnelCap` (default 32, range 2..64); legacy documents without them resolve the defaults. Environment overrides (`TUXPOOL_AUTO_SPAWN_ENABLED`, `TUXPOOL_AUTO_SPAWN_MAX_SLOTS`, `TUXPOOL_VPN_TUNNEL_CAP`) are not stored: the snapshot publishes the effective values and their source (`config`, `environment` or `default`) in `effectiveDefaults`, and dispatch inputs carry the effective values plus `TUXPOOL_AUTO_SPAWN_ENABLED_SOURCE`, `TUXPOOL_AUTO_SPAWN_MAX_SLOTS_SOURCE` and `TUXPOOL_VPN_TUNNEL_CAP_SOURCE` provenance env vars so the runner log reports the same origin. |
+| Start defaults | `config.defaults` | `applyConfig` | Forever. Ranges enforced by `validatePoolConfig` (`src/pool/config.ts`). Includes `autoSpawnEnabled` (default true), `maxTotalSlots` (default 8, range 1..50) and `vpnTunnelCap` (default 32, range 2..64); legacy documents without them resolve the defaults. Environment overrides (`TUXPOOL_AUTO_SPAWN_ENABLED`, `TUXPOOL_AUTO_SPAWN_MAX_SLOTS`, `TUXPOOL_VPN_TUNNEL_CAP`) are not stored: the snapshot publishes the effective values and their source (`config`, `environment` or `default`) in `effectiveDefaults`, and launcher start inputs carry the effective values plus `TUXPOOL_AUTO_SPAWN_ENABLED_SOURCE`, `TUXPOOL_AUTO_SPAWN_MAX_SLOTS_SOURCE` and `TUXPOOL_VPN_TUNNEL_CAP_SOURCE` provenance env vars so the runner log reports the same origin. |
 | Config timestamp | `config.updatedAt` | `handleConfig` | Server-owned; a client cannot backdate. Not currently compared on write; see §6. |
 | Intent | `desired[slot] {state, updatedAt}` | `setDesired` only, from start/stop/config add/remove | **Never pruned, never written by a runner event**. Absent entry means running (`slotStateFor`). |
 | Auto slots | `slots["auto-<n>"]`, `desired["auto-<n>"]`, `slots["auto-<n>"].autoRetireReason` | `reconcileAutoSlots` from the alarm and config reconcile | Ephemeral runtime slots named `auto-0`, `auto-1`, and so on; never in `config.slots`, and marked `auto: true` in the snapshot. Desired auto count is `ceil(online US nodes / (tunnel cap - 1))` minus declared slots, clamped at zero and capped so declared plus live auto slots never exceed `maxTotalSlots`. Created only when auto-spawn is enabled, unsuppressed, and a running declared slot reports a fresh VPN Gate inventory summary (five-minute staleness threshold). Surplus, unseeded, disabled or operator-drained auto slots enter graceful drain (`autoRetireReason`, `retiring`), are offered no new Leases, finish existing Leases and the hold, and are removed with a tombstone. Persisted views survive Durable Object reloads while alive; declared slots are never auto-drained or auto-removed. |
@@ -63,7 +64,8 @@ documents load with defaults for every new field; a legacy Exit record without
 | Connected | `slots[slot].connected` | `openSocket`, `applyReport`, `webSocketClose` | Stored, but never trusted: the live socket set wins (`slotView`). Keep as a projection, not state. |
 | Leasable / unique IPs | `slots[slot]` | `ensureView`, `applyReport`, zeroed on close `webSocketClose` | A capability report; zeroed when the socket goes. |
 | Changes spent / allowance | `slots[slot]` | `applyReport` | `allowance: null` means unmetered (`src/pool/protocol.ts`). The Snapshot allowance is the live total remaining across the home Bucket and every Root Bucket, so it can exceed the 10-per-Bucket limit. Gates rotate (`command`). |
-| Bucket / country / run id / connectedAt | `slots[slot]` | `openSocket`, `applyReport` | Identity of the runner; from headers at connect, from the report after. |
+| Bucket / country / run id / connectedAt | `slots[slot]` | `openSocket`, `applyReport`, launcher start result | Identity of the runner; from the launcher's assigned run id at start, from headers at connect, from the report after. |
+| Launcher reference | `slots[slot].launcherRef` | launcher start result, removed with the Slot | Opaque launcher-owned handle such as a local container id; persisted with the Slot, never published in the Snapshot. Older documents load `null`. |
 | Egress proxy key | `slots[slot].egressProxyKey` | `applyReport`, cleared on disconnect, new report, prune or removal | Credential-free `protocol:host:port` key of the free proxy or `vpngate:<HostName>` node carrying this running Slot's Tuxler egress; excluded from leasing and exit-fill while the Slot runs, cleared when the Slot ends or rotates. |
 | Gateway | `slots[slot].gateway` | `applyReport` | The address the Slot's tunnel published. A Lease is issued only while it is set; a report without one loses the Slot's Leases. |
 | Hold deadline | `slots[slot].holdUntil` | `applyReport` | Epoch ms the Slot's hold ends. Bounds every Lease on the Slot from above; `null` before the hold and after it. |
@@ -99,7 +101,7 @@ refactor each becomes a transition request that the machine accepts or rejects.
 
 | Event | Entry | Currently changes |
 |---|---|---|
-| `StartAccepted` | `POST /v1/command start` (`command`) | intent (before dispatch, a bug), command record |
+| `StartAccepted` | `POST /v1/command start` (`command`) | intent (before launcher start, a bug), command record |
 | `StopAccepted` | `POST /v1/command stop` (`command`) | intent, phase if no runner, command record |
 | `DrainAccepted` | `POST /v1/command drain` → `deliver` | command record only; phase on ack |
 | `RotateAccepted` | `POST /v1/command rotate` → `deliver` | command record only; allowance gate |
@@ -107,7 +109,8 @@ refactor each becomes a transition request that the machine accepts or rejects.
 | `RunnerReported` | WS `report` (`webSocketMessage`) → `applyReport` | replaces the view wholesale |
 | `CommandAcked` | WS `ack` (`webSocketMessage`) | command status, phase for stop/drain |
 | `RunnerDisconnected` | close (`webSocketClose`) | `connected`, phase, leasable, unique IPs |
-| `DeadlineElapsed` | alarm (every `RECONCILE_MS`, 30 s) | runtime to `lost`/`stopped`; the same alarm then replaces a desired-running slot with no runner |
+| `DispatchFailed` | launcher start failure (`dispatch`) | failed command, runtime `lost` with no deadline, reservation released |
+| `DeadlineElapsed` | alarm (every `RECONCILE_MS`, 30 s) | runtime to `lost`/`stopped`; the same alarm reads launcher run evidence and then starts a desired-running slot with no runner through the Slot launcher |
 | `ConfigChanged` | `PUT /v1/config` (`handleConfig`) | intent per added/removed slot, possibly a stop command |
 
 ## 2. Client state
@@ -212,9 +215,9 @@ must make true.
 | Stop | confirm dialog names the slot | closes on accept | `stopping` → `stopped`; no decay afterwards | command |
 | Drain | disabled unless connected, reason from server | - | `draining` → `awaiting-supervisor` when the runner leaves (recycle) | command |
 | Rotate | disabled when allowance is 0, reason from server | closes on accept | exit row unchanged until the runner rotates; command status carries the outcome | command |
-| Add slot | per-row save | - | new row `awaiting-supervisor` **with no deadline** (nothing was dispatched) | none; config does not dispatch |
-| Remove slot | confirm | - | hard delete from config, Snapshot, exits and leases; late runner refused | stop command if a runner is attached, history retained |
-| Edit defaults | per-row save | - | nothing until the next dispatch | none |
+| Add slot | per-row save | - | new row `awaiting-supervisor` **with no deadline** (nothing was launched) | none; config does not start a Slot |
+| Remove slot | confirm | - | hard delete from config, Snapshot, exits and leases; launcher cancel requested; late runner refused | stop command if a runner is attached, history retained |
+| Edit defaults | per-row save | - | nothing until the next launcher start | none |
 
 ## 5. Decisions taken
 

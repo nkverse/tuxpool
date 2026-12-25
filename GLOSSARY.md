@@ -1,11 +1,12 @@
 # tuxpool
 
-The pool of GitHub runners that hold egress capacity, and the cockpit an operator uses to run it.
+The pool of runners that hold egress capacity, and the cockpit an operator uses to run it.
 
 ## Capacity
 
 **Slot**:
-One GitHub Actions runner with one egress IP, and therefore one bucket.
+One runner launched by a **slot launcher**, with one egress IP, and therefore one bucket.
+The launcher mechanism does not define the slot.
 _Avoid_: worker, node, agent
 
 **Auto slot**:
@@ -32,7 +33,7 @@ those slots hold.
 _Avoid_: cluster, fleet
 
 **Runner**:
-The process inside a **slot** that builds and holds **exits**.
+The process a **slot launcher** starts for a **slot**; it builds and holds **exits**.
 _Avoid_: worker, agent, job
 
 **Bucket**:
@@ -166,18 +167,25 @@ One spent bucket mutation: a **rotate**, or the search that proves a **bucket** 
 _Avoid_: spend, hit, request
 
 **Cycle**:
-One generation of a **slot**: the workflow run, its build and its hold.
+One generation of a **slot**: the launcher run, its build and its hold.
 _Avoid_: iteration, attempt
 
 **Rotation**:
 A **cycle** ending early because the **runner**'s own **bucket** is dry and the **slot** holds fewer
-leasable **exits** than its starting shape, so the workflow dispatches a fresh egress IP. Not an
-operator action: the `rotate` **command** replaces one held **exit** in place, without ending the
-**cycle**.
-_Avoid_: recycle (the workflow step), restart, failover
+leasable **exits** than its starting shape, so the **slot launcher** starts a fresh **runner** with
+fresh egress. Not an operator action: the `rotate` **command** replaces one held **exit** in place,
+without ending the **cycle**.
+_Avoid_: recycle (the launch step), restart, failover
+
+**Slot launcher**:
+The **pool** boundary that starts a **runner** for a **slot**, reads launcher run evidence and
+cancels a launcher-owned run. The GitHub launcher dispatches the slot workflow; a local launcher
+runs a **runner** container. A launcher is not a **runner**.
+_Avoid_: dispatcher, scheduler, provider
 
 **Supervisor**:
-The external scheduler that starts **runners** the **pool** is missing. It never stops anything.
+The **pool**'s replacement scheduler: it decides a desired-running **slot** has no **runner** and
+starts one through the **slot launcher**. It never stops anything.
 _Avoid_: reconciler, controller, autoscaler
 
 ## Slot state
@@ -192,8 +200,8 @@ draining, stopping, stopped, lost.
 _Avoid_: phase, status, health
 
 **Waiting for supervisor**:
-**Intent** is running and no **runner** is attached; either a dispatch is in flight or the
-**supervisor** is expected to fill the **slot**.
+**Intent** is running and no **runner** is attached; either a **slot launcher** start is in flight
+or the **supervisor** is expected to fill the **slot**.
 _Avoid_: pending, idle, offline
 
 **Building**:
@@ -227,8 +235,9 @@ One operator instruction for a **slot**: start, stop, drain or rotate.
 _Avoid_: job, task, action
 
 **Dispatch**:
-The act of asking GitHub to create a **runner** for a **slot**. A dispatch is not a runner.
-_Avoid_: start, trigger, launch
+The act of the GitHub **slot launcher** asking GitHub Actions to create a **runner** for a
+**slot**. A dispatch is one launch mechanism, not a runner and not the **slot launcher**.
+_Avoid_: start, trigger, Slot launcher
 
 **Queued**:
 A **command** has been accepted and not yet reached a **runner**.
