@@ -52,6 +52,7 @@
     "test": "node --import tsx --test --test-timeout=180000 'src/**/*.test.ts' 'web/src/**/*.test.ts' 'packages/**/*.test.ts' 'scripts/**/*.test.ts'"
   },
   "dependencies": {
+    "tsx": "^4.20.0",
     "ws": "^8.21.0",
     "xstate": "^5.33.4"
   },
@@ -59,7 +60,6 @@
     "@cloudflare/workers-types": "^5.20261129.1",
     "@types/node": "^20.19.0",
     "knip": "^6.50.0",
-    "tsx": "^4.20.0",
     "typescript": "^5.9.0",
     "wrangler": "^4.0.0"
   }

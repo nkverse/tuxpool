@@ -1,0 +1,16 @@
+.git
+.worktrees
+.scratch
+.wrangler
+.env
+.env.local
+tmp
+node_modules
+web/node_modules
+web/dist
+deploy
+docs
+.github
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

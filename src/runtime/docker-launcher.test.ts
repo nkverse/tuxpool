@@ -382,6 +382,108 @@ test("local Docker is the default launcher and selects github only when asked", 
   assert.equal(nodeLocal.isConfigured(), true);
 });
 
+test("node launcher passes relay SSH key, Pool secrets and host networking into the Runner container", async () => {
+  const client = new FakeDockerClient();
+  const relayKey = "-----BEGIN OPENSSH PRIVATE KEY-----\nTESTKEY\n-----END OPENSSH PRIVATE KEY-----";
+  const launcher = createNodeSlotLauncher(
+    {
+      ...localEnv,
+      POOL_TOKEN: "pool-token",
+      LEASE_SECRET: "lease-secret",
+      TUXPOOL_POOL_URL: "http://127.0.0.1:8787",
+      TUXPOOL_RELAY_HOST: "relay.example",
+      TUXPOOL_RELAY_USER: "tunnel",
+      TUXPOOL_RELAY_PORT: "2222",
+      TUXPOOL_RELAY_TOKEN: "relay-token",
+      TUXPOOL_RELAY_KEY_PATH: "/run/tuxpool/relay_key",
+      TUXPOOL_RELAY_SSH_KEY: relayKey,
+      TUXLER_EMAIL: "email@example.com",
+      TUXLER_PASSWORD: "secret-password",
+      EXIT_PROBE_INTERVAL_MS: "30000",
+    },
+    { client, runIdFactory: () => "local-run-1" },
+  );
+  const defaults = defaultPoolConfig(0).defaults;
+  const started = await launcher.start({
+    slot: "slot-a",
+    arg: "DE",
+    params: { roots: 4, branch: 3, holdMinutes: 5 },
+    defaults,
+    effective: {
+      autoSpawnEnabled: { value: true, source: "config" },
+      maxTotalSlots: { value: 1, source: "config" },
+      vpnTunnelCap: { value: 32, source: "config" },
+    },
+    inputs: {
+      country: "DE",
+      roots: "4",
+      branch: "3",
+      holdMinutes: "5",
+      maxCycles: "7",
+    },
+  });
+  assert.equal(started.runId, "local-run-1");
+  const spec = client.createSpecs[0];
+  assert.ok(spec !== undefined);
+  const env = envMap(spec);
+  assert.equal(env.get("TUXPOOL_POOL_URL"), "http://127.0.0.1:8787");
+  assert.equal(env.get("TUXPOOL_POOL_TOKEN"), "pool-token");
+  assert.equal(env.get("TUXPOOL_LEASE_SECRET"), "lease-secret");
+  assert.equal(env.get("TUXPOOL_RELAY_SSH_KEY"), relayKey);
+  assert.equal(env.get("TUXPOOL_RELAY_HOST"), "relay.example");
+  assert.equal(env.get("TUXPOOL_RELAY_USER"), "tunnel");
+  assert.equal(env.get("TUXPOOL_RELAY_PORT"), "2222");
+  assert.equal(env.get("TUXPOOL_RELAY_TOKEN"), "relay-token");
+  assert.equal(env.get("TUXPOOL_RELAY_KEY_PATH"), "/run/tuxpool/relay_key");
+  assert.equal(env.get("TUXLER_USERNAME"), "email@example.com");
+  assert.equal(env.get("TUXLER_PASSWD"), "secret-password");
+  assert.equal(env.get("EXIT_PROBE_INTERVAL_MS"), "30000");
+  assert.deepEqual(spec.hostConfig?.CapAdd, ["NET_ADMIN", "SYS_ADMIN"]);
+  assert.equal(spec.hostConfig?.NetworkMode, "host");
+  assert.deepEqual(
+    spec.hostConfig?.Devices?.map((device) => device.PathInContainer),
+    ["/dev/net/tun"],
+  );
+  assert.deepEqual(spec.hostConfig?.RestartPolicy, { Name: "no" });
+});
+
+test("node launcher lets env override Runner network mode and extra hosts", async () => {
+  const client = new FakeDockerClient();
+  const launcher = createNodeSlotLauncher(
+    {
+      ...localEnv,
+      TUXPOOL_RUNNER_NETWORK_MODE: "bridge",
+      TUXPOOL_RUNNER_EXTRA_HOSTS: "host.docker.internal:host-gateway,relay.local:10.0.0.2",
+      TUXPOOL_RUNNER_SECURITY_OPT: "apparmor=unconfined,seccomp=unconfined",
+    },
+    { client },
+  );
+  await launcher.start({
+    slot: "slot-a",
+    arg: null,
+    params: null,
+    defaults: defaultPoolConfig(0).defaults,
+    effective: {
+      autoSpawnEnabled: { value: true, source: "default" },
+      maxTotalSlots: { value: 1, source: "default" },
+      vpnTunnelCap: { value: 32, source: "default" },
+    },
+    inputs: {},
+  });
+  const spec = client.createSpecs[0];
+  assert.ok(spec !== undefined);
+  assert.equal(spec.hostConfig?.NetworkMode, "bridge");
+  assert.deepEqual(spec.hostConfig?.ExtraHosts, [
+    "host.docker.internal:host-gateway",
+    "relay.local:10.0.0.2",
+  ]);
+  assert.deepEqual(spec.hostConfig?.SecurityOpt, [
+    "apparmor=unconfined",
+    "seccomp=unconfined",
+  ]);
+  assert.deepEqual(spec.hostConfig?.CapAdd, ["NET_ADMIN", "SYS_ADMIN"]);
+});
+
 test("local Docker launcher creates, inspects and labels one Runner container with run id and Slot settings", async () => {
   const client = new FakeDockerClient();
   const fake = fakeRuntime(undefined);

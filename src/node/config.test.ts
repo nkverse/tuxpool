@@ -43,7 +43,15 @@ test("env overrides the bind host, port, data folder and Pool settings", () => {
       TUXPOOL_AUTO_SPAWN_ENABLED: "true",
       TUXPOOL_AUTO_SPAWN_MAX_SLOTS: "4",
       TUXPOOL_VPN_TUNNEL_CAP: "16",
-      TUXPOOL_SLOT_LAUNCHER: "github",
+      TUXPOOL_SLOT_LAUNCHER: "local",
+      TUXPOOL_RUNNER_IMAGE: "tuxpool-runner:test",
+      TUXPOOL_SERVER_ID: "server-a",
+      TUXPOOL_POOL_ID: "pool-a",
+      DOCKER_SOCKET: "/run/docker.sock",
+      TUXPOOL_POOL_URL: "http://127.0.0.1:8787",
+      TUXPOOL_POOL_TOKEN: "runner-pool-token",
+      TUXPOOL_RELAY_SSH_KEY: "relay-key",
+      TUXPOOL_RELAY_HOST: "relay.example",
     },
     "/srv/tuxpool",
   );
@@ -58,9 +66,18 @@ test("env overrides the bind host, port, data folder and Pool settings", () => {
   assert.equal(config.poolEnv.TUXPOOL_AUTO_SPAWN_ENABLED, "true");
   assert.equal(config.poolEnv.TUXPOOL_AUTO_SPAWN_MAX_SLOTS, "4");
   assert.equal(config.poolEnv.TUXPOOL_VPN_TUNNEL_CAP, "16");
-  assert.equal(config.poolEnv.TUXPOOL_SLOT_LAUNCHER, "github");
+  assert.equal(config.poolEnv.TUXPOOL_SLOT_LAUNCHER, "local");
+  assert.equal(config.poolEnv.TUXPOOL_RUNNER_IMAGE, "tuxpool-runner:test");
+  assert.equal(config.poolEnv.TUXPOOL_SERVER_ID, "server-a");
+  assert.equal(config.poolEnv.TUXPOOL_POOL_ID, "pool-a");
   assert.equal(config.edgeEnv.TICKET_SECRET, "ticket-secret");
   assert.equal(config.edgeEnv.CONSUMER_TOKEN, "consumer-token");
+  assert.equal(config.launcherEnv.DOCKER_SOCKET, "/run/docker.sock");
+  assert.equal(config.launcherEnv.TUXPOOL_POOL_URL, "http://127.0.0.1:8787");
+  assert.equal(config.launcherEnv.TUXPOOL_POOL_TOKEN, "runner-pool-token");
+  assert.equal(config.launcherEnv.TUXPOOL_RELAY_SSH_KEY, "relay-key");
+  assert.equal(config.launcherEnv.TUXPOOL_RELAY_HOST, "relay.example");
+  assert.equal(config.launcherEnv.TUXPOOL_RUNNER_IMAGE, "tuxpool-runner:test");
 });
 
 test("an invalid bind port is refused by name", () => {
