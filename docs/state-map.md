@@ -14,8 +14,8 @@ One fact, one owner. "Owner" is who is allowed to decide the value; everyone els
 
 | Owner | Holds | Lives in | Rule |
 |---|---|---|---|
-| Slot actor | Intent and runtime state of one slot | Durable Object, persisted | The only writer of slot state. Runner events are *inputs*, never writes. |
-| Command actor | Lifecycle of one command (`queued → delivered → acked \| failed`) | Durable Object, persisted | Separate from slot state; a command is not a slot state. |
+| Slot actor | Intent and runtime state of one slot | Pool state, persisted in SQLite (`src/node/sqlite-store.ts`; Durable Object storage in the Cloudflare adapter) | The only writer of slot state. Runner events are *inputs*, never writes. |
+| Command actor | Lifecycle of one command (`queued → delivered → acked \| failed`) | Pool state, persisted in SQLite (Durable Object storage in the Cloudflare adapter) | Separate from slot state; a command is not a slot state. |
 | Session actor | Authenticated / signed out / expired | Browser | Mirrors a server cookie; never invented locally. |
 | Transport actor | Live / reconnecting / stale, plus backoff | Browser | Owns the socket lifecycle; UI only reads the status. |
 | Request actor | One in-flight operator action | Browser, per command | Born on click, dies on resolution. Holds optimism and its error. |
@@ -30,9 +30,25 @@ is an actor; if every value is legal, it is a field.**
 
 All of it is one document under storage key `"pool"` (`src/pool/core.ts`, read by `load` and
 written by `persist`), rewritten whole on every persist. One instance named `pool`
-(`src/edge/index.ts`), one writer, serialized by the runtime adapter's critical section in the
-`PoolCore` constructor (`blockConcurrencyWhile` in the Cloudflare adapter at
-`src/edge/pool-object.ts`).
+(`src/edge/index.ts`, `src/node/server.ts`). The self-hosted Node server persists the document
+as JSON in one SQLite row (`pool_document`, WAL, one atomic transaction per persist) and the
+alarm time in `pool_alarm` in `<TUXPOOL_DATA_DIR>/tuxpool.sqlite`, behind the
+`PoolDocumentStore` interface (`src/node/sqlite-store.ts`). Persistence and socket state stay
+behind the runtime adapter, so the Cloudflare adapter still binds the same core to Durable
+Object storage and alarms.
+
+One single writer serializes every Pool event (`startup`, HTTP `fetch`, WebSocket
+message/close/error and the alarm pass) through the runtime adapter's `runExclusive`
+critical section: a promise queue in the Node host (`src/node/pool-host.ts`) and
+`blockConcurrencyWhile` in the Cloudflare adapter. The core constructor loads state, runs
+socket and demand reconciliation, persists and arms the alarm inside that critical section;
+`PoolCore.ready()` resolves when it finishes.
+
+The alarm time is persisted with the document. On Cloudflare the Durable Object alarm wakes
+the core; on Node an in-process timer owned by `PoolHost` targets the earliest of the
+reconcile interval, every Slot deadline, every delivered command ack deadline and every Lease
+expiry. Every persist re-arms the timer from the stored alarm, every alarm pass re-arms it
+again, and startup runs catch-up immediately when the stored alarm is due or past.
 
 The published snapshot contract is schema 10 (`SNAPSHOT_SCHEMA` in
 `packages/protocol/src/index.ts`). It covers the `vpngate` Exit source and its
@@ -48,10 +64,10 @@ documents load with defaults for every new field; a legacy Exit record without
 | Atom | Field | Written by | Lifetime / invariant |
 |---|---|---|---|
 | Slot inventory | `config.slots` | `applyConfig` from `PUT /v1/config` | Forever. Ordered, names match `/^slot-[a-z0-9-]{1,24}$/`, max 50 (`src/pool/config.ts`: `SLOT_NAME_PATTERN`, `MAX_SLOTS`, `validatePoolConfig`). |
-| Start defaults | `config.defaults` | `applyConfig` | Forever. Ranges enforced by `validatePoolConfig` (`src/pool/config.ts`). Includes `autoSpawnEnabled` (default true), `maxTotalSlots` (default 8, range 1..50) and `vpnTunnelCap` (default 32, range 2..64); legacy documents without them resolve the defaults. Environment overrides (`TUXPOOL_AUTO_SPAWN_ENABLED`, `TUXPOOL_AUTO_SPAWN_MAX_SLOTS`, `TUXPOOL_VPN_TUNNEL_CAP`) are not stored: the snapshot publishes the effective values and their source (`config`, `environment` or `default`) in `effectiveDefaults`, and dispatch inputs carry the effective values plus `TUXPOOL_AUTO_SPAWN_ENABLED_SOURCE`, `TUXPOOL_AUTO_SPAWN_MAX_SLOTS_SOURCE` and `TUXPOOL_VPN_TUNNEL_CAP_SOURCE` provenance env vars so the runner log reports the same origin. |
+| Start defaults | `config.defaults` | `applyConfig` from `PUT /v1/config`, or the Node server's fresh-state seed | Forever. Ranges enforced by `validatePoolConfig` (`src/pool/config.ts`). Includes `autoSpawnEnabled` (shared default true), `maxTotalSlots` (shared default 8, range 1..50) and `vpnTunnelCap` (default 32, range 2..64); legacy documents without them resolve the defaults. A fresh Node server on an empty SQLite store seeds a stored config with one Slot `slot-0` desired running, `maxTotalSlots: 1`, `autoSpawnEnabled: false` and `vpnTunnelCap: 32`, keeping the shared hold and refill defaults, so provenance reads `config` unless an env override makes it `environment`. Environment overrides (`TUXPOOL_AUTO_SPAWN_ENABLED`, `TUXPOOL_AUTO_SPAWN_MAX_SLOTS`, `TUXPOOL_VPN_TUNNEL_CAP`) are not stored: the snapshot publishes the effective values and their source (`config`, `environment` or `default`) in `effectiveDefaults`, and dispatch inputs carry the effective values plus `TUXPOOL_AUTO_SPAWN_ENABLED_SOURCE`, `TUXPOOL_AUTO_SPAWN_MAX_SLOTS_SOURCE` and `TUXPOOL_VPN_TUNNEL_CAP_SOURCE` provenance env vars so the runner log reports the same origin. |
 | Config timestamp | `config.updatedAt` | `handleConfig` | Server-owned; a client cannot backdate. Not currently compared on write; see §6. |
 | Intent | `desired[slot] {state, updatedAt}` | `setDesired` only, from start/stop/config add/remove | **Never pruned, never written by a runner event**. Absent entry means running (`slotStateFor`). |
-| Auto slots | `slots["auto-<n>"]`, `desired["auto-<n>"]`, `slots["auto-<n>"].autoRetireReason` | `reconcileAutoSlots` from the alarm and config reconcile | Ephemeral runtime slots named `auto-0`, `auto-1`, and so on; never in `config.slots`, and marked `auto: true` in the snapshot. Desired auto count is `ceil(online US nodes / (tunnel cap - 1))` minus declared slots, clamped at zero and capped so declared plus live auto slots never exceed `maxTotalSlots`. Created only when auto-spawn is enabled, unsuppressed, and a running declared slot reports a fresh VPN Gate inventory summary (five-minute staleness threshold). Surplus, unseeded, disabled or operator-drained auto slots enter graceful drain (`autoRetireReason`, `retiring`), are offered no new Leases, finish existing Leases and the hold, and are removed with a tombstone. Persisted views survive Durable Object reloads while alive; declared slots are never auto-drained or auto-removed. |
+| Auto slots | `slots["auto-<n>"]`, `desired["auto-<n>"]`, `slots["auto-<n>"].autoRetireReason` | `reconcileAutoSlots` from the alarm and config reconcile | Ephemeral runtime slots named `auto-0`, `auto-1`, and so on; never in `config.slots`, and marked `auto: true` in the snapshot. Desired auto count is `ceil(online US nodes / (tunnel cap - 1))` minus declared slots, clamped at zero and capped so declared plus live auto slots never exceed `maxTotalSlots`. Created only when auto-spawn is enabled, unsuppressed, and a running declared slot reports a fresh VPN Gate inventory summary (five-minute staleness threshold). Surplus, unseeded, disabled or operator-drained auto slots enter graceful drain (`autoRetireReason`, `retiring`), are offered no new Leases, finish existing Leases and the hold, and are removed with a tombstone. Persisted views survive Pool reloads while alive; declared slots are never auto-drained or auto-removed. |
 | Auto-spawn suppression | `autoSpawnSuppression {reason: "operator-stop" \| "operator-drain", slot, at}` | Operator stop or drain of an `auto-<n>` slot through `/v1/command`; cleared by `applyConfig` when effective auto-spawn enabled or `maxTotalSlots` changes | Persisted; older documents have none. Operator stop removes the auto slot and operator drain retires it, both recording the named reason; while suppression is active no new auto slot is created or re-dispatched and other live auto slots are not removed solely because of it. The suppression decision is published as `auto-spawn-suppressed-operator-stop` or `auto-spawn-suppressed-operator-drain` in `SlotView.autoSpawnDecision` and on the drained slot's `spawnDecision`. |
 | Auto-spawn decision | derived `autoSpawnDecision` on `SlotView` and `SlotView.spawnDecision` on auto dispatches and drains | `reconcileAutoSlots`, `dispatch` | Named reasons such as `auto-spawn-capacity`, `auto-spawn-surplus`, `auto-spawn-disabled`, `auto-spawn-seed-stale`, `auto-spawn-seed-missing`, `auto-spawn-seed-stopped`, `auto-spawn-ceiling-limited`, `auto-spawn-suppressed-operator-stop`, `auto-spawn-suppressed-operator-drain`, `concurrency-cap-reached`, and `runner-minutes-backstop`; auto capacity dispatches bypass Tuxler demand and fresh-yield gates while keeping the total ceiling and runner-minutes backstop. |
 
@@ -107,7 +123,7 @@ refactor each becomes a transition request that the machine accepts or rejects.
 | `RunnerReported` | WS `report` (`webSocketMessage`) → `applyReport` | replaces the view wholesale |
 | `CommandAcked` | WS `ack` (`webSocketMessage`) | command status, phase for stop/drain |
 | `RunnerDisconnected` | close (`webSocketClose`) | `connected`, phase, leasable, unique IPs |
-| `DeadlineElapsed` | alarm (every `RECONCILE_MS`, 30 s) | runtime to `lost`/`stopped`; the same alarm then replaces a desired-running slot with no runner |
+| `DeadlineElapsed` | alarm (every `RECONCILE_MS`, 30 s, or earlier at a stored deadline) | runtime to `lost`/`stopped`; the same alarm then replaces a desired-running slot with no runner |
 | `ConfigChanged` | `PUT /v1/config` (`handleConfig`) | intent per added/removed slot, possibly a stop command |
 
 ## 2. Client state
