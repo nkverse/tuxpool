@@ -1,5 +1,5 @@
 /**
- * The slot machine's public behaviour, with no browser, worker or network.
+ * The slot machine's public behaviour, with no browser, server or network.
  *
  * The state machine is the definition: these tests drive the same surface the
  * pool will drive (a persisted `SlotState`, an event, a new `SlotState`) and

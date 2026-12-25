@@ -1,7 +1,6 @@
 .git
 .worktrees
 .scratch
-.wrangler
 .env
 .env.local
 tmp

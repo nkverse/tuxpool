@@ -29,7 +29,7 @@ import type {
 } from "./protocol.ts";
 
 export interface SlotChannelOptions {
-  /** Base URL, e.g. https://tuxpool-edge.vonii.workers.dev */
+  /** Base URL, e.g. http://127.0.0.1:8787 */
   url: string;
   token: string;
   slot: string;

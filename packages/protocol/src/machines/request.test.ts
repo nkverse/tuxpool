@@ -1,5 +1,5 @@
 /**
- * The request machine's public behaviour, with no worker, browser or network.
+ * The request machine's public behaviour, with no server, browser or network.
  *
  * A request is the browser's momentary actor for one operator action. It is
  * idle, editing, submitting, then accepted, rejected or timed-out, and it never

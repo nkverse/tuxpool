@@ -99,8 +99,8 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  # Read-only: this workflow dispatches nothing. The pool dispatches the next
-  # run with its own token, and shared state lives in the Durable Object.
+  # Read-only: this workflow dispatches nothing. The Pool server dispatches the
+  # next run with its own token; shared state lives in its SQLite database.
   contents: read
 
 jobs:
@@ -134,7 +134,7 @@ jobs:
           # Egress is selected by the runner before Tuxler login: non-US VPN Gate
           # nodes, then US VPN Gate nodes, then the existing sweep feeds. An
           # explicit TUXLER_PROXY pin keeps manual selection behaviour.
-          # The pool Durable Object: shared dedupe and the cockpit command channel.
+          # The self-hosted Pool server: shared dedupe and the cockpit command channel.
           TUXPOOL_POOL_URL: ${{ vars.TUXPOOL_POOL_URL }}
           TUXPOOL_POOL_TOKEN: ${{ secrets.TUXPOOL_POOL_TOKEN }}
           # The Lease signing key. It is never the pool token: a deployment that

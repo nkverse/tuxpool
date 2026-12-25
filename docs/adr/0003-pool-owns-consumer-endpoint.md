@@ -12,9 +12,10 @@
 
 ## Context
 
-A Tuxler Exit is usable only from the machine that opened its session, and a GitHub Actions runner
-has no inbound network. So the Gateway has to run inside the Slot, the Slot has to publish it
-outbound, and something has to receive that publish.
+A Tuxler Exit is usable only from the machine that opened its session, and a Slot Runner (a
+local Docker container by default, originally a GitHub Actions runner) has no inbound network.
+So the Gateway has to run inside the Slot, the Slot has to publish it outbound, and something
+has to receive that publish.
 
 The first implementation put the receiver on the operator's machine and wrote `127.0.0.1:<port>`
 into every Lease. That kept the Exit's bearer port off the network, but it made the consumer's
@@ -26,15 +27,15 @@ something had to bridge them. No topology kept all three of consumer on the lapt
 configuration and no bridge.
 
 The Pool already knew every Lease and every Gateway address, but it carried no traffic. The
-Durable Object cannot carry raw TCP without Spectrum, and a hibernating WebSocket is a poor byte
-pump. Making the Pool the data path would change cost, throughput and the property that consumer
-traffic never passes a third party.
+Pool server stays a control plane and does not carry raw proxy bytes. Making the Pool the data
+path would change cost, throughput and the property that consumer traffic never passes a third
+party.
 
 That left three questions:
 
 1. Who owns the consumer-facing endpoint?
 2. Where does the Gateway run?
-3. Does the Durable Object carry proxy bytes?
+3. Does the Pool server carry proxy bytes?
 
 ## Decision
 
@@ -73,7 +74,7 @@ A reconnect that lands on a new loopback port replaces the route under the same 
 so healthy Leases survive. A change to the reported host or port is a real move, and the Pool ends
 that Slot's Leases with `gateway-changed`.
 
-### 3. The Durable Object stays out of the data path
+### 3. The Pool server stays out of the data path
 
 The Pool remains a control plane. It mints tickets, tracks Demand, issues and persists Leases,
 sends `lease-lost`, and publishes snapshots and commands. It carries no proxy bytes. The Lease
@@ -89,12 +90,12 @@ the loss reasons grow `gateway-changed` and `demand-reduced`.
   farm there; splitting the two needs a bridge. It also keeps a dynamic published port that a
   remote consumer has to forward per Lease. The security property was good, but the product cost
   was not.
-- **The Pool carries the bytes.** The Worker or Durable Object relays framed bytes over
-  WebSockets. Rejected because a Durable Object cannot carry raw TCP without Spectrum, a
-  hibernating WebSocket is a poor byte pump for long-lived proxy connections, and the change
-  would put every proxied byte through Cloudflare. That alters cost, throughput and the
-  "traffic never passes a third party" property, and it turns a control-plane failure into a
-  data-plane failure.
+- **The Pool carries the bytes.** The Pool server relays framed bytes over WebSockets.
+  Rejected because a WebSocket is a poor byte pump for long-lived proxy connections, and the
+  change would alter cost, throughput and the "traffic never passes a third party" property,
+  turning a control-plane failure into a data-plane failure. The original Cloudflare design
+  also rejected this because a Durable Object cannot carry raw TCP without Spectrum and would
+  put every proxied byte through Cloudflare.
 - **Cloudflare Tunnel.** The runner publishes its Gateway through `cloudflared` instead of SSH.
   Rejected because the tunnel terminates at Cloudflare, so Cloudflare becomes the data path and
   sees the bearer token. It publishes a service behind a hostname; it does not provide the
@@ -104,7 +105,7 @@ the loss reasons grow `gateway-changed` and `demand-reduced`.
   the verification or routing work.
 - **Cloudflare Spectrum.** A Spectrum application proxies raw TCP to the Gateway relay. Rejected
   because it is a paid edge product that puts every byte through Cloudflare, needs a public hostname and
-  a Cloudflare-side configuration, and still leaves the Durable Object as a control plane with
+  a Cloudflare-side configuration, and still leaves the control plane with
   no routing logic. It buys raw TCP at the edge but not the token-based route table, the private
   default bind, or an operator-controlled host. The topology and cost change are larger than one
   small Gateway relay, for a problem the Gateway relay already solves.

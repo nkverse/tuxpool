@@ -10,7 +10,7 @@
  * evicted, not merely hidden, so a runner can drop the exit it lost.
  *
  * This interface is the seam: `MemoryRegistry` is for tests, a GitHub-state
- * adapter is the zero-infrastructure shared store used now, and a Durable Object
+ * adapter is the zero-infrastructure shared store used now, and the Pool core
  * can implement the same three calls when the UI needs a live socket. Nothing
  * above it knows which one is behind the interface.
  */

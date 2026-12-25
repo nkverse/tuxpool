@@ -9,10 +9,8 @@
       ],
       "project": ["src/**/*.ts", "scripts/**/*.mts", "packages/**/*.ts"],
       // agent-browser is invoked from scripts/cockpit-scenario.mts rather than
-      // from an npm script, so knip cannot see it. wrangler is the same: it runs
-      // via `npx wrangler` inside scripts/deploy.mts.
-      "ignoreBinaries": ["agent-browser"],
-      "ignoreDependencies": ["wrangler"]
+      // from an npm script, so knip cannot see it.
+      "ignoreBinaries": ["agent-browser"]
     },
     "web": {
       "project": ["src/**/*.{ts,tsx}", "theme.template.ts"],

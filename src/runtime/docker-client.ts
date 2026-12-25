@@ -1,6 +1,6 @@
 /**
- * Node-only Docker Engine client over the Unix socket. No Cloudflare or core
- * module imports this file; it implements the pure `DockerClient` boundary in
+ * Node-only Docker Engine client over the Unix socket. No core module imports
+ * this file; it implements the pure `DockerClient` boundary in
  * `docker-types.ts` with `node:http`.
  */
 import http from "node:http";

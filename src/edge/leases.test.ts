@@ -2,7 +2,7 @@
  * The Lease allocator, exercised as a pure decision.
  *
  * Exclusivity, the country match, and the per-consumer bound are decided here
- * once, so the Durable Object never has to re-prove them. Every case builds the
+ * once, so the Pool never has to re-prove them. Every case builds the
  * same three facts the object holds: the current Leases, the live Exits, and the
  * Slots that reported a Gateway.
  */

@@ -1,5 +1,5 @@
 /**
- * The runner's channel to the pool Durable Object, driven through a fake socket
+ * The runner's channel to the Pool server, driven through a fake socket
  * and a fake ticket endpoint. No network, no real WebSocket.
  *
  * What matters here: a command always gets an answer (even when the handler

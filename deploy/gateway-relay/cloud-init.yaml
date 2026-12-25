@@ -110,9 +110,9 @@ runcmd:
   - apt-get update
   - DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs
   - "node -e \"process.exit(Number(process.versions.node.split('.')[0]) === 22 ? 0 : 1)\""
-  # Default deny in. SSH is public because GitHub-hosted runners cannot be
-  # pinned to a range. SOCKS is reachable only on the private interface; the
-  # public bind is a separate opt-in in the runbook.
+  # Default deny in. SSH is public because remote runners and optional
+  # GitHub-hosted runners cannot be pinned to a range. SOCKS is reachable only
+  # on the private interface; the public bind is a separate opt-in in the runbook.
   - ufw default deny incoming
   - ufw default allow outgoing
   - "ufw allow 22/tcp comment 'tuxpool runner ssh'"

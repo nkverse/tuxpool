@@ -73,9 +73,10 @@ jobs:
       - name: Astryx doctor (built)
         run: npm --prefix web run astryx -- doctor --built dist
 
-  # Drives the real worker shape: HTTP, WebSocket, session, config, intent and
-  # same-origin delivery. Independent of `check` so a UI failure cannot mask it.
-  worker-e2e:
+  # Drives the real server shape: HTTP, WebSocket, session, config, intent and
+  # same-origin delivery against the Node server with a temporary SQLite file.
+  # Independent of `check` so a UI failure cannot mask it.
+  server-e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -98,14 +99,18 @@ jobs:
       - name: Web build
         run: npm run web:build
 
-      # The script starts a local workerd on free ports, waits for /health, runs
-      # the edge check and always tears the worker down. Assets come from
-      # web/dist, so the build above must already be in place.
-      - name: Edge check against local workerd
-        run: npm run verify:worker
+      # The script starts the Node server on free loopback ports with a fresh
+      # temporary SQLite data folder, waits for /health, runs the edge check and
+      # always tears the server down. Assets come from web/dist, so the build
+      # above must already be in place.
+      - name: Edge check against local Node server
+        run: npm run verify:server
+
+      - name: Restart durability check against local Node server
+        run: npm run verify:restart
 
   # The real cockpit scenario: a browser drives the built UI against a local
-  # worker. Needs its own Chromium, so it installs agent-browser.
+  # Node server. Needs its own Chromium, so it installs agent-browser.
   browser:
     runs-on: ubuntu-latest
     timeout-minutes: 20

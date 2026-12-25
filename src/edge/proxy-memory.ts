@@ -2,7 +2,7 @@
  * Credential-free proxy identity and health memory for the Pool.
  *
  * Records are keyed by `protocol:host:port`. Credentials, when present, live
- * only inside the Durable Object's stored record and are returned only to the
+ * only inside the Pool's stored record and are returned only to the
  * authenticated sweep endpoint; snapshots, summaries and logs never see them.
  */
 import {

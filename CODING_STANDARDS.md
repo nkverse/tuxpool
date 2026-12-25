@@ -18,7 +18,7 @@ canonical one instead:
 - Web exit source tag and display model: `web/src/ExitSourceTag.tsx` and
   `web/src/exit-source-model.ts`.
 - The canonical exit source list is `EXIT_SOURCES` in the protocol package; do not hardcode a
-  second list in the server, worker or web code.
+  second list in the server or web code.
 
 If the canonical primitive almost fits, change it in place and migrate its callers rather than
 forking a local variant. Additive wire fields must tolerate legacy or stored data defaults:

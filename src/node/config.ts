@@ -3,7 +3,7 @@
  *
  * Bind address, data folder and Pool secrets come from the process
  * environment; a fresh Pool starts from the single local Slot defaults rather
- * than the multi-runner Cloudflare baseline. Operators can still override the
+ * than the shared multi-runner baseline. Operators can still override the
  * start defaults through `PUT /v1/config` or the existing `TUXPOOL_*`
  * environment variables, and the snapshot publishes the effective source.
  */

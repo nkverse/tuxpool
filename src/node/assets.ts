@@ -1,10 +1,10 @@
 /**
  * Static file handler for the built Cockpit in the Node server.
  *
- * Mirrors the Worker assets binding: normal files load by URL path, a missing
- * path without a file extension falls back to `index.html` for deep links
- * (the single-page-application fallback), and a missing hashed asset stays a
- * 404. The shared edge adds the security headers after this returns.
+ * Normal files load by URL path, a missing path without a file extension falls
+ * back to `index.html` for deep links (the single-page-application fallback),
+ * and a missing hashed asset stays a 404. The shared edge adds the security
+ * headers after this returns.
  */
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";

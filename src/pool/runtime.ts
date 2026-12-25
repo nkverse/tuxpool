@@ -2,10 +2,10 @@
  * The runtime adapter contract between the runtime-agnostic Pool core and the
  * host it runs on.
  *
- * Cloudflare's Durable Object runtime, the self-hosted Node server and the
- * fake-context tests each bind this small surface. The Pool core owns the state
- * machine, HTTP handling, alarm pass and WebSocket protocol; it never imports
- * runtime-specific types.
+ * The self-hosted Node server (through `PoolHost`) and the fake-context tests
+ * each bind this small surface. The Pool core owns the state machine, HTTP
+ * handling, alarm pass and WebSocket protocol; it never imports runtime-specific
+ * types.
  */
 
 /** One WebSocket as the Pool core sees it: send plus its persisted attachment. */
@@ -31,9 +31,8 @@ interface PoolStorage {
 export interface PoolRuntimeAdapter {
   storage: PoolStorage;
   /**
-   * Run one callback as the single writer for this Pool, blocking other
-   * runtime events until it settles. In a Durable Object this wraps
-   * `blockConcurrencyWhile`.
+   * Run one callback as the single writer for this Pool, serializing other
+   * runtime events until it settles.
    */
   runExclusive<T>(fn: () => Promise<T>): Promise<T>;
   /** Accept a server-side socket into the runtime's live socket set. */

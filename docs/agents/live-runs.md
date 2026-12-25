@@ -1,15 +1,17 @@
 # Live runs
 
 How to get live evidence from a real Slot without touching production state. This is a
-reference for the `.github/workflows/live-slot.yml` workflow, not a tutorial; the rules a
-ticket must satisfy are in `spec-contracts.md`.
+reference for the `.github/workflows/live-slot.yml` workflow (a GitHub Actions evidence
+harness), not a tutorial; the rules a ticket must satisfy are in `spec-contracts.md`. The
+default self-hosted runtime uses local Docker Runner containers and is documented in
+`README.md` and `/home/cipherlogs/Repos/AI/infra/README.md`.
 
 ## When to use it
 
 A ticket needs live evidence: a claim about what the real Tuxler relay host, a real egress Bucket
-or a real probe sweep does, which the local seams (`npm run verify:worker`,
-`npm run e2e:browser`, `npm test`) cannot prove. §14 and §15 of `docs/measurements.md` are what
-this produces.
+or a real probe sweep does, which the local seams (`npm run verify:server`,
+`npm run verify:restart`, `npm run verify:local-runner`, `npm run e2e:browser`, `npm test`)
+cannot prove. §14 and §15 of `docs/measurements.md` are what this produces.
 
 ## Gateway relay settings
 
@@ -38,11 +40,13 @@ consumer joins the private network for the default bind.
 
 `POOL_TOKEN`, `LEASE_SECRET`, `TICKET_SECRET` and `RELAY_TOKEN` replace the one overworked token.
 The runner reads `TUXPOOL_POOL_TOKEN`, `TUXPOOL_LEASE_SECRET` and `TUXPOOL_RELAY_TOKEN`. The
-Worker holds `POOL_TOKEN`, `LEASE_SECRET` and `TICKET_SECRET`. The Gateway relay holds only
-`RELAY_TOKEN`. A live run that starts a Gateway needs `TUXPOOL_LEASE_SECRET`, and one that
-registers a route needs `TUXPOOL_RELAY_TOKEN`. A deployment that provides neither starts no
-Gateway and publishes no address. The full deploy order and per-secret rotation are in runbook
-section 13.
+self-hosted Pool server holds `POOL_TOKEN`, `LEASE_SECRET` and `TICKET_SECRET` in the
+gitignored infra `.env` (`/home/cipherlogs/Repos/AI/infra/.env`) and passes them to local
+Runners or GitHub launcher secrets. The Gateway relay holds only `RELAY_TOKEN`. A live run that
+starts a Gateway needs `TUXPOOL_LEASE_SECRET`, and one that registers a route needs
+`TUXPOOL_RELAY_TOKEN`. A deployment that provides neither starts no Gateway and publishes no
+address. The full deploy order and per-secret rotation are in
+`deploy/gateway-relay/runbook.md` section 13 and the infra runbooks.
 
 ### Bind mode and risk
 

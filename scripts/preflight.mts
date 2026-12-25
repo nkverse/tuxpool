@@ -32,7 +32,7 @@ The repo root is resolved from this script's location, so any cwd works.`;
 // mean a copy (or a full disk) interrupted the install.
 const SENTINELS = [
   "node_modules/tsx/package.json",
-  "node_modules/wrangler/package.json",
+  "node_modules/ws/package.json",
   "web/node_modules/vite/package.json",
 ];
 

@@ -1,10 +1,11 @@
 /**
  * One runner slot.
  *
- * A slot is one GitHub runner with one egress IP. It buys `roots` root exits from
- * that bucket (each costs one change), fans each into `branch` children, holds the
+ * A slot is one Runner with one egress IP (a local Docker container by default,
+ * or an optional GitHub Actions runner). It buys `roots` root exits from that
+ * bucket (each costs one change), fans each into `branch` children, holds the
  * whole forest, then reports that it should be replaced. Replacement is the
- * workflow's job, not the process's: a process cannot give itself a new IP.
+ * slot launcher's job, not the process's: a process cannot give itself a new IP.
  *
  * Why depth 1: it is the only depth measured to fill reliably. Depth 2 is refused
  * most of the time by the relay (docs/measurements.md §10). Depth 1 turns a

@@ -114,7 +114,7 @@ interface ExitRecord {
   host?: string | null;
   /** The runner's own egress IP — its bucket. */
   bucket: string | null;
-  /** True while the last probe passed and is fresh; the Durable Object computes it. */
+  /** True while the last probe passed and is fresh; the Pool server computes it. */
   live: boolean;
   /** The country the slot asked for: ISO-2, `any`, or null when a writer did not say. */
   requestedCountry?: string | null;
@@ -296,7 +296,7 @@ interface PoolCounts {
   leased: number;
   /**
    * Lease tokens refused because they exceeded the SOCKS5 password field.
-   * Monotonic for the life of the Durable Object and deliberately not durable.
+   * Monotonic for the life of the Pool server process and deliberately not durable.
    */
   leaseErrors: number;
   /** Duplicates evicted since this pool document was created. */
@@ -421,7 +421,7 @@ interface PoolConfig {
 
 interface PoolSnapshot {
   version: 1;
-  /** The Durable Object's snapshot contract; see `SNAPSHOT_SCHEMA` in the protocol. */
+  /** The Pool server's snapshot contract; see `SNAPSHOT_SCHEMA` in the protocol. */
   schema: 10;
   now: number;
   exits: ExitRecord[];
@@ -429,7 +429,7 @@ interface PoolSnapshot {
   /** Active Leases, without their signed tokens. */
   leases: LeaseView[];
   counts: PoolCounts;
-  /** Most recent commands, newest last. Bounded by the Durable Object. */
+  /** Most recent commands, newest last. Bounded by the Pool server. */
   commands: CommandRecord[];
   /** Effective pool config: defaults until the operator stores one. */
   config: PoolConfig;
@@ -437,7 +437,7 @@ interface PoolSnapshot {
   effectiveDefaults?: EffectivePoolDefaults;
   /** Credential-free proxy health counts and records. */
   proxyHealth: ProxyHealthSummary;
-  /** `owner/repo` the slot workflow runs in; empty when the worker is unconfigured. */
+  /** `owner/repo` the slot workflow runs in; empty when the server is unconfigured. */
   repo: string;
 }
 

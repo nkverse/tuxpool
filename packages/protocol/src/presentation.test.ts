@@ -1,5 +1,5 @@
 /**
- * The published runtime presentation and deadline window, with no worker.
+ * The published runtime presentation and deadline window, with no server.
  *
  * The cockpit renders these two values directly, so they must come from one
  * table and one map: a state can only read one way and only one window.

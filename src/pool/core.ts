@@ -3,9 +3,9 @@
  *
  * It runs against a small runtime adapter (`PoolRuntimeAdapter`) that supplies
  * storage for the single `pool` document, the alarm, the single-writer critical
- * section, and the WebSocket surface. Cloudflare's Durable Object runtime, the
- * self-hosted Node server and the fake-context tests each bind that surface, so
- * this file imports no runtime-specific types.
+ * section, and the WebSocket surface. The self-hosted Node server and the
+ * fake-context tests each bind that surface, so this file imports no
+ * runtime-specific types.
  *
  * `register` delegates the duplicate decision to `reconcile`, which already knows
  * that a live exit outranks a dead one and that age breaks the tie. Sockets are
@@ -198,7 +198,7 @@ export interface PoolCoreEnv {
   TUXPOOL_SERVER_ID?: string;
   /** Label/value identifying this Pool deployment for local containers. */
   TUXPOOL_POOL_ID?: string;
-  /** Test-only window multiplier for local workerd and CI; absent in production. */
+  /** Test-only window multiplier for local verification and CI; absent in production. */
   POOL_DEADLINE_SCALE?: string;
   /**
    * Operator-configured no-evidence awaiting window in ms (clamped to
@@ -1580,7 +1580,7 @@ export class PoolCore {
     if (action !== "start" && (typeof input.slot !== "string" || input.slot === "")) {
       return fail("slot required");
     }
-    // The worker forwards the verified role; a body field is never trusted.
+    // The edge forwards the verified role; a body field is never trusted.
     const issuedBy = request.headers.get("x-pool-role") === "runner" ? "runner" : "ui";
     const command = await this.command({
       action,
@@ -2790,7 +2790,7 @@ export class PoolCore {
 
   /**
    * Say once why no Lease can be issued. A missing signing key is a deployment
-   * error, not an empty pool, so it must be visible in the Worker log and must
+   * error, not an empty pool, so it must be visible in the server log and must
    * not turn into a retry storm on every consumer demand.
    */
   private noteLeaseSecretMissing(): void {
@@ -3115,7 +3115,7 @@ export class PoolCore {
         actions: this.actionsFor(slot, now),
       };
     }
-    // A stored `connected` flag can outlive the socket after a worker restart.
+    // A stored `connected` flag can outlive the socket after a server restart.
     // The live socket set is the truth; the phase follows the intent when there
     // is no runner left to report one.
     const connected = this.runnerSockets(slot).length > 0;

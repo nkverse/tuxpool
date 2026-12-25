@@ -2,7 +2,7 @@
  * The Router's one seam: a real SOCKS5 client, the stable address, and a fake
  * Gateway behind a registered loopback port.
  *
- * The tests never start a Pool or a Durable Object. They prove the handshake
+ * The tests never start a Pool server. They prove the handshake
  * order pinned in the spec: the Router answers the greeting, replays the client's
  * greeting and auth bytes unchanged, discards the Gateway's duplicate method
  * selection, forwards the verdict and then splices. Every refusal path ends in a

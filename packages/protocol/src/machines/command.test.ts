@@ -1,5 +1,5 @@
 /**
- * The command machine's public behaviour, with no worker, browser or network.
+ * The command machine's public behaviour, with no server, browser or network.
  *
  * A command is not a slot state: it is queued, then delivered, then acked or
  * failed, and the acknowledgement window is read from the runtime state the
