@@ -64,7 +64,7 @@ async function startServer(): Promise<string> {
       LEASE_SECRET: leaseSecret,
       TICKET_SECRET: ticketSecret,
       CONSUMER_TOKEN: consumerToken,
-      GITHUB_REPO: "nkverse/tuxpool",
+      GITHUB_REPO: "cipherlogs/tuxpool",
       TUXPOOL_SLOT_LAUNCHER: "github",
       POOL_DEADLINE_SCALE: "0.02",
     },

@@ -26,7 +26,7 @@ test("the Node server binds 127.0.0.1:8787 and a local data folder by default", 
   assert.equal(config.assetsDir, DEFAULT_ASSETS_DIR);
   assert.match(config.assetsDir, /web[\\/]dist$/);
   assert.equal(config.poolEnv.POOL_TOKEN, "");
-  assert.equal(config.poolEnv.GITHUB_REPO, "nkverse/tuxpool");
+  assert.equal(config.poolEnv.GITHUB_REPO, "cipherlogs/tuxpool");
 });
 
 test("env overrides the bind host, port, data folder and Pool settings", () => {

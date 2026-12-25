@@ -48,7 +48,7 @@ function readPoolCoreEnv(
   return {
     POOL_TOKEN: env.POOL_TOKEN ?? "",
     LEASE_SECRET: env.LEASE_SECRET ?? "",
-    GITHUB_REPO: env.GITHUB_REPO ?? "nkverse/tuxpool",
+    GITHUB_REPO: env.GITHUB_REPO ?? "cipherlogs/tuxpool",
     GITHUB_DISPATCH_TOKEN: env.GITHUB_DISPATCH_TOKEN,
     TUXPOOL_SLOT_LAUNCHER: env.TUXPOOL_SLOT_LAUNCHER,
     SLOT_WORKFLOW: env.SLOT_WORKFLOW,

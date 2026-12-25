@@ -619,7 +619,7 @@ async function startNodeServer(stubBase: string): Promise<void> {
       LEASE_SECRET: leaseSecret,
       TICKET_SECRET: ticketSecret,
       CONSUMER_TOKEN: consumerToken,
-      GITHUB_REPO: "nkverse/tuxpool",
+      GITHUB_REPO: "cipherlogs/tuxpool",
       GITHUB_DISPATCH_TOKEN: "scenario-dispatch-token",
       GITHUB_API_BASE: stubBase,
       TUXPOOL_SLOT_LAUNCHER: "github",
